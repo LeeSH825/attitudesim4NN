@@ -1,0 +1,249 @@
+"use strict";
+
+window.FilterTrainingGroups = (() => {
+  const root = "/api/stage9/groups";
+  const el = name => document.getElementById("ft-" + name);
+  const statusLabel = {queued:"대기", running:"학습 중", done:"완료", failed:"실패", cancelled:"중단"};
+  const post = (url, body) => api(url, {method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(body)});
+  const sourceKey = source => source.kind + ":" + source.id;
+  const numberField = (key, label, value, min, placeholder = "") => `<label class="field"><span>${label}</span>
+    <input id="ft-${key}" type="number" step="1" min="${min}" value="${value}"
+    ${placeholder ? `placeholder="${placeholder}"` : "required"}></label>`;
+  const sourceRoute = source => source ? "#filters/" + source.kind + "/" + encodeURIComponent(source.id) : "#filters";
+  let visit = 0, timer;
+
+  function leave() {
+    visit++;
+    clearTimeout(timer);
+  }
+  function notice(message, error = false) {
+    el("notice").textContent = message;
+    el("notice").classList.toggle("error", error);
+  }
+  function sourceLinks(source) {
+    const id = source ? encodeURIComponent(source.id) : "";
+    el("single").href = source?.kind === "collection" ? "#filter/collection/" + id : id ? "#filter/" + id : "#filter";
+    el("experiments").href = source?.kind === "collection" ? "#experiments/collection/" + id : "#experiments";
+    if (el("new")) el("new").href = sourceRoute(source);
+  }
+
+  async function open(mode, id) {
+    leave();
+    const v = visit, viewing = mode === "group" && Boolean(id);
+    get("filter-training-groups").innerHTML = `<div class="history-header"><div><h1 id="ft-title">여러 필터</h1>
+      <p class="fw-lede">한 번 설정한 TRAIN·VALID 분할과 센서 프로파일로 비교할 기법을 함께 학습합니다.</p></div>
+      ${viewing ? '<a class="button secondary" id="ft-new" href="#filters">새 학습</a>' : ""}</div>
+      <nav class="generation-modes" aria-label="필터 분석 방식"><a id="ft-single" href="#filter">단일 필터</a>
+        <a href="#filters" aria-current="page">여러 필터</a><a id="ft-experiments" href="#experiments">실험 비교</a></nav>
+      <section class="card dc-card exp-section"><div class="exp-saved">
+        <label class="field"><span>저장된 일괄 학습</span><select id="ft-saved" disabled></select></label>
+        <button type="button" class="button secondary" id="ft-refresh">기록 새로고침</button></div></section>
+      <p id="ft-notice" class="history-notice" role="status"></p><div id="ft-content"></div>`;
+    el("saved").onchange = () => {
+      location.hash = el("saved").value ? "#filters/group/" + encodeURIComponent(el("saved").value) : "#filters";
+    };
+    async function catalog() {
+      const data = await api(root);
+      if (v !== visit) return;
+      el("saved").replaceChildren(new Option("새 학습", ""), ...data.groups.map(group =>
+        new Option([group.name, statusLabel[group.status], new Date(group.created_at).toLocaleString("ko-KR")]
+          .filter(Boolean).join(" · "), group.id)));
+      if (viewing) el("saved").value = id;
+      el("saved").disabled = false;
+      return data.methods;
+    }
+    let refreshDetail;
+    el("refresh").onclick = async () => {
+      if (!el("content").childElementCount) { await open(mode, id); return; }
+      try {
+        await catalog();
+        if (v === visit && refreshDetail) await refreshDetail();
+        else if (v === visit) notice("");
+      } catch (error) { if (v === visit) notice(error.message, true); }
+    };
+    notice("학습 기록을 읽고 있습니다.");
+    try {
+      if (viewing) {
+        const methods = await catalog();
+        if (v !== visit) return;
+        refreshDetail = groupView(v, id, methods);
+        await refreshDetail();
+      } else {
+        const [methods, {sources}] = await Promise.all([catalog(), api("/api/stage9/sources")]);
+        if (v !== visit) return;
+        notice("");
+        builder(v, methods, sources, mode, id);
+      }
+    } catch (error) {
+      if (v === visit) notice(error.status === 404 ? "일괄 학습 API를 찾을 수 없습니다. 서버를 다시 시작한 후 새로고침하세요." : error.message, true);
+    }
+  }
+
+  function builder(v, methods, sources, mode, id) {
+    el("content").innerHTML = `<form id="ft-form"><section class="card dc-card exp-section">
+      <h2>공통 학습 설정</h2><div class="exp-fields">
+        <label class="field"><span>학습 데이터 · 고정 분할</span><select id="ft-source" required></select></label>
+        <label class="field"><span>센서 프로파일</span><select id="ft-profile" required></select></label>
+        <label class="field"><span>학습 이름</span><input id="ft-name" maxlength="100" placeholder="선택 입력"></label></div>
+      <p id="ft-source-note" class="hint" role="status"></p></section>
+      <section class="card dc-card exp-section"><div class="section-bar"><h2>학습할 기법</h2>
+        <div class="dc-actions"><button class="button secondary" type="button" id="ft-all">전체 선택</button>
+        <button class="button secondary" type="button" id="ft-none">선택 해제</button></div></div>
+      <div id="ft-methods" class="ft-methods">${methods.map(method => `<label class="exp-choice">
+        <input type="checkbox" name="method" value="${esc(method.id)}" checked><span>${esc(method.label)}</span></label>`).join("")}</div>
+      <p class="hint">실험 비교에는 학습이 필요 없는 원시 MEKF를 기준으로 함께 넣습니다.</p></section>
+      <section class="card dc-card exp-section"><details><summary>학습 예산</summary><div class="exp-fields">
+        ${numberField("pretrain_updates","공유 센서 사전학습 횟수",300,1)}${numberField("batch","배치 크기",128,1)}
+        ${numberField("passes","TRAIN 반복 횟수",1,1)}${numberField("rounds","기법당 실행 라운드","",1,"전체 일정")}
+        ${numberField("warmup","연계 학습 warmup 라운드","",0,"자동 (최대 100)")}${numberField("validate_every","검증 간격 (라운드)",200,1)}
+        ${numberField("threads","CPU 스레드",1,1)}${numberField("cache_mib","창 캐시 상한 (MiB)",1024,0)}</div></details>
+      <p id="ft-plan" class="hint" role="status"></p><button class="button primary" type="submit" id="ft-start" disabled>선택한 필터 일괄 학습</button>
+      <p class="history-notice error" id="ft-create-error" role="status"></p></section></form>`;
+    let info, sourceRequest = 0, sending = false, lastSubmission;
+    const choices = () => Array.from(el("methods").querySelectorAll(":checked"), node => node.value);
+    const val = key => el(key).value === "" ? null : el(key).valueAsNumber;
+    const setEnabled = (key, enabled) => { el(key).disabled = !enabled; };
+    function update() {
+      const chosen = choices();
+      const gain = chosen.some(key => key !== "c2"), sensor = chosen.some(key => key !== "c3");
+      const joint = chosen.includes("c6") || chosen.includes("c7");
+      setEnabled("pretrain_updates", sensor);
+      for (const key of ["passes","rounds","validate_every"]) setEnabled(key, gain);
+      setEnabled("warmup", joint);
+      const total = info && val("batch") > 0 ? Math.ceil(info.train_windows / val("batch")) *
+        ((info.window_s - 60) / 10) * val("passes") : 0;
+      const rounds = val("rounds") ?? total;
+      const warmup = val("warmup") ?? Math.min(100, rounds - 1);
+      const invalid = gain && info && (rounds > total || (joint && rounds <= warmup));
+      const parts = [`${chosen.length}개 기법 선택`];
+      if (sensor) parts.push("센서 사전학습 1회 공유");
+      if (gain && total) parts.push(`이득망당 ${rounds} / ${total}라운드`);
+      if (joint && total) parts.push(`warmup ${warmup}라운드`);
+      if (invalid) parts.push(rounds > total ? "전체 일정 이하로 라운드를 설정하세요." : "warmup을 실행 라운드보다 작게 설정하세요.");
+      el("plan").textContent = parts.join(" · ");
+      el("start").disabled = sending || !info || !chosen.length || !el("profile").value || invalid;
+      el("start").textContent = sending ? "학습 등록 중…" : "선택한 필터 일괄 학습";
+    }
+    async function loadSource() {
+      const ticket = ++sourceRequest;
+      info = null;
+      const source = sources.find(item => sourceKey(item) === el("source").value);
+      sourceLinks(source);
+      el("profile").replaceChildren();
+      el("create-error").textContent = "";
+      el("source-note").textContent = source ? "고정 분할을 확인하고 있습니다." : "TRAIN·VALID가 있는 데이터나 묶음을 선택하세요.";
+      update();
+      if (!source) return;
+      try {
+        const params = new URLSearchParams({kind:source.kind, id:source.id, include_pretrained:"false"});
+        const row = await api("/api/stage9/source?" + params);
+        if (v !== visit || ticket !== sourceRequest) return;
+        info = row;
+        el("profile").replaceChildren(...row.profiles.map(p => new Option(p, p)));
+        if (row.profiles.includes("MTI2_COMMON_SPEC")) el("profile").value = "MTI2_COMMON_SPEC";
+        el("source-note").textContent = `${row.window_s}초 창 · TRAIN ${row.train_windows.toLocaleString()}개 · 선택 VALID ${row.validation_windows.toLocaleString()}개`;
+        update();
+      } catch (error) { if (v === visit && ticket === sourceRequest) el("source-note").textContent = error.message; }
+    }
+    el("source").replaceChildren(...sources.map(item => new Option(item.label, sourceKey(item))));
+    if (id && ["dataset","collection"].includes(mode)) {
+      const key = mode + ":" + id;
+      if (sources.some(s => sourceKey(s) === key)) el("source").value = key;
+      else {
+        el("source").prepend(new Option("요청한 데이터가 없습니다 · 다시 선택", ""));
+        el("source").value = "";
+      }
+    } else if (sources.some(s => sourceKey(s) === "dataset:project-600s")) el("source").value = "dataset:project-600s";
+    el("source").onchange = loadSource;
+    el("form").oninput = update;
+    for (const key of ["all","none"]) el(key).onclick = () => {
+      for (const box of el("methods").querySelectorAll("input")) box.checked = key === "all";
+      update();
+    };
+    el("form").onsubmit = async event => {
+      event.preventDefault();
+      if (el("start").disabled || !el("form").reportValidity()) return;
+      const payload = {source_kind:info.kind, source_id:info.id, profile:el("profile").value,
+        methods:choices(), name:el("name").value.trim()};
+      for (const key of ["batch","threads","cache_mib","pretrain_updates","passes","rounds","warmup","validate_every"])
+        if (!el(key).disabled) payload[key] = val(key);
+      const signature = JSON.stringify(payload);
+      if (lastSubmission?.signature !== signature) lastSubmission = {signature, id:Array.from(
+        crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2,"0")).join("")};
+      sending = true;
+      update();
+      el("create-error").textContent = "";
+      try {
+        const group = await post(root, {...payload, request_id:lastSubmission.id});
+        if (v === visit) location.hash = "#filters/group/" + encodeURIComponent(group.id);
+      } catch (error) {
+        if (v === visit) { sending = false; update(); el("create-error").textContent = error.message; }
+      }
+    };
+    loadSource();
+  }
+
+  function groupView(v, id, methods) {
+    const labels = new Map(methods.map(method => [method.id,method.label]));
+    const endpoint = root + "/" + encodeURIComponent(id);
+    let ticket = 0, cancelling = false;
+    el("content").innerHTML = `<section class="card dc-card exp-section"><h2 id="ft-run-name">학습 진행</h2>
+      <p class="hint" id="ft-scope"></p><p role="status" id="ft-progress"></p>
+      <div class="exp-table-scroll"><table class="exp-table"><thead><tr><th scope="col">기법</th><th scope="col">상태</th>
+        <th scope="col">학습 기록</th></tr></thead><tbody id="ft-jobs"></tbody></table></div>
+      <div class="dc-actions ft-actions"><a class="button" id="ft-compare" hidden>이 필터로 실험 비교</a>
+        <button type="button" class="button secondary" id="ft-cancel" hidden>남은 학습 중단</button></div></section>`;
+    async function refresh() {
+      const n = ++ticket;
+      clearTimeout(timer);
+      try {
+        const group = await api(endpoint);
+        if (v !== visit || n !== ticket) return;
+        notice("");
+        sourceLinks(group.source);
+        const selected = new Set(group.methods), jobs = group.jobs;
+        const pending = jobs.some(j => ["queued","running"].includes(j.status));
+        const done = jobs.filter(j => selected.has(j.method) && j.status === "done").length;
+        el("run-name").textContent = group.name;
+        el("scope").textContent = `${group.source.label} · ${group.profile} · ${group.source.window_s}초 창`;
+        el("progress").textContent = `선택한 기법 ${selected.size}개 중 ${done}개 완료`;
+        el("jobs").innerHTML = jobs.map(job => {
+          const p = job.progress || {}, r = job.result || {}, notes = [];
+          if (p.round != null) notes.push(`이득 학습 ${p.round}/${job.request.rounds}라운드`);
+          else if (p.pretrain_step != null) notes.push(`사전학습 ${p.pretrain_step}/${job.request.pretrain_updates}회`);
+          if (r.best_round != null) notes.push(`선택 라운드 ${r.best_round}`);
+          if (r.selected_step != null) notes.push(`센서 선택 step ${r.selected_step}`);
+          const rms = r.best_rms_deg ?? p.val_rms;
+          if (Number.isFinite(rms)) notes.push(`VALID RMS ${rms.toFixed(4)}°`);
+          if (job.error) notes.push(job.error);
+          const label = selected.has(job.method) ? labels.get(job.method) : "공유 센서 사전학습";
+          return `<tr><th scope="row">${esc(label || job.method)}</th><td>${esc(statusLabel[job.status] || job.status)}</td>
+            <td>${esc(notes.join(" · ") || "—")}</td></tr>`;
+        }).join("");
+        el("compare").hidden = done !== selected.size || !done;
+        el("compare").href = "#experiments/group/" + encodeURIComponent(group.id);
+        if (!el("compare").hidden) el("experiments").href = el("compare").getAttribute("href");
+        el("cancel").hidden = !pending;
+        el("cancel").disabled = cancelling;
+        if (pending && !cancelling) timer = setTimeout(refresh, 2000);
+      } catch (error) {
+        if (v !== visit || n !== ticket) return;
+        notice(error.message, true);
+        if (error.status !== 404 && !cancelling) timer = setTimeout(refresh, 5000);
+      }
+    }
+    el("cancel").onclick = async () => {
+      if (cancelling || !window.confirm("진행 중인 학습과 대기 중인 학습을 중단할까요?")) return;
+      cancelling = true; ++ticket; clearTimeout(timer);
+      el("cancel").disabled = true;
+      let failure = "";
+      try { await post(endpoint + "/cancel", {}); } catch (error) { failure = error.message; }
+      if (v !== visit) return;
+      cancelling = false; await refresh();
+      if (v === visit && failure) notice(failure, true);
+    };
+    return refresh;
+  }
+  return {open, leave};
+})();

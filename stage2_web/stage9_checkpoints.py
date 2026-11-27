@@ -1,0 +1,247 @@
+"""프로젝트 runs 아래에서 9단계가 선택한 센서와 Split 가중치를 찾는다."""
+
+from dataclasses import asdict, dataclass
+from functools import lru_cache
+from hashlib import sha256
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from pickle import UnpicklingError
+
+from srcs.datasets.windows import profile_filename
+from srcs.configs.paths import STATE_ROOT
+
+from .filter_data import PROJECT_DATASETS, SAMPLES
+
+
+RUNS = STATE_ROOT / "runs"
+
+
+@dataclass(frozen=True)
+class Stage9Run:
+    id: str
+    label: str
+    filename: str
+    profile: str
+    kind: str
+    sensor_nn: bool
+    features: bool
+    joint: bool
+    warmup: int
+    window_s: int | None
+    pretrain_updates: int
+    selected_step: int | None
+    best_round: int | None
+    checkpoint_sha256: str
+    manifest_sha256: str
+    split_sha256: str
+    training_source: dict | None
+
+    def public(self):
+        return asdict(self)
+
+    @property
+    def path(self):
+        path = _run_folder(self.id) / self.filename
+        _signature(path)
+        return path
+
+
+def _signature(path):
+    if path.resolve() != path:
+        raise ValueError("9단계 가중치와 설정은 runs 안의 일반 파일이어야 합니다.")
+    stat = path.stat()
+    return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
+def _run_folder(identifier):
+    if not isinstance(identifier, str) or not identifier:
+        raise ValueError("9단계 학습 실행을 선택하세요.")
+    parts = identifier.split("/")
+    for part in parts:
+        profile_filename(part)  # 빈 성분, .., 드라이브 문자와 Windows 장치명 등을 거부한다.
+    path = RUNS.joinpath(*parts)
+    if path.resolve() != path or not path.is_dir():
+        raise ValueError("저장된 9단계 실행을 찾을 수 없습니다.")
+    return path
+
+
+def _web_result(folder):
+    if folder.relative_to(RUNS).parts[0] == "web_stage9":
+        path = folder / "web_result.json"
+        if not path.is_file():
+            raise ValueError("웹 학습이 완료되어 선택된 가중치가 준비될 때까지 기다리세요.")
+        return _read_json(path, _signature(path))
+    return None
+
+
+@lru_cache(maxsize=64)
+def _manifest_width(path, signature):
+    data = path.read_bytes()
+    return sha256(data).hexdigest(), json.loads(data)["window_s"]
+
+
+@lru_cache(maxsize=32)
+def _completed_lane_width(path, signature):
+    # 초기 형식의 training.jsonl에는 한 묶음의 마지막 offset 바로 뒤에 다음 묶음의 60초가 온다.
+    previous = None
+    with path.open("rb") as stream:
+        for line in stream:
+            offset = json.loads(line)["offset"]
+            if offset == 60 and previous is not None:
+                return previous + 10
+            previous = offset
+    return None
+
+
+def _training_width(config, folder):
+    if "window_s" in config:
+        width = config["window_s"]
+        if type(width) is not int or width <= 0:
+            raise ValueError("9단계 학습 창 길이가 올바르지 않습니다.")
+        return width
+    # 초기 실행에는 창 길이가 없었다. 같은 원본 manifest 또는 한 묶음 전체의 실제 기록을 사용한다.
+    for root in (*PROJECT_DATASETS.values(), *SAMPLES.values()):
+        try:
+            path = root / "manifest.json"
+            digest, width = _manifest_width(path, _signature(path))
+        except (OSError, ValueError, KeyError):
+            continue
+        if digest == config["dataset"]["manifest_sha256"]:
+            return width
+    for lane_log in sorted(folder.parent.glob("*/training.jsonl")):
+        try:
+            cfg = lane_log.with_name("config.json")
+            if _read_json(cfg, _signature(cfg))["dataset"] == config["dataset"]:
+                width = _completed_lane_width(lane_log, _signature(lane_log))
+                if width is not None:
+                    return width
+        except (OSError, KeyError, ValueError):
+            continue
+    return None
+
+
+@lru_cache(maxsize=32)
+def _read_json(path, signature):
+    return json.loads(path.read_bytes())
+
+
+def _archived_selection(folder, digest):
+    # 초기 버전이 별도 보관한 요약에서도 동일한 best.pt의 사전학습 선택을 복원한다.
+    path = folder.parent / "runs_summary.json"
+    if not path.is_file():
+        return None
+    summary = _read_json(path, _signature(path)).get(folder.name, {})
+    if summary.get("files", {}).get("best.pt", {}).get("sha256") == digest:
+        return summary.get("sensor_pretraining", {}).get("selected_step")
+    return None
+
+
+@lru_cache(maxsize=64)
+def _inspect(folder, filename, config_sig, model_sig):
+    import torch
+
+    identifier = folder.relative_to(RUNS).as_posix()
+    cfg = _read_json(folder / "config.json", config_sig)
+    data = (folder / filename).read_bytes()
+    digest = sha256(data).hexdigest()
+    saved = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
+    kind = "split" if filename == "best.pt" else "sensor"
+    if kind == "split":
+        sensor_nn, features, joint = (cfg[k] for k in ("sensor_nn", "features", "joint"))
+        if not all(type(v) is bool for v in (sensor_nn, features, joint)) or ((features or joint) and not sensor_nn):
+            raise ValueError("9단계 실행의 센서·FiLM·연계 설정이 올바르지 않습니다.")
+        if (not isinstance(saved["gain"], dict) or
+                ("split.project_g.weight" in saved["gain"]) != features or
+                isinstance(saved["sensor"], dict) != sensor_nn):
+            raise ValueError("9단계 센서·이득 가중치가 기록된 학습 구성과 다릅니다.")
+        best_round = saved["round"]
+        if type(best_round) is not int or not 1 <= best_round <= cfg["rounds"]:
+            raise ValueError("9단계 선택 라운드가 올바르지 않습니다.")
+        selected = cfg.get("selected_step")
+        if sensor_nn and selected is None:
+            selected = _archived_selection(folder, digest)
+        mode = "연계 학습" if joint else ("센서 고정" if sensor_nn else "원시 센서")
+        label = f"Split · {mode}" + (" · FiLM" if features else "")
+    else:
+        if (saved.get("kind") != "stage9_pretrained_sensor" or not isinstance(saved["sensor"], dict)
+                or saved["config"]["dataset"] != cfg["dataset"]):
+            raise ValueError("사전학습 센서의 프로파일·분할 설정이 실행 기록과 다릅니다.")
+        sensor_nn, features, joint = True, False, False
+        selected, best_round = saved["selected_step"], None
+        label = "MEKF · 센서 사전학습"
+    profile = cfg["dataset"]["profile"]
+    profile_filename(profile)
+    result = _web_result(folder)
+    name = (result or {}).get("name") or identifier
+    return Stage9Run(
+        identifier, f"{label} ({name})", filename, profile, kind, sensor_nn, features, joint,
+        cfg["warmup"] if joint else 0, _training_width(cfg, folder), cfg["pretrain_updates"] if sensor_nn else 0,
+        selected, best_round, digest, cfg["dataset"]["manifest_sha256"], cfg["dataset"]["split_sha256"],
+        cfg.get("training_source"),
+    )
+
+
+def get_stage9_run(identifier, expected_sha256=None):
+    folder = _run_folder(identifier)
+    try:
+        _web_result(folder)
+        config_path = folder / "config.json"
+        config_sig = _signature(config_path)
+        cfg = _read_json(config_path, config_sig)
+        filename = "best.pt" if "sensor_nn" in cfg else "pretrain_selected.pt"
+        item = _inspect(folder, filename, config_sig, _signature(folder / filename))
+    except (OSError, ImportError, EOFError, UnpicklingError, LookupError, AttributeError, TypeError, RuntimeError) as exc:
+        raise ValueError(f"9단계 실행 {identifier}의 선택 가중치와 학습 설정을 읽을 수 없습니다.") from exc
+    if expected_sha256 is not None and expected_sha256 != item.checkpoint_sha256:
+        raise ValueError("선택한 9단계 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
+    return item
+
+
+def stage9_catalog():
+    runs, errors = [], []
+    for root, dirs, files in os.walk(RUNS):
+        folder = Path(root)
+        dirs[:] = sorted(d for d in dirs if (folder / d).resolve() == folder / d)
+        if "config.json" not in files or not {"best.pt", "pretrain_selected.pt"}.intersection(files):
+            continue
+        identifier = folder.relative_to(RUNS).as_posix()
+        if identifier.startswith("web_stage9/") and "web_result.json" not in files:
+            continue
+        try:
+            runs.append(get_stage9_run(identifier).public())
+        except ValueError as exc:
+            errors.append(f"{identifier} · {exc}")
+    return runs, errors
+
+
+def stage9_models(run):
+    """동일 SHA의 센서·이득을 한 파일에서 함께 읽는다. 모델 실행 상태는 각 창에서 새로 만든다."""
+    return _models(run.path, run.checkpoint_sha256, run.kind, run.features, run.sensor_nn)
+
+
+@lru_cache(maxsize=12)
+def _models(path, digest, kind, features, sensor_nn):
+    import torch
+    from srcs.filters.split_gain import build_gain
+    from srcs.sensors.calibration import build_sensor
+
+    data = path.read_bytes()
+    if sha256(data).hexdigest() != digest:
+        raise ValueError("9단계 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
+    saved = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
+    try:
+        gain = sensor = None
+        if kind == "split":
+            gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"])
+            gain.load_state_dict(saved["gain"], strict=True)
+            gain.eval().requires_grad_(False)
+        if sensor_nn:
+            # 만들어 둔 모듈의 초기 가중치는 저장된 버퍼·파라미터로 전부 교체한다.
+            sensor = build_sensor(saved["norm"])
+            sensor.load_state_dict(saved["sensor"], strict=True)
+            sensor.eval().requires_grad_(False)
+    except (KeyError, ValueError, RuntimeError, TypeError) as exc:
+        raise ValueError(f"9단계 실행 {path.parent.name}의 모델을 복원할 수 없습니다.") from exc
+    return sensor, gain

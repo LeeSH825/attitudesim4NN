@@ -1,0 +1,80 @@
+"""Registered, single-spacecraft TLE histories used by the workbench and scenario API."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from sgp4.alpha5 import to_alpha5
+
+from .received_tle import _availability
+from .tle import PROJECT_ROOT, _element_epoch, _tle_pairs, _utc_text
+
+if "." in __package__:
+    from ..configs.catalog_io import catalog_name, read_catalog_document
+else:
+    from configs.catalog_io import catalog_name, read_catalog_document
+
+
+TLE_CATALOG_PATH = PROJECT_ROOT / "config" / "tle_histories.json"
+
+
+@dataclass(frozen=True)
+class TLEHistory:
+    id: str
+    label: str
+    path: Path
+    norad_cat_id: int | None
+
+    def read_pairs(self):
+        try:
+            with self.path.open(encoding="ascii") as stream:
+                pairs = list(_tle_pairs(stream))
+        except OSError as exc:
+            raise ValueError(f"{self.label} TLE 이력 파일을 읽을 수 없습니다. {self.path.name}") from exc
+        if not pairs:
+            raise ValueError(f"{self.label} TLE 이력에 기록이 없습니다.")
+        expected = to_alpha5(self.norad_cat_id) if self.norad_cat_id is not None else pairs[0][0][2:7]
+        for index, (line1, line2) in enumerate(pairs):
+            if line1[2:7] != expected or line2[2:7] != expected:
+                raise ValueError(f"{self.label} TLE 이력의 #{index} 위성 식별자가 {expected}와 다릅니다.")
+        return pairs
+
+    def web_options(self):
+        pairs = self.read_pairs()
+        records = [{"index": i, "epoch_utc": _utc_text(_element_epoch(pair)), "satellite_id": pair[0][2:7].strip()}
+                   for i, pair in enumerate(pairs)]
+        earliest = None
+        if self.path.with_suffix(".json").is_file():
+            availability = _availability(self.path, pairs, None)
+            earliest = _utc_text(min(when for when, _ in availability))
+        return {"id": self.id, "label": self.label, "norad_cat_id": self.norad_cat_id,
+                "first_available_utc": earliest, "records": records}
+
+
+def load_tle_histories():
+    catalog = read_catalog_document(TLE_CATALOG_PATH)
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("histories"), list):
+        raise ValueError("TLE 목록 설정에 histories 배열이 필요합니다.")
+    histories = {}
+    for item in catalog["histories"]:
+        if not isinstance(item, dict):
+            raise ValueError("TLE 이력 항목은 JSON 객체여야 합니다.")
+        key = catalog_name(item.get("id"), "TLE 이력 식별자를 입력하세요.")
+        if key in histories:
+            raise ValueError(f"TLE 이력 식별자가 중복됩니다. {key}")
+        label = catalog_name(item.get("label"), "TLE 이력 이름을 입력하세요.")
+        path = catalog_name(item.get("path"), "TLE 이력 파일 경로를 입력하세요.")
+        norad = item.get("norad_cat_id")
+        if norad is not None and (type(norad) is not int or not 0 < norad <= 339999):
+            raise ValueError(f"{key}의 NORAD 번호를 확인하세요.")
+        histories[key] = TLEHistory(key, label, (PROJECT_ROOT / path).resolve(), norad)
+    default = catalog.get("default_history_id")
+    if not isinstance(default, str) or default not in histories:
+        raise ValueError("등록된 이력 중 하나를 default_history_id로 지정하세요.")
+    return default, histories
+
+
+def get_tle_history(history_id):
+    _, histories = load_tle_histories()
+    if not isinstance(history_id, str) or history_id not in histories:
+        raise ValueError(f"등록된 TLE 이력을 선택하세요. {history_id}")
+    return histories[history_id]

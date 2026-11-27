@@ -1,0 +1,28 @@
+# Local environments, generated files and release builds
+/.venv/
+/.codex/
+/.agents/
+/.aws/
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.lock
+/dist/
+/*.zip
+/*.zip.part
+/reference_outputs/
+/env_check/basilisk_6000s/
+/runs/
+/stage2_web/runtime/
+
+# Only the runtime reference inputs belong in Git.
+/data/*
+!/data/tle/
+/data/tle/*
+!/data/tle/*.tle
+!/data/tle/*.json
+!/data/beacon/
+/data/beacon/*
+!/data/beacon/bee1012_bcn_receipts_20261125.csv

@@ -1,0 +1,461 @@
+"use strict";
+
+window.FilterExperiments = (() => {
+  const el = name => document.getElementById("exp-" + name);
+  const root = "/api/experiments";
+  const post = (url, data) => api(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
+  const states = {queued: "대기", running: "평가 중", paused: "일시 정지", done: "완료", failed: "실패"};
+  const statusName = state => states[state] || state;
+  const option = (label, value) => new Option(label, value);
+  const button = (id, title) => `<button type="button" class="button secondary" id="exp-${id}">${title}</button>`;
+  const field = (id, title) => `<label class="field"><span>${title}</span><select id="exp-${id}"></select></label>`;
+  let visit = 0, scopeRequest = 0, matrixRequest = 0, previewRequest = 0;
+  let timer, snapshot, matrix = [], current, busy = false, lastCreate, savedSelection, trainingGroup;
+  function notice(message, error = false) {
+    el("notice").textContent = message;
+    el("notice").classList.toggle("error", error);
+  }
+  function leave() {
+    visit++;
+    scopeRequest++;
+    matrixRequest++;
+    previewRequest++;
+    clearTimeout(timer);
+    window.ExperimentReport?.leave();
+    if (el("training")) window.Stage9Training?.unmount(el("training"));
+    current = null;
+  }
+  function layout(isRun, mode, id) {
+    get("filter-experiments").innerHTML = `
+      <div class="history-header"><div><h1 id="exp-title">실험 비교</h1>
+        <p class="fw-lede">같은 센서 측정값에서 필터 초기화, 센서 보정, FiLM과 연계 학습의 효과를 비교합니다.</p></div>
+        ${isRun ? '<a class="button secondary" href="#experiments">새 실험</a>' : ""}</div>
+      <nav class="generation-modes" aria-label="필터 분석 방식"><a id="exp-single" href="#filter">단일 필터</a>
+        <a id="exp-groups" href="#filters">여러 필터</a>
+        <a href="#experiments" aria-current="page">실험 비교</a></nav>
+      <p class="history-notice" id="exp-notice" role="status" aria-live="polite"></p>
+      <section class="card dc-card exp-section"><div class="exp-saved">
+        ${field("saved", "저장된 실험")}${button("refresh", "새로고침")}
+        ${isRun ? '<button type="button" id="exp-delete" class="delete-trigger" disabled>실험 삭제</button>' : ""}</div></section>
+      <div id="exp-content"></div>`;
+    el("saved").onchange = () => {
+      const id = el("saved").value;
+      location.hash = id ? "#experiments/run/" + encodeURIComponent(id) : "#experiments";
+    };
+    el("refresh").onclick = () => mode === "group" || isRun ? open(mode, id) : open("collection", el("collection")?.value);
+  }
+  async function listRuns(selected, v) {
+    let data;
+    try { data = await api(root); }
+    catch (error) {
+      if (error.status === 404 || error.message.includes("HTTP 404")) {
+        throw new Error("현재 실행 중인 Orbit Studio 서버에는 실험 비교 기능이 로드되지 않았습니다. 이 기능을 적용하려면 서버를 다시 시작해야 합니다.");
+      }
+      throw error;
+    }
+    if (v !== visit) return;
+    el("saved").replaceChildren(option("새 실험", ""), ...data.experiments.map(r =>
+      option(`${r.name} · ${r.split} · ${statusName(r.status)}`, r.id)));
+    el("saved").value = selected || "";
+  }
+  async function open(mode, id) {
+    leave();
+    const v = visit;
+    const isRun = mode === "run" && Boolean(id);
+    snapshot = null; matrix = []; busy = false; lastCreate = null; savedSelection = null; trainingGroup = null;
+    layout(isRun, mode, id);
+    notice("데이터를 불러오는 중…");
+    try {
+      if (isRun) {
+        await Promise.all([listRuns(id, v), showRun(id, v)]);
+        return;
+      }
+      const [{collections}, group] = await Promise.all([api("/api/collections"),
+        mode === "group" ? api("/api/stage9/groups/" + encodeURIComponent(id)) : null, listRuns("", v)]);
+      if (v !== visit) return;
+      trainingGroup = group;
+      builder();
+      el("collection").replaceChildren(...collections.map(c => option(`${c.name} · v${c.version}`, c.id)));
+      if (!collections.length) {
+        notice("평가할 묶음이 없습니다. 데이터셋 관리에서 평가용 묶음과 분할을 저장한 뒤 이 화면을 새로고침하세요.");
+        return;
+      }
+      if (group?.source.kind === "dataset") {
+        el("collection").prepend(option("평가 묶음 선택", ""));
+        el("collection").selectedIndex = 0;
+        notice("단일 데이터셋에서 학습한 모델입니다. 비교에 사용할 평가 묶음을 선택하세요.");
+        return;
+      }
+      const preferred = group?.source.id || (mode === "collection" ? id : "");
+      if (preferred) {
+        if (!collections.some(c => c.id === preferred)) throw new Error("요청한 묶음 버전을 찾을 수 없습니다.");
+        el("collection").value = preferred;
+      }
+      await loadCollection();
+    } catch (error) {
+      if (v === visit) notice(error.message, true);
+    }
+  }
+  function builder() {
+    el("content").innerHTML = `<section class="card dc-card exp-section"><h2>평가 데이터</h2>
+      <div class="exp-fields">${field("collection", "묶음 버전")}${field("split", "분할")}
+        ${field("gyro", "Gyro 평가 프로파일")}${field("mag", "Mag 평가 프로파일")}
+        <label class="field"><span>기본 제공 가중치의 학습 창</span><select id="exp-weights">
+          <option value="600s">600초 가중치</option><option value="3600s">3600초 가중치</option></select></label>
+        <label class="field"><span>동시 평가 프로세스</span><select id="exp-workers" disabled></select></label>
+        <label class="field"><span>실험 이름</span><input id="exp-name" maxlength="100" placeholder="예: FiLM 전달 효과"></label>
+      </div></section><div id="exp-training"></div>
+      <section class="card dc-card exp-section"><h2>비교할 기법</h2>
+      <div class="exp-presets" id="exp-presets" aria-label="비교 조합 선택">
+        ${[["all","전체 조합"],["baseline","기준 필터"],["initial","초기화"],["sensor","센서 보정"],["film","FiLM 전달"],["stage9","학습된 모델 비교"]].map(([id,title]) =>
+          `<button type="button" class="button secondary" data-preset="${id}">${title}</button>`).join("")}</div>
+      <p class="hint" id="exp-stage9-note"></p>
+      <div id="exp-matrix" class="exp-matrix"></div>
+      <div class="exp-fields">${field("reference", "차이를 계산할 기준 기법")}</div>
+      <p class="hint" id="exp-plan" role="status"></p><ul id="exp-warnings" class="dc-warnings" hidden></ul>
+      <div class="dc-actions">${button("preview","실행 가능 여부 확인")}
+        <button type="button" class="button" disabled id="exp-start">실험 시작</button></div></section>`;
+    el("collection").onchange = loadCollection;
+    el("split").onchange = splitChanged;
+    for (const key of ["gyro","mag","weights"]) el(key).onchange = loadMatrix;
+    el("matrix").onchange = syncSelection;
+    el("reference").onchange = invalidate;
+    el("workers").onchange = invalidate;
+    el("presets").onclick = event => {
+      const key = event.target.closest("[data-preset]")?.dataset.preset;
+      if (!key) return;
+      for (const input of el("matrix").querySelectorAll("input")) {
+        const item = matrix.find(item => item.id === input.value);
+        const c = item.config;
+        if (key === "stage9") {
+          input.checked = c.initial === "raw60" && (Boolean(c.stage9_run) || item.id === "mekf-raw60-raw");
+          continue;
+        }
+        if (c.stage9_run) {
+          input.checked = key === "all";
+          continue;
+        }
+        const raw = c.gyro_model === "none" && c.mag_model === "none";
+        const both = c.gyro_model !== "none" && c.mag_model !== "none";
+        const split = c.baseline === "split_kalmannet";
+        input.checked = key === "all" ||
+          (key === "baseline" && raw && c.initial === "raw60") ||
+          (key === "initial" && !split && raw) ||
+          (key === "sensor" && !split && c.initial === "raw60") ||
+          (key === "film" && split && both && c.initial === "raw60");
+      }
+      syncSelection();
+      if (key === "stage9") el("reference").value = "mekf-raw60-raw";
+    };
+    if (trainingGroup) {
+      el("presets").hidden = true;
+      el("weights").closest("label").hidden = true;
+      el("name").value = trainingGroup.name;
+      el("title").textContent = trainingGroup.name + " · 실험 비교";
+      el("groups").href = "#filters/group/" + encodeURIComponent(trainingGroup.id);
+    } else {
+      window.Stage9Training?.mount(el("training"), {
+        getSource: () => ({collection_id: el("collection")?.value || null}),
+        onComplete: () => { if (snapshot) loadMatrix(); },
+      });
+    }
+    el("preview").onclick = preview;
+    el("start").onclick = start;
+    el("preview").disabled = true;
+  }
+  function resetMatrix() {
+    if (matrix.length) {
+      savedSelection = {
+        ids: new Map(conditions().map(c => [c.id, c.config.stage9_sha256])),
+        reference: el("reference").value,
+      };
+    }
+    matrix = [];
+    el("matrix").replaceChildren();
+    el("stage9-note").textContent = "";
+    el("presets").querySelector('[data-preset="stage9"]').disabled = true;
+    el("reference").replaceChildren();
+    matrixRequest++;
+    invalidate();
+  }
+  async function loadCollection() {
+    const ticket = ++scopeRequest;
+    const id = el("collection").value;
+    snapshot = null;
+    resetMatrix();
+    for (const key of ["split","gyro","mag"]) el(key).replaceChildren();
+    if (!id) { notice("비교에 사용할 평가 묶음을 선택하세요."); return; }
+    el("single").href = "#filter/collection/" + encodeURIComponent(id);
+    if (!trainingGroup) el("groups").href = "#filters/collection/" + encodeURIComponent(id);
+    try {
+      const data = await api("/api/collections/" + encodeURIComponent(id));
+      if (ticket !== scopeRequest) return;
+      snapshot = data;
+      const splitOrder = trainingGroup ? ["TEST","VALID","TRAIN"] : ["VALID","TEST","TRAIN"];
+      const splits = splitOrder.map(split => [split,
+        data.members.filter(m => m.split === split).reduce((sum,m) => sum + m.windows.length, 0)]);
+      el("split").replaceChildren(...splits.filter(([,count]) => count).map(([s,n]) => option(`${s} · ${n}창`, s)));
+      splitChanged();
+    } catch (error) {
+      if (ticket === scopeRequest) notice(error.message, true);
+    }
+  }
+  function members() {
+    return snapshot?.members.filter(m => m.split === el("split").value && m.windows.length) || [];
+  }
+  function splitChanged() {
+    const subset = members();
+    for (const key of ["gyro","mag"]) {
+      const profiles = [...new Set(subset.flatMap(m => m.sensor_profiles[key] || []))];
+      const previous = el(key).value;
+      const shared = profiles.filter(p => subset.every(m => m.sensor_profiles[key]?.includes(p)));
+      el(key).replaceChildren(...profiles.map(p => option(shared.includes(p) ? p : p + " · 일부 실행", p)));
+      const preferred = trainingGroup?.profile;
+      el(key).value = profiles.includes(previous) ? previous :
+        (shared.includes(preferred) ? preferred : shared[0] || profiles[0] || "");
+    }
+    el("weights").value = subset.length && subset.every(m => m.window_s === 3600) ? "3600s" : "600s";
+    loadMatrix();
+  }
+  async function loadMatrix() {
+    resetMatrix();
+    const ticket = matrixRequest;
+    if (!el("gyro").value || !el("mag").value) {
+      notice("이 분할에는 비교에 필요한 Gyro·Mag 입력 프로파일이 없습니다.");
+      return;
+    }
+    try {
+      const params = new URLSearchParams({gyro_profile:el("gyro").value, mag_profile:el("mag").value,
+        weights_set:el("weights").value, include_stage9:"true"});
+      if (trainingGroup) params.set("group_id", trainingGroup.id);
+      const data = await api(root + "/matrix?" + params);
+      if (ticket !== matrixRequest) return;
+      matrix = data.conditions.map(c => c.stage9 ? {...c, label:window.Stage9Training.methodLabel(c.stage9)} : c);
+      const workers = el("workers");
+      const previous = Number(workers.value);
+      const limits = data.worker_limits;
+      workers.disabled = !limits;
+      if (limits) {
+        const {default_workers, max_workers} = limits;
+        workers.replaceChildren(...Array.from({length:max_workers}, (_, i) => {
+          const n = i + 1;
+          return option(n === default_workers ? `${n}개 (기본)` : `${n}개`, String(n));
+        }));
+        workers.value = String(previous > 0 && previous <= max_workers ? previous : default_workers);
+      } else {
+        workers.replaceChildren(option("서버 재시작 후 설정 가능", ""));
+      }
+      const trained = matrix.filter(c => c.config.stage9_run);
+      const hasStage9 = trained.length > 0;
+      el("presets").querySelector('[data-preset="stage9"]').disabled = !hasStage9;
+      const noise = data.comparison_sigmas;
+      const commonNoise = noise ? ` 공통 필터 잡음은 Gyro ${noise.gyro_rad_s} rad/s, Mag ${noise.mag_uT} µT입니다.` : "";
+      const gyro = el("gyro").value, mag = el("mag").value;
+      const crossProfiles = [...new Set(trained.map(c => c.stage9.profile))].filter(p => p !== gyro || p !== mag);
+      const transfer = crossProfiles.length ? ` ${crossProfiles.join(", ")}에서 학습한 가중치도 같은 평가 입력에 적용합니다.` : "";
+      el("stage9-note").textContent = (hasStage9
+        ? `학습된 모델 비교를 선택하면 raw60에서 원시 MEKF와 저장된 모델을 평가합니다. 평가 입력은 Gyro ${gyro}, Mag ${mag}입니다.${transfer}`
+        : (data.stage9_profiles?.length === 0 ? "비교할 학습 가중치가 없습니다."
+          : "다른 프로파일에서 학습한 가중치까지 비교하려면 Orbit Studio 서버를 최신 버전으로 다시 시작하세요.")) + commonNoise;
+      if (trainingGroup) {
+        el("stage9-note").textContent = `학습 데이터 ${trainingGroup.source.label} · 학습 프로파일 ${trainingGroup.profile}. 같은 raw60 초기화로 원시 MEKF와 선택한 모델 ${trained.length}개를 비교합니다.${commonNoise}`;
+      }
+      el("matrix").innerHTML = (trainingGroup ? ["raw60"] : ["direct", "raw60"]).map(initial => {
+        const group = matrix.filter(item => item.config.initial === initial);
+        const choice = item => {
+          const checked = savedSelection ? savedSelection.ids.has(item.id) &&
+            savedSelection.ids.get(item.id) === item.config.stage9_sha256 : Boolean(trainingGroup) || !item.config.stage9_run;
+          const checkpoint = item.stage9;
+          const title = checkpoint ? ` title="${esc(`학습 프로파일 ${checkpoint.profile} · SHA-256 ${checkpoint.checkpoint_sha256}`)}"` : "";
+          return `<label class="exp-choice"${title}><input type="checkbox" value="${esc(item.id)}" ${checked ? "checked" : ""}><span>${esc(item.label)}</span></label>`;
+        };
+        return `<fieldset class="fw-model-group"><legend>${initial === "direct" ? "직접 초기화" : "raw60 초기화"}</legend>
+          <h3>기본 제공 설정</h3>${group.filter(c => !c.config.stage9_run).map(choice).join("")}
+          ${hasStage9 ? "<h3>학습된 모델 비교</h3>" + group.filter(c => c.config.stage9_run).map(choice).join("") : ""}</fieldset>`;
+      }).join("");
+      notice(trainingGroup ? "" : (data.stage9_warnings || []).join(" "));
+      syncSelection();
+      if (savedSelection && conditions().some(c => c.id === savedSelection.reference)) {
+        el("reference").value = savedSelection.reference;
+      }
+    } catch (error) {
+      if (ticket === matrixRequest) notice(error.message, true);
+    }
+  }
+  function conditions() {
+    const selected = new Set(Array.from(el("matrix").querySelectorAll(":checked"), node => node.value));
+    return matrix.filter(item => selected.has(item.id));
+  }
+  function namedConditions(items) {
+    // Outside the separate initialization panels, distinguish repeated methods in a single list.
+    const totals = new Map(), perStart = new Map();
+    const names = items.map(c => c.stage9 ? window.Stage9Training.methodLabel(c.stage9) : c.label);
+    items.forEach((c, i) => {
+      if (!c.stage9) return;
+      const name = names[i], key = name + "/" + c.config.initial;
+      totals.set(name, (totals.get(name) || 0) + 1);
+      perStart.set(key, (perStart.get(key) || 0) + 1);
+    });
+    return items.map((c, i) => {
+      if (!c.stage9) return c;
+      const name = names[i];
+      let label = name;
+      if (totals.get(name) > 1) label += " · " + c.config.initial;
+      if (perStart.get(name + "/" + c.config.initial) > 1)
+        label += ` · ${c.stage9.profile} · ${c.stage9.checkpoint_sha256.slice(0, 8)}`;
+      return {...c, label};
+    });
+  }
+  function syncSelection() {
+    const selected = conditions(), previous = el("reference").value;
+    el("reference").replaceChildren(...namedConditions(selected).map(item => option(item.label,item.id)));
+    if (selected.some(item => item.id === previous)) el("reference").value = previous;
+    invalidate();
+  }
+  function invalidate() {
+    ++previewRequest;
+    const n = conditions().length;
+    const windows = members().reduce((sum,m) => sum + m.windows.length, 0);
+    el("plan").textContent = `${n}개 설정 × ${windows.toLocaleString()}창 · 총 ${(n * windows).toLocaleString()}건`;
+    el("warnings").hidden = true;
+    el("preview").disabled = el("start").disabled = busy || !n || !windows;
+  }
+  function payload() {
+    return {collection_id: snapshot.id, split: el("split").value,
+      name: el("name").value.trim() || `${snapshot.name} · ${el("split").value} 비교`,
+      ...(el("workers").disabled ? {} : {workers:Number(el("workers").value)}),
+      conditions: conditions(), reference_id: el("reference").value};
+  }
+  async function preview() {
+    if (el("preview").disabled) return;
+    const ticket = ++previewRequest;
+    el("preview").disabled = true;
+    el("plan").textContent = "원본과 체크포인트를 확인하는 중…";
+    try {
+      const plan = await post(root + "/preview", payload());
+      if (ticket !== previewRequest) return;
+      const parallel = plan.workers ? ` · 최대 ${Math.min(plan.workers, plan.window_count)}창 동시 평가` : "";
+      el("plan").textContent = `${plan.condition_count}개 설정 × ${plan.window_count}창 · 평가 가능 ${plan.available_total} / ${plan.total}건 · 공통 구간 ${plan.common_start_s}초 초과${parallel}`;
+      const warnings = [...(plan.warnings || [])];
+      for (const c of namedConditions(conditions())) {
+        const count = plan.available_by_condition?.[c.id];
+        if (Number.isInteger(count) && count < plan.window_count) {
+          warnings.push(`${c.label} · 실행 가능 ${count} / ${plan.window_count}창`);
+        }
+      }
+      if (conditions().some(c => plan.available_by_condition?.[c.id] === 0)) warnings.push("평가 가능한 창이 0개인 기법을 선택 해제해야 공통 창 통계가 생깁니다.");
+      el("warnings").innerHTML = warnings.map(w => `<li>${esc(w)}</li>`).join("");
+      el("warnings").hidden = !warnings.length;
+      el("start").disabled = !plan.available_total;
+    } catch (error) {
+      if (ticket === previewRequest) {
+        el("plan").textContent = error.message;
+        el("start").disabled = true;
+      }
+    } finally {
+      if (ticket === previewRequest) el("preview").disabled = false;
+    }
+  }
+  async function start() {
+    if (busy || el("start").disabled) return;
+    const v = visit, body = payload();
+    const signature = JSON.stringify(body);
+    if (lastCreate?.signature !== signature) {
+      lastCreate = {signature, id:Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        value => value.toString(16).padStart(2,"0")).join("")};
+    }
+    busy = true;
+    invalidate();
+    notice("실험을 등록하는 중…");
+    try {
+      const record = await post(root, {...body,request_id:lastCreate.id});
+      if (v === visit) location.hash = "#experiments/run/" + encodeURIComponent(record.id);
+    } catch (error) {
+      if (v === visit) { busy = false; invalidate(); notice(error.message,true); }
+    }
+  }
+  function runLayout(record) {
+    el("delete").onclick = () => deleteExperiment(record.id);
+    el("single").href = "#filter/collection/" + encodeURIComponent(record.collection_id);
+    el("groups").href = "#filters/collection/" + encodeURIComponent(record.collection_id);
+    el("content").innerHTML = `<section class="card dc-card exp-section"><div class="section-bar"><h2 id="exp-run-name"></h2>
+      <a href="#experiments/collection/${encodeURIComponent(record.collection_id)}">같은 묶음으로 새 실험</a></div>
+      <p id="exp-run-scope" class="hint"></p><details class="exp-settings"><summary>저장한 실험 설정</summary>
+      <pre id="exp-run-settings"></pre></details><p id="exp-count" role="status"></p>
+      <progress id="exp-progress" value="0" max="1" aria-label="실험 평가 진행률"></progress>
+      <p class="history-notice error" id="exp-run-error"></p><div class="dc-actions">
+      ${button("action","일시 정지")}${button("results","현재 결과 보기")}</div></section><div id="exp-report"></div>`;
+    el("results").onclick = () => window.ExperimentReport.open(current);
+    el("run-settings").textContent = JSON.stringify({conditions:record.conditions,reference_id:record.reference_id,
+      checkpoint_sha256:record.checkpoint_sha256,collection_sha256:record.collection_sha256,
+      implementation_sha256:record.implementation_sha256},null,2);
+    el("action").onclick = async () => {
+      if (busy) return;
+      const v = visit;
+      const action = ["running","queued"].includes(current.status) ? "pause" : current.status === "paused" ? "resume" : "retry";
+      busy = true; clearTimeout(timer); el("action").disabled = true; el("delete").disabled = true;
+      try {
+        await post(root + "/" + encodeURIComponent(current.id) + "/" + action, {});
+      } catch (e) { if (v === visit) notice(e.message,true); }
+      if (v === visit) { busy = false; await showRun(record.id, v); }
+    };
+  }
+  async function deleteExperiment(id) {
+    if (busy || current?.id !== id) return;
+    const pending = ["queued", "running", "paused"].includes(current.status) && current.completed < current.total;
+    const message = pending ? "남은 평가를 중단하고 저장된 결과를 삭제합니다." : "저장된 평가 결과를 삭제합니다.";
+    if (!window.confirm(`“${current.name}” 실험을 삭제할까요?\n${message}\n삭제한 실험은 복구할 수 없습니다.`)) return;
+    const v = visit;
+    busy = true;
+    clearTimeout(timer);
+    el("delete").disabled = el("action").disabled = true;
+    try {
+      await api(root + "/" + encodeURIComponent(id), {method: "DELETE"});
+    } catch (error) {
+      if (v !== visit) return;
+      if (error.status !== 404) {
+        busy = false;
+        await showRun(id, v);
+        if (v === visit) notice(error.message, true);
+        return;
+      }
+    }
+    if (v === visit) location.replace("#experiments");
+  }
+  async function showRun(id, v) {
+    clearTimeout(timer);
+    try {
+      const record = await api(root + "/" + encodeURIComponent(id));
+      if (v !== visit || busy) return;
+      const initial = !current;
+      const finished = current?.status !== "done" && record.status === "done";
+      if (initial) runLayout(record);
+      record.conditions = namedConditions(record.conditions);
+      current = record;
+      el("run-name").textContent = record.name;
+      const parallel = record.workers ? ` · 최대 ${Math.min(record.workers, record.window_count)}창 동시 평가` : "";
+      el("run-scope").textContent = `${record.collection_name} · v${record.collection_version} · ${record.split} · ${record.condition_count}개 설정 × ${record.window_count}창${parallel} · 공통 추적 구간 ${record.common_start_s}초 초과 · Gyro ${record.gyro_profile} · Mag ${record.mag_profile}`;
+      el("progress").max = record.total || 1;
+      el("progress").value = record.completed;
+      el("count").textContent = `${statusName(record.status)} · 처리 ${record.completed.toLocaleString()} / ${record.total.toLocaleString()} · 실패 ${record.failed.toLocaleString()}`;
+      el("run-error").textContent = record.error || "";
+      const saved = el("saved").selectedOptions[0];
+      if (saved?.value === record.id) saved.textContent = `${record.name} · ${record.split} · ${statusName(record.status)}`;
+      const active = ["queued","running"].includes(record.status);
+      el("action").hidden = record.status === "done" && !record.failed;
+      el("action").disabled = false;
+      el("delete").disabled = false;
+      el("action").textContent = active ? "일시 정지" : record.status === "paused" ? "남은 평가 재개" : "실패한 평가 재시도";
+      el("results").disabled = !record.completed;
+      notice("");
+      if ((initial && record.completed) || finished) window.ExperimentReport.open(record);
+      if (active) timer = setTimeout(() => showRun(id, v), 2500);
+    } catch (error) {
+      if (v === visit) {
+        notice(error.message,true);
+        if (error.status !== 404) timer = setTimeout(() => showRun(id,v), 5000);
+      }
+    }
+  }
+  return {open,leave};
+})();

@@ -1,0 +1,33 @@
+.s9-box > summary, .s9-budget > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink);
+}
+.s9-box > summary { font-size: 1.05rem; }
+.s9-box .field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
+  gap: 10px 16px;
+  margin: 12px 0;
+}
+.s9-box .field { min-width: 0; }
+.s9-box .field :is(select, input) { width: 100%; min-width: 0; }
+.s9-box [hidden] { display: none !important; }
+.s9-box .hint { margin: 8px 0 14px; }
+.s9-history, .s9-budget { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
+.s9-history .dc-actions { margin-top: 8px; }
+.s9-box .history-notice:empty { display: none; }
+
+#filter-training-groups h2 { margin: 0; font-size: 20px; }
+#filter-training-groups .history-notice:empty { display: none; }
+#filter-training-groups summary { cursor: pointer; font-weight: 600; }
+#filter-training-groups .section-bar { flex-wrap: wrap; gap: 12px; }
+.ft-methods {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr));
+  gap: 4px 18px;
+  margin: 14px 0;
+}
+.ft-actions { margin-top: 16px; }
+#ft-jobs :is(th, td) { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+#ft-jobs td:nth-child(2) { white-space: nowrap; }

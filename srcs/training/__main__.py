@@ -1,0 +1,86 @@
+"""3b 데이터셋으로 센서를 사전학습하거나 Split 필터를 학습한다."""
+
+import argparse
+from functools import partial
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def _print_pretrain_record(updates, row):
+    if "validation" in row:
+        val = row["validation"]
+        print(f"사전학습 {val['step']}/{updates}회 · VAL 목적함수 {val['value']:.6g}", file=sys.stderr, flush=True)
+    else:
+        print(f"사전학습 {row['step']}/{updates}회 · TRAIN 목적함수 {row['objective']:.6g}", file=sys.stderr, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog=f"python -m {__package__}", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, summary in (("pretrain", "공유할 센서 사전학습"), ("train", "Split 이득·센서 학습"),
+                          ("resume", "저장한 round부터 이어 학습")):
+        sub = commands.add_parser(name, help=summary)
+        sub.add_argument("dataset", type=Path, help="3b manifest.json이 있는 폴더")
+        sub.add_argument("out", type=Path, help="학습 실행의 출력 폴더")
+        if name == "resume":
+            continue
+        sub.add_argument("--profile", default="MTI2_COMMON_SPEC", help="센서 프로파일 (기본 %(default)s)")
+        sub.add_argument("--batch", type=int, default=128, help="창 묶음 크기의 상한 (기본 %(default)s)")
+        sub.add_argument("--threads", type=int, default=1, help="CPU 스레드 수 (기본 1)")
+        sub.add_argument("--cache-mib", type=int, help="메모리에 유지할 창 배열의 상한 [MiB], 0이면 캐시 끔")
+        sub.add_argument("--pretrain-updates", type=int, help="이 실행에서 센서를 사전학습할 횟수 (기본 300)")
+        if name == "train":
+            sub.add_argument("--sensor-nn", action="store_true", help="센서 보정 사용")
+            sub.add_argument("--features", action="store_true", help="센서 특징으로 FiLM 적용")
+            sub.add_argument("--joint", action="store_true", help="warmup 이후 센서도 교대 갱신")
+            sub.add_argument("--pretrained", type=Path, help="같은 프로파일의 pretrain_selected.pt")
+            sub.add_argument("--passes", type=int, default=1, help="전체 TRAIN 반복 수 (기본 %(default)s)")
+            sub.add_argument("--rounds", type=int, help="전체 일정 중 실행할 처음 N개 round")
+            sub.add_argument("--warmup", type=int, help="연계 학습의 이득 전용 round 수 (기본 100)")
+            sub.add_argument("--validate-every", type=int, default=200, help="VAL 계산 간격 (기본 %(default)s round)")
+    args = parser.parse_args()
+    if args.command == "resume":
+        config = json.loads((args.out / "config.json").read_bytes())
+        threads, profile = config["threads"], config["dataset"]["profile"]
+    else:
+        threads, profile = args.threads, args.profile
+    if threads < 1:
+        parser.error("--threads는 1 이상이어야 합니다.")
+    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ[key] = str(threads)
+
+    from .data import DEFAULT_CACHE_MIB, TrainingData
+    from .runner import DEFAULT_PRETRAIN_UPDATES, pretrain, resume_training, train
+
+    if args.command == "resume":
+        runtime = config["resume_history"][-1] if config.get("resume_history") else config
+        cache_mib = runtime.get("cache_mib")
+        if cache_mib is None:
+            cache_mib = DEFAULT_CACHE_MIB
+            print(f"이전 실행에 캐시 상한 기록이 없어 현재 기본값 {cache_mib} MiB로 재개합니다.", file=sys.stderr)
+    else:
+        cache_mib = DEFAULT_CACHE_MIB if args.cache_mib is None else args.cache_mib
+    ds = TrainingData(args.dataset, profile, cache_mib=cache_mib)
+    print(f"{profile} · CPU 스레드 {threads} · 창 캐시 {ds.cache_windows}개 (상한 {cache_mib} MiB)",
+          file=sys.stderr, flush=True)
+    if args.command == "resume":
+        result = resume_training(ds, args.out)
+    else:
+        updates = DEFAULT_PRETRAIN_UPDATES if args.pretrain_updates is None else args.pretrain_updates
+        common = dict(threads=threads, batch=args.batch, on_pretrain_record=partial(_print_pretrain_record, updates))
+        if args.command == "pretrain":
+            print(pretrain(ds, args.out, **common, pretrain_updates=updates), flush=True)
+            return
+        result = train(ds, args.out, args.sensor_nn, args.features, args.joint, **common,
+                       pretrained=args.pretrained, pretrain_updates=args.pretrain_updates,
+                       rounds=args.rounds, passes=args.passes, warmup=args.warmup,
+                       validate_every=args.validate_every)
+    if result["best_round"] is None:
+        print("warmup 이후 선택 가능한 VAL round가 없어 best.pt를 생성하지 않았습니다.", file=sys.stderr, flush=True)
+    print(json.dumps({k: result[k] for k in ("rounds", "best_round", "best_rms_deg")}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

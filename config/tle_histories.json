@@ -1,0 +1,17 @@
+{
+  "default_history_id": "BEE1012",
+  "histories": [
+    {
+      "id": "BEE1012",
+      "label": "BEE-1012",
+      "norad_cat_id": 100960,
+      "path": "data/tle/bee1012_tle_history_20261124.tle"
+    },
+    {
+      "id": "UEL-Y-Sys",
+      "label": "UEL-Y-Sys",
+      "norad_cat_id": 100959,
+      "path": "data/tle/uelysys_tle_history_20261125.tle"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+bsk==2.12.2
+filelock==3.20.0
+numpy==2.3.1
+psutil==7.1.3
+scipy==1.16.0
+sgp4==2.25
+torch==2.9.1

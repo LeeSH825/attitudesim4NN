@@ -1,0 +1,81 @@
+name: Publish Orbit Studio
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable tag to publish (e.g. v1.0.0)
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # The initial publisher attaches the local model baseline to its own draft.
+    if: github.event_name == 'workflow_dispatch' || github.ref_name != 'v1.0.0'
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate tag
+        run: '[[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build and verify release archives
+        run: |
+          python scripts/build_release.py --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+          python dist/Install-OrbitStudio.pyz --help
+          python -m unittest discover -s checks -p test_update_client.py
+          python -m unittest discover -s checks -p test_release_launcher.py
+      - name: Publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --json isDraft >/dev/null; then
+            gh release create "$TAG" --draft --verify-tag --title "Orbit Studio $TAG" \
+              --notes 'Windows 설치: Python 3.13으로 Install-OrbitStudio.pyz를 실행하세요. 기존 설치에서는 앱에서 업데이트할 수 있습니다.'
+          fi
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          baseline=$(gh release view v1.0.0 --json isDraft,assets)
+          if ! jq -e --arg tag "$TAG" '
+            (.isDraft == false or $tag == "v1.0.0") and
+            any(.assets[]; .name == "my_filter-models.zip" and .size > 0 and
+              .state == "uploaded" and ((.digest // "") | test("^sha256:[0-9a-f]{64}$")))
+          ' <<< "$baseline" >/dev/null; then
+            echo 'Upload my_filter-models.zip to the v1.0.0 draft and rerun this workflow.' >&2
+            exit 1
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release upload "$TAG" dist/Install-OrbitStudio.pyz dist/my_filter-release.zip --clobber
+          fi
+          assets=$(gh release view "$TAG" --json assets)
+          for name in Install-OrbitStudio.pyz my_filter-release.zip; do
+            digest=$(jq -er --arg n "$name" '.assets[] | select(.name == $n and .state == "uploaded") | .digest' <<< "$assets")
+            if [[ "$draft" == true ]]; then
+              expected=$(sha256sum "dist/$name" | cut -d' ' -f1)
+              [[ "$digest" == "sha256:$expected" ]]
+            else
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            fi
+          done
+          if [[ "$draft" == true ]]; then
+            gh release edit "$TAG" --draft=false --verify-tag
+          fi

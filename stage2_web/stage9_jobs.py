@@ -1,0 +1,398 @@
+"""9단계 웹 학습 요청, 실행 이력과 진행 상태. 학습별 NN·난수·스레드는 자식 프로세스에 둔다."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+from threading import RLock
+from uuid import uuid4
+
+from srcs.configs.paths import STATE_ROOT
+from srcs.datasets.collection_split import fingerprint
+from srcs.datasets.metadata import sha256_file
+
+from .collections import CollectionConflictError
+from .runs import IDENTIFIER, PROJECT, read_json, write_json
+from .stage9_sources import training_source
+
+
+GROUP_METHODS = [
+    {"id": "c2", "label": "C2 · 센서 NN + MEKF", "mode": "sensor", "features": False},
+    {"id": "c3", "label": "C3 · 원시 센서 + Split", "mode": "raw", "features": False},
+    {"id": "c4", "label": "C4 · 센서 고정 + Split", "mode": "frozen", "features": False},
+    {"id": "c5", "label": "C5 · 센서 고정 + Split FiLM", "mode": "frozen", "features": True},
+    {"id": "c6", "label": "C6 · 센서 연계 + Split", "mode": "joint", "features": False},
+    {"id": "c7", "label": "C7 · 센서 연계 + Split FiLM", "mode": "joint", "features": True},
+]
+
+
+def _integer(params, key, minimum):
+    value = params.get(key)
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{key}에는 {minimum} 이상의 정수가 필요합니다.")
+    return value
+
+
+def _settings(payload, source, *, auto_warmup=False):
+    name = payload.get("name", "")
+    if not isinstance(name, str) or len(name) > 100:
+        raise ValueError("학습 이름은 100자 이내로 지정하세요.")
+    mode, profile = payload.get("mode"), payload.get("profile")
+    if mode not in ("joint", "frozen", "raw", "sensor") or profile not in source["profiles"]:
+        raise ValueError("학습 방식과 데이터에 저장된 센서 프로파일을 선택하세요.")
+    features = payload.get("features")
+    if type(features) is not bool or features and mode not in ("frozen", "joint"):
+        raise ValueError("센서 NN과 Split 이득망을 함께 쓸 때 FiLM을 선택할 수 있습니다.")
+    params = dict(name=name.strip() or f"{source['label']} · {profile}", mode=mode, profile=profile,
+                  features=features, source_kind=source["kind"], source_id=source["id"],
+                  batch=_integer(payload, "batch", 1), threads=_integer(payload, "threads", 1),
+                  cache_mib=_integer(payload, "cache_mib", 0))
+    pretrained = payload.get("pretrained")
+    if pretrained is not None:
+        from .stage9_checkpoints import get_stage9_run
+        if mode not in ("joint", "frozen") or not isinstance(pretrained, str):
+            raise ValueError("사전학습 센서는 센서 NN을 쓰는 Split 학습에서 재사용할 수 있습니다.")
+        expected = payload.get("pretrained_sha256")
+        if not isinstance(expected, str) or len(expected) != 64:
+            raise ValueError("선택한 사전학습 가중치의 SHA-256이 필요합니다.")
+        run = get_stage9_run(pretrained, expected)
+        if run.kind != "sensor" or run.profile != profile:
+            raise ValueError("같은 프로파일의 사전학습 센서를 선택하세요.")
+        if source["kind"] == "dataset":
+            matched = (source["manifest_sha256"], source["split_sha256"]) == (run.manifest_sha256, run.split_sha256)
+        else:
+            matched = (run.public().get("training_source") or {}).get("fingerprint") == source["fingerprint"]
+        if not matched:
+            raise ValueError("같은 데이터와 고정 분할에서 사전학습한 센서를 선택하세요.")
+        params.update(pretrained=pretrained, pretrained_sha256=expected)
+    params["pretrain_updates"] = (_integer(payload, "pretrain_updates", int(mode == "sensor"))
+                                  if mode != "raw" and pretrained is None else None)
+    if mode != "sensor":
+        passes = _integer(payload, "passes", 1)
+        total = math.ceil(source["train_windows"] / params["batch"]) * ((source["window_s"] - 60) // 10) * passes
+        rounds = total if payload.get("rounds") is None else _integer(payload, "rounds", 1)
+        warmup = 0
+        if mode == "joint":
+            warmup = (min(100, rounds - 1) if auto_warmup and payload.get("warmup") is None
+                      else _integer(payload, "warmup", 0))
+        if rounds > total or rounds <= warmup:
+            raise ValueError(f"실행 라운드는 warmup({warmup})보다 크고 전체 일정({total}) 이하여야 합니다.")
+        params.update(passes=passes, rounds=rounds, warmup=warmup, validate_every=_integer(payload, "validate_every", 1))
+    return params
+
+
+def _job(params, source):
+    key = uuid4().hex
+    return dict(id=key, name=params["name"], run_id=f"web_stage9/{key}", status="queued", request=params,
+                source=source, created_at=datetime.now(timezone.utc).isoformat())
+
+
+def _group_plan(payload, source):
+    selected = payload.get("methods")
+    valid = {method["id"] for method in GROUP_METHODS}
+    if (not isinstance(selected, list) or not selected or
+            any(not isinstance(key, str) or key not in valid for key in selected) or
+            len(set(selected)) != len(selected)):
+        raise ValueError("비교 학습할 기법을 하나 이상 중복 없이 선택하세요.")
+    if payload.get("pretrained") is not None:
+        raise ValueError("여러 필터 학습은 선택한 데이터로 공통 센서를 한 번 사전학습합니다.")
+    name = payload.get("name", "")
+    if not isinstance(name, str) or len(name) > 100:
+        raise ValueError("학습 묶음 이름은 100자 이내로 지정하세요.")
+    name = name.strip() or f"{source['label']} · {payload.get('profile', '')}"
+    key = payload.get("request_id", uuid4().hex)
+    if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
+        raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")
+    jobs, parent = [], None
+    methods = [m["id"] for m in GROUP_METHODS if m["id"] in selected]
+    for method in GROUP_METHODS:
+        tag, mode, label = method["id"], method["mode"], method["label"]
+        shared_sensor = tag == "c2" and any(m != "c3" for m in methods)
+        if tag not in methods and not shared_sensor:
+            continue
+        params = _settings({**payload, "mode": mode, "features": method["features"],
+                            "name": f"{name[:97 - len(label)]} · {label}"}, source, auto_warmup=True)
+        job = _job(params, source)
+        job.update(group_id=key, method=tag, dependency_only=tag not in methods,
+                   depends_on=parent if mode in ("joint", "frozen") else None)
+        jobs.append(job)
+        if shared_sensor:
+            parent = job["id"]
+    digest = fingerprint([name, source, methods, [job["request"] for job in jobs]])
+    return dict(id=key, name=name, source=source, profile=payload["profile"], methods=methods,
+                jobs=jobs, created_at=jobs[0]["created_at"], request_sha256=digest)
+
+
+def _group_summary(group):
+    states = [job["status"] for job in group["jobs"]]
+    if all(s == "queued" for s in states):
+        status = "queued"
+    elif any(s in ("queued", "running") for s in states):
+        status = "running"
+    elif "failed" in states:
+        status = "failed"
+    elif "cancelled" in states:
+        status = "cancelled"
+    else:
+        status = "done"
+    return {**{k: v for k, v in group.items() if k != "jobs"}, "status": status, "total": len(states),
+            "completed": states.count("done"), "failed": states.count("failed"), "cancelled": states.count("cancelled")}
+
+
+def _last_record(path):
+    """기록 중인 마지막 행을 건너뛰고 완료된 JSONL 행 하나만 읽는다."""
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return {}
+    with stream:
+        pos = stream.seek(0, 2)
+        data = b""
+        while pos and data.count(b"\n") < 3:
+            step = min(pos, 4096)
+            pos -= step
+            stream.seek(pos)
+            data = stream.read(step) + data
+    complete = data.split(b"\n")[1 if pos else 0:-1]
+    for line in reversed(complete):
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(record, dict):
+            return record
+    return {}
+
+
+class TrainingJobs:
+    def __init__(self, store, output_root=None):
+        self.store = store
+        self.folder = store.folder / "stage9"
+        self.folder.mkdir(exist_ok=True)
+        self.group_folder = self.folder / "groups"
+        self.group_folder.mkdir(exist_ok=True)
+        self.output = Path(output_root) if output_root else STATE_ROOT / "runs" / "web_stage9"
+        self.lock = RLock()
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage9")
+        self.records = {}
+        self.groups = {}
+        self.active = None
+        self.closing = False
+        for path in sorted(self.folder.glob("*/job.json")):
+            if IDENTIFIER.fullmatch(path.parent.name):
+                job = read_json(path)
+                self.records[job["id"]] = job
+        for path in self.group_folder.glob("*.json"):
+            if IDENTIFIER.fullmatch(path.stem):
+                group = read_json(path)
+                self.groups[group["id"]] = group
+                self.records.update((job["id"], job) for job in group["jobs"])
+        for job in list(self.records.values()):
+            if job["status"] == "running":
+                result = self.output / job["id"] / "web_result.json"
+                if result.is_file() or (self.folder / job["id"] / "result.json").is_file():
+                    try:
+                        self._finish(job["id"])
+                    except (OSError, ValueError) as exc:
+                        self._update(job["id"], status="failed", error=str(exc))
+                else:
+                    self._update(job["id"], status="failed", error="서버가 학습 중 종료되었습니다.")
+        def queue_order(job):
+            group = self.groups.get(job.get("group_id"))
+            if group:
+                return group["created_at"], group["id"], job["method"]
+            return job["created_at"], job["id"], ""
+
+        for job in sorted(self.records.values(), key=queue_order):
+            if job["status"] == "queued":
+                self.pool.submit(self._run, job["id"])
+
+    def _update(self, key, **changes):
+        with self.lock:
+            record = {**self.records[key], **changes}
+            if "group_id" not in record:
+                write_json(self.folder / key / "job.json", record)
+                self.records[key] = record
+                return
+            group = self.groups[record["group_id"]]
+            jobs = []
+            for job in group["jobs"]:
+                if job["id"] == key:
+                    job = record
+                elif (job["depends_on"] == key and job["status"] == "queued"
+                      and record["status"] in ("cancelled", "failed")):
+                    job = dict(job, status=record["status"], error="공통 센서 사전학습이 완료되지 않았습니다.")
+                jobs.append(job)
+            self._save_group(dict(group, jobs=jobs))
+
+    def _save_group(self, group):
+        # 한 파일을 교체해야 묶음 전체가 등록된다. 복구 시에도 같은 작업 순서와 의존 관계를 읽는다.
+        write_json(self.group_folder / (group["id"] + ".json"), group)
+        self.groups[group["id"]] = group
+        self.records.update((job["id"], job) for job in group["jobs"])
+
+    def create_group(self, payload):
+        with training_source(self.store, payload.get("source_kind"), payload.get("source_id")) as (source, _, _):
+            group = _group_plan(payload, source)
+        with self.lock:
+            existing = self.groups.get(group["id"])
+            if existing:
+                if existing["request_sha256"] != group["request_sha256"]:
+                    raise CollectionConflictError("이미 저장한 학습 요청 ID의 기법, 설정 또는 입력이 다릅니다.")
+                return self.get_group(group["id"])
+            if self.closing:
+                raise ValueError("서버 종료 중에는 새 학습을 시작할 수 없습니다.")
+            self._save_group(group)
+            for job in group["jobs"]:
+                self.pool.submit(self._run, job["id"])
+            return self.get_group(group["id"])
+
+    def list_groups(self):
+        with self.lock:
+            return sorted((_group_summary(g) for g in self.groups.values()), key=lambda g: g["created_at"], reverse=True)
+
+    def get_group(self, key):
+        with self.lock:
+            group = self._get_group(key)
+            return {**_group_summary(group), "jobs": [self.get(j["id"]) for j in group["jobs"]]}
+
+    def _get_group(self, key):
+        try:
+            return self.groups[key]
+        except KeyError:
+            raise FileNotFoundError("저장된 학습 묶음을 찾을 수 없습니다.") from None
+
+    def cancel_group(self, key):
+        with self.lock:
+            group = self._get_group(key)
+            jobs = [dict(job, status="cancelled") if job["status"] in ("queued", "running") else job
+                    for job in group["jobs"]]
+            self._save_group(dict(group, jobs=jobs))
+            if self.active and self.records[self.active[0]].get("group_id") == key and self.active[1].poll() is None:
+                self.active[1].terminate()
+            return self.get_group(key)
+
+    def list(self):
+        with self.lock:
+            return sorted(self.records.values(), key=lambda r: r["created_at"], reverse=True)
+
+    def _finish(self, key):
+        with self.lock:
+            if self.records[key]["status"] != "running":
+                return
+            marker = self.output / key / "web_result.json"
+            if marker.is_file():
+                result = read_json(marker)
+            else:
+                result = read_json(self.folder / key / "result.json")
+            if "group_id" in self.records[key]:
+                filename = "pretrain_selected.pt" if self.records[key]["method"] == "c2" else "best.pt"
+                digest = sha256_file(marker.parent / filename)
+                if result.get("checkpoint_sha256", digest) != digest:
+                    raise ValueError("학습 완료 후 선택된 가중치가 변경되었습니다.")
+                result["checkpoint_sha256"] = digest
+            if not marker.is_file() or "group_id" in self.records[key]:
+                write_json(marker, result)
+            self._update(key, status="done", result=result)
+
+    def get(self, key):
+        with self.lock:
+            record = dict(self.records[key])
+        if record["status"] == "running":
+            out = self.output / key
+            step = _last_record(out / "pretrain.jsonl")
+            training = _last_record(out / "training.jsonl")
+            val = _last_record(out / "validation.jsonl")
+            record["progress"] = dict(pretrain_step=step.get("step", step.get("validation", {}).get("step")),
+                                      round=training.get("round"), val_rms=val.get("mean_rms_deg"))
+        return record
+
+    def submit(self, payload):
+        with training_source(self.store, payload.get("source_kind"), payload.get("source_id")) as (source, _, _):
+            params = _settings(payload, source)
+        job = _job(params, source)
+        key = job["id"]
+        with self.lock:
+            if self.closing:
+                raise ValueError("서버 종료 중에는 새 학습을 시작할 수 없습니다.")
+            (self.folder / key).mkdir()
+            write_json(self.folder / key / "job.json", job)
+            self.records[key] = job
+            self.pool.submit(self._run, key)
+        return job
+
+    def cancel(self, key):
+        with self.lock:
+            if self.records[key]["status"] in ("queued", "running"):
+                self._update(key, status="cancelled")
+                if self.active and self.active[0] == key and self.active[1].poll() is None:
+                    self.active[1].terminate()
+        return self.get(key)
+
+    def close(self):
+        with self.lock:
+            self.closing = True
+            if self.active and self.active[1].poll() is None:
+                self.active[1].terminate()
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+    def _run(self, key):
+        directory = self.folder / key
+        out = self.output / key
+        try:
+            with self.lock:
+                job = self.records[key]
+                if self.closing or job["status"] != "queued":
+                    return
+                params = job["request"]
+                dependency = job.get("depends_on")
+                if dependency:
+                    parent = self.records[dependency]
+                    if parent["status"] != "done":
+                        raise ValueError("공통 센서 사전학습이 완료되지 않았습니다.")
+                    params = dict(params, pretrained=parent["run_id"], pretrained_sha256=parent["result"]["checkpoint_sha256"],
+                                  pretrain_updates=None)
+                self._update(key, status="running", request=params)
+            directory.mkdir(exist_ok=True)
+            with training_source(self.store, params["source_kind"], params["source_id"], stage=directory) as opened:
+                source, root, roots = opened
+                if source != self.records[key]["source"]:
+                    raise ValueError("대기 중 학습 데이터가 바뀌었습니다. 원본을 확인하고 다시 시작하세요.")
+                worker = dict(source=source, request=params, dataset=str(root), member_roots=roots, output=str(out),
+                              result_path=str(directory / "result.json"))
+                if dependency:
+                    worker["pretrained_path"] = str(self.output / dependency / "pretrain_selected.pt")
+                elif params.get("pretrained"):
+                    from .stage9_checkpoints import get_stage9_run
+                    worker["pretrained_path"] = str(get_stage9_run(params["pretrained"], params["pretrained_sha256"]).path)
+                write_json(directory / "worker.json", worker)
+                env = os.environ.copy()
+                for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+                    env[var] = str(params["threads"])
+                with (directory / "worker.log").open("wb") as log:
+                    with self.lock:
+                        if self.records[key]["status"] == "cancelled":
+                            return
+                        if self.closing:
+                            raise ValueError("서버가 종료되었습니다.")
+                        process = subprocess.Popen([sys.executable, "-B", "-m", "stage2_web.stage9_worker", str(directory)],
+                                                   cwd=PROJECT, env=env, stdin=subprocess.DEVNULL,
+                                                   stdout=log, stderr=subprocess.STDOUT,
+                                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        self.active = key, process
+                    code = process.wait()
+                if code:
+                    error = directory / "error.json"
+                    raise ValueError(read_json(error)["error"] if error.exists() else f"학습 프로세스 종료 코드 {code}")
+                self._finish(key)
+        except Exception as exc:
+            with self.lock:
+                if self.records[key]["status"] != "cancelled":
+                    self._update(key, status="failed", error=str(exc))
+        finally:
+            with self.lock:
+                self.active = None

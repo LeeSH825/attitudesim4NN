@@ -1,0 +1,37 @@
+{
+  "default_model_tag": "BEE1012",
+  "spacecraft": [
+    {
+      "model_tag": "BEE1012",
+      "mass_kg": 21.93,
+      "uniform_box_m": [
+        0.2,
+        0.2,
+        0.3
+      ],
+      "inertia_kg_m2": null,
+      "drag_surface": null,
+      "srp_surface": null
+    },
+    {
+      "model_tag": "UEL-Y-Sys",
+      "mass_kg": 9.55,
+      "uniform_box_m": null,
+      "inertia_kg_m2": null,
+      "drag_surface": null,
+      "srp_surface": null,
+      "form_factor": "6U",
+      "source_url": "https://news.yonsei.ac.kr/kr/academia/detail?bbSeq=36156"
+    },
+    {
+      "model_tag": "SD-1-Sat",
+      "mass_kg": 4.1,
+      "uniform_box_m": null,
+      "inertia_kg_m2": null,
+      "drag_surface": null,
+      "srp_surface": null,
+      "form_factor": "3U",
+      "source_url": "https://www.kari.re.kr/kor/contents/51"
+    }
+  ]
+}

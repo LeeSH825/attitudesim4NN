@@ -1,0 +1,155 @@
+// BEE-1012 sensor model baseline, 2026-11-25.
+// The stage 3 sensor equations note (my_filter/3*.md) gives the equations and parsing rules in section 3.4 and the source data in section 1.7.
+// Manufacturer datasheets in Thesis/output/pdf/sensor_datasheets/ are D1 LSM6DSV320X DS14623, D2 LIS2MDL DS12144, D3 BMF055 and BNO08X, D4 MTi, and D5 CubeADCS and CubeMag.
+// This file uses JSON with // line comments. The reader strips // through the end of the line outside quoted strings, then calls json.loads.
+//
+// Coefficient provenance
+//   D1-D5 identify the manufacturer sources listed in section 1.7. For +/- specifications, the signed axis multipliers are assumptions.
+//   Assumed marks an unconfirmed value chosen in the absence of a supporting reference or datasheet value.
+//   Unknown marks a missing value. Profiles with null coefficients have enabled set to false and are excluded from generation.
+// Vectors use x, y, z order. Cross-axis terms (xy, xz, yz) fill C[0,1], C[0,2], C[1,2] in an upper triangular matrix with unit diagonal.
+// Assumed signed multipliers from V5 are (0.5, -0.35, 0.2) for b0 and cross-axis terms, (-0.4, 0.3, 0.15) for scale, (-0.3, 0.4, 0.2) for kb, and (0.25, -0.2, 0.35) for ks.
+{
+  "schema": "bee1012-sensor-model-v1",
+  "reference_C": 25,                                      // Coefficient reference temperature [degC], a design choice shared with V5.
+  "temperature": {                                        // Eclipse-driven first-order thermal lag (section 3.4). All profiles share this temperature model.
+    "kind": "eclipse_lag",                                // Currently the only supported thermal model.
+    "sunlit_C": 40.0,                                     // Assumed target temperature in sunlight [degC]. The 10-40 degC range follows V5 in the absence of telemetry or thermal-test data.
+    "eclipse_C": 10.0,                                    // Assumed target temperature in eclipse [degC].
+    "tau_s": 900.0                                        // Assumed thermal time constant [s].
+  },
+  "profiles": {
+    "ST_COMPOSED_LSM6DSV320X_LIS2MDL": {                  // PAY-EXP uses the LSM6DSV320X gyro and an external LIS2MDL magnetometer. The name matches the package's run --profile argument.
+      "enabled": true,
+      "rng_id": 101,                                      // RNG profile identifier from the original implementation.
+      "gyro": {
+        "use_temperature": true,                          // Apply the bias and scale temperature slopes (kb and ks) for this sensor.
+        "noise_asd_deg_s_sqrt_hz": 0.0038,                // D1 gives Rn = 3.8 mdps/sqrt(Hz) in high-performance mode, independent of ODR and full scale (DS14623 Rev 3, table 3, p. 13, checked 2026-11-25). At 10 Hz, sigma_g = deg2rad(ASD) * sqrt(5).
+        "b0_deg_s": [0.5, -0.35, 0.2],                    // D1 G_TyOff is a typical, unguaranteed +/-1 dps after calibration (p. 13, checked 2026-11-25), scaled by axis. The user retained the datasheet magnitude on 2026-11-25. The raw MEKF failed from the start (136 deg, section 1.1). The bias is 20 times the 3*sigma_g cap.
+        "scale_percent": [-0.12, 0.09, 0.045],            // D1 G_So% is +/-0.3% scaled by axis (preliminary value from the first engineering samples at +/-250 dps full scale, p. 12).
+        "kb_deg_s_per_C": [-0.0018, 0.0024, 0.0012],      // D1 G_OffDr is typically +/-0.006 dps/degC scaled by axis (limited-sample characterization, no production test, p. 13).
+        "ks_percent_per_C": [0.00175, -0.0014, 0.00245],  // D1 G_SoDr is +/-0.007 %/degC scaled by axis over -40 to 85 degC (p. 12).
+        "cross_percent": [0.05, -0.035, 0.02],            // Assumed 0.1% scaled by axis, as in V5. No published value.
+        "slow_bias_sd_deg_s": [0.0085, 0.0085, 0.0085],   // Assumed equal to sigma_g (0.00850 deg/s). Measured Allan deviation is unavailable.
+        "slow_bias_tau_s": 1000.0                         // Assumed correlation time [s].
+      },
+      "mag": {
+        "use_temperature": true,                          // Apply the bias and scale temperature slopes (kb and ks) for this sensor.
+        "noise_rms_uT": 0.30,                             // D2 output RMS in high-resolution mode with the low-pass filter or offset cancellation enabled.
+        "b0_uT": [3.0, -2.1, 1.2],                        // D2 gives +/-6 uT with offset cancellation, scaled by axis (characterization range for a limited sample).
+        "scale_percent": [-2.8, 2.1, 1.05],               // D2 gives a 7% tolerance from its minimum and maximum limits, scaled by axis.
+        "kb_uT_per_C": [-0.009, 0.012, 0.006],            // D2 characterization range is -0.03 to +0.03 uT/K, scaled by axis.
+        "ks_percent_per_C": [0.0075, -0.006, 0.0105],     // D2 typical +/-0.03 %/K, scaled by axis.
+        "cross_percent": [0.05, -0.035, 0.02],            // Assumed 0.1% scaled by axis. No published value.
+        "slow_bias_sd_uT": [0.5, 0.5, 0.5],               // Assumed magnitude based on the raw MEKF results from the measurements in section 1.6.
+        "slow_bias_tau_s": 3000.0,                        // Assumed.
+        "platform_sunlit_uT": [1.0, -0.7, 0.4],           // Assumed magnetic field from solar panel current. The flight data cannot isolate its magnitude.
+        "platform_heater_uT": [0.3, 0.2, -0.5],           // Assumed magnetic field from heater current.
+        "heater_period_s": 1200.0,                        // Assumed.
+        "heater_duty": 0.25,                              // Assumed.
+        "heater_phase_s": 0.0,                            // Assumed.
+        "nonlinear_a2_uT_at_50uT": [5.0, -3.5, 2.0],      // Assumed quadratic contribution at 50 uT. The November 19 review recommended zero for the baseline experiment.
+        "nonlinear_a3_uT_at_50uT": [5.0, -3.5, 2.0]       // Assumed cubic contribution at 50 uT. The same November 19 baseline recommendation applies.
+      }
+    },
+    "BNO086_RAW_REFERENCE": {                             // PAY-IFB uses BMF055 raw sensor specifications for the BNO086. Residual errors after SH-2 calibration are outside these specifications.
+      "enabled": true,
+      "rng_id": 303,
+      "gyro": {
+        "use_temperature": true,                          // Apply the bias and scale temperature slopes (kb and ks) for this sensor.
+        "noise_asd_deg_s_sqrt_hz": 0.014,                 // D3 BMF055 raw gyro, typically 0.1 deg/s RMS at 47 Hz.
+        "b0_deg_s": [0.5, -0.35, 0.2],                    // D3 BMF055 Rev 0.4, p. 9 gives typical +/-1 deg/s zero-rate offset (maximum +/-3) at 25 degC with offset cancellation off (checked 2026-11-25), scaled by axis. The user retained the datasheet magnitude on 2026-11-25. The raw MEKF failed from the start (section 1.1). The bias is 5 times the 3*sigma_g cap.
+        "scale_percent": [-0.4, 0.3, 0.15],               // D3 gives 1% at RFS 2000 dps, scaled by axis.
+        "kb_deg_s_per_C": [-0.0045, 0.006, 0.003],        // D3 typical TCO is +/-0.015 deg/s/K (maximum 0.03, -40 to 85 degC), scaled by axis (checked 2026-11-25).
+        "ks_percent_per_C": [0.0075, -0.006, 0.0105],     // D3 typical +/-0.03 %/K (maximum 0.07), scaled by axis.
+        "cross_percent": [0.5, -0.35, 0.2],               // D3 cross-axis sensitivity is 1%, scaled by axis. The upper triangular placement is assumed.
+        "slow_bias_sd_deg_s": [0.0313, 0.0313, 0.0313],   // Assumed equal to sigma_g (0.0313 deg/s).
+        "slow_bias_tau_s": 1000.0                         // Assumed.
+      },
+      "mag": {
+        "use_temperature": true,                          // Apply the bias and scale temperature slopes (kb and ks) for this sensor.
+        "noise_rms_uT": 0.60,                             // D3 output RMS with the Regular preset.
+        "b0_uT": [20.0, -14.0, 8.0],                      // D3 BMF055 typical zero-B offset is +/-40 uT at 25 degC (checked 2026-11-25), scaled by axis. A 1 uT error alone gives about 2 deg of attitude error in section 1.4.
+        "scale_percent": [-2.0, 1.5, 0.75],               // D3 gives 5% after Bosch API compensation, scaled by axis.
+        "kb_uT_per_C": [-0.069, 0.092, 0.046],            // D3 typical +/-0.23 uT/K (maximum 0.37), scaled by axis.
+        "ks_percent_per_C": [0.0025, -0.002, 0.0035],     // D3 gives 0.01 %/K, scaled by axis.
+        "cross_percent": [0.05, -0.035, 0.02],            // Assumed 0.1% scaled by axis. No published value.
+        "slow_bias_sd_uT": [0.5, 0.5, 0.5],               // Assumed.
+        "slow_bias_tau_s": 3000.0,                        // Assumed.
+        "platform_sunlit_uT": [1.0, -0.7, 0.4],           // Assumed. In flight the BNO086 field magnitude exceeded the model by 11.4 uT on average (section 1.7). The individual contributions could not be separated.
+        "platform_heater_uT": [0.3, 0.2, -0.5],           // Assumed.
+        "heater_period_s": 1200.0,                        // Assumed.
+        "heater_duty": 0.25,                              // Assumed.
+        "heater_phase_s": 0.0,                            // Assumed.
+        "nonlinear_a2_uT_at_50uT": [5.0, -3.5, 2.0],      // Assumed. The November 19 review recommended zero for the baseline experiment.
+        "nonlinear_a3_uT_at_50uT": [5.0, -3.5, 2.0]       // Assumed.
+      }
+    },
+    "MTI2_COMMON_SPEC": {                                 // MTi-2 v5.x (MTI2_V5_SPEC in V5) is factory calibrated over temperature. Most residual error coefficients are unpublished.
+      "enabled": true,
+      "rng_id": 202,
+      "gyro": {
+        "use_temperature": true,                          // Apply the bias and scale temperature slopes (kb and ks) for this sensor.
+        "noise_asd_deg_s_sqrt_hz": 0.003,                 // D4 gyro noise density.
+        "b0_deg_s": [0.01, -0.007, 0.004],                // Assumed 0.02 deg/s scaled by axis, as in V5. The 2023-10-31 source describes factory bias calibration over temperature for each module and gives no turn-on bias magnitude.
+        "scale_percent": [-0.02, 0.015, 0.0075],          // D4 gives 0.05% sensitivity variation. Applying this as a static scale error is an assumption. Scaled by axis.
+        "kb_deg_s_per_C": [-0.00015, 0.0002, 0.0001],     // Assumed 0.0005 deg/s/K scaled by axis. No published value.
+        "ks_percent_per_C": [0.00025, -0.0002, 0.00035],  // Assumed 0.001 %/K scaled by axis. No published value.
+        "cross_deg": [0.025, -0.0175, 0.01],              // D4 nonorthogonality is 0.05 deg, scaled by axis and converted with tan(angle). The upper triangular placement is assumed.
+        "slow_bias_sd_deg_s": [0.0067, 0.0067, 0.0067],   // Assumed equal to sigma_g (0.0067 deg/s). D4 in-run bias stability is 6 deg/h = 0.00167 deg/s.
+        "slow_bias_tau_s": 1000.0                         // Assumed.
+      },
+      "mag": {
+        "use_temperature": true,                          // Apply the bias and scale temperature slopes (kb and ks) for this sensor.
+        "noise_rms_uT": 0.05,                             // D4 specifies total RMS. Its conversion to per-axis variance is unknown. The model uses the same RMS on each axis.
+        "b0_uT": [0.25, -0.175, 0.1],                     // Assumed 0.5 uT scaled by axis. No published value.
+        "scale_percent": [-0.04, 0.03, 0.015],            // Assumed 0.1% scaled by axis. No published value.
+        "kb_uT_per_C": [-0.0015, 0.002, 0.001],           // Assumed 0.005 uT/K scaled by axis. No published value.
+        "ks_percent_per_C": [0.00025, -0.0002, 0.00035],  // Assumed 0.001 %/K scaled by axis. No published value.
+        "cross_deg": [0.025, -0.0175, 0.01],              // D4 nonorthogonality is 0.05 deg, scaled by axis.
+        "slow_bias_sd_uT": [0.5, 0.5, 0.5],               // Assumed.
+        "slow_bias_tau_s": 3000.0,                        // Assumed.
+        "platform_sunlit_uT": [1.0, -0.7, 0.4],           // Assumed.
+        "platform_heater_uT": [0.3, 0.2, -0.5],           // Assumed.
+        "heater_period_s": 1200.0,                        // Assumed.
+        "heater_duty": 0.25,                              // Assumed.
+        "heater_phase_s": 0.0,                            // Assumed.
+        "nonlinear_a2_uT_at_50uT": [5.0, -3.5, 2.0],      // Assumed. The November 19 review recommended zero for the baseline experiment.
+        "nonlinear_a3_uT_at_50uT": [5.0, -3.5, 2.0]       // Assumed.
+      }
+    },
+    "CUBEADCS_GEN2": {                                    // The BEE-1012 carries CubeADCS Gen 2 (GYR0 and CubeMag). The run package lacks this profile name, so its smoke test is unavailable.
+      "enabled": false,                                   // Disabled because some coefficients are unknown (null).
+      "rng_id": 404,                                      // New RNG profile identifier, distinct from the other profiles.
+      "gyro": {
+        "use_temperature": true,                          // Apply the bias and scale temperature slopes (kb and ks) for this sensor.
+        "noise_asd_deg_s_sqrt_hz": null,                  // Unknown. D5 confirms only the +/-450 deg/s range. The locally available specifications and ICD provide no noise density.
+        "b0_deg_s": null,                                 // Unknown.
+        "scale_percent": null,                            // Unknown.
+        "kb_deg_s_per_C": null,                           // Unknown.
+        "ks_percent_per_C": null,                         // Unknown.
+        "cross_percent": null,                            // Unknown.
+        "slow_bias_sd_deg_s": null,                       // Unknown.
+        "slow_bias_tau_s": null                           // Unknown.
+      },
+      "mag": {
+        "use_temperature": true,                          // Apply the bias and scale temperature slopes (kb and ks) for this sensor.
+        "noise_rms_uT": 0.040,                            // D5 gives 3-sigma = 120 nT for the compact CubeMag, yielding sigma = 0.040 uT. The deployable variant gives 0.0167 uT. The installed variant and 5 Hz to 1 Hz processing are unknown.
+        "b0_uT": null,                                    // Unknown.
+        "scale_percent": null,                            // Unknown.
+        "kb_uT_per_C": null,                              // Unknown. The residual temperature slope is unpublished.
+        "ks_percent_per_C": null,                         // Unknown.
+        "cross_percent": null,                            // Unknown.
+        "slow_bias_sd_uT": null,                          // Unknown.
+        "slow_bias_tau_s": null,                          // Unknown.
+        "platform_sunlit_uT": null,                       // Unknown.
+        "platform_heater_uT": null,                       // Unknown.
+        "heater_period_s": null,                          // Unknown.
+        "heater_duty": null,                              // Unknown.
+        "heater_phase_s": null,                           // Unknown.
+        "nonlinear_a2_uT_at_50uT": null,                  // Unknown.
+        "nonlinear_a3_uT_at_50uT": null                   // Unknown.
+      }
+    }
+  }
+}

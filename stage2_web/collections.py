@@ -1,0 +1,249 @@
+"""완료된 3단계 데이터에서 시나리오 분할을 미리보고 고정 버전을 발행한다."""
+
+from contextlib import ExitStack
+from datetime import timedelta
+from math import isfinite
+from zipfile import BadZipFile, ZipFile
+
+from srcs.datasets.collection_split import SPLITS, assign_splits, fingerprint, group_scenarios, split_options
+from srcs.datasets.collection_store import list_versions, publish_version, read_version
+from srcs.datasets.metadata import sha256_file
+from srcs.datasets.split import as_utc
+from srcs.datasets.windows import profile_filename
+
+from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, saved_file, validate_input_profiles
+from .runs import read_json, saved_settings
+
+
+class CollectionConflictError(ValueError):
+    """확정 또는 분석 시점의 원본이 선택한 버전과 다르다."""
+
+
+def _positive_number(value):
+    return type(value) in (int, float) and isfinite(value) and value > 0
+
+
+def _window_refs(manifest):
+    windows = []
+    seen = set()
+    labels = {"UNASSIGNED"} if manifest.get("window_policy") == "scenario_group" else {"TRAIN", "VAL", "VALID", "TEST"}
+    for row in manifest.get("records", []):
+        if row["split"] == "GUARD":
+            continue
+        window_id, start, end = row["id"], row["start_s"], row["end_s"]
+        if (row["split"] not in labels or type(window_id) is not int
+                or window_id < 0 or window_id in seen or type(start) not in (int, float)
+                or not _positive_number(end) or not 0 <= start < end <= manifest["duration_s"]):
+            raise ValueError("원본 센서 데이터의 창 번호·구간·분할 기록을 확인하세요.")
+        seen.add(window_id)
+        windows.append({"id": window_id, "start_s": start, "end_s": end, "source_split": row["split"]})
+    if not windows:
+        raise ValueError("원본 센서 데이터에 사용할 수 있는 창이 없습니다.")
+    return windows
+
+
+def _run_physics(root):
+    env_path = saved_file(root.parent / "environment" / "run.json")
+    config, output = {}, None
+    if env_path.is_file():
+        env = read_json(env_path)
+        config = env.get("config") or {}
+        env_hash = env.get("environment_npz_sha256")
+        attitude = saved_file(root.parent / "attitude.npz")
+        if env_hash and attitude.is_file():
+            # NPZ 헤더에서 자세 시계열의 이름·길이·CRC를 읽는다. 압축 시각과 센서 설정은 제외한다.
+            try:
+                with ZipFile(attitude) as archive:
+                    arrays = sorted((entry.filename, entry.file_size, entry.CRC) for entry in archive.infolist())
+            except BadZipFile as exc:
+                raise ValueError("원본 자세 시계열 파일을 읽을 수 없습니다.") from exc
+            output = f"output:{fingerprint([config.get('epoch_utc_iso'), env_hash, arrays])}"
+    if not config:
+        config = saved_settings(root.parent.parent)["configuration"] or {}
+    return config, output
+
+
+def _read_member(root, manifest, info):
+    if not _positive_number(manifest.get("duration_s")) or not _positive_number(manifest.get("window_s")):
+        raise ValueError("원본 센서 데이터의 운용 기간과 창 길이를 확인하세요.")
+    windows = _window_refs(manifest)
+    lock_path = saved_file(root / "split_lock.json")
+    lock, lock_hash = {}, None
+    if lock_path.is_file():
+        lock = read_json(lock_path)
+        lock_hash = sha256_file(lock_path)
+    if manifest.get("split_sha256") and manifest["split_sha256"] != lock_hash:
+        raise CollectionConflictError("원본의 분할 기록이 센서 데이터 생성 후 변경되었습니다.")
+    protocol = saved_file(root / "protocol.json")
+    protocol_hash = sha256_file(protocol) if protocol.is_file() else None
+    if manifest.get("protocol_sha256") and protocol_hash != manifest["protocol_sha256"]:
+        raise CollectionConflictError("센서 생성 프로토콜이 원본 기록과 다릅니다.")
+
+    config, output = _run_physics(root) if info["source"] == "workbench" else ({}, None)
+    spacecraft = (config.get("spacecraft") or {}).get("model_tag")
+    satellite = (config.get("tle") or {}).get("satellite_id") if config.get("orbit_source") == "tle" else None
+    orbit_keys = ([f"tag:{spacecraft.casefold()}"] if spacecraft else [])
+    if satellite is not None:
+        orbit_keys.append(f"norad:{satellite}")
+    epoch = lock.get("epoch_utc") or config.get("epoch_utc_iso")
+    duration = manifest["duration_s"]
+    end = None
+    if epoch:
+        start = as_utc(epoch)
+        epoch = start.isoformat().replace("+00:00", "Z")
+        end = (start + timedelta(seconds=duration)).isoformat().replace("+00:00", "Z")
+    parent = manifest.get("source_parent_id") or lock.get("physical_parent_id")
+    if manifest.get("source_parent_id") and lock.get("physical_parent_id") not in (None, parent):
+        raise CollectionConflictError("센서 데이터와 분할 기록의 물리 시나리오가 다릅니다.")
+    origins = ([f"parent:{parent}"] if parent else []) + ([output] if output else [])
+    if not origins:
+        raise ValueError("궤도·자세 참값 원본을 식별할 수 없어 이 데이터셋을 분할할 수 없습니다.")
+    # 개별 창의 동일한 참값과 자기장도 연결한다. 서로 다른 출처 표기를 한 복사본을 포함한다.
+    for row in manifest["records"]:
+        if epoch and row["split"] != "GUARD" and row.get("truth_sha256") and row.get("field_sha256"):
+            origins.append(("window", epoch, row["start_s"], row["end_s"], row["truth_sha256"], row["field_sha256"]))
+
+    channels = recorded_sensor_profiles(manifest)
+    if not isinstance(channels, dict) or not any(channels.get(kind) for kind in ("gyro", "mag")):
+        raise ValueError("이 데이터셋에는 저장된 센서 프로필이 없습니다.")
+    return {
+        **info, "source_parent_id": parent, "scenario_id": output or origins[0],
+        "spacecraft": spacecraft, "satellite_id": satellite, "epoch_utc": epoch, "end_utc": end,
+        "duration_s": duration, "window_s": manifest["window_s"],
+        "attitude_model": (config.get("attitude") or {}).get("model"),
+        "sensor_profiles": channels, "window_count": len(windows), "windows": windows,
+        "manifest_sha256": sha256_file(saved_file(root / "manifest.json")), "split_sha256": lock_hash,
+        "protocol_sha256": protocol_hash,
+        "_origins": origins, "_orbit_keys": orbit_keys,
+    }
+
+
+def list_sources(store):
+    sources = []
+    for candidate in list_datasets(store):
+        try:
+            with open_dataset(store, candidate["id"]) as opened:
+                member = _read_member(*opened)
+        except (OSError, KeyError, ValueError):
+            # 하나의 이전/불완전한 실행 때문에 나머지 완료된 실행까지 목록에서 사라지면 안 된다.
+            continue
+        sources.append({key: value for key, value in member.items() if not key.startswith("_") and key != "windows"})
+    return sources
+
+
+def _preview(store, payload, stack):
+    if not isinstance(payload, dict):
+        raise ValueError("데이터셋 묶음 설정을 확인하세요.")
+    name = payload.get("name", "")
+    if not isinstance(name, str) or len(name.strip()) > 100:
+        raise ValueError("묶음 이름은 100자 이내로 지정하세요.")
+    dataset_ids = payload.get("dataset_ids")
+    if (not isinstance(dataset_ids, list) or not dataset_ids or
+            any(not isinstance(item, str) or not item for item in dataset_ids)):
+        raise ValueError("데이터셋을 하나 이상 선택하세요.")
+    if len(set(dataset_ids)) != len(dataset_ids):
+        raise ValueError("같은 데이터셋이 두 번 포함되어 있습니다.")
+    ratios, seed, overlaps = split_options(payload)
+    members = [_read_member(*stack.enter_context(open_dataset(store, key))) for key in sorted(dataset_ids)]
+    groups, warnings = group_scenarios(members, overlaps)
+    split_order = payload.get("split_order", "seeded")
+    groups, can_save = assign_splits(groups, ratios, seed, split_order=split_order)
+    counts = {split: {"groups": 0, "datasets": 0, "windows": 0} for split in SPLITS}
+    assignments = {}
+    for group in groups:
+        counts[group["split"]]["groups"] += 1
+        assignments.update(dict.fromkeys(group["dataset_ids"], group["split"]))
+    for member in members:
+        member.pop("_origins")
+        member.pop("_orbit_keys")
+        member["split"] = assignments[member["id"]]
+        tally = counts[member["split"]]
+        tally["datasets"] += 1
+        tally["windows"] += member["window_count"]
+    if not can_save:
+        warnings.append("비율이 0보다 큰 각 분할에 물리 시나리오 그룹이 하나 이상 필요합니다. "
+                        "독립 시나리오를 추가하거나 비율을 조정하세요.")
+    result = {
+        "ratios": ratios, "seed": seed, "group_overlaps": overlaps, "counts": counts, "groups": groups,
+        "assignments": assignments, "members": members, "can_save": can_save, "warnings": warnings,
+        "split_order": split_order,
+        "split_rule": "physical-scenario-chronological-v1" if split_order == "chronological" else "physical-scenario-v1",
+    }
+    return {**result, "name": name.strip(), "preview_token": fingerprint(result)}
+
+
+def preview_collection(store, payload):
+    with ExitStack() as stack:
+        return _preview(store, payload, stack)
+
+
+def create_collection(store, payload, *, source_batch_id=None):
+    with ExitStack() as stack:
+        preview = _preview(store, payload, stack)
+        if not preview["name"]:
+            raise ValueError("확정할 데이터셋 묶음의 이름을 입력하세요.")
+        if "preview_token" in payload and payload["preview_token"] != preview["preview_token"]:
+            raise CollectionConflictError("원본 데이터 또는 분할 설정이 바뀌었습니다. 다시 미리보세요.")
+        if not preview["can_save"]:
+            raise ValueError(preview["warnings"][-1])
+        return publish_version(store.folder, preview, source_batch_id=source_batch_id)
+
+
+def list_collections(store):
+    return list_versions(store.folder)
+
+
+def get_collection(store, collection_id):
+    return read_version(store.folder, collection_id)
+
+
+def verify_member(collection, dataset_id, manifest, root, window_id=None, split=None):
+    member = next((item for item in collection["members"] if item["id"] == dataset_id), None)
+    if member is None or (split is not None and member["split"] != split):
+        raise ValueError("이 데이터셋은 선택한 묶음 버전·분할에 포함되지 않습니다.")
+    if member["manifest_sha256"] != sha256_file(saved_file(root / "manifest.json")):
+        raise CollectionConflictError("원본 센서 데이터 기록이 묶음 확정 후 바뀌었습니다.")
+    # 이전 예제는 protocol.json이 있어도 원본 manifest에 해시가 없어 묶음 확정 시점에 고정한다.
+    protocol = saved_file(root / "protocol.json")
+    current_protocol = sha256_file(protocol) if protocol.is_file() else None
+    if current_protocol != member.get("protocol_sha256", manifest.get("protocol_sha256")):
+        raise CollectionConflictError("센서 생성 프로토콜이 묶음 확정 후 바뀌었습니다.")
+    if window_id is not None:
+        if type(window_id) is not int or not any(row["id"] == window_id for row in member["windows"]):
+            raise ValueError("이 창은 선택한 묶음 버전에 포함되지 않습니다.")
+    return member
+
+
+def verify_window_inputs(root, manifest, window_id, gyro_profile, mag_profile):
+    """실제 평가에 읽는 배열·프로토콜을 확정된 원본 manifest의 SHA-256과 대조한다."""
+    validate_input_profiles(manifest, gyro_profile, mag_profile)
+    if type(window_id) is not int:
+        raise ValueError("저장된 창 번호를 선택하세요.")
+    row = next((item for item in manifest["records"] if item["id"] == window_id), None)
+    if row is None or row["split"] == "GUARD":
+        raise ValueError("이 창에는 저장된 평가 데이터가 없습니다.")
+    folder = root / "windows" / f"{window_id:04d}"
+    files = {folder / "truth.npz": row.get("truth_sha256"),
+             folder / "field_reference.npz": row.get("field_sha256")}
+    for name in (gyro_profile, mag_profile):
+        filename = profile_filename(name)
+        profile = (row.get("profiles") or {}).get(name, {})
+        files[folder / filename] = profile.get("sha256")
+    protocol = saved_file(root / "protocol.json")
+    # 원본에 해시가 없는 프로토콜은 verify_member에서 묶음에 기록한 해시와 대조한다.
+    if manifest.get("protocol_sha256"):
+        files[protocol] = manifest.get("protocol_sha256")
+    for path, expected in files.items():
+        verified_input_file(path, expected)
+
+
+def verified_input_file(path, expected):
+    if not expected:
+        raise CollectionConflictError(f"원본 기록에 {path.name}의 SHA-256이 없어 고정 입력을 검증할 수 없습니다.")
+    try:
+        digest = sha256_file(saved_file(path))
+    except FileNotFoundError as exc:
+        raise CollectionConflictError(f"확정한 데이터셋에서 {path.name} 파일을 찾을 수 없습니다.") from exc
+    if digest != expected:
+        raise CollectionConflictError(f"{path.name} 파일이 센서 데이터 생성 후 변경되었습니다.")
+    return path

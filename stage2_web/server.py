@@ -1,0 +1,578 @@
+"""Local HTTP entry points for the stage 2 workspace."""
+
+import argparse
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryFile
+from io import TextIOWrapper
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import numpy as np
+
+from srcs.configs.ground_stations import (
+    GROUND_STATION_CATALOG_PATH, DuplicateGroundStationError, add_ground_station_profile, load_ground_station_catalog,
+)
+from srcs.configs.paths import RUNTIME_DIR
+from srcs.configs.spacecraft import (
+    SPACECRAFT_CATALOG_PATH, DuplicateSpacecraftError, add_spacecraft_profile, load_spacecraft_catalog,
+)
+
+from .attitude_preview import saved_attitude_preview
+from .batches import create_batch, get_batch, list_batches, pause_batch, preview_batch, resume_batch, retry_batch
+from .collections import (
+    CollectionConflictError, create_collection, get_collection, list_collections,
+    list_sources, preview_collection, verify_member, verify_window_inputs,
+)
+from .configuration import build_config, options, resolve_attitude_repeat
+from .experiment_limits import worker_limits
+from .experiment_metrics import matrix_response, ci_group_reason, summarize
+from .experiment_view import (
+    attitude_curves, gyro_estimate_curves, mag_estimate_curves, window_gyro_reference, window_mag_reference,
+    window_truth, write_experiment_csv,
+)
+from .filter_analysis import analyze_window, filter_settings
+from .filter_data import dataset_details, list_datasets, open_dataset, prepare_window
+from .filter_options import filter_options, parse_filter_config
+from .runs import IDENTIFIER, RunBusyError, RunStore, own_storage, saved_settings
+from .release_updates import ReleaseUpdates
+from .stage9_jobs import GROUP_METHODS
+from .training_index import write_training_index
+from .stage9_sources import training_source, training_sources
+from .uploads import MAX_UPLOAD_BYTES, store_csv
+
+
+APP_DIR = Path(__file__).resolve().parent
+STATIC = APP_DIR / "static"
+
+
+class ClientError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+class Handler(BaseHTTPRequestHandler):
+    def __init__(self, *args, store, catalog_path=SPACECRAFT_CATALOG_PATH,
+                 ground_station_catalog_path=GROUND_STATION_CATALOG_PATH, updates=None, **kwargs):
+        self.store = store
+        self.catalog_path = catalog_path
+        self.ground_station_catalog_path = ground_station_catalog_path
+        self.updates = updates
+        super().__init__(*args, **kwargs)
+
+    def _json(self, status, data):
+        body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _length(self, maximum):
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            raise ClientError(411, "전송할 데이터 크기가 필요합니다.") from None
+        if length > maximum:
+            raise ClientError(413, f"파일 또는 요청 크기는 {maximum // (1024 * 1024)} MiB까지 허용됩니다.")
+        if length <= 0:
+            raise ClientError(400, "전송할 데이터가 비어 있습니다.")
+        return length
+
+    def _file(self, path, *, download_name=None):
+        if not path.is_file():
+            raise ClientError(404, "파일을 찾을 수 없습니다.")
+        with path.open("rb") as stream:
+            self.send_response(200)
+            web_types = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+                         ".html": "text/html; charset=utf-8"}
+            mime = web_types.get(path.suffix) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            self.send_header("Content-Type", mime)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(path.stat().st_size))
+            if download_name:
+                self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            self.end_headers()
+            if self.command != "HEAD":
+                shutil.copyfileobj(stream, self.wfile, 256 * 1024)
+
+    def _json_object(self):
+        if self.headers.get_content_type() != "application/json":
+            raise ClientError(415, "설정은 JSON으로 전송하세요.")
+        try:
+            document = json.loads(self.rfile.read(self._length(1024 * 1024)).decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ClientError(400, "UTF-8 JSON 형식으로 설정을 입력하세요.") from None
+        if not isinstance(document, dict):
+            raise ClientError(400, "설정은 JSON 객체여야 합니다.")
+        return document
+
+    def _submit(self):
+        document = self._json_object()
+        settings = document.copy()
+        name = settings.pop("name", "")
+        if not isinstance(name, str) or len(name) > 128:
+            raise ValueError("실행 이름은 128자 이내의 문자열이어야 합니다.")
+        upload_id = settings.pop("upload_id", None)
+        if settings.get("orbit_source") == "external":
+            file = self.store.upload_path(upload_id)
+            data = np.load(file, mmap_mode="r", allow_pickle=False)
+            duration = len(data) - 1
+            if settings.setdefault("duration_s", duration) != duration:
+                raise ValueError(f"선택한 CSV의 시간 범위에 맞춰 실행 시간을 {duration}초로 설정하세요.")
+        elif upload_id is not None:
+            raise ValueError("궤도 CSV를 사용하려면 외부 궤도 모드를 선택하세요.")
+        cfg = build_config(settings, catalog_path=self.catalog_path,
+                           ground_station_catalog_path=self.ground_station_catalog_path)
+        if settings.get("orbit_source") == "external":
+            resolve_attitude_repeat(cfg, initial_state=(data[0, :3], data[0, 3:]))
+        record = self.store.submit(name.strip() or cfg["spacecraft"]["model_tag"], document, cfg)
+        self._json(202, record)
+
+    def _route(self):
+        port = self.server.server_port
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if self.headers.get("Host", "").lower() not in hosts:
+            raise ClientError(403, "로컬 서버 주소로 접속하세요.")
+        url = urlsplit(self.path)
+        path = unquote(url.path)
+        if self.command in ("POST", "DELETE"):
+            origin = self.headers.get("Origin")
+            if origin is not None and origin.lower() not in {f"http://{host}" for host in hosts}:
+                raise ClientError(403, "같은 로컬 페이지에서 요청하세요.")
+        if path == "/api/updates" or path.startswith("/api/updates/"):
+            return self._update_request(path)
+        if path.startswith("/api/filter/"):
+            self._filter_request(path, url.query)
+            return
+        if path == "/api/stage9" or path.startswith("/api/stage9/"):
+            self._stage9_request(path, url.query)
+            return
+        if path == "/api/experiments" or path.startswith("/api/experiments/"):
+            self._experiment_request(path, url.query)
+            return
+        if path == "/api/collections" or path.startswith("/api/collections/"):
+            self._collection_request(path)
+            return
+        if path == "/api/batches" or path.startswith("/api/batches/"):
+            self._batch_request(path)
+            return
+        if self.command == "DELETE":
+            prefix = "/api/jobs/"
+            job_id = path.removeprefix(prefix)
+            if not path.startswith(prefix) or not IDENTIFIER.fullmatch(job_id):
+                raise ClientError(404, "요청한 실행 기록을 찾을 수 없습니다.")
+            try:
+                result = self.store.delete(job_id)
+            except KeyError:
+                raise ClientError(404, "실행 기록을 찾을 수 없습니다.") from None
+            except RunBusyError as exc:
+                raise ClientError(409, str(exc)) from None
+            self._json(200, result)
+            return
+        if self.command == "POST":
+            if path == "/api/ground-stations":
+                try:
+                    station = add_ground_station_profile(self._json_object(), path=self.ground_station_catalog_path)
+                except DuplicateGroundStationError as exc:
+                    raise ClientError(409, str(exc)) from None
+                self._json(201, station)
+                return
+            if path == "/api/spacecraft":
+                try:
+                    vehicle = add_spacecraft_profile(self._json_object(), path=self.catalog_path)
+                except DuplicateSpacecraftError as exc:
+                    raise ClientError(409, str(exc)) from None
+                self._json(201, vehicle)
+                return
+            if path == "/api/jobs":
+                self._submit()
+                return
+            if path == "/api/uploads":
+                result = store_csv(self.rfile, self._length(MAX_UPLOAD_BYTES), self.store.uploads)
+                self._json(201, result)
+                return
+        elif path == "/api/options":
+            presets = options(catalog_path=self.catalog_path, ground_station_catalog_path=self.ground_station_catalog_path)
+            self._json(200, presets)
+            return
+        elif path == "/api/ground-stations":
+            self._json(200, load_ground_station_catalog(self.ground_station_catalog_path))
+            return
+        elif path == "/api/spacecraft":
+            self._json(200, load_spacecraft_catalog(self.catalog_path))
+            return
+        elif path == "/api/jobs":
+            self._json(200, {"jobs": self.store.list()})
+            return
+        elif path.startswith("/api/jobs/"):
+            parts = path.split("/")
+            if len(parts) in (4, 5) and IDENTIFIER.fullmatch(parts[3]):
+                try:
+                    if len(parts) == 4:
+                        self._json(200, self.store.get(parts[3]))
+                        return
+                    with self.store.read_record(parts[3]) as job:
+                        self._job_file(parts[3], job, parts[4], url.query)
+                    return
+                except KeyError:
+                    raise ClientError(404, "실행 기록을 찾을 수 없습니다.") from None
+        elif not path.startswith("/api/"):
+            relative = path.removeprefix("/static/") if path.startswith("/static/") else path.lstrip("/")
+            if ":" in relative or "\\" in relative or ".." in Path(relative).parts:
+                raise ClientError(404, "파일을 찾을 수 없습니다.")
+            file = (STATIC / (relative or "index.html")).resolve()
+            if file.is_relative_to(STATIC):
+                self._file(file)
+                return
+        raise ClientError(404, "요청한 주소를 찾을 수 없습니다.")
+
+    def _update_request(self, path):
+        if self.command in ("HEAD", "GET") and path == "/api/updates":
+            return self._json(200, self.updates.status() if self.updates else {"enabled": False})
+        if self.command == "POST" and path in ("/api/updates/check", "/api/updates/request"):
+            expected_origin = "http://" + self.headers["Host"].lower()
+            if self.headers.get("Origin", "").lower() != expected_origin:
+                raise ClientError(403, "업데이트는 현재 열려 있는 Orbit Studio에서 요청하세요.")
+            if not self.updates or not self.updates.root:
+                raise ClientError(404, "GitHub Release로 설치한 앱에서 업데이트할 수 있습니다.")
+            body = self._json_object()
+            if path == "/api/updates/check" and not body:
+                return self._json(200, self.updates.status(refresh=True))
+            if path == "/api/updates/request" and body.keys() == {"tag"} and isinstance(body["tag"], str):
+                try:
+                    result = self.updates.request(body["tag"])
+                except ValueError as exc:
+                    raise ClientError(409, str(exc)) from None
+                return self._json(202, result)
+            raise ClientError(400, "업데이트 요청 형식을 확인하세요.")
+        raise ClientError(404, "요청한 업데이트 주소를 찾을 수 없습니다.")
+
+    def _batch_request(self, path):
+        parts = path.strip("/").split("/")
+        if self.command in ("GET", "HEAD"):
+            if len(parts) == 2:
+                return self._json(200, {"batches": list_batches(self.store)})
+            if len(parts) == 3 and IDENTIFIER.fullmatch(parts[2]):
+                return self._json(200, get_batch(self.store, parts[2]))
+        elif self.command == "POST":
+            catalogs = {"catalog_path": self.catalog_path, "ground_station_catalog_path": self.ground_station_catalog_path}
+            if path == "/api/batches/preview":
+                return self._json(200, preview_batch(self.store, self._json_object(), **catalogs))
+            if path == "/api/batches":
+                return self._json(202, create_batch(self.store, self._json_object(), **catalogs))
+            actions = {"pause": pause_batch, "resume": resume_batch, "retry": retry_batch}
+            if len(parts) == 4 and IDENTIFIER.fullmatch(parts[2]) and parts[3] in actions:
+                return self._json(200, actions[parts[3]](self.store, parts[2]))
+        raise ClientError(404, "요청한 일괄 생성 주소를 찾을 수 없습니다.")
+
+    def _training_index(self, collection_id):
+        collection = get_collection(self.store, collection_id)
+        self._csv(f"training-index-{collection_id}.csv", write_training_index, self.store, collection)
+
+    def _csv(self, filename, write, *args):
+        with TemporaryFile("w+b") as buffer:
+            # 원본이 없으면 부분 CSV 대신 오류를 보낸다. 긴 목록은 디스크에 순차 기록한다.
+            with TextIOWrapper(buffer, encoding="utf-8-sig", newline="") as stream:
+                write(stream, *args)
+                stream.flush()
+                size = buffer.tell()
+                buffer.seek(0)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                if self.command != "HEAD":
+                    shutil.copyfileobj(buffer, self.wfile)
+
+    def _experiment_request(self, path, query):
+        manager = self.store.experiments
+        parts = path.strip("/").split("/")
+        values = parse_qs(query, keep_blank_values=True, max_num_fields=12)
+        if any(len(v) != 1 for v in values.values()):
+            raise ValueError("실험 조회 항목마다 값 하나를 지정하세요.")
+        params = {k: v[0] for k, v in values.items()}
+        read = self.command in ("GET", "HEAD")
+        if len(parts) == 2:
+            if read:
+                return self._json(200, {"experiments": manager.list()})
+            if self.command == "POST":
+                return self._json(202, manager.create(self._json_object()))
+        if read and path == "/api/experiments/matrix":
+            group = self.store.training.get_group(params["group_id"]) if "group_id" in params else None
+            return self._json(200, {**matrix_response(params, training_group=group), "worker_limits": worker_limits()})
+        if self.command == "POST" and path == "/api/experiments/preview":
+            return self._json(200, manager.preview(self._json_object()))
+        if len(parts) not in (3, 4) or not IDENTIFIER.fullmatch(parts[2]):
+            raise ClientError(404, "요청한 실험 주소를 찾을 수 없습니다.")
+        experiment_id = parts[2]
+        action = parts[3] if len(parts) == 4 else None
+        if self.command == "DELETE" and action is None:
+            return self._json(200, manager.delete(experiment_id))
+        if self.command == "POST" and action in ("pause", "resume", "retry"):
+            return self._json(200, manager.transition(experiment_id, action))
+        if not read:
+            raise ClientError(405, "이 실험 요청 방식을 사용할 수 없습니다.")
+        experiment = manager.get(experiment_id)
+        if action is None:
+            return self._json(200, experiment)
+        if action in ("truth", "trace", "gyro", "mag"):
+            dataset_id = params.get("dataset_id", "")
+            window = params.get("window_id", "")
+            if not dataset_id or not window.isdecimal():
+                raise ValueError("저장된 데이터셋과 시간창 번호를 선택하세요.")
+            if action == "truth":
+                return self._json(200, window_truth(self.store, experiment, dataset_id, int(window)))
+            if action == "mag":
+                condition_id = params.get("condition_id")
+                if condition_id is None:
+                    return self._json(200, window_mag_reference(self.store, experiment, dataset_id, int(window)))
+                arrays = manager.mag_trace(experiment, dataset_id, int(window), condition_id)
+                return self._json(200, mag_estimate_curves(arrays))
+            if action == "gyro":
+                condition_id = params.get("condition_id")
+                if condition_id is None:
+                    return self._json(200, window_gyro_reference(self.store, experiment, dataset_id, int(window)))
+                arrays = manager.gyro_trace(experiment, dataset_id, int(window), condition_id, include_attitude=True)
+                return self._json(200, gyro_estimate_curves(arrays))
+            trace = manager.trace(experiment_id, dataset_id, int(window), params.get("condition_id", ""))
+            return self._json(200, attitude_curves(trace))
+        if action in ("results", "scenarios.csv", "windows.csv"):
+            reference = params.get("reference_id", experiment["reference_id"])
+            if reference not in {c["id"] for c in experiment["conditions"]}:
+                raise ValueError("선택한 실험에 포함된 기준 조건을 지정하세요.")
+            rows = manager.rows(experiment_id)
+            if action == "windows.csv":
+                return self._csv(f"windows-{experiment_id}.csv", write_experiment_csv, experiment, rows, "windows", reference)
+            if "ci_unavailable_reason" in experiment:
+                ci_reason = experiment["ci_unavailable_reason"]
+            else:
+                ci_reason = ci_group_reason(get_collection(self.store, experiment["collection_id"]), experiment["split"])
+            report = summarize(rows, experiment["conditions"], reference, ci_unavailable_reason=ci_reason)
+            if action == "scenarios.csv":
+                return self._csv(f"scenarios-{experiment_id}.csv", write_experiment_csv, experiment,
+                                 report["scenarios"], "scenarios", reference)
+            # Per-window hashes/configuration are retained in the export. The report
+            # only needs identifiers, stratification values, diagnostics and scores.
+            plot_fields = ("dataset_id", "dataset_label", "window_id", "condition_id", "scenario_id",
+                           "group_id", "sensor_seed", "start_s", "end_s", "gyro_profile", "mag_profile",
+                           "window_s", "spacecraft", "attitude_model", "status", "error", "metrics")
+            visible = [{key: row.get(key) for key in plot_fields} for row in rows]
+            return self._json(200, {**report, "rows": visible})
+        raise ClientError(404, "요청한 실험 결과를 찾을 수 없습니다.")
+
+    def _stage9_request(self, path, query):
+        manager = self.store.training
+        read = self.command in ("GET", "HEAD")
+        if read and path == "/api/stage9":
+            return self._json(200, {"sources": training_sources(self.store), "jobs": manager.list()})
+        if read and path == "/api/stage9/sources":
+            return self._json(200, {"sources": training_sources(self.store)})
+        if read and path == "/api/stage9/source":
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=3)
+            include = params.pop("include_pretrained", ["true"])
+            if include not in (["true"], ["false"]):
+                raise ValueError("include_pretrained에는 true 또는 false를 지정하세요.")
+            if set(params) != {"kind", "id"} or any(len(v) != 1 for v in params.values()):
+                raise ValueError("학습할 데이터셋 또는 묶음 버전을 선택하세요.")
+            with training_source(self.store, params["kind"][0], params["id"][0]) as (source, _, _):
+                if include == ["false"]:
+                    return self._json(200, source)
+                candidates = filter_options()["stage9_runs"]
+                reusable = [r for r in candidates if r["kind"] == "sensor" and r["profile"] in source["profiles"]
+                            and ((source["kind"] == "dataset" and r.get("manifest_sha256") == source["manifest_sha256"]
+                                  and r.get("split_sha256") == source["split_sha256"])
+                                 or (r.get("training_source") or {}).get("fingerprint") == source["fingerprint"])]
+                return self._json(200, dict(source, pretrained=reusable))
+        if self.command == "POST" and path == "/api/stage9/jobs":
+            return self._json(202, manager.submit(self._json_object()))
+        if path == "/api/stage9/groups":
+            if read:
+                return self._json(200, {"groups": manager.list_groups(), "methods": GROUP_METHODS})
+            if self.command == "POST":
+                return self._json(202, manager.create_group(self._json_object()))
+        parts = path.strip("/").split("/")
+        if len(parts) in (4, 5) and parts[:3] == ["api", "stage9", "groups"] and IDENTIFIER.fullmatch(parts[3]):
+            if read and len(parts) == 4:
+                return self._json(200, manager.get_group(parts[3]))
+            if self.command == "POST" and parts[4:] == ["cancel"]:
+                return self._json(200, manager.cancel_group(parts[3]))
+        if len(parts) in (4, 5) and parts[:3] == ["api", "stage9", "jobs"] and IDENTIFIER.fullmatch(parts[3]):
+            if read and len(parts) == 4:
+                return self._json(200, manager.get(parts[3]))
+            if self.command == "POST" and parts[4:] == ["cancel"]:
+                return self._json(200, manager.cancel(parts[3]))
+        raise ClientError(404, "학습 작업을 찾을 수 없습니다.")
+
+    def _collection_request(self, path):
+        if self.command in ("GET", "HEAD"):
+            if path == "/api/collections":
+                return self._json(200, {"collections": list_collections(self.store)})
+            if path == "/api/collections/sources":
+                return self._json(200, {"sources": list_sources(self.store)})
+            collection_id = path.removeprefix("/api/collections/")
+            if collection_id.endswith("/training-index.csv"):
+                return self._training_index(collection_id.removesuffix("/training-index.csv"))
+            if IDENTIFIER.fullmatch(collection_id):
+                return self._json(200, get_collection(self.store, collection_id))
+        elif self.command == "POST":
+            if path == "/api/collections/preview":
+                return self._json(200, preview_collection(self.store, self._json_object()))
+            if path == "/api/collections":
+                return self._json(201, create_collection(self.store, self._json_object()))
+        raise ClientError(404, "요청한 데이터셋 관리 주소를 찾을 수 없습니다.")
+
+    def _filter_request(self, path, query):
+        read_only = self.command in ("GET", "HEAD")
+        if read_only and path == "/api/filter/datasets":
+            self._json(200, {"datasets": list_datasets(self.store), "options": filter_options()})
+            return
+        detail = read_only and path.startswith("/api/filter/datasets/")
+        if read_only:
+            values = parse_qs(query, keep_blank_values=True, max_num_fields=24)
+            if any(len(items) != 1 for items in values.values()):
+                raise ClientError(400, "조회할 설정값을 각 항목에 하나씩 지정하세요.")
+            params = {key: items[0] for key, items in values.items()}
+        metrics_only = False
+        if detail:
+            dataset_id = path.removeprefix("/api/filter/datasets/")
+        elif read_only and path == "/api/filter/settings":
+            if "window" in params:
+                if not params["window"].isdecimal():
+                    raise ClientError(400, "저장된 창 번호를 선택하세요.")
+                params["window"] = int(params["window"])
+            dataset_id = params.get("dataset")
+        elif self.command == "POST" and path == "/api/filter/run":
+            params = self._json_object()
+            metrics_only = params.pop("metrics_only", False)
+            if type(metrics_only) is not bool:
+                raise ClientError(400, "metrics_only에는 true 또는 false를 지정하세요.")
+            if type(params.get("window")) is not int:
+                raise ClientError(400, "저장된 창 번호를 선택하세요.")
+            dataset_id = params.get("dataset")
+        else:
+            raise ClientError(404, "요청한 필터 주소를 찾을 수 없습니다.")
+
+        if not isinstance(dataset_id, str):
+            raise ClientError(400, "데이터셋을 선택하세요.")
+        collection = None
+        if "collection_id" in params or "split" in params:
+            collection_id = params.pop("collection_id", None)
+            split = params.pop("split", None)
+            if not isinstance(collection_id, str) or not IDENTIFIER.fullmatch(collection_id):
+                raise ClientError(400, "저장한 데이터셋 묶음 버전을 선택하세요.")
+            if split not in ("TRAIN", "VALID", "TEST"):
+                raise ClientError(400, "묶음에서 TRAIN, VALID, TEST 중 하나를 선택하세요.")
+            if not detail and type(params.get("window")) is not int:
+                raise ClientError(400, "선택한 분할에 속한 창 번호를 지정하세요.")
+            collection = get_collection(self.store, collection_id)
+        try:
+            with open_dataset(self.store, dataset_id) as (root, manifest, info):
+                if collection is not None:
+                    member = verify_member(collection, dataset_id, manifest, root,
+                                           window_id=params.get("window"), split=split)
+                if detail:
+                    result = dataset_details(info, manifest, root)
+                    if collection is not None:
+                        result["windows"] = [
+                            {**window, "split": split, "label":
+                             f"{window['id']:04d} · {window['start_s']:,}–{window['end_s']:,}초 · {split}"}
+                            for window in member["windows"]
+                        ]
+                else:
+                    config = parse_filter_config(params, manifest["window_s"])
+                    if collection is not None and not read_only:
+                        verify_window_inputs(root, manifest, params["window"], config.gyro.profile, config.mag.profile)
+                    folder, manifest = prepare_window(root, manifest, config.gyro.profile, params.get("window"),
+                                                      mag_profile=config.mag.profile)
+                    if read_only:
+                        result = filter_settings(manifest, config=config)
+                        if "profile" in params and not config.calibrated and not result["available"]:
+                            raise ValueError(result["unavailable_reason"])
+                    else:
+                        result = analyze_window(folder, manifest, config=config, metrics_only=metrics_only)
+                if collection is not None:
+                    result.update(collection_id=collection_id, split=split)
+        except FileNotFoundError:
+            raise ClientError(404, "선택한 센서 데이터셋 또는 저장 파일을 찾을 수 없습니다.") from None
+        except PermissionError:
+            raise ClientError(403, "워크벤치가 선택한 센서 데이터 파일을 읽을 권한이 없습니다.") from None
+        self._json(200, result)
+
+    def _job_file(self, job_id, job, kind, query):
+        if kind == "settings":
+            settings = saved_settings(self.store.jobs / job_id)
+            if settings["configuration"] is None and settings["request"] is None:
+                raise ClientError(404, "이 실행에 저장된 생성 설정이 없습니다.")
+            self._json(200, settings)
+        elif kind == "attitude-preview":
+            if job["status"] != "done":
+                raise ClientError(409, "자세 생성이 끝난 후 구간을 조회할 수 있습니다.")
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=2)
+            if set(params) != {"start_s", "end_s"} or any(len(values) != 1 for values in params.values()):
+                raise ClientError(400, "조회할 구간의 시작 초와 종료 초를 지정하세요.")
+            start, end = float(params["start_s"][0]), float(params["end_s"][0])
+            if not 0 <= start < end <= job["duration_s"]:
+                raise ClientError(400, "시나리오 기간 안에서 시작 초보다 큰 종료 초를 지정하세요.")
+            try:
+                preview = saved_attitude_preview(self.store.jobs / job_id, start, end)
+            except FileNotFoundError:
+                raise ClientError(404, "이 실행의 자세 파일을 찾을 수 없습니다.") from None
+            self._json(200, preview)
+        elif kind == "download":
+            if job["status"] != "done":
+                raise ClientError(409, "생성이 끝난 후 결과를 받을 수 있습니다.")
+            self._file(self.store.jobs / job_id / "results.zip", download_name=f"stage2-{job_id[:12]}.zip")
+        else:
+            raise ClientError(404, "요청한 주소를 찾을 수 없습니다.")
+
+    def do_GET(self):
+        try:
+            self._route()
+        except ClientError as exc:
+            self._json(exc.status, {"error": str(exc)})
+        except CollectionConflictError as exc:
+            self._json(409, {"error": str(exc)})
+        except FileNotFoundError as exc:
+            self._json(404, {"error": str(exc)})
+        except (ValueError, TypeError, OverflowError, IndexError, KeyError) as exc:
+            self._json(400, {"error": str(exc)})
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            pass
+        except Exception:
+            self.server.handle_error(self.request, self.client_address)
+            self._json(500, {"error": "서버에서 요청을 처리하지 못했습니다. 서버 로그를 확인하세요."})
+
+    do_POST = do_HEAD = do_DELETE = do_GET
+
+
+def main():
+    parser = argparse.ArgumentParser(description="BEE-1012 시나리오 데이터 생성 웹앱")
+    parser.add_argument("--port", type=int, default=8012)
+    parser.add_argument("--data-dir", type=Path, default=RUNTIME_DIR)
+    args = parser.parse_args()
+    # Reserve the local port before a new instance touches persistent job history.
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler, bind_and_activate=False) as server:
+        server.server_bind()
+        server.server_activate()
+        with own_storage(args.data_dir):
+            store = RunStore(args.data_dir)
+            updates = ReleaseUpdates(os.environ.get("ORBIT_STUDIO_INSTALL_ROOT"))
+            server.RequestHandlerClass = partial(Handler, store=store, updates=updates)
+            print(f"Stage 2 workspace: http://127.0.0.1:{server.server_port}/", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                store.close()

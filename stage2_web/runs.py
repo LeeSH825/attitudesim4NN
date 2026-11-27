@@ -1,0 +1,423 @@
+"""Persist local job history and run one isolated Basilisk process at a time."""
+
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from queue import Queue
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Lock, Thread
+from time import sleep
+import traceback
+from uuid import uuid4
+from zipfile import BadZipFile, Path as ZipPath, ZipFile
+
+from .attitude_preview import saved_attitude_preview
+
+
+PROJECT = Path(__file__).resolve().parent.parent
+IDENTIFIER = re.compile(r"[0-9a-f]{32}")
+
+
+class RunBusyError(Exception):
+    pass
+
+
+@contextmanager
+def own_storage(folder):
+    """Keep two local servers from scheduling work against the same history."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / ".server.lock").open("a+b") as stream:
+        stream.seek(0)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f"다른 서버가 실행 기록 폴더를 사용 중입니다. {folder}") from exc
+        yield
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _settings_document(path):
+    """Read one stored JSON object from the run directory or its results ZIP."""
+    try:
+        with path.open("rb") as stream:
+            document = json.load(stream)
+    except (OSError, ValueError, BadZipFile, KeyError):
+        return None
+    if isinstance(document, dict) and path.name == "run.json":
+        document = document.get("config")
+    return document if isinstance(document, dict) else None
+
+
+def saved_settings(directory):
+    """Return the generation-time snapshots, including runs with only archived data."""
+    settings = {"configuration": None, "configuration_source": None, "request": None}
+
+    def read_missing(root, manifest, prefix):
+        if settings["request"] is None:
+            settings["request"] = _settings_document(root / "request.json")
+        if settings["configuration"] is None:
+            for name in ("configuration.json", manifest):
+                config = _settings_document(root / name)
+                if config is not None:
+                    settings.update(configuration=config, configuration_source=prefix + name)
+                    break
+
+    read_missing(directory, "data/environment/run.json", "")
+    if settings["configuration"] is None or settings["request"] is None:
+        try:
+            with ZipFile(directory / "results.zip") as archive:
+                read_missing(ZipPath(archive), "environment/run.json", "results.zip/")
+        except (OSError, BadZipFile):
+            pass
+    return settings
+
+
+def _utc_iso(value):
+    try:
+        epoch = datetime.fromisoformat(value)
+        if epoch.utcoffset() is not None:
+            return epoch.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _scenario_metadata(config):
+    metadata = {"epoch_utc_iso": _utc_iso(config.get("epoch_utc_iso"))}
+    tle = config.get("tle")
+    if config.get("orbit_source") == "tle" and isinstance(tle, dict):
+        history = {key: tle[key] for key in ("history_id", "history_label", "satellite_id") if key in tle}
+        if tle.get("selection") in ("nearest_each_sample", "on_tle_arrival") and "segments" in tle:
+            fields = ("index", "epoch_utc", "start_s", "end_s")
+            if tle["selection"] == "on_tle_arrival":
+                fields += ("received_at_utc", "availability_source", "reset_s")
+            segments = [
+                {key: segment[key] for key in fields}
+                for segment in tle["segments"]
+            ]
+            metadata["tle_record"] = {
+                **history, "selection": tle["selection"], "record_count": len(segments), "segments": segments,
+            }
+            return metadata
+        epoch = _utc_iso(tle.get("epoch_utc"))
+        if epoch and isinstance(tle.get("selection"), str):
+            metadata["tle_record"] = {**history, "selection": tle["selection"], "index": tle.get("index"),
+                                      "epoch_utc": epoch}
+    return metadata
+
+
+def _restore_metadata(directory, record):
+    """Hydrate older jobs from their saved run settings once when history opens."""
+    fields = ["epoch_utc_iso"]
+    if record.get("orbit_source") == "tle":
+        fields.append("tle_record")
+    for path in (directory / "configuration.json", directory / "data" / "environment" / "run.json"):
+        if all(record.get(key) is not None for key in fields):
+            break
+        config = _settings_document(path)
+        if config is not None:
+            for key, value in _scenario_metadata(config).items():
+                if record.get(key) is None:
+                    record[key] = value
+    record.setdefault("epoch_utc_iso", None)
+
+
+def write_json(path, content):
+    staged = path.with_suffix(".tmp")
+    staged.write_text(json.dumps(content, ensure_ascii=False, allow_nan=False, indent=2,
+                                 default=_json_value), encoding="utf-8")
+    # A browser poll may briefly have the previous progress file open on Windows.
+    for attempt in range(5):
+        try:
+            staged.replace(path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            sleep(0.02)
+
+
+def _json_value(value):
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    raise TypeError(f"Unsupported configuration value: {type(value).__name__}")
+
+
+class RunStore:
+    def __init__(self, folder):
+        from .batches import BatchManager
+        from .experiments import ExperimentManager
+        from .stage9_jobs import TrainingJobs
+        self.folder = Path(folder).resolve()
+        self.jobs = self.folder / "jobs"
+        self.uploads = self.folder / "uploads"
+        if self.jobs.resolve() != self.jobs:
+            raise ValueError("실행 기록 폴더의 경로를 확인하세요.")
+        self.jobs.mkdir(parents=True, exist_ok=True)
+        self._records = {}
+        self._readers = Counter()
+        self._lock = Lock()
+        self._queue = Queue()
+        self.jobs_changed = Event()
+        self._process_lock = Lock()
+        self._process = None
+        self._closing = False
+        for removed in self.jobs.glob(".deleting-*"):
+            self._purge(removed)
+        for path in self.jobs.glob("*/job.json"):
+            if not IDENTIFIER.fullmatch(path.parent.name) or path.resolve() != path:
+                continue
+            record = read_json(path)
+            _restore_metadata(path.parent, record)
+            if record["status"] == "running":
+                if (path.parent / "summary.json").is_file() and (path.parent / "results.zip").is_file():
+                    record.update(status="done", stage="done", progress=100)
+                else:
+                    record.update(status="failed", stage="failed", interrupted=True,
+                                  error="이전 서버 실행이 중단되었습니다.")
+                write_json(path, record)
+            self._records[path.parent.name] = record
+        for record in sorted(self._records.values(), key=lambda item: item["created_at"]):
+            if record["status"] == "queued":
+                self._queue.put(record["id"])
+        self._thread = Thread(target=self._consume, name="stage2-jobs", daemon=True)
+        self.batches = BatchManager(self)
+        self.experiments = ExperimentManager(self)
+        self.training = TrainingJobs(self)
+        self._thread.start()
+        self.batches.start()
+        self.experiments.start()
+
+    def close(self):
+        self.training.close()
+        self.batches.close()
+        self.experiments.close()
+        with self._process_lock:
+            self._closing = True
+            if self._process is not None and self._process.poll() is None:
+                self._process.terminate()
+        self._queue.put(None)
+        self._thread.join()
+
+    def upload_path(self, upload_id):
+        if not isinstance(upload_id, str) or not IDENTIFIER.fullmatch(upload_id):
+            raise ValueError("외부 궤도 CSV를 먼저 선택하세요.")
+        path = self.uploads / (upload_id + ".npy")
+        if not path.is_file():
+            raise ValueError("업로드된 궤도를 찾을 수 없습니다. CSV를 다시 선택하세요.")
+        return path
+
+    def submit(self, name, request, cfg, *, job_id=None, batch_id=None):
+        job_id = uuid4().hex if job_id is None else job_id
+        if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
+            raise ValueError("실행 식별자를 확인하세요.")
+        directory = self.jobs / job_id
+        record = {
+            "id": job_id, "name": name, "created_at": datetime.now(timezone.utc).isoformat(),
+            **_scenario_metadata(cfg),
+            "duration_s": cfg["duration_s"], "orbit_source": request.get("orbit_source", cfg["orbit_source"]),
+            "attitude_model": cfg["attitude"]["model"], "status": "queued", "stage": "queued", "progress": 0,
+        }
+        if batch_id is not None:
+            record["batch_id"] = batch_id
+        with self._lock:
+            if job_id in self._records:
+                if batch_id is not None and self._records[job_id].get("batch_id") == batch_id:
+                    return dict(self._records[job_id])
+                raise ValueError("같은 식별자의 실행이 이미 있습니다.")
+            with TemporaryDirectory(prefix=".submitting-", dir=self.jobs) as temp:
+                staged = Path(temp) / job_id
+                staged.mkdir()
+                write_json(staged / "request.json", request)
+                write_json(staged / "configuration.json", cfg)
+                write_json(staged / "job.json", record)
+                staged.rename(directory)
+            self._records[job_id] = record
+        self._queue.put(job_id)
+        return dict(record)
+
+    def batch_job_states(self, job_ids):
+        with self._lock:
+            return {key: self._records[key].copy() for key in job_ids if key in self._records}
+
+    def list(self):
+        with self._lock:
+            ids = sorted(self._records, key=lambda key: self._records[key]["created_at"], reverse=True)
+        records = []
+        for key in ids:
+            try:
+                records.append(self.get(key, summary=False))
+            except KeyError:
+                # A simultaneous deletion may finish after the snapshot.
+                continue
+        return records
+
+    @contextmanager
+    def read_record(self, job_id):
+        """Keep this run's files available until the reader closes them."""
+        with self._lock:
+            record = self._records[job_id].copy()
+            self._readers[job_id] += 1
+        try:
+            yield record
+        finally:
+            with self._lock:
+                self._readers[job_id] -= 1
+                if not self._readers[job_id]:
+                    del self._readers[job_id]
+
+    def _purge(self, removed):
+        # Only a renamed run directory immediately below our own jobs root is eligible.
+        try:
+            if (removed.parent != self.jobs or not re.fullmatch(r"\.deleting-[0-9a-f]{32}", removed.name)
+                    or removed.resolve() != removed or not removed.is_dir()):
+                return False
+            shutil.rmtree(removed)
+        except OSError:
+            return False
+        return True
+
+    def delete(self, job_id):
+        if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
+            raise KeyError(job_id)
+        with self._lock:
+            record = self._records[job_id]
+            if record["status"] not in ("done", "failed"):
+                raise RunBusyError("대기 중이거나 실행 중인 기록은 작업이 끝난 뒤 삭제할 수 있습니다.")
+            if self._readers[job_id]:
+                raise RunBusyError("실행 결과를 읽거나 다운로드하고 있습니다. 잠시 후 다시 시도하세요.")
+            directory = self.jobs / job_id
+            removed = self.jobs / (".deleting-" + job_id)
+            if directory.resolve() != directory or removed.resolve() != removed:
+                raise ValueError("실행 기록 폴더의 경로를 확인하세요.")
+            if removed.exists():
+                raise RunBusyError("이 기록의 이전 삭제 작업이 남아 있습니다. 서버를 다시 시작한 뒤 다시 시도하세요.")
+            # The rename commits the deletion atomically, including across a server restart.
+            try:
+                directory.rename(removed)
+            except PermissionError as exc:
+                raise RunBusyError("실행 파일이 사용 중입니다. 잠시 후 다시 시도하세요.") from exc
+            del self._records[job_id]
+        result = {"id": job_id}
+        if not self._purge(removed):
+            result.update(cleanup_pending=True,
+                          message="기록을 삭제했습니다. 남은 결과 파일은 서버를 다시 시작할 때 정리합니다.")
+        return result
+
+    def get(self, job_id, *, summary=True):
+        with self.read_record(job_id) as record:
+            return self._details(job_id, record, summary)
+
+    def _details(self, job_id, record, summary):
+        directory = self.jobs / job_id
+        if not summary and "segments" in record.get("tle_record", {}):
+            record["tle_record"] = {key: value for key, value in record["tle_record"].items() if key != "segments"}
+        if record["status"] == "running" and (directory / "progress.json").is_file():
+            record.update(read_json(directory / "progress.json"))
+        if record["status"] == "done":
+            record["download_url"] = f"/api/jobs/{job_id}/download"
+            if summary:
+                record["summary"] = read_json(directory / "summary.json")
+                if "attitude_preview" not in record["summary"]:
+                    try:
+                        record["summary"]["attitude_preview"] = saved_attitude_preview(directory)
+                    except (FileNotFoundError, KeyError, BadZipFile, ValueError, EOFError):
+                        # The remaining result can still be viewed if the original attitude file is unavailable.
+                        pass
+        return record
+
+    def _update(self, job_id, **changes):
+        with self._lock:
+            record = {**self._records[job_id], **changes}
+            write_json(self.jobs / job_id / "job.json", record)
+            self._records[job_id] = record
+
+    def _consume(self):
+        while True:
+            job_id = self._queue.get()
+            if job_id is None:
+                return
+            directory = self.jobs / job_id
+            try:
+                with (directory / "worker.log").open("wb") as log:
+                    with self._process_lock:
+                        if self._closing:
+                            return
+                        self._update(job_id, status="running", stage="environment")
+                        self._process = subprocess.Popen(
+                            [sys.executable, "-B", "-m", "stage2_web.runs", str(directory)],
+                            cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT,
+                        )
+                    code = self._process.wait()
+                if code:
+                    error_file = directory / "error.json"
+                    if self._closing:
+                        error = "서버를 종료하여 진행 중인 계산이 중단되었습니다."
+                    elif error_file.exists():
+                        error = read_json(error_file)["error"]
+                    else:
+                        error = f"계산 프로세스가 종료되었습니다 (코드 {code}). worker.log를 확인하세요."
+                    self._update(job_id, status="failed", stage="failed", error=error, interrupted=self._closing)
+                else:
+                    self._update(job_id, status="done", stage="done", progress=100)
+            except Exception as exc:
+                try:
+                    self._update(job_id, status="failed", stage="failed", error=str(exc))
+                except OSError as save_error:
+                    # 디스크의 마지막 체크포인트를 유지하며 현재 프로세스에는 실패를 알린다.
+                    with self._lock:
+                        self._records[job_id] = {**self._records[job_id], "status": "failed", "stage": "failed",
+                                                 "error": f"{exc} (실행 상태 저장 실패: {save_error})"}
+            finally:
+                with self._process_lock:
+                    self._process = None
+                self._queue.task_done()
+                self.jobs_changed.set()
+
+
+def _worker(directory):
+    from .jobs import run_job
+    import numpy as np
+
+    cfg = read_json(directory / "configuration.json")
+    request = read_json(directory / "request.json")
+    external_states = None
+    if request.get("orbit_source") == "external":
+        upload_id = request["upload_id"]
+        if not IDENTIFIER.fullmatch(upload_id):
+            raise ValueError("잘못된 궤도 업로드 ID입니다.")
+        data = np.load(directory.parent.parent / "uploads" / (upload_id + ".npy"),
+                       mmap_mode="r", allow_pickle=False)
+        external_states = data[:, :3], data[:, 3:]
+
+    def report(stage, progress):
+        write_json(directory / "progress.json", {"stage": stage, "progress": int(progress)})
+
+    summary = run_job(directory, cfg, external_states, report)
+    write_json(directory / "summary.json", summary)
+
+
+if __name__ == "__main__":
+    run_directory = Path(sys.argv[1])
+    try:
+        _worker(run_directory)
+    except Exception as exc:
+        write_json(run_directory / "error.json", {"error": str(exc) or type(exc).__name__})
+        traceback.print_exc()
+        sys.exit(1)

@@ -1,0 +1,29 @@
+:root {
+  --plot-green: #087862;
+  --plot-blue: #1764a3;
+  --plot-orange: #b45309;
+  --plot-violet: #7844aa;
+  --plot-axis: #526960;
+  --plot-grid: #e1e9e3;
+  --plot-tick: #9fb4aa;
+  --plot-cursor: #73968a;
+  --plot-marker-edge: #fff;
+  --hero-sky-start: #112b31;
+  --hero-sky-mid: #15333a;
+  --hero-sky-end: #09242e;
+}
+
+:root[data-theme="dark"] {
+  --plot-green: #71ddbd;
+  --plot-blue: #79b9ff;
+  --plot-orange: #ffae72;
+  --plot-violet: #cc9cff;
+  --plot-axis: #b0c5c2;
+  --plot-grid: #34484d;
+  --plot-tick: #728d91;
+  --plot-cursor: #91abae;
+  --plot-marker-edge: #19252a;
+  --hero-sky-start: #0c191e;
+  --hero-sky-mid: #10272e;
+  --hero-sky-end: #091b24;
+}

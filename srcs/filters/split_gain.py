@@ -1,0 +1,171 @@
+"""두 개의 독립 GRU로 정규화된 자세 칼만 이득 K = G1 Jᵀ G2를 계산한다."""
+
+import math
+from typing import NamedTuple
+import warnings
+
+import torch
+from torch import nn
+
+from .split_features import ATTITUDE_SCALE_RAD
+
+
+class SplitGain(NamedTuple):
+    g1: torch.Tensor
+    g2: torch.Tensor
+    gain: torch.Tensor
+    h1: torch.Tensor
+    h2: torch.Tensor
+
+
+def _factor_head(factory_kwargs):
+    return nn.Sequential(
+        nn.Linear(36, 36, **factory_kwargs),
+        nn.ReLU(),
+        nn.Linear(36, 9, **factory_kwargs),
+    )
+
+
+class SplitGainNet(nn.Module):
+    """각 18차원 특징에서 3×3 인자 G1, G2를 추정한다.
+
+    새 모델은 G1 = I, G2 = αI에서 시작한다. initial_gain_scale은 α이며,
+    데이터에서 구한 값이 없으면 기본값 1로 K = Jᵀ에서 시작한다.
+    """
+
+    _version = 2
+
+    def __init__(self, initial_gain_scale=1.0, *, context=False, mag_scale_uT=1.0):
+        super().__init__()
+        if not math.isfinite(initial_gain_scale):
+            raise ValueError("initial_gain_scale은 유한해야 합니다.")
+        self.use_context = context
+
+        # 시드와 생성 순서는 초기 은닉 상태의 값까지 결정한다.
+        factory_kwargs = {"dtype": torch.float32, "device": "cpu"}
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(11)
+            self.l1 = nn.Sequential(nn.Linear(18, 480, **factory_kwargs), nn.ReLU())
+            self.register_buffer("hidden1_initial", torch.randn(2, 1, 36, **factory_kwargs))
+            self.GRU1 = nn.GRU(480, 36, num_layers=2, **factory_kwargs)
+            self.l2 = _factor_head(factory_kwargs)
+
+            self.l3 = nn.Sequential(nn.Linear(18, 480, **factory_kwargs), nn.ReLU())
+            self.register_buffer("hidden2_initial", torch.randn(2, 1, 36, **factory_kwargs))
+            self.GRU2 = nn.GRU(480, 36, num_layers=2, **factory_kwargs)
+            self.l4 = _factor_head(factory_kwargs)
+
+            if context:
+                torch.default_generator.manual_seed(10011)
+                self.project_g = nn.Linear(240, 8, **factory_kwargs)
+                self.project_m = nn.Linear(192, 8, **factory_kwargs)
+                self.mod_g = nn.Linear(8, 960, **factory_kwargs)
+                self.mod_m = nn.Linear(16, 960, **factory_kwargs)
+
+        self.double()
+        double_cpu = {"dtype": torch.float64, "device": "cpu"}
+        self.register_buffer("mag_scale", torch.tensor(float(mag_scale_uT), **double_cpu))
+        self.register_buffer("D", torch.full((3,), ATTITUDE_SCALE_RAD, **double_cpu))
+        self.register_buffer("gmean", torch.zeros(240, **double_cpu))
+        self.register_buffer("gscale", torch.ones(240, **double_cpu))
+        self.register_buffer("mmean", torch.zeros(192, **double_cpu))
+        self.register_buffer("mscale", torch.ones(192, **double_cpu))
+        identity = torch.eye(3, **double_cpu).reshape(9)
+        with torch.no_grad():
+            for head, scale in ((self.l2, 1.0), (self.l4, initial_gain_scale)):
+                head[-1].weight.zero_()
+                head[-1].bias.copy_(scale * identity)
+            if context:
+                for modulator in (self.mod_g, self.mod_m):
+                    modulator.weight.zero_()
+                    modulator.bias.zero_()
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        # 기존 단독 7단계 이득망은 GRU·이득 파라미터와 초기 hidden만 저장했다.
+        scales = ("mag_scale", "D", "gmean", "gscale", "mmean", "mscale")
+        if (prefix == "" and local_metadata.get("version") == 1 and not self.use_context
+                and all(prefix + key not in state_dict for key in scales)):
+            for key in scales:
+                state_dict[prefix + key] = getattr(self, key)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+
+    def project_context(self, hg, hm):
+        """측정 시각의 센서 은닉 특징을 정규화하고 각각 8개 성분에 투영한다."""
+        if not self.use_context:
+            raise ValueError("은닉 특징을 투영하려면 context=True가 필요합니다.")
+        if (hg is None or hm is None or hg.ndim != 2 or hg.shape[1] != 240
+                or hm.shape != (hg.shape[0], 192)):
+            raise ValueError("센서 은닉 특징은 자이로 (B, 240)과 자력계 (B, 192)여야 합니다.")
+        gyro = self.project_g((hg - self.gmean) / self.gscale)
+        mag = self.project_m((hm - self.mmean) / self.mscale)
+        return _bounded_feature(gyro), _bounded_feature(mag)
+
+    def initial_hidden(self, batch_size):
+        """새 관측 시퀀스의 가지별 은닉 상태를 (2, B, 36)으로 복사한다."""
+        h1 = self.hidden1_initial.expand(-1, batch_size, -1).clone()
+        h2 = self.hidden2_initial.expand(-1, batch_size, -1).clone()
+        return h1, h2
+
+    def forward(self, f1, f2, jacobian, h1=None, h2=None, projected=None):
+        """측정 1회의 (B, 18) 특징 두 개와 (B, 3, 3) Jacobian을 받는다."""
+        if f1.ndim != 2 or f1.shape[-1] != 18 or f2.shape != f1.shape:
+            raise ValueError("두 가지의 특징은 모두 (B, 18)이어야 합니다.")
+        if jacobian.shape != (f1.shape[0], 3, 3):
+            raise ValueError("정규화된 Jacobian은 (B, 3, 3)이어야 합니다.")
+        if (h1 is None) != (h2 is None):
+            raise ValueError("두 가지의 은닉 상태를 함께 전달해야 합니다.")
+        if h1 is None:
+            h1, h2 = self.initial_hidden(f1.shape[0])
+
+        a1, a2 = self.l1[0](f1), self.l3[0](f2)
+        if self.use_context:
+            if projected is None:
+                raise ValueError("FiLM 이득에는 투영한 자이로·자력계 특징이 필요합니다.")
+            zg, zm = projected
+            if zg.shape != (f1.shape[0], 8) or zm.shape != zg.shape:
+                raise ValueError("투영한 센서 특징은 각각 (B, 8)이어야 합니다.")
+            a1 = _film(a1, self.mod_g(zg))
+            a2 = _film(a2, self.mod_m(torch.cat((zg, zm), dim=-1)))
+
+        # FiLM은 첫 Linear와 ReLU 사이에 적용한다. GRU의 시퀀스 길이는 1이다.
+        y1, h1 = self.GRU1(self.l1[1](a1).unsqueeze(0), h1)
+        y2, h2 = self.GRU2(self.l3[1](a2).unsqueeze(0), h2)
+        g1 = self.l2(y1[0]).reshape(-1, 3, 3)
+        g2 = self.l4(y2[0]).reshape(-1, 3, 3)
+        gain = g1 @ jacobian.transpose(-1, -2) @ g2
+        return SplitGain(g1, g2, gain, h1, h2)
+
+
+def _bounded_feature(projected):
+    return torch.tanh(projected / torch.sqrt(1 + projected.square().mean(dim=-1, keepdim=True)))
+
+
+def _film(activation, modulation):
+    scale, shift = modulation.chunk(2, dim=-1)
+    return (1 + scale) * activation + shift
+
+
+def build_gain(norm, context=False, *, initial_gain_scale=None):
+    """학습 데이터의 자기장 척도와 초기 이득 α를 사용해 Split 필터를 만든다."""
+    from .split_filter import SplitKalmanNet
+
+    if initial_gain_scale is None:
+        if "alpha" in norm:
+            initial_gain_scale = norm["alpha"]
+        else:
+            warnings.warn("정규화에 alpha가 없어 초기 이득 1.0을 사용합니다. "
+                          "새 이득망의 초기값은 initial_gain_scale로 지정할 수 있습니다.", stacklevel=2)
+            initial_gain_scale = 1.0
+    return SplitKalmanNet(norm["fieldscale"], context=context, initial_gain_scale=initial_gain_scale)
+
+
+def load_gain(path):
+    """추론 체크포인트에 저장된 특징 구성, 이득 파라미터와 정규화 버퍼를 복원한다."""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    state = checkpoint.get("gain")
+    if state is None:
+        raise ValueError("이 체크포인트에는 Split 이득 가중치가 없습니다.")
+    # 구형 추론 파일에는 alpha가 없을 수 있다. 초기 이득을 포함한 두 머리는 바로 아래에서 복원한다.
+    model = build_gain(checkpoint["norm"], context="split.project_g.weight" in state, initial_gain_scale=1.0)
+    model.load_state_dict(state, strict=True)
+    return model.eval()

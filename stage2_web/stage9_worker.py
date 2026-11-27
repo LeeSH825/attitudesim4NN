@@ -1,0 +1,49 @@
+"""서버와 분리한 CPU 프로세스에서 9단계 학습을 실행한다."""
+
+import json
+from pathlib import Path
+import sys
+import traceback
+
+
+def run(directory):
+    from srcs.datasets.metadata import write_json
+    from srcs.training import TrainingData, pretrain, train
+
+    job = json.loads((directory / "worker.json").read_bytes())
+    request = job["request"]
+    ds = TrainingData(job["dataset"], request["profile"], cache_mib=request["cache_mib"],
+                      member_roots=job["member_roots"] or None)
+    ds.training_source = job["source"]
+    if ds.training_source["kind"] == "dataset" and (
+            ds.manifest_sha256 != ds.training_source["manifest_sha256"]
+            or ds.split_sha256 != ds.training_source["split_sha256"]):
+        raise ValueError("선택한 데이터셋의 manifest 또는 고정 분할이 변경되었습니다.")
+    dest = Path(job["output"])
+    common = {k: request[k] for k in ("threads", "batch")}
+    if request["mode"] == "sensor":
+        pretrain(ds, dest, **common, pretrain_updates=request["pretrain_updates"])
+        result = {}
+    else:
+        stats = train(ds, dest, sensor_nn=request["mode"] != "raw", features=request["features"],
+                      joint=request["mode"] == "joint", pretrained=job.get("pretrained_path"),
+                      pretrained_sha256=request.get("pretrained_sha256"),
+                      pretrain_updates=request["pretrain_updates"], **common,
+                      **{k: request[k] for k in ("passes", "rounds", "warmup", "validate_every")})
+        if stats["best_round"] is None:
+            raise ValueError("검증에서 선택된 이득 가중치가 없습니다. warmup과 전체 라운드 수를 확인하세요.")
+        result = {key: stats[key] for key in ("rounds", "best_round", "best_rms_deg")}
+    config = json.loads((dest / "config.json").read_bytes())
+    result.update(name=request["name"], selected_step=config["selected_step"], pretrain_updates=config["pretrain_updates"])
+    write_json(Path(job["result_path"]) if "result_path" in job else dest / "web_result.json", result)
+
+
+if __name__ == "__main__":
+    directory = Path(sys.argv[1])
+    try:
+        run(directory)
+    except Exception as exc:
+        from srcs.datasets.metadata import write_json
+        write_json(directory / "error.json", {"error": str(exc) or type(exc).__name__})
+        traceback.print_exc()
+        sys.exit(1)

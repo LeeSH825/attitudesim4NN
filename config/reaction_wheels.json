@@ -1,0 +1,65 @@
+{
+  "default_product_id": null,
+  "products": [
+    {
+      "id": "CubeSpace-CW0017",
+      "manufacturer": "CubeSpace",
+      "model": "CW0017",
+      "source_url": "https://www.cubespace.co.za/uploads/34b307ae-c14a-4702-b913-e2bc06b9467e.pdf#page=2",
+      "inertia_source_url": "https://www.cubespace.co.za/uploads/6ada434d-efa5-4ec4-a7dc-57f11a3f2efc.pdf#page=17",
+      "specifications": {
+        "momentum_mNms": 1.77,
+        "momentum_at_rpm": 8000,
+        "torque_at_rated_momentum_mNm": 0.23,
+        "max_speed_rpm": 10000,
+        "spin_inertia_kg_m2": 2.128e-6
+      },
+      "notes": "최대 속도는 공칭 전압 기준입니다. 정격 각운동량에서의 토크를 시뮬레이션의 일정한 토크 한계로 적용합니다."
+    },
+    {
+      "id": "CubeSpace-CW0057",
+      "manufacturer": "CubeSpace",
+      "model": "CW0057",
+      "source_url": "https://www.cubespace.co.za/uploads/34b307ae-c14a-4702-b913-e2bc06b9467e.pdf#page=2",
+      "inertia_source_url": "https://www.cubespace.co.za/uploads/6ada434d-efa5-4ec4-a7dc-57f11a3f2efc.pdf#page=17",
+      "specifications": {
+        "momentum_mNms": 5.7,
+        "momentum_at_rpm": 6000,
+        "torque_at_rated_momentum_mNm": 2,
+        "max_speed_rpm": 10000,
+        "spin_inertia_kg_m2": 9.510e-6
+      },
+      "notes": "최대 속도는 공칭 전압 기준입니다. 정격 각운동량에서의 토크를 시뮬레이션의 일정한 토크 한계로 적용합니다."
+    },
+    {
+      "id": "CubeSpace-CW0162",
+      "manufacturer": "CubeSpace",
+      "model": "CW0162",
+      "source_url": "https://www.cubespace.co.za/uploads/34b307ae-c14a-4702-b913-e2bc06b9467e.pdf#page=2",
+      "inertia_source_url": "https://www.cubespace.co.za/uploads/6ada434d-efa5-4ec4-a7dc-57f11a3f2efc.pdf#page=17",
+      "specifications": {
+        "momentum_mNms": 16.2,
+        "momentum_at_rpm": 6000,
+        "torque_at_rated_momentum_mNm": 7,
+        "max_speed_rpm": 10000,
+        "spin_inertia_kg_m2": 2.5997e-5
+      },
+      "notes": "최대 속도는 공칭 전압 기준입니다. 정격 각운동량에서의 토크를 시뮬레이션의 일정한 토크 한계로 적용합니다."
+    },
+    {
+      "id": "CubeSpace-CW0500",
+      "manufacturer": "CubeSpace",
+      "model": "CW0500",
+      "source_url": "https://www.cubespace.co.za/uploads/34b307ae-c14a-4702-b913-e2bc06b9467e.pdf#page=2",
+      "inertia_source_url": "https://www.cubespace.co.za/uploads/6ada434d-efa5-4ec4-a7dc-57f11a3f2efc.pdf#page=17",
+      "specifications": {
+        "momentum_mNms": 50,
+        "momentum_at_rpm": 5810,
+        "torque_at_rated_momentum_mNm": 10,
+        "max_speed_rpm": 10000,
+        "spin_inertia_kg_m2": 8.3563e-5
+      },
+      "notes": "최대 속도는 공칭 전압 기준입니다. 정격 각운동량에서의 토크를 시뮬레이션의 일정한 토크 한계로 적용합니다."
+    }
+  ]
+}

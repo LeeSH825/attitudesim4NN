@@ -1,0 +1,254 @@
+"""Paired attitude-filter comparisons on the recorded sensor samples of a frozen collection."""
+
+from collections import Counter, defaultdict
+from math import isfinite
+
+import numpy as np
+
+from srcs.datasets.collection_split import group_scenarios
+from srcs.datasets.windows import profile_filename
+from srcs.filters.acquisition import RAW60_SECONDS
+
+from .filter_analysis import analyze_window
+from .filter_options import (DEFAULT_GYRO_SIGMA_RAD_S, DEFAULT_MAG_SIGMA_UT, FILM_CHECKPOINT,
+                             filter_options, parse_filter_config)
+from .stage9_checkpoints import get_stage9_run
+
+
+CI_MIN_GROUPS = 10
+CI_RESAMPLES = 2000
+STRATIFY_FIELDS = ("spacecraft", "attitude_model", "window_s", "gyro_profile", "mag_profile")
+
+
+def ci_group_reason(collection, split):
+    """Check the saved bootstrap groups against the actual orbit intervals in this evaluation split."""
+    groups = {dataset: g["id"] for g in collection["groups"] for dataset in g["dataset_ids"]}
+    members = []
+    for member in collection["members"]:
+        if member["split"] != split or not member["windows"]:
+            continue
+        group = groups.get(member["id"])
+        orbit_keys = []
+        tag = member.get("spacecraft")
+        if tag:
+            orbit_keys.append(f"tag:{tag.casefold()}")
+        norad = member.get("satellite_id")
+        if norad is not None:
+            orbit_keys.append(f"norad:{norad}")
+        duration = member.get("duration_s")
+        if not (group and orbit_keys and member.get("epoch_utc") and isinstance(duration, (float, int))
+                and isfinite(duration) and duration > 0):
+            return "위성·UTC 운용 구간 또는 그룹 기록이 없어 이 분할의 그룹 간 중첩을 검증할 수 없습니다."
+        # Keep each saved group together, then apply the collection builder's orbit overlap rule.
+        members.append({**member, "_origins": [group], "_orbit_keys": orbit_keys})
+    try:
+        joined, _ = group_scenarios(members, group_overlaps=True)
+    except (ValueError, OverflowError, OSError):
+        return "UTC 운용 구간 기록을 읽을 수 없어 이 분할의 그룹 간 중첩을 검증할 수 없습니다."
+    for cluster in joined:
+        if len({groups[dataset] for dataset in cluster["dataset_ids"]}) > 1:
+            return "같은 위성의 UTC 운용 구간이 서로 다른 평가 그룹에 걸쳐 겹칩니다."
+    return None
+
+
+def build_matrix(options):
+    """Hold learned sensor/gain weights fixed, including when the FiLM branch is bypassed."""
+    gyro = options.get("gyro_profile")
+    mag = options.get("mag_profile")
+    for profile in (gyro, mag):
+        if not isinstance(profile, str) or not profile:
+            raise ValueError("자이로와 자력계의 입력 프로파일을 각각 선택하세요.")
+        profile_filename(profile)
+    weights = options.get("weights_set", "600s")
+    if weights not in ("600s", "3600s"):
+        raise ValueError("600초 또는 3600초 가중치를 선택하세요.")
+    selections = {"raw": "보정 없음", "gyro": "Gyro 보정", "mag": "Mag 보정", "both": "양 센서 보정"}
+    matrix = []
+    for initial in ("direct", "raw60"):
+        for baseline, name in (("mekf", "MEKF"), ("split_kalmannet", "Split-KalmanNet")):
+            for mode, correction in selections.items():
+                config = {
+                    "initial": initial, "baseline": baseline, "film": False,
+                    "gyro_profile": gyro, "mag_profile": mag,
+                    "gyro_model": FILM_CHECKPOINT if mode in ("gyro", "both") else "none",
+                    "mag_model": FILM_CHECKPOINT if mode in ("mag", "both") else "none",
+                    "gyro_weights_set": weights, "mag_weights_set": weights,
+                }
+                if baseline == "split_kalmannet":
+                    config.update(split_gain="checkpoint", split_profile=gyro,
+                                  split_weights_set=weights, split_model=FILM_CHECKPOINT)
+                prefix = f"{baseline}-{initial}-{mode}"
+                label = f"{name} · {initial} · {correction}"
+                matrix.append({"id": prefix, "label": label, "config": config})
+                if baseline == "split_kalmannet" and mode == "both":
+                    matrix.append({"id": prefix + "-film", "label": label + " · FiLM",
+                                   "config": {**config, "film": True}})
+    return matrix
+
+
+def _group_runs(group):
+    jobs = {job["method"]: job for job in group["jobs"]}
+    runs = []
+    for method in group["methods"]:
+        job = jobs[method]
+        digest = job.get("result", {}).get("checkpoint_sha256")
+        if job["status"] != "done" or not digest:
+            raise ValueError(f"{job['name']}의 학습이 완료되면 이 묶음을 비교할 수 있습니다.")
+        runs.append(get_stage9_run(job["run_id"], digest).public())
+    return runs
+
+
+def matrix_response(options, *, training_group=None):
+    """기존 조합과 같은 입력·필터 잡음으로 평가할 수 있는 9단계 체크포인트를 덧붙인다."""
+    conditions = build_matrix(options)
+    if training_group is not None:
+        conditions = [c for c in conditions if c["id"] == "mekf-raw60-raw"]
+        runs, warnings, starts = _group_runs(training_group), [], ("raw60",)
+    elif options.get("include_stage9") == "true":
+        catalog = filter_options()
+        runs, warnings, starts = catalog["stage9_runs"], catalog["stage9_warnings"], ("direct", "raw60")
+    else:
+        return {"conditions": conditions}
+    for run in runs:
+        for initial in starts:
+            config = {"initial": initial, "stage9_run": run["id"], "stage9_sha256": run["checkpoint_sha256"],
+                      "gyro_profile": options["gyro_profile"], "mag_profile": options["mag_profile"],
+                      "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
+            conditions.append({"id": f"stage9-{initial}-{run['id']}",
+                               "label": f"{run['label']} · 학습 {run['profile']} · {initial}",
+                               "config": config, "stage9": run})
+    return {"conditions": conditions, "stage9_profiles": sorted({run["profile"] for run in runs}),
+            "stage9_warnings": warnings,
+            "comparison_sigmas": {"gyro_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_uT": DEFAULT_MAG_SIGMA_UT}}
+
+
+def _rms(errors):
+    return float(np.sqrt(np.mean(np.square(errors)))) if errors.size else None
+
+
+def evaluate_window(window_dir, manifest, config, common_start_s, *, prepared=None):
+    """Score at native cadence and return NumPy traces for optional stored-window inspection."""
+    config = parse_filter_config(config, manifest["window_s"])
+    native_start = RAW60_SECONDS if config.initial == "raw60" else 0
+    if not isfinite(common_start_s) or common_start_s < native_start:
+        raise ValueError("공통 추적 구간은 모든 필터의 초기화가 끝난 후에 시작해야 합니다.")
+    series = analyze_window(window_dir, manifest, config=config, attitude_only=True, prepared=prepared)
+    times, errors = series["time_s"], series["attitude_error_deg"]
+    if not all(np.isfinite(x).all() for x in series.values()):
+        raise ValueError("창의 자세 추정 또는 오차에 유한하지 않은 값이 있습니다.")
+    if not np.allclose(times, np.arange(1, len(times) + 1), rtol=0, atol=1e-8):
+        raise ValueError("참값과 자세 추정의 1 Hz 시간축이 일치하지 않습니다.")
+    # The reference stores one quaternion per integer second, starting at zero.
+    seconds = np.arange(1, len(times) + 1)
+    common = errors[seconds > common_start_s]
+    native = errors[seconds > native_start]
+    metrics = {
+        "common_samples": int(common.size), "common_rmse_deg": _rms(common),
+        "window_rmse_deg": _rms(errors),
+        "common_p95_deg": float(np.percentile(common, 95)) if common.size else None,
+        "common_max_deg": float(np.max(common)) if common.size else None,
+        "error_at_60_deg": float(errors[RAW60_SECONDS - 1]) if len(errors) >= RAW60_SECONDS else None,
+        "final_error_deg": float(errors[-1]),
+        "native_samples": int(native.size), "native_rmse_deg": _rms(native),
+    }
+    return metrics, series
+
+
+def _mean(values):
+    values = [v for v in values if v is not None]
+    return float(np.mean(values)) if values else None
+
+
+def _cluster_interval(scenarios):
+    # The estimand weights scenarios equally. A resampled group carries all its scenarios.
+    grouped = defaultdict(list)
+    for scenario in scenarios:
+        grouped[scenario["group_id"]].append(scenario["delta_deg"])
+    n = len(grouped)
+    if n < CI_MIN_GROUPS:
+        return None
+    groups = [grouped[key] for key in sorted(grouped)]
+    sums = np.array([sum(g) for g in groups])
+    counts = np.array([len(g) for g in groups])
+    draws = np.empty(CI_RESAMPLES)
+    rng = np.random.default_rng(42)
+    step = max(1, min(CI_RESAMPLES, 100_000 // n))
+    for start in range(0, CI_RESAMPLES, step):
+        stop = min(start + step, CI_RESAMPLES)
+        indices = rng.integers(n, size=(stop - start, n))
+        draws[start:stop] = sums[indices].sum(axis=1) / counts[indices].sum(axis=1)
+    return np.percentile(draws, (2.5, 97.5)).tolist()
+
+
+def _scenario_scores(pairs, condition_id):
+    grouped = defaultdict(list)
+    for candidate, reference in pairs:
+        grouped[(candidate["scenario_id"], candidate["group_id"])].append((candidate, reference))
+    scores = []
+    for (scenario, group), windows in grouped.items():
+        rmse = [a["metrics"]["common_rmse_deg"] for a, _ in windows]
+        deltas = [a["metrics"]["common_rmse_deg"] - b["metrics"]["common_rmse_deg"] for a, b in windows]
+        scores.append({
+            "condition_id": condition_id, "scenario_id": scenario, "group_id": group, "windows": len(windows),
+            "rmse_deg": _mean(rmse), "delta_deg": _mean(deltas),
+            "window_rmse_deg": _mean(a["metrics"].get("window_rmse_deg") for a, _ in windows),
+            "p95_deg": _mean(a["metrics"]["common_p95_deg"] for a, _ in windows),
+            "error_at_60_deg": _mean(a["metrics"]["error_at_60_deg"] for a, _ in windows),
+            "final_deg": _mean(a["metrics"]["final_error_deg"] for a, _ in windows),
+        })
+    return scores
+
+
+def summarize(rows, conditions, reference_id, *, ci_unavailable_reason=None):
+    """Compare every condition on one common set of completed, scoreable dataset/window pairs."""
+    by_condition = {c["id"]: {} for c in conditions}
+    if reference_id not in by_condition:
+        raise ValueError("실험에 포함된 기준 조건을 선택하세요.")
+    attempts = defaultdict(Counter)
+    for row in rows:
+        cid = row["condition_id"]
+        if cid not in by_condition:
+            continue
+        attempts[cid][row["status"]] += 1
+        if row["status"] == "done":
+            if row["metrics"]["common_rmse_deg"] is None:
+                attempts[cid]["no_tracking"] += 1
+            else:
+                key = (row["dataset_id"], row["window_id"])
+                by_condition[cid][key] = row
+    matched = sorted(set.intersection(*(set(completed) for completed in by_condition.values())))
+    reference = by_condition[reference_id]
+    summary, scenarios, strata = [], [], []
+    for condition in conditions:
+        cid = condition["id"]
+        results = by_condition[cid]
+        pairs = [(results[key], reference[key]) for key in matched]
+        scores = _scenario_scores(pairs, cid)
+        scenarios.extend(scores)
+        counts = attempts[cid]
+        entry = {
+            "condition_id": cid, "label": condition["label"],
+            "attempted": counts["done"] + counts["failed"], "successful": counts["done"],
+            "failed": counts["failed"], "no_tracking": counts["no_tracking"],
+            "common_windows": len(pairs), "scenario_count": len(scores),
+            "group_count": len({s["group_id"] for s in scores}),
+            "improved_fraction": _mean(s["delta_deg"] < 0 for s in scores),
+            "ci95_deg": None if ci_unavailable_reason else _cluster_interval(scores),
+        }
+        for metric in ("rmse_deg", "window_rmse_deg", "delta_deg", "p95_deg", "error_at_60_deg", "final_deg"):
+            entry[metric] = _mean(s[metric] for s in scores)
+        summary.append(entry)
+        for field in STRATIFY_FIELDS:
+            grouped = defaultdict(list)
+            for pair in pairs:
+                grouped[pair[0].get(field)].append(pair)
+            for value, subset in grouped.items():
+                local_scores = scores if len(subset) == len(pairs) else _scenario_scores(subset, cid)
+                strata.append({
+                    "condition_id": cid, "field": field, "value": value, "windows": len(subset),
+                    "scenarios": len(local_scores), "rmse_deg": _mean(s["rmse_deg"] for s in local_scores),
+                    "delta_deg": _mean(s["delta_deg"] for s in local_scores),
+                })
+    return {"reference_id": reference_id, "common_windows": len(matched), "summary": summary,
+            "scenarios": scenarios, "strata": strata, "ci_min_groups": CI_MIN_GROUPS, "ci_resamples": CI_RESAMPLES,
+            "ci_unavailable_reason": ci_unavailable_reason}

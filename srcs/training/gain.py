@@ -1,0 +1,167 @@
+"""10초 구간별 Split 이득·센서 교대 학습과 raw60을 포함한 검증."""
+
+import numpy as np
+import torch
+
+from .data import make_batch
+from .sensors import SensorOutputs, clip_gradients, losses_from_outputs, sensor_outputs
+
+if "." in __package__:
+    from ..filters.acquisition import RAW60_SECONDS
+    from ..filters.split_dynamics import qconj, qlog, qmul
+    from ..filters.split_filter import SplitState
+else:
+    from filters.acquisition import RAW60_SECONDS
+    from filters.split_dynamics import qconj, qlog, qmul
+    from filters.split_filter import SplitState
+
+
+SEGMENT_SECONDS = 10
+
+
+def training_schedule(train_ids, batch, passes, window_s):
+    """각 pass의 창을 한 번 섞고, 같은 창 묶음의 10초 구간을 시간순으로 낸다."""
+    if batch < 1 or passes < 1:
+        raise ValueError("batch와 passes는 양수여야 합니다.")
+    tracking_s = window_s - RAW60_SECONDS
+    if tracking_s <= 0 or tracking_s % SEGMENT_SECONDS:
+        raise ValueError("raw60 뒤에 10초 단위의 학습 구간이 필요합니다.")
+    for epoch in range(passes):
+        order = np.random.default_rng(11 + epoch).permutation(train_ids)
+        for start in range(0, len(order), batch):
+            lane = order[start:start + batch].tolist()
+            for off_s in range(RAW60_SECONDS, window_s, SEGMENT_SECONDS):
+                yield lane, off_s
+
+
+def make_optimizers(gain, sensor=None):
+    """두 가지와 FiLM이 하나의 Adam을 공유한다. 센서는 별도의 Adam을 쓴다."""
+    opt_gain = torch.optim.Adam(gain.parameters(), lr=1e-3)
+    opt_sensor = torch.optim.Adam(sensor.parameters(), lr=1e-4) if sensor is not None else None
+    return opt_gain, opt_sensor
+
+
+def _gain_parameters(gain, branch):
+    net = gain.split
+    layers = [net.l1, net.GRU1, net.l2] if branch == 0 else [net.l3, net.GRU2, net.l4]
+    if net.use_context:
+        layers.extend((net.project_g, net.project_m, net.mod_g, net.mod_m))
+    return [parameter for layer in layers for parameter in layer.parameters()]
+
+
+def _advance(gain, state, inputs, outputs):
+    if outputs is None:
+        return gain(state, inputs["g"][:, inputs["active_start"]:], inputs["m"], inputs["BI"])
+    return gain(state, outputs.gyro, outputs.mag, inputs["BI"], outputs.hg, outputs.hm)
+
+
+def _attitude_loss(posterior, truth):
+    error = qlog(qmul(qconj(posterior), truth))
+    return error.square().sum(dim=-1).mean()
+
+
+def _step(optimizer, parameters, objective):
+    if not torch.isfinite(objective):
+        raise FloatingPointError("학습 목적함수가 유한하지 않습니다.")
+    objective.backward()
+    norm, coef = clip_gradients(parameters)
+    optimizer.step()
+    return norm, coef
+
+
+def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, joint, warmup, scales):
+    """한 round의 (갱신한 모델로 재계산한 SplitState, 단계별 학습 기록)을 반환한다."""
+    opt_gain, opt_sensor = optimizers
+    if joint and (sensor is None or opt_sensor is None):
+        raise ValueError("연계 학습에는 센서 모델과 센서 옵티마이저가 필요합니다.")
+    if gain.split.use_context and sensor is None:
+        raise ValueError("FiLM에는 센서 은닉 특징이 필요합니다.")
+    if round_index < 0 or warmup < 0:
+        raise ValueError("round_index와 warmup은 음수일 수 없습니다.")
+    if state is None:
+        initial = gain.initial_state(inputs["qinit"])
+    else:
+        initial = SplitState(*(value.detach() for value in state))
+    branch = round_index % 2
+    s0, s1, s2 = scales
+    update_sensor = joint and round_index >= warmup
+    gain.eval().requires_grad_(False)
+    if sensor is not None:
+        sensor.eval().requires_grad_(update_sensor)
+    opt_gain.zero_grad(set_to_none=True)
+    if opt_sensor is not None:
+        opt_sensor.zero_grad(set_to_none=True)
+    active_gain = _gain_parameters(gain, branch)
+    for parameter in active_gain:
+        parameter.requires_grad_(True)
+    with torch.set_grad_enabled(update_sensor):
+        outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context) if sensor is not None else None
+    if update_sensor:
+        # 이득 단계는 센서 가중치를 바꾸지 않는다. 같은 센서 전진의 값을 분리해
+        # 이득만 미분한 뒤, 보관한 그래프로 센서 단계를 미분한다.
+        sensor_graph = outputs
+        outputs = SensorOutputs(*(value.detach() if value is not None else None for value in sensor_graph))
+        sensor.requires_grad_(False)
+    _, posterior = _advance(gain, initial, inputs, outputs)
+    att = _attitude_loss(posterior, labels["q"][:, 1:])
+    objective = att / s0
+    norm, coef = _step(opt_gain, active_gain, objective)
+    records = [dict(phase="gain", branch=branch, att=att.item(), objective=objective.item(),
+                    gradient_norm=norm, clip=coef)]
+
+    if update_sensor:
+        gain.requires_grad_(False)
+        sensor.requires_grad_(True)
+        opt_gain.zero_grad(set_to_none=True)
+        opt_sensor.zero_grad(set_to_none=True)
+        _, posterior = _advance(gain, initial, inputs, sensor_graph)
+        att = _attitude_loss(posterior, labels["q"][:, 1:])
+        lg, lm = losses_from_outputs(sensor_graph, labels)
+        objective = att / s0 + 0.1 * lg / s1 + 0.1 * lm / s2
+        norm, coef = _step(opt_sensor, sensor.parameters(), objective)
+        records.append(dict(phase="sensor", att=att.item(), lg=lg.item(), lm=lm.item(),
+                            objective=objective.item(), gradient_norm=norm, clip=coef))
+        del outputs, sensor_graph
+        with torch.no_grad():
+            outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context)
+    # 센서가 고정된 round에는 이득 갱신 전후의 센서 출력이 같다.
+    with torch.no_grad():
+        next_state, _ = _advance(gain, initial, inputs, outputs)
+    return next_state, records
+
+
+def _squared_angle_deg(posterior, truth):
+    error = qmul(qconj(truth), posterior)
+    angle = 2 * torch.atan2(torch.linalg.vector_norm(error[..., 1:], dim=-1), error[..., 0].abs())
+    return torch.rad2deg(angle).square()
+
+
+@torch.no_grad()
+def validate(gain, sensor, ds, ids=None, batch=128):
+    """창마다 1초부터 마지막 초까지의 RMS(도)를 구해 창 평균과 입력 순서별 값을 낸다."""
+    ids = list(ds.validation_ids if ids is None else ids)
+    if not ids or batch < 1:
+        raise ValueError("검증에는 하나 이상의 창과 양수인 batch가 필요합니다.")
+    if not set(ids).issubset(ds.ids("VAL")):
+        raise ValueError("검증에는 VAL 창만 사용할 수 있습니다.")
+    gain.eval()
+    if sensor is not None:
+        sensor.eval()
+    scores = []
+    for start in range(0, len(ids), batch):
+        lane = ids[start:start + batch]
+        prefix = np.stack([ds.acquisition(index)["q_prefix"] for index in lane])
+        truth = np.stack([ds.window(index)["q_true_wxyz"][1:RAW60_SECONDS + 1] for index in lane])
+        prefix = torch.as_tensor(prefix, dtype=gain.mag_scale_uT.dtype, device=gain.mag_scale_uT.device)
+        squared = _squared_angle_deg(prefix, torch.as_tensor(truth).to(prefix)).sum(dim=1)
+        state = gain.initial_state(prefix[:, -1])
+        for off_s in range(RAW60_SECONDS, ds.window_s, 30):
+            inputs, labels = make_batch(ds, lane, off_s, min(30, ds.window_s - off_s), include_qinit=False)
+            outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context) if sensor is not None else None
+            state, posterior = _advance(gain, state, inputs, outputs)
+            squared += _squared_angle_deg(posterior, labels["q"][:, 1:]).sum(dim=1)
+        scores.extend((squared / ds.window_s).sqrt().tolist())
+    value = float(np.mean(scores))
+    if not np.isfinite(value):
+        raise FloatingPointError("검증 자세 오차가 유한하지 않습니다.")
+    return value, scores

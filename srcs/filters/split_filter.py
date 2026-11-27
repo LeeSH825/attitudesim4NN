@@ -1,0 +1,282 @@
+"""Split KalmanNet으로 매초 자세를 보정하고, 선택적으로 센서 은닉 특징으로 이득을 조절한다."""
+
+import math
+from collections.abc import Mapping
+from typing import NamedTuple
+
+import numpy as np
+import torch
+from torch import nn
+
+from .acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
+from .sensor_nn_mekf import SENSOR_NN_GYRO_HZ, sensor_chunk, validate_chunk_seconds
+from .split_dynamics import inject_correction, qexp, qmul, qnormalize
+from .split_features import split_features
+from .split_gain import SplitGainNet
+
+if "." in __package__:
+    from ..sensors.common import on_grid
+    from ..sensors.gyro_nn import GYRO_HISTORY_SAMPLES
+else:
+    from sensors.common import on_grid
+    from sensors.gyro_nn import GYRO_HISTORY_SAMPLES
+
+
+SPLIT_GYRO_HZ = SENSOR_NN_GYRO_HZ
+
+
+class SplitState(NamedTuple):
+    """연속한 두 구간을 처리할 때 다음 구간에 그대로 넘길 상태."""
+
+    q: torch.Tensor                 # 현재 자세 (B, 4), wxyz
+    h1: torch.Tensor                # 자세 가지의 GRU 이력 (2, B, 36)
+    h2: torch.Tensor                # 관측 가지의 GRU 이력 (2, B, 36)
+    previous_prior_q: torch.Tensor  # 직전 측정 갱신 직전의 자세
+    previous_post_q: torch.Tensor   # 직전 측정 갱신 직후의 자세
+    older_post_q: torch.Tensor      # 한 번 더 앞선 갱신 직후의 자세
+    previous_mag: torch.Tensor      # 직전 자력계 관측 (B, 3), µT
+    update_count: torch.Tensor      # 초기화 이후의 측정 갱신 횟수 (B, 1)
+
+
+class SplitKalmanNet(nn.Module):
+    """mag_scale_uT는 학습 데이터의 |B_I| 중앙값, initial_gain_scale은 초기 이득의 α."""
+
+    _version = 2
+
+    def __init__(self, mag_scale_uT, *, initial_gain_scale=1.0, context=False):
+        super().__init__()
+        if not math.isfinite(mag_scale_uT) or mag_scale_uT <= 0:
+            raise ValueError("mag_scale_uT에는 µT 단위의 유한한 양수가 필요합니다.")
+        self.split = SplitGainNet(initial_gain_scale, context=context, mag_scale_uT=mag_scale_uT)
+        self.eval()
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        # 초기 7단계 모델은 자기장 척도와 이득망을 각각 별도 이름으로 저장했다.
+        old_scale = prefix + "mag_scale_uT"
+        old_net, net = prefix + "gain_net.", prefix + "split."
+        if (not self.split.use_context and old_scale in state_dict
+                and not any(key.startswith(net) for key in state_dict)):
+            state_dict[net + "mag_scale"] = state_dict.pop(old_scale)
+            for key in list(state_dict):
+                if key.startswith(old_net):
+                    state_dict[net + key[len(old_net):]] = state_dict.pop(key)
+            for key in ("D", "gmean", "gscale", "mmean", "mscale"):
+                state_dict[net + key] = getattr(self.split, key)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+
+    @property
+    def mag_scale_uT(self):
+        return self.split.mag_scale
+
+    @property
+    def gain_net(self):
+        return self.split
+
+    def initial_state(self, q0):
+        """각 시퀀스의 시작 자세 (B, 4)와 두 가지의 초기 은닉 상태를 준비한다."""
+        q0 = torch.as_tensor(q0, dtype=self.mag_scale_uT.dtype, device=self.mag_scale_uT.device)
+        if q0.ndim != 2 or q0.shape[1] != 4 or q0.shape[0] == 0:
+            raise ValueError("q0에는 (B, 4) 모양의 초기 자세가 필요합니다.")
+        if not torch.isfinite(q0).all() or (q0 == 0).all(dim=-1).any():
+            raise ValueError("초기 자세는 유한하고 영이 아닌 쿼터니언이어야 합니다.")
+        q = qnormalize(q0)
+        h1, h2 = self.gain_net.initial_hidden(q.shape[0])
+        previous_mag = q.new_zeros(q.shape[0], 3)
+        count = q.new_zeros((q.shape[0], 1))
+        return SplitState(q, h1, h2, q, q, q, previous_mag, count)
+
+    def update(self, state, q_prior, mag, field_inertial, hg=None, hm=None, *, trace=False):
+        """전파 직후의 자세에 같은 시각의 자력계 관측 한 개를 반영한다."""
+        f1, f2, jacobian, innovation = split_features(
+            q_prior, state.previous_prior_q, state.previous_post_q, state.older_post_q,
+            state.previous_mag, state.update_count, mag, field_inertial, self.mag_scale_uT, self.split.D,
+        )
+        projected = self.split.project_context(hg, hm) if self.split.use_context else None
+        factors = self.split(f1, f2, jacobian, state.h1, state.h2, projected)
+        # Kν의 각 성분은 2° 단위다. 회전벡터를 rad로 바꿔 현재 자세에 주입한다.
+        correction_rad = (factors.gain @ innovation.unsqueeze(-1)).squeeze(-1) * self.split.D
+        q_post = inject_correction(q_prior, correction_rad)
+        next_state = SplitState(
+            q=q_post, h1=factors.h1, h2=factors.h2,
+            previous_prior_q=q_prior, previous_post_q=q_post, older_post_q=state.previous_post_q,
+            previous_mag=mag, update_count=state.update_count + 1,
+        )
+        if not trace:
+            return next_state
+        if projected is None:
+            zeros = q_prior.new_zeros((q_prior.size(0), 8))
+            projected = (zeros, zeros)
+        return next_state, {
+            "qprior": q_prior, "qpost": q_post,
+            "innovation_normalized": innovation, "innovation_uT": innovation * self.mag_scale_uT,
+            "gain_normalized": factors.gain, "gain_rad_per_uT": self.split.D[:, None] * factors.gain / self.mag_scale_uT,
+            "correction_rad": correction_rad, "projected_gyro": projected[0], "projected_mag": projected[1],
+        }
+
+    def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, trace=False):
+        """연속한 T초를 처리하여 마지막 상태와 매초의 사후 자세 (B, T, 4)를 반환한다.
+
+        gyro는 (B, 10T, 3) rad/s, mag와 field_inertial은 (B, T, 3) µT다.
+        특징 사용 시 hg와 hm은 (B, 10T, 240), (B, T, 192)이다.
+        trace=True이면 세 번째 반환값에 매초의 기록을 담는다.
+        입력 텐서는 모델과 같은 dtype·device를 쓴다. 구간 사이의 기울기도 전달된다.
+        """
+        batch = state.q.shape[0]
+        if mag.ndim != 3 or mag.shape[0] != batch or mag.shape[-1] != 3 or field_inertial.shape != mag.shape:
+            raise ValueError("자력계와 기준장은 모두 (B, T, 3)이어야 합니다.")
+        seconds = mag.shape[1]
+        if gyro.shape != (batch, SPLIT_GYRO_HZ * seconds, 3):
+            raise ValueError("자력계 한 표본마다 자이로 표본 10개가 필요합니다.")
+        if self.split.use_context and (
+            hg is None or hg.shape != (batch, SPLIT_GYRO_HZ * seconds, 240)
+            or hm is None or hm.shape != (batch, seconds, 192)
+        ):
+            raise ValueError("FiLM에는 자이로 특징 (B, 10T, 240)과 자력계 특징 (B, T, 192)가 필요합니다.")
+        # 표본별 회전 증분은 이전 자세에 무관하므로 한 번에 구한다.
+        increments = qexp(gyro * (1 / SPLIT_GYRO_HZ)).reshape(batch, seconds, SPLIT_GYRO_HZ, 4)
+        posteriors, records = [], []
+        for j in range(seconds):
+            q_prior = state.q
+            for increment in increments[:, j].unbind(dim=1):
+                q_prior = qnormalize(qmul(q_prior, increment))
+            # 자력계와 시각이 같은 자이로 구간의 끝에서 두 센서 특징을 읽는다.
+            gyro_end = (j + 1) * SPLIT_GYRO_HZ - 1
+            gyro_feature = hg[:, gyro_end] if self.split.use_context else None
+            mag_feature = hm[:, j] if self.split.use_context else None
+            result = self.update(state, q_prior, mag[:, j], field_inertial[:, j], gyro_feature, mag_feature, trace=trace)
+            if trace:
+                state, record = result
+                records.append(record)
+            else:
+                state = result
+            posteriors.append(state.q)
+        qhat = torch.stack(posteriors, dim=1) if posteriors else state.q.unsqueeze(1).expand(-1, 0, -1)
+        return (state, qhat, records) if trace else (state, qhat)
+
+
+def split_initial_state(gain, q0=None, *, q60=None):
+    """지정한 시작 자세 (B, 4)로 상태를 만든다. q60은 이전 버전의 인자명이다."""
+    if (q0 is None) == (q60 is None):
+        raise ValueError("시작 자세 q0 또는 기존 인자 q60 중 하나를 지정하세요.")
+    return gain.initial_state(q0 if q0 is not None else q60)
+
+
+def split_update(gain, state, m, B_I, hg=None, hm=None, *, trace=True):
+    """전파된 자세 state[0]에 대해 한 번 측정 갱신한다."""
+    state = SplitState(*state)
+    return gain.update(state, state.q, m, B_I, hg, hm, trace=trace)
+
+
+def split_advance(gain, state, gyro, mag, B_I, hg=None, hm=None):
+    """활성 구간의 (B, T, 4) 사후 자세와 다음 구간으로 넘길 상태를 반환한다."""
+    state, attitudes = gain(SplitState(*state), gyro, mag, B_I, hg, hm)
+    return attitudes, state
+
+
+@torch.no_grad()
+def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initial="direct", q0=None):
+    """직접 시작하면 0초의 q0(wxyz)에서 전파하고 1초에 처음 갱신한다.
+
+    q0를 생략하면 MEKF 워크벤치와 같은 [1, 0, 0, 0]을 쓴다. initial="raw60"은
+    원시 관측과 sigmas로 처음 60초의 자세를 구하고 61초에 처음 갱신한다.
+    같은 입력·잡음으로 이미 계산한 raw60 초기 상태를 initial에 넘길 수도 있다.
+    initial에는 시작 방법·출처·시각·적용한 자세, initial_state에는 갱신 전 상태를 반환한다.
+    sensor 보정과 trace 기록은 선택한 시작 시각 이후의 첫 표본부터 적용한다.
+    """
+    validate_chunk_seconds(chunk_s)
+    saved_initial = None
+    if isinstance(initial, Mapping):
+        if not {"q_prefix", "q60"}.issubset(initial):
+            raise ValueError("계산된 raw60 초기화에 q_prefix와 q60이 필요합니다.")
+        saved_initial = initial
+        initial = "raw60"
+    if initial not in ("direct", "raw60"):
+        raise ValueError("initial은 'direct' 또는 'raw60'이어야 합니다.")
+    if initial == "raw60" and q0 is not None:
+        raise ValueError("q0로 시작하려면 initial='direct'를 사용하세요. raw60은 센서로 자세를 구합니다.")
+    if gain.split.use_context and sensor is None:
+        raise ValueError("FiLM으로 자세를 추정하려면 은닉 특징을 제공하는 센서 모델이 필요합니다.")
+    gyro_t = np.asarray(data["gyro_t_s"], dtype=np.float64)
+    mag_t = np.asarray(data["mag_t_s"], dtype=np.float64)
+    gyro = np.asarray(data["gyro_raw_rad_s"], dtype=np.float64)
+    mag = np.asarray(data["mag_raw_uT"], dtype=np.float64)
+    field = np.asarray(data["B_I_uT"], dtype=np.float64)
+    if mag_t.ndim != 1:
+        raise ValueError("자력계 시각은 1차원 배열이어야 합니다.")
+    if initial == "raw60" and mag_t.size < RAW60_SECONDS:
+        raise ValueError("raw60 초기화에는 최소 60초의 자력계 시각이 필요합니다.")
+    seconds = mag_t.size
+    if (not on_grid(mag_t, np.arange(1, seconds + 1))
+            or not on_grid(gyro_t, np.arange(1, seconds * SPLIT_GYRO_HZ + 1) / SPLIT_GYRO_HZ)):
+        raise ValueError("Split에는 창 시작 기준 10 Hz 자이로와 1 Hz 자력계 시각이 필요합니다.")
+    for rows, count in ((gyro, len(gyro_t)), (mag, seconds), (field, seconds)):
+        if rows.shape != (count, 3) or not np.isfinite(rows).all():
+            raise ValueError("각 센서 시각에 유한한 3축 표본 한 개가 필요합니다.")
+    qhat = np.empty((seconds, 4), dtype=np.float64)
+    if initial == "raw60":
+        start_time_s = RAW60_SECONDS
+        if saved_initial is None:
+            initialization = initialize_raw60(gyro, mag, field, sigmas, gyro_t_s=gyro_t, mag_t_s=mag_t)
+        else:
+            initialization = dict(saved_initial)
+            prefix = np.asarray(initialization["q_prefix"])
+            if prefix.shape != (RAW60_SECONDS, 4) or not np.isfinite(prefix).all():
+                raise ValueError("raw60 초기화에는 처음 60초의 유한한 추정 자세가 필요합니다.")
+        qhat[:start_time_s] = initialization["q_prefix"]
+        start_q = initialization["q60"]
+        source = "raw60"
+    else:
+        start_time_s = 0
+        initialization = {}
+        start_q = DEFAULT_INITIAL_Q_WXYZ if q0 is None else q0
+        source = "default" if q0 is None else "user"
+    start_q = torch.as_tensor(start_q, dtype=gain.mag_scale_uT.dtype, device=gain.mag_scale_uT.device)
+    if start_q.shape != (4,):
+        raise ValueError("창의 시작 자세 q0는 [w, x, y, z] 네 성분이어야 합니다.")
+    initial_state = gain.initial_state(start_q.unsqueeze(0))
+    state = initial_state
+    initialization.update(mode=initial, source=source, tracking_start_s=start_time_s,
+                          q_wxyz=state.q[0].cpu().numpy().copy())
+    raw_g, raw_m, fields = (
+        torch.from_numpy(np.require(rows, requirements=["C", "W"])).unsqueeze(0)
+        for rows in (gyro, mag, field)
+    )
+    gyro_used, mag_used = gyro.copy(), mag.copy()
+    history = {}
+    for start_s in range(start_time_s, seconds, chunk_s):
+        stop_s = min(start_s + chunk_s, seconds)
+        start, stop = SPLIT_GYRO_HZ * start_s, SPLIT_GYRO_HZ * stop_s
+        if sensor is None:
+            g, m, hg, hm = raw_g[:, start:stop], raw_m[:, start_s:stop_s], None, None
+        else:
+            g, hg, m, hm = sensor_chunk(sensor, raw_g, raw_m, start_s, stop_s, return_hidden=gain.split.use_context)
+            gyro_used[start:stop] = g[0].cpu().numpy()
+            mag_used[start_s:stop_s] = m[0].cpu().numpy()
+        if gain.split.use_context and hg is not None and hm is not None:
+            hg, hm = hg.to(state.q), hm.to(state.q)
+        result = gain(state, g.to(state.q), m.to(state.q), fields[:, start_s:stop_s].to(state.q), hg, hm, trace=trace)
+        if trace:
+            state, tracked, records = result
+            chunk = {key: torch.stack([row[key][0] for row in records]).cpu().numpy() for key in records[0]}
+            j = np.arange(stop_s - start_s)
+            chunk.update(
+                time=mag_t[start_s:stop_s], gyro_available_time=gyro_t[start + SPLIT_GYRO_HZ - 1:stop:SPLIT_GYRO_HZ],
+                preceding_segment_dt=np.full(j.size, 1 / SPLIT_GYRO_HZ), mag_index=j,
+                native_gyro_index=min(GYRO_HISTORY_SAMPLES, start) + (j + 1) * SPLIT_GYRO_HZ - 1,
+            )
+            for key, values in chunk.items():
+                history.setdefault(key, []).append(values)
+        else:
+            state, tracked = result
+        qhat[start_s:stop_s] = tracked[0].cpu().numpy()
+    return {
+        "mag_t_s": mag_t.copy(), "qhat_wxyz": qhat, "final_state": state,
+        "gyro_used_rad_s": gyro_used, "mag_used_uT": mag_used,
+        "initial": initialization, "initial_state": initial_state,
+        "trace": {key: np.concatenate(parts) for key, parts in history.items()},
+    }
+
+
+def run_split_window(data, sigmas, model, *, initial="direct", q0=None, sensor=None, chunk_s=30, trace=False):
+    """기본은 0초 직접 시작이다. q0로 자세를 지정하거나 initial="raw60"을 선택한다."""
+    return run_split(data, sigmas, model, sensor=sensor, chunk_s=chunk_s, trace=trace, initial=initial, q0=q0)

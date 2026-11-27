@@ -1,0 +1,221 @@
+"use strict";
+
+window.Stage9Training = (() => {
+  const instances = new WeakMap();
+  const names = {queued: "대기", running: "학습 중", done: "완료", failed: "실패", cancelled: "중단"};
+  const post = (url, body) => api(url, {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)});
+  const field = (key, title, control) => `<label class="field" data-field="${key}"><span>${title}</span>${control}</label>`;
+  const select = (key, title, choices = "") => field(key, title, `<select name="${key}">${choices}</select>`);
+  const num = (key, title, value, min) => field(key, title,
+    `<input type="number" name="${key}" min="${min}" step="1" value="${value}" ${value === "" ? 'placeholder="전체 일정"' : "required"}>`);
+  function methodLabel(run) {
+    if (run.kind === "sensor") return "MEKF 센서 사전학습";
+    const mode = run.joint ? "연계 학습" : run.sensor_nn ? "센서 고정" : "원시 센서";
+    return "Split " + mode + (run.features ? " · FiLM" : "");
+  }
+
+  function unmount(host) { instances.get(host)?.(); instances.delete(host); }
+
+  function mount(host, {getSource, onComplete}) {
+    unmount(host);
+    const single = host.id === "fw-training";
+    host.innerHTML = `<details class="s9-box ${single ? "" : "card dc-card exp-section"}" ${single ? "open" : ""}>
+      <summary>모델 학습</summary>
+      <form class="s9-form">
+        <div class="field-grid">
+          ${select("source", "학습 데이터 · 고정 분할")}
+          ${select("profile", "학습 프로파일")}
+        </div>
+        <button type="button" class="button secondary" data-action="follow">현재 평가 데이터 사용</button>
+        <p class="hint" data-role="source"></p>
+        <div class="field-grid">
+          ${select("mode","학습 방식",'<option value="joint">연계 학습 · 센서와 이득망</option><option value="frozen">센서 고정 · 이득망 학습</option><option value="raw">원시 센서 · 이득망 학습</option><option value="sensor">센서 사전학습만</option>')}
+          ${select("features","센서 특징 전달",'<option value="on">FiLM 켬</option><option value="off">FiLM 끔</option>')}
+          ${select("pretrained","사전학습 센서")}
+          ${field("name","학습 이름",'<input name="name" maxlength="100" placeholder="선택 입력">')}
+        </div>
+        <p class="hint" data-role="mode"></p>
+        <details class="s9-budget" open><summary>학습 예산</summary><div class="field-grid">
+          ${num("pretrain_updates","사전학습 갱신 횟수",300,0)}${num("batch","배치 크기",128,1)}
+          ${num("passes","TRAIN 반복 횟수",1,1)}${num("rounds","실행 라운드","",1)}
+          ${num("warmup","이득만 학습할 라운드 (warmup)",100,0)}${num("validate_every","검증 간격 (라운드)",200,1)}
+          ${num("threads","CPU 스레드",1,1)}${num("cache_mib","창 캐시 상한 (MiB)",1024,0)}
+        </div></details>
+        <p class="hint" data-role="plan"></p>
+        <button type="submit" class="button primary" disabled>학습 시작</button>
+        <p class="history-notice" role="status" data-role="notice"></p>
+      </form>
+      <div class="s9-history">
+        ${select("job","학습 기록")}
+        <div class="dc-actions"><button type="button" class="button secondary" data-action="refresh">목록 새로고침</button>
+        <button type="button" class="button secondary" data-action="cancel" hidden>학습 중단</button></div>
+        <p role="status" class="hint" data-role="progress"></p>
+      </div></details>`;
+    const q = selector => host.querySelector(selector);
+    const form = q("form"), box = q(".s9-box"), submit = q('[type="submit"]');
+    const input = key => q(`[name="${key}"]`);
+    const role = key => q(`[data-role="${key}"]`);
+    const button = key => q(`[data-action="${key}"]`);
+    const setField = (key, show) => { q(`[data-field="${key}"]`).hidden = !show; input(key).disabled = !show; };
+    let info, timer, generation = 0, jobRequest = 0, reloadRequest = 0, stopped = false, sending = false;
+    let sources = [], jobs = [], loaded = false;
+    const notified = new Set();
+    const active = () => !stopped && host.isConnected && box.open && host.getClientRects().length > 0;
+    const notice = msg => { role("notice").textContent = msg; };
+    function preferred() {
+      const current = getSource?.() || {};
+      return current.collection_id ? "collection:" + current.collection_id : "dataset:" + (current.dataset || "");
+    }
+    function state() {
+      const mode = input("mode").value;
+      const gain = mode !== "sensor", sensor = mode !== "raw", both = gain && sensor;
+      const reuse = both && Boolean(input("pretrained").value);
+      setField("features", both); setField("pretrained", both); setField("pretrain_updates", sensor && !reuse);
+      input("pretrain_updates").min = gain ? 0 : 1;
+      for (const key of ["rounds","passes","validate_every"]) setField(key, gain);
+      setField("warmup", mode === "joint");
+      role("mode").textContent = {joint:"warmup 이후 매 라운드에서 이득망을 먼저 갱신하고 센서망을 갱신합니다.",
+        frozen:"사전학습한 센서를 고정하고 Split 이득망을 갱신합니다.",
+        raw:"원시 센서 측정값으로 Split 이득망을 학습합니다.",
+        sensor:"VALID 손실이 가장 낮은 센서를 저장합니다. 다른 Split 학습에서 재사용할 수 있습니다."}[mode];
+      const total = info ? Math.ceil(info.train_windows / input("batch").valueAsNumber) *
+        ((info.window_s - 60) / 10) * input("passes").valueAsNumber : 0;
+      const rounds = input("rounds").value === "" ? total : input("rounds").valueAsNumber;
+      const invalid = gain && info && (rounds > total || (mode === "joint" && rounds <= input("warmup").valueAsNumber));
+      role("plan").textContent = !info ? "" : !gain ? "센서 사전학습 후 종료" :
+        (invalid ? `실행 라운드는 전체 ${total} 이하이고 연계 학습에서는 warmup보다 커야 합니다.` :
+          `10초 구간 · 전체 ${total}라운드 중 ${rounds}라운드 실행`);
+      submit.disabled = sending || !info || !info.profiles.includes(input("profile").value) ||
+        Boolean(invalid) || (reuse && input("pretrained").value === "unavailable");
+    }
+    function unavailable(control, label) {
+      const option = new Option(label, "unavailable", false, true);
+      option.disabled = true;
+      control.append(option);
+      control.value = option.value;
+    }
+    function reusable(previous = "", digest) {
+      const runs = (info?.pretrained || []).filter(r => r.profile === input("profile").value);
+      input("pretrained").replaceChildren(new Option("이번 실행에서 사전학습",""),
+        ...runs.map(r => new Option(`${methodLabel(r)} · 선택 step ${r.selected_step ?? "—"}`, r.id)));
+      if (previous && !runs.some(r => r.id === previous && r.checkpoint_sha256 === digest)) {
+        unavailable(input("pretrained"), "이전 가중치가 변경되었거나 없습니다 · 다시 선택");
+      } else if (previous) input("pretrained").value = previous;
+    }
+    async function loadSource() {
+      const seq = ++generation;
+      const keep = info && info.kind + ":" + info.id === input("source").value;
+      const profile = keep ? input("profile").value : "", previousWeights = keep ? input("pretrained").value : "";
+      const digest = info?.pretrained?.find(r => r.id === previousWeights)?.checkpoint_sha256;
+      info = null; input("profile").replaceChildren(); reusable(); state();
+      const src = sources.find(s => s.kind + ":" + s.id === input("source").value);
+      if (!src) { role("source").textContent = "학습할 데이터셋이나 저장된 묶음을 선택하세요."; return; }
+      role("source").textContent = "분할과 센서 프로파일 확인 중…";
+      try {
+        const row = await api("/api/stage9/source?" + new URLSearchParams({kind:src.kind, id:src.id}));
+        if (seq !== generation || stopped) return;
+        info = row;
+        input("profile").replaceChildren(...row.profiles.map(p => new Option(p,p)));
+        if (profile && row.profiles.includes(profile)) input("profile").value = profile;
+        else if (profile) unavailable(input("profile"), "이전 프로파일이 없습니다 · 다시 선택");
+        else if (row.profiles.includes("MTI2_COMMON_SPEC")) input("profile").value = "MTI2_COMMON_SPEC";
+        role("source").textContent = `${row.window_s}초 창 · TRAIN ${row.train_windows.toLocaleString()}개 · 선택 VALID ${row.validation_windows}개`;
+        reusable(previousWeights, digest); state();
+      } catch (e) { if (seq === generation && !stopped) role("source").textContent = e.message; }
+    }
+    async function inspect(notify = false) {
+      clearTimeout(timer);
+      const seq = ++jobRequest, id = input("job").value;
+      button("cancel").hidden = true;
+      if (!id) { role("progress").textContent = "저장된 학습 기록이 없습니다."; return; }
+      try {
+        const job = await api("/api/stage9/jobs/" + encodeURIComponent(id));
+        if (stopped || seq !== jobRequest) return;
+        const parts = [names[job.status] || job.status], p = job.progress || {}, r = job.result || {};
+        if (p.round != null) parts.push(`이득 학습 ${p.round}/${job.request.rounds}라운드`);
+        else if (p.pretrain_step != null) parts.push(`센서 사전학습 ${p.pretrain_step}/${job.request.pretrain_updates}회`);
+        else if (job.status === "running") parts.push("입력 준비·TRAIN 정규화");
+        if (r.best_round != null) parts.push(`선택 라운드 ${r.best_round}`);
+        if (r.selected_step != null) parts.push(`사전학습 선택 step ${r.selected_step}`);
+        if (r.best_rms_deg != null || p.val_rms != null) parts.push(`VALID RMS ${(r.best_rms_deg ?? p.val_rms).toFixed(4)}°`);
+        if (job.error) parts.push(job.error);
+        role("progress").textContent = parts.join(" · ");
+        input("job").selectedOptions[0].textContent = job.name + " · " + parts[0];
+        const pending = ["queued","running"].includes(job.status);
+        button("cancel").hidden = !pending;
+        if (pending && active()) timer = setTimeout(() => inspect(true), 1800);
+        if (job.status === "done" && notify && !notified.has(job.id)) {
+          notified.add(job.id);
+          if (info && job.request.mode === "sensor") await loadSource();
+          await onComplete?.(job.run_id);
+        }
+      } catch (e) { if (!stopped && seq === jobRequest) role("progress").textContent = e.message; }
+    }
+    async function reload(follow = false) {
+      const seq = ++reloadRequest;
+      try {
+        const data = await api("/api/stage9");
+        if (seq !== reloadRequest || stopped) return;
+        const old = input("source").value, job = input("job").value;
+        sources = data.sources; jobs = data.jobs;
+        input("source").replaceChildren(...sources.map(s => new Option(s.label, s.kind + ":" + s.id)));
+        const preferredKey = follow || !old ? preferred() : old;
+        const all = Array.from(input("source").options, o => o.value);
+        if (all.includes(preferredKey)) input("source").value = preferredKey;
+        else if (old || (follow && loaded)) unavailable(input("source"), "선택한 데이터가 없습니다 · 다시 선택");
+        else if (all.includes("dataset:project-600s")) input("source").value = "dataset:project-600s";
+        input("job").replaceChildren(...jobs.map(j => new Option(j.name + " · " + names[j.status], j.id)));
+        if (jobs.some(j => j.id === job)) input("job").value = job;
+        loaded = true;
+        await Promise.all([loadSource(), inspect(true)]);
+      } catch(e) {
+        if (!stopped && seq === reloadRequest) notice(e.status === 404 || e.message.includes("404")
+          ? "현재 서버에 모델 학습 API가 로드되지 않았습니다. 진행 중인 작업이 끝난 후 서버를 다시 시작하세요."
+          : e.message);
+      }
+    }
+    form.oninput = state;
+    input("source").onchange = loadSource;
+    input("profile").onchange = () => { reusable(); state(); };
+    input("job").onchange = () => inspect(true);
+    button("follow").onclick = () => reload(true);
+    button("refresh").onclick = () => reload();
+    button("cancel").onclick = async () => {
+      try { await post("/api/stage9/jobs/" + input("job").value + "/cancel", {}); await inspect(); }
+      catch(e) { notice(e.message); }
+    };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled || !form.reportValidity()) return;
+      const v = key => input(key).value, n = key => input(key).valueAsNumber;
+      const selected = info.pretrained.find(r => r.id === v("pretrained"));
+      const payload = {source_kind:info.kind, source_id:info.id, profile:v("profile"), mode:v("mode"), name:v("name"),
+        features:!input("features").disabled && v("features") === "on", batch:n("batch"), threads:n("threads"), cache_mib:n("cache_mib")};
+      for (const key of ["pretrain_updates","passes","rounds","warmup","validate_every"]) {
+        if (!input(key).disabled) payload[key] = v(key) === "" ? null : n(key);
+      }
+      if (!input("pretrained").disabled && selected) {
+        payload.pretrained = selected.id; payload.pretrained_sha256 = selected.checkpoint_sha256;
+      }
+      sending = true; state(); notice("");
+      try {
+        const job = await post("/api/stage9/jobs", payload);
+        if (stopped) return;
+        input("job").prepend(new Option(job.name, job.id)); input("job").value = job.id;
+        await inspect(true);
+      } catch(e) { notice(e.message); }
+      finally { sending = false; if (!stopped) state(); }
+    };
+    const wake = () => {
+      if (!active()) { clearTimeout(timer); return; }
+      if (!loaded) reload(true); else inspect(true);
+    };
+    box.ontoggle = wake;
+    const observer = new IntersectionObserver(wake);
+    observer.observe(host);
+    instances.set(host, () => { stopped = true; observer.disconnect(); clearTimeout(timer); });
+    state();
+  }
+  return {mount, unmount, methodLabel};
+})();

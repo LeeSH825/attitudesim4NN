@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#ffffff" />
+    <title>Orbit Studio · 데이터 생성</title>
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/visuals.css" />
+    <link rel="stylesheet" href="/static/filter-workbench.css" />
+    <link rel="stylesheet" href="/static/dataset-collections.css" />
+    <link rel="stylesheet" href="/static/filter-experiments.css" />
+    <link rel="stylesheet" href="/static/stage9-training.css" />
+    <script src="/static/visuals.js" defer></script>
+    <script src="/static/attitude-window.js" defer></script>
+    <script src="/static/run-settings.js" defer></script>
+    <script src="/static/sensor-model.js" defer></script>
+    <script src="/static/spacecraft-picker.js" defer></script>
+    <script src="/static/ground-station-picker.js" defer></script>
+    <script src="/static/wheel-picker.js" defer></script>
+    <script src="/static/stage9-training.js" defer></script>
+    <script src="/static/filter-training-groups.js" defer></script>
+    <script src="/static/filter-workbench.js" defer></script>
+    <script src="/static/experiment-charts.js" defer></script>
+    <script src="/static/experiment-report.js" defer></script>
+    <script src="/static/filter-experiments.js" defer></script>
+    <script src="/static/dataset-batches.js" defer></script>
+    <script src="/static/dataset-collections.js" defer></script>
+    <script src="/static/app.js" defer></script>
+    <script src="/static/release-updates.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="shell bar-inner">
+        <a class="brand" href="#workspace"
+          ><span class="brand-mark" aria-hidden="true"></span>Orbit<span class="brand-light"
+            >Studio</span
+          ></a
+        >
+        <nav class="main-nav" aria-label="주 메뉴">
+          <a class="nav-link" id="studio-link" href="#workspace"
+            ><i data-icon="grid"></i>데이터 생성</a
+          >
+          <a class="nav-link" id="history-link" href="#history"
+            ><i data-icon="clock"></i>실행 기록</a
+          >
+          <a class="nav-link" id="collections-link" href="#collections"
+            ><i data-icon="layers"></i>데이터셋 관리</a
+          >
+          <a class="nav-link" id="filter-link" href="#filter"
+            ><i data-icon="signal"></i>필터 분석</a
+          >
+        </nav>
+        <div class="header-tools">
+          <label class="theme-setting">
+            <span>테마</span>
+            <select id="theme-preference">
+              <option value="system">시스템</option>
+              <option value="light">라이트</option>
+              <option value="dark">다크</option>
+            </select>
+          </label>
+          <span id="connection" class="connection"><b></b><span>연결 중</span></span>
+        </div>
+      </div>
+    </header>
+    <main class="shell">
+      <div class="release-status" id="release-status" hidden>
+        <span id="release-message" role="status"></span>
+        <button type="button" class="reset" id="release-install" hidden>다음 실행 때 업데이트</button>
+        <button type="button" class="reset" id="release-check">업데이트 확인</button>
+      </div>
+      <div id="workspace">
+        <section class="hero" aria-labelledby="hero-title">
+          <canvas id="mission-art" aria-hidden="true"></canvas>
+          <div class="hero-text">
+            <div class="eyebrow">
+              <span class="hero-rule"></span>STAGES 02–03 <span class="hero-slash">/</span> SIMULATION
+            </div>
+            <h1 id="hero-title">데이터 생성</h1>
+            <p>위성 궤도와 자세를 설정하고 참값과 센서 측정 데이터를 생성하세요.</p>
+            <div class="hero-meta">
+              <span class="hero-tag"
+                ><i data-icon="satellite"></i><b id="hero-model">BEE-1012</b></span
+              ><span class="meta-divider"></span>Basilisk
+            </div>
+          </div>
+        </section>
+        <div id="boot-error" role="alert" class="alert" hidden></div>
+        <nav class="generation-modes" aria-label="데이터 생성 방식">
+          <a id="single-mode-link" href="#workspace" aria-controls="single-generation" aria-current="page">단일 생성</a>
+          <a id="batch-mode-link" href="#workspace/batch" aria-controls="batch-generation">일괄 생성</a>
+        </nav>
+        <div id="single-generation">
+          <div class="workspace-cols">
+            <div id="workspace-editor-slot">
+              <div class="section-bar">
+                <h2>시나리오 설정</h2>
+                <button type="button" class="reset" id="reset" disabled>
+                  <i data-icon="reset"></i>기본값 복원
+                </button>
+              </div>
+              <form class="editor card" id="editor" novalidate>
+                <div role="tablist" aria-label="시나리오 설정 항목" class="tabs">
+                  <button
+                    type="button"
+                    id="tab-orbit"
+                    role="tab"
+                    aria-controls="panel-orbit"
+                    aria-selected="true"
+                    data-tab="orbit"
+                  >
+                    <i data-icon="orbit"></i>궤도·환경
+                  </button>
+                  <button
+                    type="button"
+                    id="tab-spacecraft"
+                    role="tab"
+                    aria-controls="panel-spacecraft"
+                    aria-selected="false"
+                    tabindex="-1"
+                    data-tab="spacecraft"
+                  >
+                    <i data-icon="satellite"></i>위성 물성
+                  </button>
+                  <button
+                    type="button"
+                    id="tab-station"
+                    role="tab"
+                    aria-controls="panel-station"
+                    aria-selected="false"
+                    tabindex="-1"
+                    data-tab="station"
+                  >
+                    <i data-icon="radio"></i>지상국
+                  </button>
+                  <button
+                    type="button"
+                    id="tab-attitude"
+                    role="tab"
+                    aria-controls="panel-attitude"
+                    aria-selected="false"
+                    tabindex="-1"
+                    data-tab="attitude"
+                  >
+                    <i data-icon="target"></i>자세·지향
+                  </button>
+                  <button
+                    type="button"
+                    id="tab-truth"
+                    role="tab"
+                    aria-controls="panel-truth"
+                    aria-selected="false"
+                    tabindex="-1"
+                    data-tab="truth"
+                  >
+                    <i data-icon="signal"></i>참값·출력
+                  </button>
+                </div>
+                <div class="panel" id="panel-orbit" role="tabpanel" aria-labelledby="tab-orbit"></div>
+                <div class="panel" id="panel-spacecraft" role="tabpanel" aria-labelledby="tab-spacecraft" hidden></div>
+                <div class="panel" id="panel-station" role="tabpanel" aria-labelledby="tab-station" hidden></div>
+                <div
+                  class="panel"
+                  id="panel-attitude"
+                  role="tabpanel"
+                  aria-labelledby="tab-attitude"
+                  hidden
+                ></div>
+                <div
+                  class="panel"
+                  id="panel-truth"
+                  role="tabpanel"
+                  aria-labelledby="tab-truth"
+                  hidden
+                ></div>
+              </form>
+            </div>
+            <aside>
+              <div class="section-bar"><h2>실행 요약</h2></div>
+              <div class="card summary-card">
+                <div class="summary-heading">
+                  <span class="summary-symbol"><i data-icon="satellite"></i></span>
+                  <div>
+                    <span class="small-label">SPACECRAFT</span>
+                    <h3 id="summary-model">BEE-1012</h3>
+                  </div>
+                </div>
+                <div class="summary-list" id="summary-list"></div>
+                <div id="submit-error" role="alert" class="alert" hidden></div>
+                <button type="button" class="run" id="run" disabled>
+                  <i data-icon="play"></i><span>데이터 생성</span>
+                </button>
+              </div>
+              <div class="pipeline">
+                <h3><i data-icon="layers"></i>생성 단계</h3>
+                <ol>
+                  <li>
+                    <span>2a</span>
+                    <div>궤도·환경<small>위치, 속도, 관성계 자기장</small></div>
+                  </li>
+                  <li>
+                    <span>2b</span>
+                    <div>자세·지향<small>자세 쿼터니언과 지향 이력</small></div>
+                  </li>
+                  <li>
+                    <span>2c</span>
+                    <div>참값 신호<small>본체 각속도와 자기장</small></div>
+                  </li>
+                  <li class="pipeline-stage3" hidden>
+                    <span>3a</span>
+                    <div>센서 측정값<small>프로파일별 자이로·자력계 오차 적용</small></div>
+                  </li>
+                  <li class="pipeline-stage3" hidden>
+                    <span>3b</span>
+                    <div>데이터셋 저장<small>시간창 분할과 센서 파일 기록</small></div>
+                  </li>
+                </ol>
+              </div>
+            </aside>
+          </div>
+        </div>
+        <div id="batch-generation" hidden></div>
+      </div>
+      <section id="history" hidden aria-labelledby="history-title">
+        <div class="history-header">
+          <div>
+            <div class="eyebrow dark"><span class="hero-rule"></span>RUN HISTORY</div>
+            <h1 id="history-title">실행 기록</h1>
+          </div>
+          <a class="button secondary" href="#workspace"><i data-icon="plus"></i>데이터 생성</a>
+        </div>
+        <p id="history-notice" role="status" class="history-notice"></p>
+        <div class="history-cols">
+          <section class="card runs-card">
+            <div class="section-bar">
+              <h2>생성 작업</h2>
+              <button type="button" class="icon-button" id="refresh" aria-label="기록 새로고침">
+                <i data-icon="reset"></i>
+              </button>
+            </div>
+            <div id="job-list"></div>
+          </section>
+          <section class="card result-card" id="result-card" aria-label="실행 결과"></section>
+        </div>
+        <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-target delete-description">
+          <form method="dialog">
+            <h2 id="delete-title">실행 기록을 삭제할까요?</h2>
+            <p id="delete-target"></p>
+            <p id="delete-description">이 실행의 결과 ZIP과 저장된 파일도 함께 삭제됩니다. 삭제한 기록은 복구할 수 없습니다.</p>
+            <div class="delete-actions">
+              <button class="button secondary" type="submit" value="cancel" autofocus>취소</button>
+              <button class="button confirm-delete" type="submit" value="delete">삭제</button>
+            </div>
+          </form>
+        </dialog>
+      </section>
+      <section id="dataset-collections" hidden aria-labelledby="collections-title"></section>
+      <section id="filter-workbench" hidden aria-labelledby="filter-title"></section>
+      <section id="filter-training-groups" hidden aria-labelledby="ft-title"></section>
+      <section id="filter-experiments" hidden aria-labelledby="exp-title"></section>
+      <footer>
+        <span class="footer-brand">Orbit Studio</span><span>데이터 생성</span>
+      </footer>
+    </main>
+    <dialog id="sensor-list-dialog" class="sensor-profile-dialog" aria-labelledby="sensor-list-title">
+      <form id="sensor-list-form">
+        <header class="sensor-dialog-header"><h2 id="sensor-list-title">센서 추가·제거</h2></header>
+        <div class="sensor-dialog-body">
+          <fieldset class="sensor-list-options"><legend>생성할 센서</legend><div id="sensor-list-choices"></div></fieldset>
+        </div>
+        <footer class="sensor-dialog-footer sensor-dialog-actions">
+          <button id="sensor-list-cancel" class="button secondary" type="button">취소</button>
+          <button class="button" type="submit">적용</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog id="sensor-profile-dialog" class="sensor-profile-dialog" aria-labelledby="sensor-profile-title">
+      <form id="sensor-profile-form" novalidate>
+        <header class="sensor-dialog-header">
+          <p>센서 프로파일 계수</p>
+          <h2 id="sensor-profile-title" tabindex="-1" autofocus></h2>
+        </header>
+        <div id="sensor-profile-fields" class="sensor-dialog-body"></div>
+        <footer class="sensor-dialog-footer">
+          <p id="sensor-profile-error" class="alert" role="alert" hidden></p>
+          <div class="sensor-dialog-actions">
+            <button id="sensor-profile-cancel" class="button secondary" type="button">취소</button>
+            <button id="sensor-profile-apply" class="button" type="submit">적용</button>
+          </div>
+        </footer>
+      </form>
+    </dialog>
+    <noscript>시나리오를 설정하려면 브라우저의 JavaScript를 켜주세요.</noscript>
+  </body>
+</html>

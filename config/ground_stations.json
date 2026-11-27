@@ -1,0 +1,19 @@
+{
+  "default_station_id": "yonsei_science_hall",
+  "station_defaults": {
+    "height_m": 0.0,
+    "axis_B": [0.0, 0.0, 1.0],
+    "roll_axis_B": [0.0, 1.0, 0.0]
+  },
+  "ground_stations": [
+    {
+      "station_id": "yonsei_science_hall",
+      "display_name": "연세대학교 과학관 7층 옥상",
+      "latitude_deg": 37.56443,
+      "longitude_deg": 126.93479,
+      "height_m": 120.0,
+      "axis_B": [0.0, 0.0, 1.0],
+      "roll_axis_B": [0.0, 1.0, 0.0]
+    }
+  ]
+}
