@@ -8,7 +8,7 @@ import subprocess
 import sys
 from zipfile import ZipFile
 
-from orbit_update.launcher import install
+from orbit_update.launcher import configure_output, install
 
 
 def start_menu_shortcut(root):
@@ -30,6 +30,7 @@ $link.Save()
 
 
 def main():
+    configure_output()
     default_root = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share")) / "OrbitStudio"
     parser = argparse.ArgumentParser(description="GitHub Release에서 Orbit Studio를 설치합니다.")
     parser.add_argument("--install-dir", type=Path, default=default_root, help="설치 폴더")
@@ -51,7 +52,7 @@ def main():
                 print(f"시작 메뉴 바로 가기를 만들 수 없습니다. {root / 'Start.cmd'}에서 실행하세요.")
         print(f"설치가 완료되었습니다. 실행 파일: {root / 'Start.cmd'}", flush=True)
         if not args.no_start:
-            return subprocess.call([sys.executable, "-I", str(root / "start.py")])
+            return subprocess.call([sys.executable, "-I", "-X", "utf8", str(root / "start.py")])
         return 0
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         print(f"Orbit Studio 설치 오류: {exc}", file=sys.stderr)

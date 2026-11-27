@@ -20,6 +20,13 @@ import webbrowser
 from . import client
 
 
+def configure_output():
+    # A redirected Windows stream can default to a code page that cannot represent Korean.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            stream.reconfigure(encoding="utf-8")
+
+
 def _save(path, text):
     with NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8", newline="") as stream:
         temp = Path(stream.name)
@@ -88,7 +95,7 @@ def _app_env(root):
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
     env.update(ORBIT_STUDIO_INSTALL_ROOT=str(root), ORBIT_STUDIO_STATE_DIR=str(root / "state"),
-               PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
+               PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1")
     return env
 
 
@@ -144,7 +151,7 @@ def install(root, repository, tag):
             client.install_models(repository, model_tag, root / "state" / "runs")
             _save_json(model_record, {"tag": model_tag})
         _save(root / "start.py", _DISPATCHER)
-        _save(root / "Start.cmd", '@echo off\r\npy -3.13 -I "%~dp0start.py" %*\r\nif errorlevel 1 pause\r\n')
+        _save(root / "Start.cmd", '@echo off\r\npy -3.13 -I -X utf8 "%~dp0start.py" %*\r\nif errorlevel 1 pause\r\n')
         _save_json(pointer, {"tag": tag})
 
 
@@ -185,6 +192,7 @@ def _open_when_ready(proc, port):
 
 
 def main(root):
+    configure_output()
     parser = ArgumentParser(description="Orbit Studio 시작")
     parser.add_argument("--port", type=int, default=8012)
     parser.add_argument("--no-browser", action="store_true")

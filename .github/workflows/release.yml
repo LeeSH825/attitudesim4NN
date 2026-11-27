@@ -24,6 +24,7 @@ jobs:
     runs-on: windows-latest
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
+      PYTHONUTF8: '1'
     defaults:
       run:
         shell: bash

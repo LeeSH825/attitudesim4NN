@@ -34,12 +34,12 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -B -m stage2_web
 ```
 
-관리자는 변경 사항을 커밋하고 기본 브랜치에 푸시한 뒤, 새 정식 버전 태그를 푸시합니다. 예를 들어 첫 배포가 `v1.0.0`이면 다음 패치 버전은 다음과 같이 게시합니다.
+관리자는 변경 사항을 커밋하고 기본 브랜치에 푸시한 뒤, 새 정식 버전 태그를 푸시합니다. 예를 들어 최신 배포가 `v1.0.1`이면 다음 패치 버전은 다음과 같이 게시합니다.
 
 ```powershell
 git push origin main
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.0.2
+git push origin v1.0.2
 ```
 
 GitHub Actions가 태그의 소스로 설치 파일을 빌드하고 검증한 뒤 Release를 공개합니다. 최초 모델 파일은 `v1.0.0`의 `my_filter-models.zip`에서 제공합니다. 공개된 릴리스의 태그와 첨부 파일은 그대로 유지하고, 수정 사항은 새 태그로 배포하세요. [배포 워크플로](.github/workflows/release.yml)
