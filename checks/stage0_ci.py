@@ -1,0 +1,117 @@
+"""Validate the Windows workflow, fetch its model inputs, or stage small failure logs."""
+
+import argparse
+import json
+import logging
+import os
+from pathlib import Path
+
+from checks.stage0_runtime import PROJECT, safe_state, sanitize_diagnostic
+
+
+def check_workflow():
+    import yaml
+
+    source = (PROJECT / ".github/workflows/tests.yml").read_text(encoding="utf-8")
+    for token in yaml.scan(source):
+        if isinstance(token, (yaml.tokens.AnchorToken, yaml.tokens.AliasToken)):
+            raise ValueError(f"워크플로 {token.start_mark.line + 1}행에 YAML 앵커 또는 별칭이 있습니다.")
+    # BaseLoader preserves the Actions trigger "on" and input strings verbatim.
+    workflow = yaml.load(source, Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"push", "pull_request", "workflow_dispatch"}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["env"]["PYTHONUTF8"] == "1"
+    commands = {
+        "fast": ["checks.stage0_ci workflow", "checks.stage0_ci support-data",
+                 "checks.test_stage9_groups checks.test_web_publish checks.test_release_web",
+                 "checks.test_stage0_services checks.test_stage0_cluster"],
+        "http-regression": ["checks.stage0_ci support-data", "checks.prepare_http_sample",
+                            "checks.test_experiment_routes checks.test_web_stage3"],
+        "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare"],
+    }
+    assert set(workflow["jobs"]) == set(commands)
+    for name, job in workflow["jobs"].items():
+        assert job["runs-on"] == "windows-latest", name
+        steps = job["steps"]
+        assert steps[0]["uses"] == "actions/checkout@v4"
+        assert steps[0]["with"]["persist-credentials"] == "false"
+        assert steps[1]["uses"] == "actions/setup-python@v5"
+        assert steps[1]["with"]["python-version"] == "3.13"
+        assert "RUNNER_TEMP" in steps[2]["run"] and "ORBIT_STUDIO_STATE_DIR" in steps[2]["run"]
+        expected = ["pip install -r requirements.txt PyYAML==6.0.3", *commands[name]]
+        for command, step in zip(expected, steps[3:-2], strict=True):
+            assert command in step["run"], (name, command)
+        assert steps[-2]["if"] == "failure()" and "collect-logs" in steps[-2]["run"]
+        assert steps[-1]["if"] == "failure()" and steps[-1]["uses"] == "actions/upload-artifact@v4"
+    print("Validated 3 Windows jobs and their ordered steps.")
+
+
+def support_data():
+    safe_state(os.environ["BSK_SUPPORT_DATA_CACHE"])
+    from Basilisk.utilities.supportDataTools.dataFetcher import DataFile, get_path
+    import pooch
+
+    # Pooch's INFO download messages include the absolute cache directory.
+    pooch.utils.get_logger().setLevel(logging.WARNING)
+
+    for entry in (DataFile.MagneticFieldData.WMM, DataFile.LocalGravData.GGM03S_J2_only,
+                  DataFile.EphemerisData.de430, DataFile.EphemerisData.naif0012,
+                  DataFile.EphemerisData.de_403_masses, DataFile.EphemerisData.pck00010):
+        size = get_path(entry).stat().st_size
+        if not size:
+            raise ValueError(f"Empty Basilisk support file: {entry.value}")
+        print(f"{entry.value} ({size} bytes)")
+
+
+def _diagnostic_text(file):
+    size = file.stat().st_size
+    if file.suffix == ".json":
+        if size > 4 * 1024 * 1024:
+            return json.dumps({"omitted_bytes": size})
+        try:
+            document = json.loads(file.read_bytes())
+        except (ValueError, UnicodeError):
+            return json.dumps({"error": "Incomplete diagnostic JSON", "bytes": size})
+        if file.name == "summary.json" and isinstance(document, dict):
+            document.pop("preview", None)
+            document.pop("attitude_preview", None)
+        # Redact string tokens before re-encoding, preserving JSON escaping.
+        def redact(value):
+            if isinstance(value, str):
+                return sanitize_diagnostic(value)
+            if isinstance(value, list):
+                return [redact(item) for item in value]
+            if isinstance(value, dict):
+                return {redact(key): redact(item) for key, item in value.items()}
+            return value
+
+        content = json.dumps(redact(document), ensure_ascii=False, indent=2)
+        return content if len(content.encode("utf-8")) <= 65536 else json.dumps({"omitted_bytes": size})
+    with file.open("rb") as stream:
+        stream.seek(max(0, size - 65536))
+        return sanitize_diagnostic(stream.read().decode("utf-8", errors="replace"))
+
+
+def collect_logs():
+    state = safe_state(os.environ["ORBIT_STUDIO_STATE_DIR"])
+    temp = safe_state(os.environ["TEMP"])
+    dest = safe_state(Path(os.environ["RUNNER_TEMP"]) / "orbit-diagnostics")
+    dest.mkdir()
+    allowed = {"worker.log", "error.json", "summary.json", "web_result.json"}
+    count = 0
+    for root in (state, temp):
+        for file in root.rglob("*"):
+            if file.name not in allowed or root not in file.resolve().parents or not file.is_file():
+                continue
+            content = _diagnostic_text(file)
+            count += 1
+            (dest / f"{count:02d}-{file.name}").write_text(content, encoding="utf-8")
+            if count == 64:
+                return
+
+
+if __name__ == "__main__":
+    tasks = {"workflow": check_workflow, "support-data": support_data, "collect-logs": collect_logs}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("task", choices=tasks)
+    tasks[parser.parse_args().task]()

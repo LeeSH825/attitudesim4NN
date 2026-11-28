@@ -1,0 +1,8 @@
+{
+  "epoch_utc_iso": "2026-10-09T02:03:38Z",
+  "duration_s": 640,
+  "orbit_source": "elements",
+  "attitude": {
+    "model": "kinematic"
+  }
+}

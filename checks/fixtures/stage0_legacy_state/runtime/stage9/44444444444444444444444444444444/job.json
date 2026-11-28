@@ -1,0 +1,37 @@
+{
+  "id": "44444444444444444444444444444444",
+  "name": "저장 학습",
+  "run_id": "web_stage9/44444444444444444444444444444444",
+  "status": "cancelled",
+  "request": {
+    "name": "저장 학습",
+    "mode": "raw",
+    "features": false,
+    "source_kind": "dataset",
+    "source_id": "11111111111111111111111111111111",
+    "profile": "MTI2_COMMON_SPEC",
+    "batch": 1,
+    "threads": 1,
+    "cache_mib": 16,
+    "pretrain_updates": null,
+    "passes": 1,
+    "rounds": 1,
+    "warmup": 0,
+    "validate_every": 1
+  },
+  "source": {
+    "kind": "dataset",
+    "id": "11111111111111111111111111111111",
+    "label": "저장 실행 1",
+    "profiles": [
+      "MTI2_COMMON_SPEC"
+    ],
+    "window_s": 80,
+    "train_windows": 5,
+    "validation_windows": 2,
+    "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "split_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "created_at": "2026-10-09T03:04:00+00:00"
+}

@@ -1,0 +1,137 @@
+name: Orbit Studio tests
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  ORBIT_STUDIO_CLUSTER_MODE: 'off'
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  fast:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Set temporary state and caches
+        run: |
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'orbit-tmp'
+          New-Item -ItemType Directory -Force $tmpDir | Out-Null
+          @(
+            "TEMP=$tmpDir"
+            "TMP=$tmpDir"
+            "TMPDIR=$tmpDir"
+            "ORBIT_STUDIO_STATE_DIR=$env:RUNNER_TEMP/orbit-stage0"
+            "BSK_SUPPORT_DATA_CACHE=$env:RUNNER_TEMP/bsk-support"
+            "MPLCONFIGDIR=$tmpDir/matplotlib"
+            "TORCH_HOME=$tmpDir/torch"
+          ) >> $env:GITHUB_ENV
+      - name: Install runtime and workflow test dependencies
+        run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
+      - run: python -B -m checks.stage0_ci workflow
+      # The existing web publication regression runs a two-second Basilisk scenario.
+      - name: Fetch Basilisk gravity, magnetic field and SPICE files
+        run: python -B -m checks.stage0_ci support-data
+      - run: python -B -m unittest checks.test_stage9_groups checks.test_web_publish checks.test_release_web
+      - run: python -B -m unittest checks.test_stage0_services checks.test_stage0_cluster
+      - name: Collect small diagnostic files
+        if: failure()
+        run: python -B -m checks.stage0_ci collect-logs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/orbit-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  http-regression:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Set temporary state and caches
+        run: |
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'orbit-tmp'
+          New-Item -ItemType Directory -Force $tmpDir | Out-Null
+          @(
+            "TEMP=$tmpDir"
+            "TMP=$tmpDir"
+            "TMPDIR=$tmpDir"
+            "ORBIT_STUDIO_STATE_DIR=$env:RUNNER_TEMP/orbit-stage0"
+            "BSK_SUPPORT_DATA_CACHE=$env:RUNNER_TEMP/bsk-support"
+            "MPLCONFIGDIR=$tmpDir/matplotlib"
+            "TORCH_HOME=$tmpDir/torch"
+          ) >> $env:GITHUB_ENV
+      - name: Install runtime and workflow test dependencies
+        run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
+      - name: Fetch Basilisk gravity, magnetic field and SPICE files
+        run: python -B -m checks.stage0_ci support-data
+      - run: python -B -m checks.prepare_http_sample "$env:ORBIT_STUDIO_STATE_DIR"
+      - run: python -B -m unittest checks.test_experiment_routes checks.test_web_stage3
+      - name: Collect small diagnostic files
+        if: failure()
+        run: python -B -m checks.stage0_ci collect-logs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/orbit-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  real-baseline:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Set temporary state and caches
+        run: |
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'orbit-tmp'
+          New-Item -ItemType Directory -Force $tmpDir | Out-Null
+          @(
+            "TEMP=$tmpDir"
+            "TMP=$tmpDir"
+            "TMPDIR=$tmpDir"
+            "ORBIT_STUDIO_STATE_DIR=$env:RUNNER_TEMP/orbit-stage0"
+            "BSK_SUPPORT_DATA_CACHE=$env:RUNNER_TEMP/bsk-support"
+            "MPLCONFIGDIR=$tmpDir/matplotlib"
+            "TORCH_HOME=$tmpDir/torch"
+          ) >> $env:GITHUB_ENV
+      - name: Install runtime and workflow test dependencies
+        run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
+      - name: Fetch Basilisk gravity, magnetic field and SPICE files
+        run: python -B -m checks.stage0_ci support-data
+      - run: python -B -m checks.stage0_baseline --compare
+      - name: Collect small diagnostic files
+        if: failure()
+        run: python -B -m checks.stage0_ci collect-logs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/orbit-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3

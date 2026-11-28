@@ -12,8 +12,6 @@ from tempfile import TemporaryFile
 from io import TextIOWrapper
 from urllib.parse import parse_qs, unquote, urlsplit
 
-import numpy as np
-
 from srcs.configs.ground_stations import (
     GROUND_STATION_CATALOG_PATH, DuplicateGroundStationError, add_ground_station_profile, load_ground_station_catalog,
 )
@@ -24,11 +22,12 @@ from srcs.configs.spacecraft import (
 
 from .attitude_preview import saved_attitude_preview
 from .batches import create_batch, get_batch, list_batches, pause_batch, preview_batch, resume_batch, retry_batch
+from .cluster.config import read_cluster_settings
 from .collections import (
     CollectionConflictError, create_collection, get_collection, list_collections,
     list_sources, preview_collection, verify_member, verify_window_inputs,
 )
-from .configuration import build_config, options, resolve_attitude_repeat
+from .configuration import options
 from .experiment_limits import worker_limits
 from .experiment_metrics import matrix_response, ci_group_reason, summarize
 from .experiment_view import (
@@ -43,6 +42,7 @@ from .release_updates import ReleaseUpdates
 from .stage9_jobs import GROUP_METHODS
 from .training_index import write_training_index
 from .stage9_sources import training_source, training_sources
+from .submissions import create_training_group, submit_generation, submit_training
 from .uploads import MAX_UPLOAD_BYTES, store_csv
 
 
@@ -116,25 +116,7 @@ class Handler(BaseHTTPRequestHandler):
         return document
 
     def _submit(self):
-        document = self._json_object()
-        settings = document.copy()
-        name = settings.pop("name", "")
-        if not isinstance(name, str) or len(name) > 128:
-            raise ValueError("실행 이름은 128자 이내의 문자열이어야 합니다.")
-        upload_id = settings.pop("upload_id", None)
-        if settings.get("orbit_source") == "external":
-            file = self.store.upload_path(upload_id)
-            data = np.load(file, mmap_mode="r", allow_pickle=False)
-            duration = len(data) - 1
-            if settings.setdefault("duration_s", duration) != duration:
-                raise ValueError(f"선택한 CSV의 시간 범위에 맞춰 실행 시간을 {duration}초로 설정하세요.")
-        elif upload_id is not None:
-            raise ValueError("궤도 CSV를 사용하려면 외부 궤도 모드를 선택하세요.")
-        cfg = build_config(settings, catalog_path=self.catalog_path,
-                           ground_station_catalog_path=self.ground_station_catalog_path)
-        if settings.get("orbit_source") == "external":
-            resolve_attitude_repeat(cfg, initial_state=(data[0, :3], data[0, 3:]))
-        record = self.store.submit(name.strip() or cfg["spacecraft"]["model_tag"], document, cfg)
+        record = submit_generation(self.store, self._json_object(), self.catalog_path, self.ground_station_catalog_path)
         self._json(202, record)
 
     def _route(self):
@@ -395,12 +377,12 @@ class Handler(BaseHTTPRequestHandler):
                                  or (r.get("training_source") or {}).get("fingerprint") == source["fingerprint"])]
                 return self._json(200, dict(source, pretrained=reusable))
         if self.command == "POST" and path == "/api/stage9/jobs":
-            return self._json(202, manager.submit(self._json_object()))
+            return self._json(202, submit_training(self.store, self._json_object()))
         if path == "/api/stage9/groups":
             if read:
                 return self._json(200, {"groups": manager.list_groups(), "methods": GROUP_METHODS})
             if self.command == "POST":
-                return self._json(202, manager.create_group(self._json_object()))
+                return self._json(202, create_training_group(self.store, self._json_object()))
         parts = path.strip("/").split("/")
         if len(parts) in (4, 5) and parts[:3] == ["api", "stage9", "groups"] and IDENTIFIER.fullmatch(parts[3]):
             if read and len(parts) == 4:
@@ -561,6 +543,12 @@ def main():
     parser.add_argument("--port", type=int, default=8012)
     parser.add_argument("--data-dir", type=Path, default=RUNTIME_DIR)
     args = parser.parse_args()
+    try:
+        settings = read_cluster_settings()
+    except ValueError as exc:
+        parser.error(str(exc))
+    if settings.enabled:
+        parser.error("0단계에서는 분산 노드 실행을 지원하지 않습니다. 로컬 실행에는 off를 지정하세요.")
     # Reserve the local port before a new instance touches persistent job history.
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler, bind_and_activate=False) as server:
         server.server_bind()

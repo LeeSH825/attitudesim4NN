@@ -1,0 +1,83 @@
+"""분산 설정과 패키지 import가 로컬 저장소·리스너보다 먼저 처리되는지 검증한다."""
+
+from dataclasses import FrozenInstanceError
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from textwrap import dedent
+import unittest
+from unittest.mock import patch
+
+from checks.stage0_runtime import PROJECT, safe_state
+from stage2_web.cluster.config import ClusterSettings, read_cluster_settings
+
+
+class ClusterTest(unittest.TestCase):
+    def test_cluster_mode_values(self):
+        with patch.dict(os.environ):
+            os.environ.pop("ORBIT_STUDIO_CLUSTER_MODE", None)
+            self.assertEqual(read_cluster_settings(), ClusterSettings(enabled=False))
+            for value in ("", "off", "on"):
+                os.environ["ORBIT_STUDIO_CLUSTER_MODE"] = value
+                self.assertIs(read_cluster_settings().enabled, value == "on")
+            for value in ("1", "ON", " off"):
+                os.environ["ORBIT_STUDIO_CLUSTER_MODE"] = value
+                with self.assertRaisesRegex(ValueError, "ORBIT_STUDIO_CLUSTER_MODE"):
+                    read_cluster_settings()
+            with self.assertRaises(FrozenInstanceError):
+                ClusterSettings().enabled = True
+
+    def child(self, script, mode="off"):
+        safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
+        with TemporaryDirectory(dir=os.environ["TEMP"]) as parent:
+            state = safe_state(Path(parent) / "state")
+            env = {**os.environ, "ORBIT_STUDIO_STATE_DIR": str(state),
+                   "ORBIT_STUDIO_CLUSTER_MODE": mode, "PYTHONUTF8": "1"}
+            result = subprocess.run([sys.executable, "-B", "-c", dedent(script)], cwd=PROJECT,
+                                    env=env, capture_output=True, encoding="utf-8", timeout=45)
+            runtime = state / "runtime"
+            for path in (runtime, runtime / ".server.lock", runtime / "jobs"):
+                self.assertFalse(path.exists(), path.name)
+            return result
+
+    def test_startup_rejects_mode_before_storage_or_port(self):
+        script = """
+            import sys
+            def guard(event, args):
+                if event == "socket.__new__":
+                    raise AssertionError("설정 검사 전에 소켓을 열었습니다.")
+            sys.addaudithook(guard)
+            from stage2_web.server import main
+            main()
+        """
+        for value, message in (("on", "분산 노드 실행을 지원하지 않습니다"),
+                               ("invalid", "ORBIT_STUDIO_CLUSTER_MODE")):
+            with self.subTest(value=value):
+                result = self.child(script, value)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_skeleton_import_has_no_side_effects(self):
+        result = self.child("""
+            import importlib, os, sys, threading
+            before = threading.enumerate()
+            def guard(event, args):
+                if event in {"os.mkdir", "socket.__new__"} or (
+                    event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)
+                ):
+                    raise AssertionError(event)
+            sys.addaudithook(guard)
+            import stage2_web.cluster
+            for module in ("config", "coordinator", "agent", "artifacts", "transfer", "executors"):
+                importlib.import_module("stage2_web.cluster." + module)
+            assert threading.enumerate() == before
+            assert {"torch", "Basilisk"}.isdisjoint(sys.modules)
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_unsafe_state_rejected_before_open(self):
+        for path in (PROJECT, PROJECT / "data", PROJECT / "runs", PROJECT / "stage2_web/runtime"):
+            with self.subTest(path=path.name), self.assertRaises(ValueError):
+                safe_state(path)

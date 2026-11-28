@@ -1,0 +1,411 @@
+{
+  "/api/jobs": {
+    "status": 200,
+    "json": {
+      "jobs": [
+        {
+          "id": "33333333333333333333333333333333",
+          "name": "저장 실행 3",
+          "created_at": "2026-10-09T02:03:00+00:00",
+          "duration_s": 640,
+          "orbit_source": "elements",
+          "attitude_model": "kinematic",
+          "status": "failed",
+          "stage": "failed",
+          "progress": 42,
+          "epoch_utc_iso": null,
+          "interrupted": true,
+          "error": "이전 서버 실행이 중단되었습니다."
+        },
+        {
+          "id": "22222222222222222222222222222222",
+          "name": "저장 실행 2",
+          "created_at": "2026-10-09T02:02:00+00:00",
+          "duration_s": 640,
+          "orbit_source": "elements",
+          "attitude_model": "kinematic",
+          "status": "failed",
+          "stage": "failed",
+          "progress": 42,
+          "error": "생성 중단",
+          "epoch_utc_iso": null
+        },
+        {
+          "id": "11111111111111111111111111111111",
+          "name": "저장 실행 1",
+          "created_at": "2026-10-09T02:01:00+00:00",
+          "duration_s": 640,
+          "orbit_source": "elements",
+          "attitude_model": "kinematic",
+          "status": "done",
+          "stage": "done",
+          "progress": 100,
+          "epoch_utc_iso": "2026-10-09T02:03:38Z",
+          "download_url": "/api/jobs/11111111111111111111111111111111/download"
+        }
+      ]
+    }
+  },
+  "/api/jobs/11111111111111111111111111111111": {
+    "status": 200,
+    "json": {
+      "id": "11111111111111111111111111111111",
+      "name": "저장 실행 1",
+      "created_at": "2026-10-09T02:01:00+00:00",
+      "duration_s": 640,
+      "orbit_source": "elements",
+      "attitude_model": "kinematic",
+      "status": "done",
+      "stage": "done",
+      "progress": 100,
+      "epoch_utc_iso": "2026-10-09T02:03:38Z",
+      "download_url": "/api/jobs/11111111111111111111111111111111/download",
+      "summary": {
+        "duration_s": 640,
+        "environment_samples": 641,
+        "gyro_samples": 6400,
+        "mag_samples": 640
+      }
+    }
+  },
+  "/api/jobs/22222222222222222222222222222222": {
+    "status": 200,
+    "json": {
+      "id": "22222222222222222222222222222222",
+      "name": "저장 실행 2",
+      "created_at": "2026-10-09T02:02:00+00:00",
+      "duration_s": 640,
+      "orbit_source": "elements",
+      "attitude_model": "kinematic",
+      "status": "failed",
+      "stage": "failed",
+      "progress": 42,
+      "error": "생성 중단",
+      "epoch_utc_iso": null
+    }
+  },
+  "/api/jobs/33333333333333333333333333333333": {
+    "status": 200,
+    "json": {
+      "id": "33333333333333333333333333333333",
+      "name": "저장 실행 3",
+      "created_at": "2026-10-09T02:03:00+00:00",
+      "duration_s": 640,
+      "orbit_source": "elements",
+      "attitude_model": "kinematic",
+      "status": "failed",
+      "stage": "failed",
+      "progress": 42,
+      "epoch_utc_iso": null,
+      "interrupted": true,
+      "error": "이전 서버 실행이 중단되었습니다."
+    }
+  },
+  "/api/jobs/11111111111111111111111111111111/settings": {
+    "status": 200,
+    "json": {
+      "configuration": {
+        "epoch_utc_iso": "2026-10-09T02:03:38Z",
+        "duration_s": 640,
+        "orbit_source": "elements",
+        "attitude": {
+          "model": "kinematic"
+        }
+      },
+      "configuration_source": "configuration.json",
+      "request": {
+        "name": "저장 실행 1",
+        "duration_s": 640,
+        "orbit_source": "elements",
+        "epoch_utc_iso": "2026-10-09T02:03:38Z"
+      }
+    }
+  },
+  "/api/jobs/11111111111111111111111111111111/download": {
+    "status": 200,
+    "zip_sha256": "0fed3bbd2d86f52f8d77cabe3afaad903f96d329e80e26a0164e890910b04030"
+  },
+  "/api/jobs/22222222222222222222222222222222/download": {
+    "status": 409,
+    "json": {
+      "error": "생성이 끝난 후 결과를 받을 수 있습니다."
+    }
+  },
+  "/api/stage9": {
+    "status": 200,
+    "json": {
+      "sources": [],
+      "jobs": [
+        {
+          "id": "66666666666666666666666666666666",
+          "name": "저장 그룹 · C3",
+          "run_id": "web_stage9/66666666666666666666666666666666",
+          "status": "failed",
+          "request": {
+            "name": "저장 그룹 · C3",
+            "mode": "raw",
+            "features": false,
+            "source_kind": "dataset",
+            "source_id": "11111111111111111111111111111111",
+            "profile": "MTI2_COMMON_SPEC",
+            "batch": 1,
+            "threads": 1,
+            "cache_mib": 16,
+            "pretrain_updates": null,
+            "passes": 1,
+            "rounds": 1,
+            "warmup": 0,
+            "validate_every": 1
+          },
+          "source": {
+            "kind": "dataset",
+            "id": "11111111111111111111111111111111",
+            "label": "저장 실행 1",
+            "profiles": [
+              "MTI2_COMMON_SPEC"
+            ],
+            "window_s": 80,
+            "train_windows": 5,
+            "validation_windows": 2,
+            "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "split_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "created_at": "2026-10-09T03:05:00+00:00",
+          "group_id": "55555555555555555555555555555555",
+          "method": "c3",
+          "dependency_only": false,
+          "depends_on": null,
+          "error": "학습 중단"
+        },
+        {
+          "id": "44444444444444444444444444444444",
+          "name": "저장 학습",
+          "run_id": "web_stage9/44444444444444444444444444444444",
+          "status": "cancelled",
+          "request": {
+            "name": "저장 학습",
+            "mode": "raw",
+            "features": false,
+            "source_kind": "dataset",
+            "source_id": "11111111111111111111111111111111",
+            "profile": "MTI2_COMMON_SPEC",
+            "batch": 1,
+            "threads": 1,
+            "cache_mib": 16,
+            "pretrain_updates": null,
+            "passes": 1,
+            "rounds": 1,
+            "warmup": 0,
+            "validate_every": 1
+          },
+          "source": {
+            "kind": "dataset",
+            "id": "11111111111111111111111111111111",
+            "label": "저장 실행 1",
+            "profiles": [
+              "MTI2_COMMON_SPEC"
+            ],
+            "window_s": 80,
+            "train_windows": 5,
+            "validation_windows": 2,
+            "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "split_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "created_at": "2026-10-09T03:04:00+00:00"
+        }
+      ]
+    }
+  },
+  "/api/stage9/jobs/44444444444444444444444444444444": {
+    "status": 200,
+    "json": {
+      "id": "44444444444444444444444444444444",
+      "name": "저장 학습",
+      "run_id": "web_stage9/44444444444444444444444444444444",
+      "status": "cancelled",
+      "request": {
+        "name": "저장 학습",
+        "mode": "raw",
+        "features": false,
+        "source_kind": "dataset",
+        "source_id": "11111111111111111111111111111111",
+        "profile": "MTI2_COMMON_SPEC",
+        "batch": 1,
+        "threads": 1,
+        "cache_mib": 16,
+        "pretrain_updates": null,
+        "passes": 1,
+        "rounds": 1,
+        "warmup": 0,
+        "validate_every": 1
+      },
+      "source": {
+        "kind": "dataset",
+        "id": "11111111111111111111111111111111",
+        "label": "저장 실행 1",
+        "profiles": [
+          "MTI2_COMMON_SPEC"
+        ],
+        "window_s": 80,
+        "train_windows": 5,
+        "validation_windows": 2,
+        "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "split_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "created_at": "2026-10-09T03:04:00+00:00"
+    }
+  },
+  "/api/stage9/groups": {
+    "status": 200,
+    "json": {
+      "groups": [
+        {
+          "id": "55555555555555555555555555555555",
+          "name": "저장 그룹",
+          "source": {
+            "kind": "dataset",
+            "id": "11111111111111111111111111111111",
+            "label": "저장 실행 1",
+            "profiles": [
+              "MTI2_COMMON_SPEC"
+            ],
+            "window_s": 80,
+            "train_windows": 5,
+            "validation_windows": 2,
+            "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "split_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "profile": "MTI2_COMMON_SPEC",
+          "methods": [
+            "c3"
+          ],
+          "created_at": "2026-10-09T03:05:00+00:00",
+          "request_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "status": "failed",
+          "total": 1,
+          "completed": 0,
+          "failed": 1,
+          "cancelled": 0
+        }
+      ],
+      "methods": [
+        {
+          "id": "c2",
+          "label": "C2 · 센서 NN + MEKF",
+          "mode": "sensor",
+          "features": false
+        },
+        {
+          "id": "c3",
+          "label": "C3 · 원시 센서 + Split",
+          "mode": "raw",
+          "features": false
+        },
+        {
+          "id": "c4",
+          "label": "C4 · 센서 고정 + Split",
+          "mode": "frozen",
+          "features": false
+        },
+        {
+          "id": "c5",
+          "label": "C5 · 센서 고정 + Split FiLM",
+          "mode": "frozen",
+          "features": true
+        },
+        {
+          "id": "c6",
+          "label": "C6 · 센서 연계 + Split",
+          "mode": "joint",
+          "features": false
+        },
+        {
+          "id": "c7",
+          "label": "C7 · 센서 연계 + Split FiLM",
+          "mode": "joint",
+          "features": true
+        }
+      ]
+    }
+  },
+  "/api/stage9/groups/55555555555555555555555555555555": {
+    "status": 200,
+    "json": {
+      "id": "55555555555555555555555555555555",
+      "name": "저장 그룹",
+      "source": {
+        "kind": "dataset",
+        "id": "11111111111111111111111111111111",
+        "label": "저장 실행 1",
+        "profiles": [
+          "MTI2_COMMON_SPEC"
+        ],
+        "window_s": 80,
+        "train_windows": 5,
+        "validation_windows": 2,
+        "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "split_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "profile": "MTI2_COMMON_SPEC",
+      "methods": [
+        "c3"
+      ],
+      "created_at": "2026-10-09T03:05:00+00:00",
+      "request_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "status": "failed",
+      "total": 1,
+      "completed": 0,
+      "failed": 1,
+      "cancelled": 0,
+      "jobs": [
+        {
+          "id": "66666666666666666666666666666666",
+          "name": "저장 그룹 · C3",
+          "run_id": "web_stage9/66666666666666666666666666666666",
+          "status": "failed",
+          "request": {
+            "name": "저장 그룹 · C3",
+            "mode": "raw",
+            "features": false,
+            "source_kind": "dataset",
+            "source_id": "11111111111111111111111111111111",
+            "profile": "MTI2_COMMON_SPEC",
+            "batch": 1,
+            "threads": 1,
+            "cache_mib": 16,
+            "pretrain_updates": null,
+            "passes": 1,
+            "rounds": 1,
+            "warmup": 0,
+            "validate_every": 1
+          },
+          "source": {
+            "kind": "dataset",
+            "id": "11111111111111111111111111111111",
+            "label": "저장 실행 1",
+            "profiles": [
+              "MTI2_COMMON_SPEC"
+            ],
+            "window_s": 80,
+            "train_windows": 5,
+            "validation_windows": 2,
+            "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "split_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "created_at": "2026-10-09T03:05:00+00:00",
+          "group_id": "55555555555555555555555555555555",
+          "method": "c3",
+          "dependency_only": false,
+          "depends_on": null,
+          "error": "학습 중단"
+        }
+      ]
+    }
+  }
+}

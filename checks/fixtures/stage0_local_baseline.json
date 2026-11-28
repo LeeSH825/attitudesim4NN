@@ -1,0 +1,638 @@
+{
+  "build_dependent_fields": {
+    "/build/Basilisk": "version",
+    "/build/numpy": "version",
+    "/build/python": "version",
+    "/build/sgp4": "version",
+    "/build/torch_version": "version",
+    "/dataset/manifest_sha256": "hash",
+    "/dataset/split_sha256": "hash",
+    "/source/fingerprint": "hash",
+    "/source/manifest_sha256": "hash",
+    "/source/split_sha256": "hash",
+    "/training/c2/selected_weight/sha256": "hash",
+    "/training/c2/web_result/content/checkpoint_sha256": "hash",
+    "/training/c4/config/pretrained_sha256": "hash",
+    "/training/c4/request/pretrained_sha256": "hash",
+    "/training/c4/selected_weight/sha256": "hash",
+    "/training/c4/web_result/content/best_rms_deg": "metric",
+    "/training/c4/web_result/content/checkpoint_sha256": "hash",
+    "/training/c5/config/pretrained_sha256": "hash",
+    "/training/c5/request/pretrained_sha256": "hash",
+    "/training/c5/selected_weight/sha256": "hash",
+    "/training/c5/web_result/content/best_rms_deg": "metric",
+    "/training/c5/web_result/content/checkpoint_sha256": "hash",
+    "/training/single/selected_weight/sha256": "hash",
+    "/training/single/web_result/content/best_rms_deg": "metric"
+  },
+  "comparison": {
+    "portable": "Computed hashes are verified against files and references. Metrics must be finite.",
+    "strict_local": "Exact except for observed hash variation and measured absolute metric tolerances."
+  },
+  "local_variations": {
+    "/training/c2/selected_weight/sha256": "internal_consistency",
+    "/training/c2/web_result/content/checkpoint_sha256": "internal_consistency",
+    "/training/c4/config/pretrained_sha256": "internal_consistency",
+    "/training/c4/request/pretrained_sha256": "internal_consistency",
+    "/training/c5/config/pretrained_sha256": "internal_consistency",
+    "/training/c5/request/pretrained_sha256": "internal_consistency"
+  },
+  "schema": 1,
+  "snapshot": {
+    "build": {
+      "Basilisk": "2.12.2",
+      "blas_thread_env": {
+        "MKL_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1"
+      },
+      "numpy": "2.3.1",
+      "python": "3.13.5",
+      "sgp4": "2.25",
+      "threads": 1,
+      "torch_version": "2.9.1+cpu"
+    },
+    "dataset": {
+      "gyro_rate_hz": 10,
+      "mag_rate_hz": 1,
+      "manifest_sha256": "54ea1411c16061d2ce4b69d54e91de6b161c83431f8af18ce6b9401efc346996",
+      "receipts_sha256": "0eab5665859bb0a42522b521a9d03f5ce271a6d2ebea3b1b82b830ba62bea085",
+      "saved_windows": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        6,
+        7
+      ],
+      "split_sha256": "ee8809f62a531cac11294993539acbc489374b2f4d42113338468926718411ba",
+      "splits": {
+        "guard": [
+          5
+        ],
+        "test": [],
+        "train": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "valid": [
+          6,
+          7
+        ],
+        "validation_selection_ids": [
+          6,
+          7
+        ]
+      }
+    },
+    "generation": {
+      "completed": {
+        "progress": 100,
+        "stage": "done",
+        "status": "done"
+      },
+      "configuration": {
+        "attitude": {
+          "knot_step_s": 1.0,
+          "model": "sun_pointing",
+          "roll_axis_B": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "sun_axis_B": [
+            1.0,
+            0.0,
+            0.0
+          ]
+        },
+        "duration_s": 640,
+        "dynamics": {
+          "atmospheric_drag": null,
+          "earth_gravity": "j2",
+          "force_models": [],
+          "solar_radiation_pressure": false,
+          "third_bodies": []
+        },
+        "environment_step_s": 1,
+        "ephemeris": {
+          "record_positions": [],
+          "targets": []
+        },
+        "epoch_utc_iso": "2026-10-09T02:03:38Z",
+        "magnetic_field": {
+          "model": "wmm2025"
+        },
+        "orbit": {
+          "altitude_m": 570000,
+          "arg_periapsis_deg": 0.0,
+          "eccentricity": 0.0,
+          "inclination_deg": 97.6704101007,
+          "raan_deg": 40.0,
+          "true_anomaly_deg": 0.0
+        },
+        "orbit_source": "elements",
+        "sampling": {
+          "integration_step_s": 1.0
+        },
+        "spacecraft": {
+          "drag_surface": null,
+          "inertia_kg_m2": null,
+          "mass_kg": 21.93,
+          "model_tag": "BEE1012",
+          "srp_surface": null,
+          "uniform_box_m": [
+            0.2,
+            0.2,
+            0.3
+          ]
+        },
+        "stage3": {
+          "enabled": true,
+          "include_in_zip": false,
+          "noise_scale": 1.0,
+          "profiles": [
+            "MTI2_COMMON_SPEC"
+          ],
+          "seed": 41,
+          "sensor_model": {
+            "profiles": {
+              "MTI2_COMMON_SPEC": {
+                "enabled": true,
+                "gyro": {
+                  "b0_deg_s": [
+                    0.01,
+                    -0.007,
+                    0.004
+                  ],
+                  "cross_deg": [
+                    0.025,
+                    -0.0175,
+                    0.01
+                  ],
+                  "kb_deg_s_per_C": [
+                    -0.00015,
+                    0.0002,
+                    0.0001
+                  ],
+                  "ks_percent_per_C": [
+                    0.00025,
+                    -0.0002,
+                    0.00035
+                  ],
+                  "noise_asd_deg_s_sqrt_hz": 0.003,
+                  "scale_percent": [
+                    -0.02,
+                    0.015,
+                    0.0075
+                  ],
+                  "slow_bias_sd_deg_s": [
+                    0.0067,
+                    0.0067,
+                    0.0067
+                  ],
+                  "slow_bias_tau_s": 1000.0,
+                  "use_temperature": false
+                },
+                "mag": {
+                  "b0_uT": [
+                    0.25,
+                    -0.175,
+                    0.1
+                  ],
+                  "cross_deg": [
+                    0.025,
+                    -0.0175,
+                    0.01
+                  ],
+                  "heater_duty": 0.25,
+                  "heater_period_s": 1200.0,
+                  "heater_phase_s": 0.0,
+                  "kb_uT_per_C": [
+                    -0.0015,
+                    0.002,
+                    0.001
+                  ],
+                  "ks_percent_per_C": [
+                    0.00025,
+                    -0.0002,
+                    0.00035
+                  ],
+                  "noise_rms_uT": 0.05,
+                  "nonlinear_a2_uT_at_50uT": [
+                    5.0,
+                    -3.5,
+                    2.0
+                  ],
+                  "nonlinear_a3_uT_at_50uT": [
+                    5.0,
+                    -3.5,
+                    2.0
+                  ],
+                  "platform_heater_uT": [
+                    0.3,
+                    0.2,
+                    -0.5
+                  ],
+                  "platform_sunlit_uT": [
+                    1.0,
+                    -0.7,
+                    0.4
+                  ],
+                  "scale_percent": [
+                    -0.04,
+                    0.03,
+                    0.015
+                  ],
+                  "slow_bias_sd_uT": [
+                    0.5,
+                    0.5,
+                    0.5
+                  ],
+                  "slow_bias_tau_s": 3000.0,
+                  "use_temperature": false
+                },
+                "rng_id": 202
+              }
+            },
+            "reference_C": 25,
+            "schema": "bee1012-sensor-model-v1",
+            "temperature": {
+              "eclipse_C": 10.0,
+              "kind": "eclipse_lag",
+              "sunlit_C": 40.0,
+              "tau_s": 900.0
+            }
+          },
+          "sensors": {
+            "gyro": {
+              "profile": "MTI2_COMMON_SPEC",
+              "use_temperature": false
+            },
+            "mag": {
+              "profile": "MTI2_COMMON_SPEC",
+              "use_temperature": false
+            }
+          },
+          "window_policy": "beacon",
+          "window_s": 80
+        },
+        "truth": {
+          "chunk_duration_s": 86400,
+          "gyro_rate_hz": 10,
+          "mag_rate_hz": 1
+        }
+      },
+      "request": {
+        "duration_s": 640,
+        "epoch_utc_iso": "2026-10-09T02:03:38Z",
+        "orbit_source": "elements",
+        "stage3": {
+          "enabled": true,
+          "include_in_zip": false,
+          "seed": 41,
+          "sensors": {
+            "gyro": {
+              "profile": "MTI2_COMMON_SPEC",
+              "use_temperature": false
+            },
+            "mag": {
+              "profile": "MTI2_COMMON_SPEC",
+              "use_temperature": false
+            }
+          },
+          "window_policy": "beacon",
+          "window_s": 80
+        }
+      },
+      "submitted": {
+        "progress": 0,
+        "stage": "queued",
+        "status": "queued"
+      },
+      "summary_exists": true,
+      "summary_stage3": {
+        "profiles": [
+          "MTI2_COMMON_SPEC"
+        ],
+        "saved_windows": 7,
+        "sensors": {
+          "gyro": {
+            "profile": "MTI2_COMMON_SPEC",
+            "use_temperature": false
+          },
+          "mag": {
+            "profile": "MTI2_COMMON_SPEC",
+            "use_temperature": false
+          }
+        },
+        "window_s": 80
+      },
+      "zip_exists": true
+    },
+    "group": {
+      "completed": 3,
+      "id": "041c4c5a041c4c5a041c4c5a041c4c5a",
+      "methods": [
+        "c4",
+        "c5"
+      ],
+      "status": "done",
+      "total": 3
+    },
+    "http": {
+      "conflict": 409,
+      "generate": 202,
+      "group": 202,
+      "replay": 202,
+      "single": 202
+    },
+    "requests": {
+      "generate": {
+        "duration_s": 640,
+        "epoch_utc_iso": "2026-10-09T02:03:38Z",
+        "orbit_source": "elements",
+        "stage3": {
+          "enabled": true,
+          "include_in_zip": false,
+          "seed": 41,
+          "sensors": {
+            "gyro": {
+              "profile": "MTI2_COMMON_SPEC",
+              "use_temperature": false
+            },
+            "mag": {
+              "profile": "MTI2_COMMON_SPEC",
+              "use_temperature": false
+            }
+          },
+          "window_policy": "beacon",
+          "window_s": 80
+        }
+      },
+      "group": {
+        "batch": 1,
+        "cache_mib": 16,
+        "methods": [
+          "c4",
+          "c5"
+        ],
+        "name": "공통 센서",
+        "passes": 1,
+        "pretrain_updates": 1,
+        "profile": "MTI2_COMMON_SPEC",
+        "request_id": "041c4c5a041c4c5a041c4c5a041c4c5a",
+        "rounds": 1,
+        "source_id": "<dataset>",
+        "source_kind": "dataset",
+        "threads": 1,
+        "validate_every": 1
+      },
+      "single": {
+        "batch": 1,
+        "cache_mib": 16,
+        "features": false,
+        "mode": "raw",
+        "name": "단일 학습",
+        "passes": 1,
+        "profile": "MTI2_COMMON_SPEC",
+        "rounds": 1,
+        "source_id": "<dataset>",
+        "source_kind": "dataset",
+        "threads": 1,
+        "validate_every": 1
+      }
+    },
+    "source": {
+      "fingerprint": "79732aebe09ebee122112d8587dd1ee97f060759d4cb9ba830e8d49b8edec5a6",
+      "id": "<dataset>",
+      "kind": "dataset",
+      "label": "BEE1012",
+      "manifest_sha256": "54ea1411c16061d2ce4b69d54e91de6b161c83431f8af18ce6b9401efc346996",
+      "profiles": [
+        "MTI2_COMMON_SPEC"
+      ],
+      "split_sha256": "ee8809f62a531cac11294993539acbc489374b2f4d42113338468926718411ba",
+      "train_windows": 5,
+      "validation_windows": 2,
+      "window_s": 80
+    },
+    "training": {
+      "c2": {
+        "config": {
+          "batch": 1,
+          "cache_mib": 16,
+          "pretrain_updates": 1,
+          "seed": 11,
+          "selected_step": 1,
+          "threads": 1
+        },
+        "dependency_only": true,
+        "depends_on": null,
+        "group_id": "041c4c5a041c4c5a041c4c5a041c4c5a",
+        "id": "<c2>",
+        "method": "c2",
+        "request": {
+          "batch": 1,
+          "cache_mib": 16,
+          "features": false,
+          "mode": "sensor",
+          "name": "공통 센서 · C2 · 센서 NN + MEKF",
+          "pretrain_updates": 1,
+          "profile": "MTI2_COMMON_SPEC",
+          "source_id": "<dataset>",
+          "source_kind": "dataset",
+          "threads": 1
+        },
+        "run_id": "web_stage9/<c2>",
+        "selected_weight": {
+          "filename": "pretrain_selected.pt",
+          "sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4"
+        },
+        "status": "done",
+        "web_result": {
+          "content": {
+            "checkpoint_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+            "name": "공통 센서 · C2 · 센서 NN + MEKF",
+            "pretrain_updates": 1,
+            "selected_step": 1
+          },
+          "exists": true
+        }
+      },
+      "c4": {
+        "config": {
+          "batch": 1,
+          "cache_mib": 16,
+          "features": false,
+          "joint": false,
+          "passes": 1,
+          "pretrain_updates": 1,
+          "pretrained_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+          "rounds": 1,
+          "seed": 11,
+          "selected_step": 1,
+          "sensor_nn": true,
+          "threads": 1,
+          "validate_every": 1,
+          "warmup": 0
+        },
+        "dependency_only": false,
+        "depends_on": "<c2>",
+        "group_id": "041c4c5a041c4c5a041c4c5a041c4c5a",
+        "id": "<c4>",
+        "method": "c4",
+        "request": {
+          "batch": 1,
+          "cache_mib": 16,
+          "features": false,
+          "mode": "frozen",
+          "name": "공통 센서 · C4 · 센서 고정 + Split",
+          "passes": 1,
+          "pretrain_updates": null,
+          "pretrained": "web_stage9/<c2>",
+          "pretrained_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+          "profile": "MTI2_COMMON_SPEC",
+          "rounds": 1,
+          "source_id": "<dataset>",
+          "source_kind": "dataset",
+          "threads": 1,
+          "validate_every": 1,
+          "warmup": 0
+        },
+        "run_id": "web_stage9/<c4>",
+        "selected_weight": {
+          "filename": "best.pt",
+          "sha256": "5e30d6738f0259b2dbb58b7620a23c7fc0ceb25550dd2e6abf3ed4528c956c81"
+        },
+        "status": "done",
+        "web_result": {
+          "content": {
+            "best_rms_deg": 14.575958470192028,
+            "best_round": 1,
+            "checkpoint_sha256": "5e30d6738f0259b2dbb58b7620a23c7fc0ceb25550dd2e6abf3ed4528c956c81",
+            "name": "공통 센서 · C4 · 센서 고정 + Split",
+            "pretrain_updates": 1,
+            "rounds": 1,
+            "selected_step": 1
+          },
+          "exists": true
+        }
+      },
+      "c5": {
+        "config": {
+          "batch": 1,
+          "cache_mib": 16,
+          "features": true,
+          "joint": false,
+          "passes": 1,
+          "pretrain_updates": 1,
+          "pretrained_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+          "rounds": 1,
+          "seed": 11,
+          "selected_step": 1,
+          "sensor_nn": true,
+          "threads": 1,
+          "validate_every": 1,
+          "warmup": 0
+        },
+        "dependency_only": false,
+        "depends_on": "<c2>",
+        "group_id": "041c4c5a041c4c5a041c4c5a041c4c5a",
+        "id": "<c5>",
+        "method": "c5",
+        "request": {
+          "batch": 1,
+          "cache_mib": 16,
+          "features": true,
+          "mode": "frozen",
+          "name": "공통 센서 · C5 · 센서 고정 + Split FiLM",
+          "passes": 1,
+          "pretrain_updates": null,
+          "pretrained": "web_stage9/<c2>",
+          "pretrained_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+          "profile": "MTI2_COMMON_SPEC",
+          "rounds": 1,
+          "source_id": "<dataset>",
+          "source_kind": "dataset",
+          "threads": 1,
+          "validate_every": 1,
+          "warmup": 0
+        },
+        "run_id": "web_stage9/<c5>",
+        "selected_weight": {
+          "filename": "best.pt",
+          "sha256": "965e6be7bc978be774f3d984e78feb1080ee736a861e8cb1b85653324b903313"
+        },
+        "status": "done",
+        "web_result": {
+          "content": {
+            "best_rms_deg": 14.575958470192028,
+            "best_round": 1,
+            "checkpoint_sha256": "965e6be7bc978be774f3d984e78feb1080ee736a861e8cb1b85653324b903313",
+            "name": "공통 센서 · C5 · 센서 고정 + Split FiLM",
+            "pretrain_updates": 1,
+            "rounds": 1,
+            "selected_step": 1
+          },
+          "exists": true
+        }
+      },
+      "single": {
+        "config": {
+          "batch": 1,
+          "cache_mib": 16,
+          "features": false,
+          "joint": false,
+          "passes": 1,
+          "pretrain_updates": 0,
+          "rounds": 1,
+          "seed": 11,
+          "selected_step": null,
+          "sensor_nn": false,
+          "threads": 1,
+          "validate_every": 1,
+          "warmup": 0
+        },
+        "id": "<single>",
+        "request": {
+          "batch": 1,
+          "cache_mib": 16,
+          "features": false,
+          "mode": "raw",
+          "name": "단일 학습",
+          "passes": 1,
+          "pretrain_updates": null,
+          "profile": "MTI2_COMMON_SPEC",
+          "rounds": 1,
+          "source_id": "<dataset>",
+          "source_kind": "dataset",
+          "threads": 1,
+          "validate_every": 1,
+          "warmup": 0
+        },
+        "run_id": "web_stage9/<single>",
+        "selected_weight": {
+          "filename": "best.pt",
+          "sha256": "607b76ef15ad0739a83102103388c9f557c9b089b482f2cedee46708f631c653"
+        },
+        "status": "done",
+        "web_result": {
+          "content": {
+            "best_rms_deg": 14.67816702119685,
+            "best_round": 1,
+            "name": "단일 학습",
+            "pretrain_updates": 0,
+            "rounds": 1,
+            "selected_step": null
+          },
+          "exists": true
+        }
+      }
+    }
+  }
+}
