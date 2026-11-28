@@ -101,5 +101,111 @@ class LocalHookCases(unittest.TestCase):
         self.assertEqual(calls, [("training", self.group), ("training", child_id), ("training", sibling_id)])
 
 
+class ProgressFileCases(unittest.TestCase):
+    """A status poll and the generation worker share progress.json. Windows refuses a replace while it is open."""
+
+    def setUp(self):
+        safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
+        temp = TemporaryDirectory(dir=os.environ["TEMP"])
+        self.addCleanup(temp.cleanup)
+        self.path = safe_state(Path(temp.name)) / "progress.json"
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing mode")
+    def test_replace_waits_for_a_poll_that_keeps_the_file_open(self):
+        from threading import Timer
+        from stage2_web import runs
+
+        runs.write_json(self.path, {"stage": "environment", "progress": 1})
+        reader = self.path.open("rb")  # Python opens without FILE_SHARE_DELETE, like the status poll.
+        timer = Timer(0.3, reader.close)
+        timer.start()
+        try:
+            runs.write_json(self.path, {"stage": "attitude", "progress": 2})
+        finally:
+            timer.cancel()
+            reader.close()
+        self.assertEqual({"stage": "attitude", "progress": 2}, runs.read_json(self.path))
+
+    def test_status_read_retries_then_keeps_the_stored_stage(self):
+        from stage2_web import runs
+
+        runs.write_json(self.path, {"stage": "sensors", "progress": 40})
+        refusals = [PermissionError(13, "denied")] * 2
+        real = runs.read_json
+
+        def flaky(path):
+            if refusals:
+                raise refusals.pop()
+            return real(path)
+
+        with patch.object(runs, "read_json", side_effect=flaky):
+            self.assertEqual({"stage": "sensors", "progress": 40}, runs._read_progress(self.path))
+        with patch.object(runs, "read_json", side_effect=PermissionError(13, "denied")) as refused:
+            self.assertIsNone(runs._read_progress(self.path))
+        self.assertGreater(refused.call_count, 1)
+        self.assertIsNone(runs._read_progress(self.path.with_name("missing.json")))
+
+
+class DatasetPublishCases(unittest.TestCase):
+    """The sensor dataset is staged next to its destination and renamed into place in one step."""
+
+    def setUp(self):
+        safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
+        temp = TemporaryDirectory(dir=os.environ["TEMP"])
+        self.addCleanup(temp.cleanup)
+        self.base = safe_state(Path(temp.name))
+
+    @staticmethod
+    def refusal(winerror):
+        exc = PermissionError(13, "denied")
+        exc.winerror = winerror
+        return exc
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing mode")
+    def test_rename_waits_for_a_reader_inside_the_staged_folder(self):
+        from threading import Timer
+        from srcs.datasets import writer
+
+        root = self.base / ".stage3-x" / "dataset"
+        (root / "windows").mkdir(parents=True)
+        (root / "windows" / "w0.npz").write_bytes(b"data")
+        reader = (root / "windows" / "w0.npz").open("rb")  # A scanner holding a fresh file blocks the folder rename.
+        timer = Timer(0.3, reader.close)
+        timer.start()
+        try:
+            writer._publish(root, self.base / "stage3")
+        finally:
+            timer.cancel()
+            reader.close()
+        self.assertFalse(root.exists())
+        self.assertEqual(b"data", (self.base / "stage3" / "windows" / "w0.npz").read_bytes())
+
+    def test_rename_retries_only_sharing_refusals_while_the_target_is_free(self):
+        from srcs.datasets import writer
+
+        class Staged:
+            def __init__(self, exc):
+                self.exc, self.calls = exc, 0
+
+            def rename(self, dest):
+                self.calls += 1
+                raise self.exc
+
+        waits = []
+        free, taken = self.base / "free", self.base / "taken"
+        taken.mkdir()
+        with patch.object(writer, "sleep", side_effect=waits.append):
+            locked = Staged(self.refusal(5))
+            with self.assertRaises(PermissionError):
+                writer._publish(locked, free)
+            self.assertEqual(len(waits) + 1, locked.calls)
+            self.assertGreaterEqual(sum(waits), 9.0)
+            for staged, dest in ((Staged(self.refusal(None)), free), (Staged(self.refusal(5)), taken)):
+                waits.clear()
+                with self.assertRaises(PermissionError):
+                    writer._publish(staged, dest)
+                self.assertEqual((1, []), (staged.calls, waits))
+
+
 if __name__ == "__main__":
     unittest.main()

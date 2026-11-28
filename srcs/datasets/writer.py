@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import sleep
 
 import numpy as np
 
@@ -116,6 +117,23 @@ def _write_windows(root, records, truth_window, profiles, channels, model, env, 
     return receipts
 
 
+def _publish(root, dest):
+    """완성된 임시 폴더를 dest로 옮긴다.
+
+    Windows에서는 다른 프로세스(실시간 검사 등)가 방금 쓴 파일을 잠시 열어 두는 동안
+    폴더 이름 변경이 WinError 5/32/33으로 거부된다. 대상이 아직 없을 때만 약 10초까지 다시 시도한다.
+    """
+    for delay in (0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 4.0):
+        try:
+            root.rename(dest)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33) or dest.exists():
+                raise
+            sleep(delay)
+    root.rename(dest)
+
+
 def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=None, window_s=stage3.WINDOW_S,
                   seed=stage3.SEED, *, epoch_utc, env=None, timestamps_path=None, noise_scale=stage3.NOISE_SCALE,
                   physical_parent_id=None, source_manifest_sha256=None, sensor_profiles=None,
@@ -181,5 +199,5 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
         )
         if dest.is_dir():
             dest.rmdir()  # 비어 있는 기존 폴더만 교체할 수 있다.
-        root.rename(dest)
+        _publish(root, dest)
     return manifest

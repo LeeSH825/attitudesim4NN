@@ -13,8 +13,40 @@ import time
 import unittest
 from unittest.mock import patch
 
-from checks.stage0_runtime import generation_payload, safe_state
+from checks.stage0_runtime import _scratch, generation_payload, safe_state, sanitize_diagnostic
 from checks.test_stage1_cluster_e2e import LOCAL, Node, http, safe_reason, wait_for
+
+
+SUPPORT_FILES = ("EphemerisData/de430.bsp", "EphemerisData/naif0012.tls", "EphemerisData/de-403-masses.tpc",
+                 "EphemerisData/pck00010.tpc", "LocalGravData/GGM03S-J2-only.txt", "MagneticField/WMM2025.COF")
+
+
+def support_source():
+    """The Basilisk files fetched by checks.stage0_ci support-data (CI) or the stage 0 scratch cache."""
+    configured = os.environ.get("BSK_SUPPORT_DATA_CACHE")
+    root = safe_state(configured) if configured else _scratch() / "bsk-support"
+    missing = [name for name in SUPPORT_FILES if not (root / "supportData" / name).is_file()]
+    if missing:
+        raise AssertionError("Basilisk 지원 자료가 시험 캐시에 없습니다. 네트워크가 되는 셸에서 BSK_SUPPORT_DATA_CACHE를 "
+                             ".tmp 아래로 지정하고 checks.stage0_ci support-data를 먼저 실행하세요: " + ", ".join(missing))
+    return root
+
+
+def isolate_caches(node, source):
+    """Give the node private Basilisk, Torch and Matplotlib caches instead of the user's profile caches."""
+    cache = safe_state(node.root / "bsk-support")
+    for name in SUPPORT_FILES:
+        target = cache / "supportData" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(source / "supportData" / name, target)  # The node replaces, never edits, its cache files.
+        except OSError:
+            shutil.copyfile(source / "supportData" / name, target)
+    caches = {"BSK_SUPPORT_DATA_CACHE": cache, "TORCH_HOME": node.root / "torch-cache",
+              "MPLCONFIGDIR": node.root / "mpl-cache"}
+    for path in caches.values():
+        safe_state(path).mkdir(parents=True, exist_ok=True)
+    node.extra_env = {key: str(path) for key, path in caches.items()}
 
 
 def instrument_node(node):
@@ -72,17 +104,39 @@ def dataset_oracle(node, job_id):
     return sha256(wire).hexdigest(), wire
 
 
+FRAME = re.compile(r'File "(?:[^"\r\n]*[\\/])?([^"\\/\r\n]+)", line (\d+), in ([^\s\r\n]+)')
+OS_ERROR = re.compile(r"\b([A-Za-z_]+(?:Error|Exception)): \[(?:WinError|Errno) (\d+)\]([^\r\n]*)")
+
+
+def failure_evidence(error, log_text):
+    """Keep frames as '<basename>:<line> <function>', OS error numbers and the basenames of the files they name."""
+    frames = [f"{name}:{line} {function}" for name, line, function in FRAME.findall(log_text)]
+    os_errors = []
+    for kind, number, rest in OS_ERROR.findall(error + "\n" + log_text):
+        names = [re.split(r"[\\/]+", quoted.rstrip("\\/"))[-1] for quoted in re.findall(r"'([^'\r\n]*)'", rest)]
+        entry = f"{kind} WinError {number}" + (" " + " -> ".join(n for n in names if n) if names else "")
+        if entry not in os_errors:
+            os_errors.append(entry)
+    evidence = "; ".join(os_errors) + (" | frames " + " < ".join(reversed(frames[-12:])) if frames else "")
+    # Basenames could still equal the account or machine name. Replace those like the stage 0 log filter.
+    return sanitize_diagnostic(evidence)
+
+
 def completed(node, path):
     deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
         record = node.ok(path)
         if record["status"] in ("failed", "cancelled"):
-            log = node.state / "runtime/jobs" / path.rsplit("/", 1)[-1] / "worker.log"
-            tail = log.read_bytes()[-8192:].decode("utf-8", "replace") if log.is_file() else ""
+            key = path.rsplit("/", 1)[-1]
+            folder = node.state / "runtime" / ("stage9" if path.startswith("/api/stage9/") else "jobs") / key
+            log = folder / "worker.log"
+            tail = log.read_bytes()[-16384:].decode("utf-8", "replace") if log.is_file() else ""
             # Retain exception types and OS return codes only, including worker startup failures.
             diagnostic = str(record.get("error", "")) + "\n" + tail
             causes = re.findall(r"\b[A-Za-z_]+(?:Error|Exception)\b|WinError \d+|코드 -?\d+", diagnostic)
-            raise AssertionError(f"{node.number}번 로컬 작업 상태 {record['status']} ({', '.join(causes)})")
+            evidence = failure_evidence(str(record.get("error", "")), tail)
+            raise AssertionError(f"{node.number}번 로컬 작업 상태 {record['status']} ({', '.join(causes)})"
+                                 + (f" [{evidence}]" if evidence else ""))
         if record["status"] == "done":
             return record
         time.sleep(.3)
@@ -102,6 +156,9 @@ def logged_tail(node):
         else:
             safe.append("[비공개]")
     print(f"{node.number}번 로그 꼬리 " + " | ".join(safe), file=sys.stderr)
+    evidence = failure_evidence("", b"".join(node.logs[-400:]).decode("utf-8", "replace"))
+    if evidence:
+        print(f"{node.number}번 서버 오류 {evidence}", file=sys.stderr)
 
 
 class InventoryProcessesTest(unittest.TestCase):
@@ -109,11 +166,13 @@ class InventoryProcessesTest(unittest.TestCase):
         safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
         if "ORBIT_STUDIO_CLUSTER_KEY_DIR" in os.environ:
             safe_state(os.environ["ORBIT_STUDIO_CLUSTER_KEY_DIR"])
+        source = support_source()
         parent = Path(tempfile.mkdtemp(prefix="stage2-e2e-", dir=safe_state(os.environ["TEMP"])))
         secrets = set()
         nodes = [Node(parent, i, secrets) for i in (1, 2, 3, 5)]
         try:
             for node in nodes:
+                isolate_caches(node, source)
                 instrument_node(node)
             with patch.dict(os.environ, ORBIT_STUDIO_CLUSTER_RESCAN_S="2"):
                 self.exercise(*nodes)

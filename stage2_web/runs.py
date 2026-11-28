@@ -140,15 +140,27 @@ def write_json(path, content):
     staged = path.with_suffix(".tmp")
     staged.write_text(json.dumps(content, ensure_ascii=False, allow_nan=False, indent=2,
                                  default=_json_value), encoding="utf-8")
-    # A browser poll may briefly have the previous progress file open on Windows.
-    for attempt in range(5):
+    # A status poll may briefly have the previous progress file open on Windows (WinError 5).
+    # A busy server can hold it longer than a few tens of milliseconds, so back off for about 2 s.
+    for delay in (0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.6, 0.6):
         try:
             staged.replace(path)
             return
         except PermissionError:
-            if attempt == 4:
-                raise
-            sleep(0.02)
+            sleep(delay)
+    staged.replace(path)
+
+
+def _read_progress(path):
+    """Read the worker's latest progress, or None while Windows refuses to open a file being replaced."""
+    for delay in (0.01, 0.02, 0.05, 0.1, 0.2):
+        try:
+            return read_json(path)
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            sleep(delay)
+    return None  # The stored stage stays in the response until the next poll.
 
 
 def _json_value(value):
@@ -346,7 +358,7 @@ class RunStore:
         if not summary and "segments" in record.get("tle_record", {}):
             record["tle_record"] = {key: value for key, value in record["tle_record"].items() if key != "segments"}
         if record["status"] == "running" and (directory / "progress.json").is_file():
-            record.update(read_json(directory / "progress.json"))
+            record.update(_read_progress(directory / "progress.json") or {})
         if record["status"] == "done":
             record["download_url"] = f"/api/jobs/{job_id}/download"
             if summary:
@@ -426,7 +438,10 @@ def _worker(directory):
         external_states = data[:, :3], data[:, 3:]
 
     def report(stage, progress):
-        write_json(directory / "progress.json", {"stage": stage, "progress": int(progress)})
+        try:
+            write_json(directory / "progress.json", {"stage": stage, "progress": int(progress)})
+        except PermissionError:
+            pass  # Status polls kept the previous file open for the whole backoff. The next report replaces it.
 
     summary = run_job(directory, cfg, external_states, report)
     write_json(directory / "summary.json", summary)

@@ -96,6 +96,7 @@ class Node:
         (self.temp / "sitecustomize.py").write_text(CHILD_SETUP, encoding="utf-8")
         self.cluster = self.state / "runtime" / "cluster"
         self.secrets = secrets
+        self.extra_env = {}
         self.logs = []
         self.process = None
         self.port = None
@@ -111,7 +112,7 @@ class Node:
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
                "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                "PYTHONPATH": os.pathsep.join(map(str, (self.temp, PROJECT))),
-               **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(self.temp))}
+               **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(self.temp)), **self.extra_env}
         env.pop("ORBIT_STUDIO_INSTALL_ROOT", None)
         command = [sys.executable, "-B", "-m", "stage2_web.server", "--port", "0"]
         self.process = subprocess.Popen(command, cwd=PROJECT, env=env, stdin=subprocess.DEVNULL,
