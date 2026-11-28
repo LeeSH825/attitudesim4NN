@@ -1,18 +1,46 @@
 """서버 시작 시 읽는 분산 모드 설정."""
 
 from dataclasses import dataclass
+import math
 import os
+from pathlib import Path
+
+from srcs.configs.paths import PROJECT_ROOT, RUNTIME_DIR, STATE_ROOT
 
 
 @dataclass(frozen=True)
 class ClusterSettings:
     enabled: bool = False
+    key_dir: Path | None = None
+    heartbeat_s: float = 10.0
 
 
-def read_cluster_settings() -> ClusterSettings:
+def read_cluster_settings(data_dir=None) -> ClusterSettings:
     mode = os.environ.get("ORBIT_STUDIO_CLUSTER_MODE", "")
     if mode in ("", "off"):
         return ClusterSettings()
-    if mode == "on":
-        return ClusterSettings(enabled=True)
-    raise ValueError("ORBIT_STUDIO_CLUSTER_MODE에는 빈 값, off 또는 on을 지정하세요.")
+    if mode != "on":
+        raise ValueError("ORBIT_STUDIO_CLUSTER_MODE에는 빈 값, off 또는 on을 지정하세요.")
+    configured = os.environ.get("ORBIT_STUDIO_CLUSTER_KEY_DIR")
+    if not configured and (not os.environ.get("ORBIT_STUDIO_STATE_DIR") or STATE_ROOT == PROJECT_ROOT):
+        raise ValueError("소스 실행에는 ORBIT_STUDIO_CLUSTER_KEY_DIR를 지정하세요.")
+    path = Path(configured) if configured else STATE_ROOT / "cluster-keys"
+    resolved = path.resolve()
+    # A settings-only read is also used by the mode parser. The server supplies its actual RunStore.
+    if data_dir is not None:
+        protected = [PROJECT_ROOT, Path(data_dir), STATE_ROOT / "data", STATE_ROOT / "runs",
+                     STATE_ROOT / "runtime", RUNTIME_DIR]
+        if not path.is_absolute() or resolved != path or any(
+            resolved.is_relative_to(p.resolve()) or p.resolve().is_relative_to(resolved) for p in protected
+        ):
+            raise ValueError(f"ORBIT_STUDIO_CLUSTER_KEY_DIR는 프로젝트·상태 데이터와 분리된 전용 폴더여야 합니다 ({path}).")
+        if path.exists():
+            from .keys import check_private
+            check_private(path, directory=True)
+    try:
+        interval = float(os.environ.get("ORBIT_STUDIO_CLUSTER_HEARTBEAT_S", "10"))
+    except ValueError:
+        interval = 0.0
+    if not math.isfinite(interval) or interval < 0.2:
+        raise ValueError("ORBIT_STUDIO_CLUSTER_HEARTBEAT_S에는 0.2 이상의 유한한 초를 지정하세요.")
+    return ClusterSettings(True, resolved, interval)

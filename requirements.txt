@@ -1,4 +1,5 @@
 bsk==2.12.2
+cryptography==50.0.2
 filelock==3.20.0
 numpy==2.3.1
 psutil==7.1.3

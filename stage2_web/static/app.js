@@ -1571,7 +1571,8 @@ function route() {
   const trainingGroups = page === "#filters";
   const experiments = page === "#experiments";
   const collections = page === "#collections";
-  const workspace = !history && !filter && !trainingGroups && !collections && !experiments;
+  const cluster = page === "#cluster";
+  const workspace = !history && !filter && !trainingGroups && !collections && !experiments && !cluster;
   const batch = page === "#workspace" && mode === "batch";
   get("workspace").hidden = !workspace;
   get("single-generation").hidden = !workspace || batch;
@@ -1581,8 +1582,9 @@ function route() {
   get("filter-workbench").hidden = !filter;
   get("filter-training-groups").hidden = !trainingGroups;
   get("filter-experiments").hidden = !experiments;
+  get("cluster-nodes").hidden = !cluster;
   for (const [linkId, active] of [["studio-link", workspace], ["history-link", history], ["collections-link", collections],
-    ["filter-link", filter || trainingGroups || experiments], ["single-mode-link", workspace && !batch], ["batch-mode-link", batch]]) {
+    ["cluster-link", cluster], ["filter-link", filter || trainingGroups || experiments], ["single-mode-link", workspace && !batch], ["batch-mode-link", batch]]) {
     const link = get(linkId);
     link.classList.toggle("active", active);
     if (active) link.setAttribute("aria-current", "page");
@@ -1592,6 +1594,7 @@ function route() {
   if (!batch) window.DatasetBatches.leave();
   if (!experiments) window.FilterExperiments.leave();
   if (!trainingGroups) window.FilterTrainingGroups.leave();
+  if (!cluster) window.ClusterNodes.leave();
   ++state.tabJobs;
   if (history) {
     if (location.hash.startsWith("#history/") && location.hash !== "#history/" + state.job?.id) {
@@ -1599,6 +1602,8 @@ function route() {
       result(null);
     } else if (state.job) result(state.job);
     refreshHistory();
+  } else if (cluster) {
+    window.ClusterNodes.open(mode, id);
   } else if (collections) {
     window.DatasetCollections.open(mode === "version" ? id : undefined);
   } else if (experiments) {

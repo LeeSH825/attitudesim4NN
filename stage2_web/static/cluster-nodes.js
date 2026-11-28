@@ -1,0 +1,356 @@
+(() => {
+  "use strict";
+  const container = document.getElementById("cluster-nodes");
+  const menuLink = document.getElementById("cluster-link");
+  const permissionNames = {read: "읽기", submit: "제출", execute: "실행", serve: "파일 제공", admin: "관리"};
+  const states = {pending: "승인 대기", online: "온라인", offline: "오프라인", revoked: "폐기",
+    rejected: "가입 거절", approved: "승인", active: "등록됨", unconfigured: "미구성", initializing: "네트워크 구성 중"};
+  const roles = {unconfigured: "미구성", coordinator: "조정자", agent: "에이전트"};
+  const warnings = {invalid_witness: "폐기 통지의 원장 서명을 확인하지 못했습니다.",
+    witness_ahead: "노드가 조정자보다 높은 원장 순번을 보고했습니다.",
+    witness_conflict: "같은 원장 순번의 해시가 서로 다릅니다.", ledger_regressed: "조정자의 원장 순번이 저장된 증인보다 낮습니다."};
+  const jobNames = {generate: "데이터 생성", train_single: "단일 학습", train_group: "그룹 학습"};
+  let view = null;
+  let csrf = "";
+
+  function el(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+  function section(title) {
+    const card = el("section", undefined, "card cluster-card");
+    card.append(el("h2", title));
+    return card;
+  }
+  function field(form, name, label, type = "text", value = "", required = true) {
+    const wrap = el("label", undefined, "field");
+    const input = el("input");
+    Object.assign(input, {name, type, required, value});
+    if (type === "password") input.autocomplete = "off";
+    wrap.append(el("span", label), input);
+    form.append(wrap);
+    return input;
+  }
+  function button(text, action, className = "button secondary") {
+    const control = el("button", text, className);
+    control.type = "button";
+    control.addEventListener("click", () => perform(control, action));
+    return control;
+  }
+  function message(node, text) {
+    node.textContent = text || "";
+    node.hidden = !text;
+  }
+  async function perform(control, action) {
+    const target = view;
+    if (!target || control.disabled) return;
+    message(target.feedback, "");
+    control.disabled = true;
+    try {
+      await action();
+      if (view === target) await refresh(target);
+    } catch (error) {
+      if (view === target) message(target.feedback, error.message);
+    } finally {
+      control.disabled = false;
+    }
+  }
+  function submit(form, title, run) {
+    const control = el("button", title, "button");
+    control.type = "submit";
+    form.append(control);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      perform(control, () => run(Object.fromEntries(new FormData(form))));
+    });
+  }
+  async function request(name, body) {
+    const options = {credentials: "same-origin", cache: "no-store", redirect: "error"};
+    if (body !== undefined) {
+      options.method = "POST";
+      options.headers = {"Content-Type": "application/json"};
+      if (csrf) options.headers["X-Orbit-CSRF"] = csrf;
+      options.body = JSON.stringify(body);
+    }
+    const response = await fetch("/api/cluster/" + name, options);
+    const data = await response.json();
+    if (!response.ok) {
+      if (data.reason === "operator_session_required" || data.reason === "csrf_failed") csrf = "";
+      const fingerprint = data.received_fingerprint || data.ca_fingerprint;
+      const detail = data.reason === "ca_fingerprint_mismatch" && fingerprint ? " 받은 지문 " + fingerprint : "";
+      throw new Error((data.error || "요청을 처리할 수 없습니다.") + detail);
+    }
+    return data;
+  }
+  async function login(code) {
+    const raw = code.trim();
+    const token = raw.includes("#cluster/login/") ? raw.split("#cluster/login/").pop() : raw;
+    const result = await request("session", {code: token});
+    csrf = result.csrf;
+  }
+  function loginCard() {
+    const card = section("운영자 로그인");
+    card.append(el("p", "이 PC 키 폴더의 operator-login.txt에서 로그인 주소를 열거나 여기에 붙여 넣으세요."));
+    const form = el("form");
+    const input = field(form, "code", "일회용 로그인 주소 또는 코드", "password");
+    submit(form, "로그인", ({code}) => { input.value = ""; return login(code); });
+    card.append(form);
+    return card;
+  }
+  function setup() {
+    const panels = el("div", undefined, "cluster-columns");
+    const create = section("네트워크 만들기");
+    const form = el("form");
+    field(form, "name", "네트워크 이름");
+    field(form, "label", "이 PC의 표시명");
+    field(form, "advertise_host", "광고 주소 (IP 또는 DNS)");
+    field(form, "bind_host", "바인드 주소", "text", "127.0.0.1");
+    const port = field(form, "port", "제어 포트", "number", "8443");
+    port.min = 0; port.max = 65535;
+    submit(form, "네트워크 만들기", data => request("network", {...data, port: Number(data.port)}));
+    create.append(form);
+    const join = section("네트워크에 참가");
+    const joinForm = el("form");
+    field(joinForm, "label", "이 PC의 표시명");
+    field(joinForm, "endpoint", "조정자 주소 (호스트:포트)");
+    field(joinForm, "ca_fingerprint", "별도로 받은 CA SHA-256 지문");
+    const code = field(joinForm, "invite_code", "초대 코드", "password");
+    submit(joinForm, "참가 요청", async data => {
+      await request("join", data);
+      code.value = "";
+    });
+    join.append(joinForm);
+    panels.append(create, join);
+    return panels;
+  }
+  function date(value) {
+    if (value == null) return "아직 없음";
+    return new Date(typeof value === "number" ? value * 1000 : value).toLocaleString("ko-KR");
+  }
+  function invitation() {
+    const card = section("일회용 초대");
+    const form = el("form");
+    field(form, "memo", "표시용 메모", "text", "", false);
+    const ttl = field(form, "ttl_s", "유효 시간 (초)", "number", "86400");
+    ttl.min = 1; ttl.max = 604800;
+    const result = el("div");
+    submit(form, "초대 발급", async data => {
+      const invite = await request("invite", {memo: data.memo, ttl_s: Number(data.ttl_s)});
+      const code = el("code", invite.invite_code);
+      result.replaceChildren(el("p", "이 화면에서만 확인할 수 있습니다. 만료 " + date(invite.expires_at)),
+        code, button("코드 복사", () => navigator.clipboard.writeText(code.textContent), "mini-button"));
+    });
+    card.append(form, result);
+    return card;
+  }
+  function permissionEditor(values) {
+    const box = el("fieldset", undefined, "cluster-permissions");
+    box.append(el("legend", "권한 선택"));
+    for (const [name, label] of Object.entries(permissionNames)) {
+      const item = el("label");
+      const check = el("input");
+      Object.assign(check, {type: "checkbox", value: name, checked: values.includes(name)});
+      item.append(check, document.createTextNode(label));
+      box.append(item);
+    }
+    return box;
+  }
+  function selected(box) {
+    return Array.from(box.querySelectorAll("input:checked"), input => input.value);
+  }
+  function pendingRow(record) {
+    const row = el("article", undefined, "cluster-row");
+    const permissions = permissionEditor([]);
+    row.append(el("h3", record.label), el("p", "공개 키 SHA-256 지문"), el("code", record.public_key_sha256), permissions,
+      button("가입 승인", () => request("approve", {enrollment_id: record.enrollment_id, permissions: selected(permissions)})),
+      button("가입 거절", () => request("reject", {enrollment_id: record.enrollment_id})));
+    return row;
+  }
+  function details(rows) {
+    const list = el("dl", undefined, "cluster-details");
+    for (const [label, value] of rows) {
+      if (value === null || value === undefined || value === "") continue;
+      list.append(el("dt", label), el("dd", String(value)));
+    }
+    return list;
+  }
+  function dataSize(bytes) {
+    return bytes == null ? "미상" : (bytes / 1024 ** 3).toLocaleString("ko-KR", {maximumFractionDigits: 2}) + " GiB";
+  }
+  function describeNode(node) {
+    const c = node.capabilities || {};
+    const slot = key => c.slots?.[key] ? c.slots[key].used + " / " + c.slots[key].total : "미상";
+    const referenceStates = {ready: "준비됨", missing: "누락", unknown: "확인 필요"};
+    const ref = c.reference_data;
+    return details([
+      ["고정 노드 ID", node.node_id], ["연결 상태", states[node.state] || node.state],
+      ["조정자 마지막 수신", date(node.last_seen)], ["권한", node.permissions.map(p => permissionNames[p]).join(" · ") || "없음"],
+      ["앱 · 프로토콜 버전", c.app_version ? c.app_version + " · v" + c.protocol_version : "미상"],
+      ["지원 작업", c.job_kinds?.map(k => jobNames[k] || k).join(" · ")],
+      ["생성 슬롯 (사용 / 전체)", slot("generate")], ["학습 슬롯 (사용 / 전체)", slot("train")],
+      ["평가 워커 (사용 / 예약)", c.evaluation ? c.evaluation.used + " / " + c.evaluation.reserved : "미상"],
+      ["논리 CPU · 사용률", c.cpu_count ? c.cpu_count + "개 · " + c.cpu_percent + "%" : "미상"],
+      ["사용 가능 메모리", dataSize(c.memory_available)], ["디스크 여유", dataSize(c.disk_free)],
+      ["참조 데이터", ref ? [referenceStates[ref.state] || ref.state, ref.reason].filter(Boolean).join(" · ") : "미상"],
+      ["보고한 원장 순번", node.witness_seq], ["증인 경고", warnings[node.witness_warning] || node.witness_warning],
+    ]);
+  }
+  function nodeRow(node, coordinator) {
+    const row = el("article", undefined, "cluster-row");
+    const info = el("div");
+    row.append(el("h3", node.display_no + "번 · " + node.label), info);
+    let controls;
+    let lastPermissions;
+    return {row, update(value) {
+      info.replaceChildren(describeNode(value));
+      const permissions = JSON.stringify(value.permissions);
+      if (coordinator && value.state !== "revoked" && lastPermissions !== permissions) {
+        controls?.remove();
+        controls = el("div");
+        const editor = permissionEditor(value.permissions);
+        controls.append(editor, button("권한 저장", () => request("permissions", {node_id: node.node_id, permissions: selected(editor)})),
+          button("노드 폐기", async () => {
+            if (window.confirm(node.label + " 노드의 모든 인증서를 폐기할까요?")) await request("revoke", {node_id: node.node_id});
+          }));
+        row.append(controls);
+        lastPermissions = permissions;
+      }
+      if (value.state === "revoked") controls?.remove();
+    }};
+  }
+  function syncRows(block, records, key, make) {
+    const keep = new Set();
+    for (const record of records) {
+      const id = record[key];
+      keep.add(id);
+      let item = block.items.get(id);
+      if (!item) {
+        item = make(record);
+        block.items.set(id, item);
+        block.card.append(item.row);
+      }
+      item.update?.(record);
+    }
+    for (const [id, item] of block.items) {
+      if (!keep.has(id)) { item.row.remove(); block.items.delete(id); }
+    }
+    block.empty.hidden = records.length > 0;
+  }
+  function listing(title, emptyText) {
+    const card = section(title);
+    const empty = el("p", emptyText);
+    card.append(empty);
+    return {card, empty, items: new Map()};
+  }
+  function build(target, status, mode) {
+    const {content} = target;
+    content.replaceChildren();
+    if (mode === "off") { content.append(el("p", "분산 모드가 꺼져 있습니다.")); return; }
+    if (mode === "login") { content.append(loginCard()); return; }
+    const local = section("이 PC");
+    target.identity = el("div");
+    local.append(target.identity);
+    if (status.node_id && status.state !== "revoked") local.append(button("인증서 갱신", () => request("renew", {})));
+    content.append(local);
+    if (status.role === "unconfigured" || status.state === "rejected") {
+      content.append(setup());
+      return;
+    }
+    if (status.role === "coordinator") {
+      target.pending = listing("승인 대기", "승인 대기 중인 요청이 없습니다.");
+      content.append(invitation(), target.pending.card);
+    }
+    target.nodes = listing("등록 노드", "표시할 노드가 없습니다.");
+    content.append(target.nodes.card);
+  }
+  async function refresh(target) {
+    const generation = ++target.generation;
+    const current = () => view === target && generation === target.generation;
+    try {
+      const status = await request("status");
+      if (!current()) return;
+      menuLink.hidden = !status.enabled;
+      let sessionError = "";
+      if (!status.session) csrf = "";
+      if (status.session && !csrf) {
+        try {
+          const session = await request("session");
+          if (!current()) return;
+          csrf = session.csrf;
+        } catch (error) {
+          if (!current()) return;
+          sessionError = error.message;
+        }
+      }
+      const mode = !status.enabled ? "off" : (!status.session || !csrf) ? "login" : "nodes";
+      const layout = [mode, status.role, !!status.node_id, status.state === "revoked", status.state === "rejected"].join("/");
+      if (layout !== target.layout) {
+        target.layout = layout;
+        target.pending = target.nodes = target.identity = null;
+        build(target, status, mode);
+      }
+      message(target.warning, [sessionError, status.error, warnings[status.witness_warning] || status.witness_warning].filter(Boolean).join(" · "));
+      if (mode !== "nodes") return;
+      target.identity.replaceChildren(details([
+        ["역할", roles[status.role] || status.role], ["네트워크 이름", status.name],
+        ["조정자 주소", status.endpoint], ["CA SHA-256 지문", status.ca_fingerprint],
+        ["이 PC의 상태", states[status.state] || status.state], ["이 PC의 노드 ID", status.node_id],
+        ["가입 공개 키 SHA-256 지문", status.public_key_sha256],
+        ["클러스터 상태 경로", status.state_dir], ["개인 키 폴더", status.key_dir],
+      ]));
+      if (target.pending) {
+        const {enrollments} = await request("enrollments");
+        if (!current()) return;
+        syncRows(target.pending, enrollments, "enrollment_id", r => ({row: pendingRow(r)}));
+      }
+      if (target.nodes) {
+        const readable = status.role === "coordinator" || (status.state !== "revoked" && status.permissions?.includes("read"));
+        target.nodes.card.hidden = !readable;
+        if (readable) {
+          const {nodes} = await request("nodes");
+          if (current()) syncRows(target.nodes, nodes, "node_id", r => nodeRow(r, status.role === "coordinator"));
+        }
+      }
+    } catch (error) {
+      if (current()) message(target.warning, error.message);
+    }
+  }
+  function leave() {
+    if (!view) return;
+    clearTimeout(view.timer);
+    view = null;
+    container.replaceChildren();
+  }
+  async function open(mode, id) {
+    if (mode === "login") history.replaceState(history.state, "", "#cluster");
+    leave();
+    const title = el("h1", "노드 네트워크");
+    title.id = "cluster-title";
+    const tabs = el("nav", undefined, "generation-modes");
+    tabs.setAttribute("aria-label", "노드 네트워크");
+    const tab = el("a", "노드");
+    tab.href = "#cluster";
+    tab.setAttribute("aria-current", "page");
+    tabs.append(tab);
+    const warning = el("p", "", "alert");
+    const feedback = el("p", "", "alert");
+    for (const item of [warning, feedback]) { item.hidden = true; item.setAttribute("role", "alert"); }
+    const content = el("div", undefined, "cluster-content");
+    container.replaceChildren(title, tabs, warning, feedback, content);
+    const target = {warning, feedback, content, generation: 0};
+    view = target;
+    if (mode === "login" && id) {
+      try { await login(id); } catch (error) { message(feedback, error.message); }
+    }
+    async function poll() {
+      if (view !== target) return;
+      if (!document.hidden) await refresh(target);
+      if (view === target) target.timer = setTimeout(poll, 3500);
+    }
+    await poll();
+  }
+  window.ClusterNodes = {open, leave};
+  request("status").then(status => { menuLink.hidden = !status.enabled; }).catch(() => {});
+})();

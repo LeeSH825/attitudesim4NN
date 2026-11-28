@@ -7,7 +7,8 @@ r"""0단계 HTTP 제출 계약과 이전 로컬 ID의 읽기·복구 회귀 시�
     $env:TMPDIR = $env:TEMP
     New-Item -ItemType Directory -Force $env:TEMP | Out-Null
     $env:ORBIT_STUDIO_STATE_DIR = Join-Path $PWD ('.tmp\fast-' + [guid]::NewGuid().ToString('N'))
-    $py = (Resolve-Path '..\..\my_filter\.venv\Scripts\python.exe').Path
+    # 별도 worktree에서 실행할 때는 원래 저장소의 가상환경 절대 경로를 쓴다.
+    $py = (Resolve-Path '.\.venv\Scripts\python.exe').Path
     & $py -B -m unittest checks.test_stage0_services checks.test_stage0_cluster
 """
 

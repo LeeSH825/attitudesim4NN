@@ -1,0 +1,160 @@
+"""로컬 Host 검사를 통과한 요청과 이 PC의 운영자 세션을 연결한다."""
+
+from contextlib import contextmanager
+from http.cookies import CookieError, SimpleCookie
+import json
+import sys
+from threading import Condition
+
+from .errors import ClusterError
+from .keys import PrivateAccessError
+from .operator import OperatorSessions
+
+
+class LocalCluster:
+    def __init__(self, settings, store, port):
+        self.runtime = self.sessions = None
+        self.requests = Condition()
+        self.closing = False
+        self.active = 0
+        self.start_error = None
+        try:
+            from .runtime import Runtime
+            self.sessions = OperatorSessions(settings.key_dir, port)
+            print(f"운영자 로그인 파일 {self.sessions.file}", flush=True)
+            self.runtime = Runtime(settings, store, store.training)
+            self.runtime.start()
+        except Exception as exc:
+            # Only controlled diagnostics cross the unauthenticated status boundary.
+            self.start_error = str(exc) if isinstance(exc, ClusterError) else "분산 노드 시작에 실패했습니다."
+            if isinstance(exc, PrivateAccessError):
+                print(str(exc), file=sys.stderr, flush=True)
+
+    def status(self, authenticated):
+        data = self.runtime.status() if self.runtime else {}
+        diagnostic = data.pop("key_diagnostic", None)
+        if not authenticated:
+            data = {k: data[k] for k in ("role", "error", "reason") if k in data}
+        elif diagnostic:
+            data["error"] = diagnostic
+        if self.start_error:
+            data["error"] = self.start_error
+        return {"role": "unconfigured", **data, "enabled": True, "session": authenticated}
+
+    @contextmanager
+    def serving(self):
+        with self.requests:
+            if self.closing:
+                raise ClusterError("cluster_unavailable", 503)
+            self.active += 1
+        try:
+            yield
+        finally:
+            with self.requests:
+                self.active -= 1
+                self.requests.notify_all()
+
+    def close(self):
+        with self.requests:
+            self.closing = True
+            self.requests.wait_for(lambda: self.active == 0)
+        if self.runtime:
+            self.runtime.close()
+
+
+def _cookie(handler):
+    try:
+        parsed = SimpleCookie(handler.headers.get("Cookie", ""))
+        entry = parsed.get("orbit_operator")
+        return entry.value if entry else None
+    except CookieError:
+        return None
+
+
+def _body(handler):
+    if handler.headers.get_content_type() != "application/json":
+        raise ClusterError("invalid_request", 415)
+    if handler.headers.get("Transfer-Encoding") or len(handler.headers.get_all("Content-Length", [])) != 1:
+        raise ClusterError("invalid_request", 400)
+    try:
+        length = int(handler.headers["Content-Length"])
+        if not 0 < length <= 65536:
+            raise ClusterError("invalid_request", 413)
+        value = json.loads(handler.rfile.read(length).decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError
+    except (UnicodeError, ValueError, RecursionError):
+        raise ClusterError("invalid_request") from None
+    return value
+
+
+def _dispatch(handler, cluster, name):
+    method = handler.command
+    if cluster is None:
+        if (method, name) == ("GET", "status"):
+            return {"enabled": False}
+        raise ClusterError("not_found", 404)
+    mutation = method in ("POST", "DELETE")
+    recover_session = (method, name) == ("GET", "session")
+    if mutation or recover_session:
+        if handler.headers.get_all("Sec-Fetch-Site", []) not in ([], ["same-origin"]):
+            raise ClusterError("origin_rejected", 403)
+    if recover_session:
+        origin = handler.headers.get_all("Origin", [])
+        if origin and origin != ["http://" + handler.headers["Host"].lower()]:
+            raise ClusterError("origin_rejected", 403)
+    if mutation:
+        origins = {f"http://{host}:{handler.server.server_port}" for host in ("localhost", "127.0.0.1")}
+        supplied = handler.headers.get_all("Origin", [])
+        if len(supplied) != 1 or supplied[0] not in origins:
+            raise ClusterError("origin_rejected", 403)
+        if handler.headers.get_content_type() != "application/json":
+            raise ClusterError("invalid_request", 415)
+    if (method, name) == ("POST", "session"):
+        if not cluster.sessions:
+            raise ClusterError("cluster_unavailable", 503)
+        body = _body(handler)
+        if set(body) != {"code"}:
+            raise ClusterError("invalid_request")
+        cookie, csrf = cluster.sessions.login(body["code"])
+        handler._json(200, {"csrf": csrf}, cookie=f"orbit_operator={cookie}; HttpOnly; SameSite=Strict; Path=/api/cluster")
+        return None
+    token = cluster.sessions and cluster.sessions.authenticate(
+        _cookie(handler), handler.headers.get("X-Orbit-CSRF"), mutation=mutation)
+    if (method, name) == ("GET", "status"):
+        return cluster.status(bool(token))
+    if not token:
+        raise ClusterError("operator_session_required", 401)
+    if recover_session:
+        return {"csrf": token}
+    if method == "GET" and name in ("nodes", "enrollments"):
+        body = {}
+    elif method == "POST" and name in ("network", "join", "invite", "approve", "reject", "permissions",
+                                       "revoke", "renew", "jobs", "invite_revoke"):
+        body = _body(handler)
+    else:
+        raise ClusterError("not_found", 404)
+    if not cluster.runtime or cluster.start_error:
+        raise ClusterError("cluster_unavailable", 503)
+    return cluster.runtime.action(name, body)
+
+
+def dispatch(handler, cluster, name):
+    try:
+        if cluster is None:
+            result = _dispatch(handler, None, name)
+        else:
+            # Drain in-flight enrollment and operator writes before releasing own_storage.
+            handler.connection.settimeout(10)
+            with cluster.serving():
+                result = _dispatch(handler, cluster, name)
+        if result is not None:
+            handler._json(200, result)
+    except ClusterError as exc:
+        # Signed revocation notices and enrollment challenges belong to the TLS peer.
+        visible = {k: v for k, v in exc.details.items() if k in ("received_fingerprint", "ca_fingerprint")}
+        handler._json(exc.status, {**visible, "error": str(exc), "reason": exc.reason})
+    except PrivateAccessError as exc:
+        handler._json(403, {"error": str(exc), "reason": "insecure_key_permissions"})
+    except Exception:
+        handler._json(500, {"error": "노드 요청 처리 중 오류가 발생했습니다.", "reason": "internal_error"})

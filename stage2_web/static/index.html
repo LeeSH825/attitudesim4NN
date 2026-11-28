@@ -13,6 +13,7 @@
     <link rel="stylesheet" href="/static/dataset-collections.css" />
     <link rel="stylesheet" href="/static/filter-experiments.css" />
     <link rel="stylesheet" href="/static/stage9-training.css" />
+    <link rel="stylesheet" href="/static/cluster-nodes.css" />
     <script src="/static/visuals.js" defer></script>
     <script src="/static/attitude-window.js" defer></script>
     <script src="/static/run-settings.js" defer></script>
@@ -28,6 +29,7 @@
     <script src="/static/filter-experiments.js" defer></script>
     <script src="/static/dataset-batches.js" defer></script>
     <script src="/static/dataset-collections.js" defer></script>
+    <script src="/static/cluster-nodes.js" defer></script>
     <script src="/static/app.js" defer></script>
     <script src="/static/release-updates.js" defer></script>
   </head>
@@ -52,6 +54,7 @@
           <a class="nav-link" id="filter-link" href="#filter"
             ><i data-icon="signal"></i>필터 분석</a
           >
+          <a class="nav-link" id="cluster-link" href="#cluster" hidden>노드 네트워크</a>
         </nav>
         <div class="header-tools">
           <label class="theme-setting">
@@ -261,6 +264,7 @@
       <section id="filter-workbench" hidden aria-labelledby="filter-title"></section>
       <section id="filter-training-groups" hidden aria-labelledby="ft-title"></section>
       <section id="filter-experiments" hidden aria-labelledby="exp-title"></section>
+      <section id="cluster-nodes" hidden aria-labelledby="cluster-title"></section>
       <footer>
         <span class="footer-brand">Orbit Studio</span><span>데이터 생성</span>
       </footer>

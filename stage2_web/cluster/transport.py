@@ -1,0 +1,217 @@
+"""노드 사이의 TLS 연결, 요청 크기 제한 및 고정 경로의 JSON 통신."""
+
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import threading
+from urllib.parse import urlsplit
+
+from .errors import ClusterError
+from .keys import read_secret
+
+
+ROUTES = {
+    ("GET", "/v1/ca"), ("POST", "/v1/enroll"), ("POST", "/v1/enroll/status"),
+    ("POST", "/v1/enroll/certificate"), ("POST", "/v1/renew"),
+    ("GET", "/v1/nodes"), ("POST", "/v1/jobs"), ("POST", "/v1/heartbeat"),
+}
+MAX_BODY = 65536
+TIMEOUT = 5
+
+
+def host_name(value):
+    """Return a single IP address or DNS name suitable for the certificate SAN."""
+    if not isinstance(value, str) or not value or not value.isascii() or len(value) > 253:
+        raise ClusterError("invalid_request")
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        if not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
+                   for part in value.split(".")):
+            raise ClusterError("invalid_request") from None
+        return value.lower()
+
+
+def endpoint_for(host, port):
+    if type(port) is not int or not 0 <= port <= 65535:
+        raise ClusterError("invalid_request")
+    host = host_name(host)
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def parse_endpoint(value):
+    if not isinstance(value, str) or not value or len(value) > 270 or not value.isascii():
+        raise ClusterError("invalid_request")
+    try:
+        parts = urlsplit("//" + value)
+        host, port = host_name(parts.hostname), parts.port
+        if not port or endpoint_for(host, port).lower() != value.lower():
+            raise ValueError
+    except ValueError:
+        raise ClusterError("invalid_request") from None
+    return host, port
+
+
+def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None, key=None):
+    """Use only the enrolled CA. Unauthenticated TLS is limited to fetching its public PEM."""
+    method = "GET" if body is None else "POST"
+    if (method, path) not in ROUTES or ca_certificate is None and path != "/v1/ca":
+        raise ClusterError("invalid_request")
+    host, port = parse_endpoint(endpoint)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    if ca_certificate is None:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    else:
+        context.load_verify_locations(cadata=ca_certificate)
+    if certificate is not None:
+        read_secret(key)
+        context.load_cert_chain(certificate, key)
+    connection = http.client.HTTPSConnection(host, port, context=context, timeout=TIMEOUT)
+    try:
+        wire = None if body is None else json.dumps(body, allow_nan=False).encode()
+        connection.request(method, path, wire, {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.headers.get_content_type() != "application/json":
+            raise ClusterError("invalid_response", 502)
+        wire = response.read(4 * 1024 * 1024 + 1)
+        if len(wire) > 4 * 1024 * 1024:
+            raise ClusterError("invalid_response", 502)
+        try:
+            data = json.loads(wire)
+        except (UnicodeError, ValueError, RecursionError):
+            raise ClusterError("invalid_response", 502) from None
+        if not isinstance(data, dict):
+            raise ClusterError("invalid_response", 502)
+        if response.status != 200:
+            reason = data.get("reason")
+            if not isinstance(reason, str) or not re.fullmatch("[a-z_]{1,64}", reason):
+                raise ClusterError("invalid_response", 502)
+            details = {"witness": data["witness"]} if "witness" in data else {}
+            raise ClusterError(reason, response.status, **details)
+        return data
+    except ssl.SSLCertVerificationError:
+        raise ClusterError("coordinator_untrusted", 502) from None
+    except (OSError, http.client.HTTPException):
+        raise ClusterError("coordinator_unreachable", 503) from None
+    finally:
+        connection.close()
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def send_error(self, code, message=None, explain=None):
+        # Parser failures must never echo arbitrary request lines or methods.
+        wire = json.dumps(ClusterError("invalid_request").payload(), ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(wire)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(wire)
+
+    def log_message(self, *args):
+        # BaseHTTPRequestHandler includes the untrusted request target in its default log.
+        pass
+
+    def log_request(self, code="-", size="-"):
+        method = self.command if self.command in {"GET", "POST"} else "OTHER"
+        path = self.path if (method, self.path) in ROUTES else "/unknown"
+        print(f"cluster {method} {path} {code}", flush=True)
+
+    def handle_one_request(self):
+        self.path = ""
+        super().handle_one_request()
+
+    def _serve(self):
+        try:
+            peer = self.connection.getpeercert(binary_form=True)
+            if not peer and (self.command, self.path) not in {
+                ("GET", "/v1/ca"), ("POST", "/v1/enroll"), ("POST", "/v1/enroll/status"),
+                ("POST", "/v1/enroll/certificate"),
+            }:
+                raise ClusterError("client_certificate_required", 401)
+            body = {}
+            if self.command == "POST":
+                if (self.headers.get_content_type() != "application/json"
+                        or self.headers.get("Transfer-Encoding")
+                        or len(self.headers.get_all("Content-Length", [])) != 1):
+                    raise ClusterError("invalid_request")
+                length = self.headers["Content-Length"]
+                if not length.isascii() or not length.isdigit() or len(length) > 8:
+                    raise ClusterError("invalid_request")
+                if not 0 < int(length) <= MAX_BODY:
+                    raise ClusterError("invalid_request", 413)
+                try:
+                    body = json.loads(self.rfile.read(int(length)))
+                except (UnicodeError, ValueError, RecursionError):
+                    raise ClusterError("invalid_request") from None
+                if not isinstance(body, dict):
+                    raise ClusterError("invalid_request")
+            data = self.server.coordinator.dispatch(self.command, self.path, body, peer)
+            code = 200
+        except ClusterError as err:
+            code = err.status
+            data = {"reason": err.reason, "error": str(err), **err.details}
+        except Exception:
+            code = 500
+            data = {"reason": "internal_error", "error": "조정자 요청 처리에 실패했습니다."}
+        wire = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(wire)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(wire)
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _serve
+
+
+class Listener(ThreadingHTTPServer):
+    """Bind a raw socket first. Each worker negotiates its own bounded TLS handshake."""
+
+    # On Windows SO_REUSEADDR allows a second live server to bind to the same port.
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = False
+    block_on_close = True
+
+    def __init__(self, host, port):
+        self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        super().__init__((host, port), _Handler)
+        self.thread = None
+
+    def start(self, coordinator, certificate, key, ca_certificate):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        read_secret(key)
+        context.load_cert_chain(certificate, key)
+        context.load_verify_locations(cadata=ca_certificate)
+        context.verify_mode = ssl.CERT_OPTIONAL
+        self.context = context
+        self.coordinator = coordinator
+        self.thread = threading.Thread(target=self.serve_forever, args=(0.1,),
+                                       name="cluster-coordinator", daemon=True)
+        self.thread.start()
+
+    def process_request_thread(self, request_socket, client_address):
+        try:
+            request_socket.settimeout(10)
+            with self.context.wrap_socket(request_socket, server_side=True) as connection:
+                self.finish_request(connection, client_address)
+        except (OSError, ValueError):
+            pass
+        finally:
+            request_socket.close()
+
+    def close(self):
+        if self.thread is not None:
+            self.shutdown()
+            self.thread.join()
+        self.server_close()

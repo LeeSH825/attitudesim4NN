@@ -44,7 +44,9 @@ class ClusterTest(unittest.TestCase):
 
     def test_startup_rejects_mode_before_storage_or_port(self):
         script = """
-            import sys
+            import os, sys
+            from pathlib import Path
+            os.environ["ORBIT_STUDIO_CLUSTER_KEY_DIR"] = str(Path.cwd() / "unsafe-keys")
             def guard(event, args):
                 if event == "socket.__new__":
                     raise AssertionError("설정 검사 전에 소켓을 열었습니다.")
@@ -52,7 +54,7 @@ class ClusterTest(unittest.TestCase):
             from stage2_web.server import main
             main()
         """
-        for value, message in (("on", "분산 노드 실행을 지원하지 않습니다"),
+        for value, message in (("on", "ORBIT_STUDIO_CLUSTER_KEY_DIR"),
                                ("invalid", "ORBIT_STUDIO_CLUSTER_MODE")):
             with self.subTest(value=value):
                 result = self.child(script, value)
@@ -61,7 +63,7 @@ class ClusterTest(unittest.TestCase):
 
     def test_skeleton_import_has_no_side_effects(self):
         result = self.child("""
-            import importlib, os, sys, threading
+            import importlib, os, pkgutil, sys, threading
             before = threading.enumerate()
             def guard(event, args):
                 if event in {"os.mkdir", "socket.__new__"} or (
@@ -70,8 +72,8 @@ class ClusterTest(unittest.TestCase):
                     raise AssertionError(event)
             sys.addaudithook(guard)
             import stage2_web.cluster
-            for module in ("config", "coordinator", "agent", "artifacts", "transfer", "executors"):
-                importlib.import_module("stage2_web.cluster." + module)
+            for module in pkgutil.walk_packages(stage2_web.cluster.__path__, "stage2_web.cluster."):
+                importlib.import_module(module.name)
             assert threading.enumerate() == before
             assert {"torch", "Basilisk"}.isdisjoint(sys.modules)
         """)

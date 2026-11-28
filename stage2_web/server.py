@@ -58,22 +58,31 @@ class ClientError(Exception):
 
 class Handler(BaseHTTPRequestHandler):
     def __init__(self, *args, store, catalog_path=SPACECRAFT_CATALOG_PATH,
-                 ground_station_catalog_path=GROUND_STATION_CATALOG_PATH, updates=None, **kwargs):
+                 ground_station_catalog_path=GROUND_STATION_CATALOG_PATH, updates=None, cluster=None, **kwargs):
         self.store = store
         self.catalog_path = catalog_path
         self.ground_station_catalog_path = ground_station_catalog_path
         self.updates = updates
+        self.cluster = cluster
         super().__init__(*args, **kwargs)
 
-    def _json(self, status, data):
+    def _json(self, status, data, *, cookie=None):
         body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def log_request(self, code="-", size="-"):
+        if getattr(self, "path", "").startswith("/api/cluster/"):
+            self.log_message("%s /api/cluster/ %s", self.command, code)
+        else:
+            super().log_request(code, size)
 
     def _length(self, maximum):
         try:
@@ -126,6 +135,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(403, "로컬 서버 주소로 접속하세요.")
         url = urlsplit(self.path)
         path = unquote(url.path)
+        if path.startswith("/api/cluster/"):
+            from .cluster.web import dispatch
+            return dispatch(self, self.cluster, path[len("/api/cluster/"):])
         if self.command in ("POST", "DELETE"):
             origin = self.headers.get("Origin")
             if origin is not None and origin.lower() not in {f"http://{host}" for host in hosts}:
@@ -544,11 +556,9 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=RUNTIME_DIR)
     args = parser.parse_args()
     try:
-        settings = read_cluster_settings()
+        settings = read_cluster_settings(args.data_dir)
     except ValueError as exc:
         parser.error(str(exc))
-    if settings.enabled:
-        parser.error("0단계에서는 분산 노드 실행을 지원하지 않습니다. 로컬 실행에는 off를 지정하세요.")
     # Reserve the local port before a new instance touches persistent job history.
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler, bind_and_activate=False) as server:
         server.server_bind()
@@ -556,11 +566,23 @@ def main():
         with own_storage(args.data_dir):
             store = RunStore(args.data_dir)
             updates = ReleaseUpdates(os.environ.get("ORBIT_STUDIO_INSTALL_ROOT"))
-            server.RequestHandlerClass = partial(Handler, store=store, updates=updates)
+            cluster = None
+            if settings.enabled:
+                from .cluster.web import LocalCluster
+                cluster = LocalCluster(settings, store, server.server_port)
+            server.RequestHandlerClass = partial(Handler, store=store, updates=updates, cluster=cluster)
             print(f"Stage 2 workspace: http://127.0.0.1:{server.server_port}/", flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:
                 pass
             finally:
-                store.close()
+                try:
+                    if cluster:
+                        cluster.close()
+                finally:
+                    store.close()
+
+
+if __name__ == "__main__":
+    main()

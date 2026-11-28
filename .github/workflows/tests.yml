@@ -46,6 +46,7 @@ jobs:
         run: python -B -m checks.stage0_ci support-data
       - run: python -B -m unittest checks.test_stage9_groups checks.test_web_publish checks.test_release_web
       - run: python -B -m unittest checks.test_stage0_services checks.test_stage0_cluster
+      - run: python -B -m unittest checks.test_stage1_cluster_logic checks.test_stage1_cluster_e2e
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
