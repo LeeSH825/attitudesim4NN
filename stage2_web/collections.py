@@ -12,7 +12,7 @@ from srcs.datasets.split import as_utc
 from srcs.datasets.windows import profile_filename
 
 from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, saved_file, validate_input_profiles
-from .runs import read_json, saved_settings
+from .runs import inventory_changed, read_json, saved_settings
 
 
 class CollectionConflictError(ValueError):
@@ -63,23 +63,9 @@ def _run_physics(root):
     return config, output
 
 
-def _read_member(root, manifest, info):
-    if not _positive_number(manifest.get("duration_s")) or not _positive_number(manifest.get("window_s")):
-        raise ValueError("원본 센서 데이터의 운용 기간과 창 길이를 확인하세요.")
-    windows = _window_refs(manifest)
-    lock_path = saved_file(root / "split_lock.json")
-    lock, lock_hash = {}, None
-    if lock_path.is_file():
-        lock = read_json(lock_path)
-        lock_hash = sha256_file(lock_path)
-    if manifest.get("split_sha256") and manifest["split_sha256"] != lock_hash:
-        raise CollectionConflictError("원본의 분할 기록이 센서 데이터 생성 후 변경되었습니다.")
-    protocol = saved_file(root / "protocol.json")
-    protocol_hash = sha256_file(protocol) if protocol.is_file() else None
-    if manifest.get("protocol_sha256") and protocol_hash != manifest["protocol_sha256"]:
-        raise CollectionConflictError("센서 생성 프로토콜이 원본 기록과 다릅니다.")
-
-    config, output = _run_physics(root) if info["source"] == "workbench" else ({}, None)
+def member_origin_fields(root, manifest, lock, source):
+    """Read the grouping evidence used by both collection previews and portable provenance."""
+    config, output = _run_physics(root) if source == "workbench" else ({}, None)
     spacecraft = (config.get("spacecraft") or {}).get("model_tag")
     satellite = (config.get("tle") or {}).get("satellite_id") if config.get("orbit_source") == "tle" else None
     orbit_keys = ([f"tag:{spacecraft.casefold()}"] if spacecraft else [])
@@ -96,6 +82,33 @@ def _read_member(root, manifest, info):
     if manifest.get("source_parent_id") and lock.get("physical_parent_id") not in (None, parent):
         raise CollectionConflictError("센서 데이터와 분할 기록의 물리 시나리오가 다릅니다.")
     origins = ([f"parent:{parent}"] if parent else []) + ([output] if output else [])
+    return {
+        "source_parent_id": parent, "output_fingerprint": output, "scenario_id": output or (origins or [None])[0],
+        "spacecraft": spacecraft, "satellite_id": satellite, "epoch_utc": epoch, "end_utc": end,
+        "duration_s": duration, "_origins": origins, "_orbit_keys": orbit_keys,
+        "orbit_source": config.get("orbit_source"), "attitude_model": (config.get("attitude") or {}).get("model"),
+        "magnetic_model": (config.get("magnetic_field") or {}).get("model"),
+    }
+
+
+def _read_member(root, manifest, info):
+    if not _positive_number(manifest.get("duration_s")) or not _positive_number(manifest.get("window_s")):
+        raise ValueError("원본 센서 데이터의 운용 기간과 창 길이를 확인하세요.")
+    windows = _window_refs(manifest)
+    lock_path = saved_file(root / "split_lock.json")
+    lock, lock_hash = {}, None
+    if lock_path.is_file():
+        lock = read_json(lock_path)
+        lock_hash = sha256_file(lock_path)
+    if manifest.get("split_sha256") and manifest["split_sha256"] != lock_hash:
+        raise CollectionConflictError("원본의 분할 기록이 센서 데이터 생성 후 변경되었습니다.")
+    protocol = saved_file(root / "protocol.json")
+    protocol_hash = sha256_file(protocol) if protocol.is_file() else None
+    if manifest.get("protocol_sha256") and protocol_hash != manifest["protocol_sha256"]:
+        raise CollectionConflictError("센서 생성 프로토콜이 원본 기록과 다릅니다.")
+
+    identity = member_origin_fields(root, manifest, lock, info["source"])
+    origins, epoch = identity["_origins"], identity["epoch_utc"]
     if not origins:
         raise ValueError("궤도·자세 참값 원본을 식별할 수 없어 이 데이터셋을 분할할 수 없습니다.")
     # 개별 창의 동일한 참값과 자기장도 연결한다. 서로 다른 출처 표기를 한 복사본을 포함한다.
@@ -107,14 +120,13 @@ def _read_member(root, manifest, info):
     if not isinstance(channels, dict) or not any(channels.get(kind) for kind in ("gyro", "mag")):
         raise ValueError("이 데이터셋에는 저장된 센서 프로필이 없습니다.")
     return {
-        **info, "source_parent_id": parent, "scenario_id": output or origins[0],
-        "spacecraft": spacecraft, "satellite_id": satellite, "epoch_utc": epoch, "end_utc": end,
-        "duration_s": duration, "window_s": manifest["window_s"],
-        "attitude_model": (config.get("attitude") or {}).get("model"),
+        **info, **{key: identity[key] for key in ("source_parent_id", "scenario_id", "spacecraft", "satellite_id",
+                                                  "epoch_utc", "end_utc", "duration_s", "attitude_model")},
+        "window_s": manifest["window_s"],
         "sensor_profiles": channels, "window_count": len(windows), "windows": windows,
         "manifest_sha256": sha256_file(saved_file(root / "manifest.json")), "split_sha256": lock_hash,
         "protocol_sha256": protocol_hash,
-        "_origins": origins, "_orbit_keys": orbit_keys,
+        "_origins": origins, "_orbit_keys": identity["_orbit_keys"],
     }
 
 
@@ -186,7 +198,9 @@ def create_collection(store, payload, *, source_batch_id=None):
             raise CollectionConflictError("원본 데이터 또는 분할 설정이 바뀌었습니다. 다시 미리보세요.")
         if not preview["can_save"]:
             raise ValueError(preview["warnings"][-1])
-        return publish_version(store.folder, preview, source_batch_id=source_batch_id)
+        version = publish_version(store.folder, preview, source_batch_id=source_batch_id)
+    inventory_changed(store, "collection", version["id"])
+    return version
 
 
 def list_collections(store):

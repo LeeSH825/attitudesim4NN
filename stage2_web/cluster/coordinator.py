@@ -9,7 +9,7 @@ from uuid import uuid4
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
-from . import db, ledger, pki
+from . import catalog, db, ledger, pki
 from .errors import ClusterError
 
 PERMISSIONS = ("read", "submit", "execute", "serve", "admin")
@@ -36,7 +36,7 @@ CREATE TABLE enrollments(
     app_version TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
     node_id TEXT REFERENCES nodes(node_id), challenge_hash TEXT, certificate_fingerprint TEXT);
 CREATE INDEX enroll_by_invite ON enrollments(invite_id,state);
-""" + ledger.SCHEMA,)
+""" + ledger.SCHEMA, catalog.MIGRATION)
 
 
 def _digest(value):
@@ -409,9 +409,18 @@ class Coordinator:
                      (self.clock(),json.dumps(caps),nid))
         revoked = conn.execute("SELECT node_id,fingerprint,reason FROM certificates WHERE state='revoked'")
         return {"state": "online", "permissions": json.loads(node["permissions"]),
+                "inventory_cursor": catalog.cursor(conn, nid),
                 "witness": self._head(conn, cfg), "revocations": [dict(r) for r in revoked]}
 
+    def catalog(self, query=""):
+        """The authenticated coordinator operator reads the same catalog as mTLS peers."""
+        with db.transaction(self.path, write=False) as conn:
+            return catalog.query_catalog(conn, query, self._nodes(conn)["nodes"])
+
     def dispatch(self, method, path, body, peer_der):
+        path, separator, query = path.partition("?")
+        if separator and (method, path) != ("GET", "/v1/catalog"):
+            raise ClusterError("invalid_request")
         with db.transaction(self.path, write=path != "/v1/ca") as conn:
             cfg = self._config(conn)
             if method == "GET" and path == "/v1/ca":
@@ -421,6 +430,14 @@ class Coordinator:
             if method == "POST" and path in ("/v1/enroll/status","/v1/enroll/certificate"):
                 return self._pickup(conn, cfg, path, body)
             cert, node = self._peer(conn, cfg, peer_der)
+            if (method, path) in (("GET", "/v1/catalog"), ("POST", "/v1/inventory")):
+                permission = "read" if path == "/v1/catalog" else "serve"
+                if permission not in json.loads(node["permissions"]):
+                    raise ClusterError("permission_denied", 403)
+                self._activate(conn, cfg, cert)
+                if permission == "serve":
+                    return catalog.receive(conn, node["node_id"], body, self.clock())
+                return catalog.query_catalog(conn, query, self._nodes(conn)["nodes"])
             if method == "POST" and path == "/v1/heartbeat":
                 return self._heartbeat(conn, cfg, node, cert, body)
             if method == "POST" and path == "/v1/renew":

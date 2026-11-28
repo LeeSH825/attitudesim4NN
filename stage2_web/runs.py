@@ -159,6 +159,15 @@ def _json_value(value):
     raise TypeError(f"Unsupported configuration value: {type(value).__name__}")
 
 
+def inventory_changed(store, scope, local_id):
+    hook = getattr(store, "inventory_hook", None)
+    if hook is not None:
+        try:
+            hook(scope, local_id)
+        except Exception:
+            pass  # The local write succeeded. The periodic scan will reconcile it.
+
+
 class RunStore:
     def __init__(self, folder):
         from .batches import BatchManager
@@ -171,6 +180,7 @@ class RunStore:
             raise ValueError("실행 기록 폴더의 경로를 확인하세요.")
         self.jobs.mkdir(parents=True, exist_ok=True)
         self._records = {}
+        self.inventory_hook = None
         self._readers = Counter()
         self._lock = Lock()
         self._queue = Queue()
@@ -250,7 +260,13 @@ class RunStore:
                 staged.rename(directory)
             self._records[job_id] = record
         self._queue.put(job_id)
+        inventory_changed(self, "generation", job_id)
         return dict(record)
+
+    def inventory_candidates(self):
+        with self._lock:
+            return [{key: row.get(key) for key in ("id", "name", "status")}
+                    for row in self._records.values()]
 
     def batch_job_states(self, job_ids):
         with self._lock:
@@ -318,6 +334,7 @@ class RunStore:
         if not self._purge(removed):
             result.update(cleanup_pending=True,
                           message="기록을 삭제했습니다. 남은 결과 파일은 서버를 다시 시작할 때 정리합니다.")
+        inventory_changed(self, "generation", job_id)
         return result
 
     def get(self, job_id, *, summary=True):
@@ -347,6 +364,8 @@ class RunStore:
             record = {**self._records[job_id], **changes}
             write_json(self.jobs / job_id / "job.json", record)
             self._records[job_id] = record
+
+        inventory_changed(self, "generation", job_id)
 
     def _consume(self):
         while True:

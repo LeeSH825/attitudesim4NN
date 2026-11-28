@@ -5,6 +5,7 @@ import threading
 import time
 
 from . import capabilities, pki, transport
+from .inventory import Inventory
 from .agent import Agent
 from .coordinator import Coordinator
 from .errors import ClusterError
@@ -18,6 +19,9 @@ class Runtime:
         self.keys = Path(config.key_dir)
         self.collect = lambda: capabilities.collect(store, training)
         self.clock = clock
+        self.store = store
+        self.training = training
+        self.inventory = None
         self.coordinator = None
         self.listener = None
         self.agent = None
@@ -47,6 +51,10 @@ class Runtime:
                 raise ClusterError("cluster_state_incomplete", 503)
             if state["role"] == "coordinator":
                 self._resume_listener()
+            if self.training is not None:
+                self.inventory = Inventory(self.agent, self.store, self.training, clock=self.clock)
+                self.inventory.start()
+                self.store.inventory_hook = self.inventory.enqueue
             self.thread = threading.Thread(target=self._run, name="cluster-heartbeat", daemon=True)
             self.thread.start()
         except Exception as err:
@@ -90,6 +98,9 @@ class Runtime:
     def close(self):
         self.stop.set()
         self.wake.set()
+        if self.inventory is not None:
+            self.store.inventory_hook = None
+            self.inventory.close()
         if self.thread is not None:
             self.thread.join()
         with self.lock:
@@ -218,6 +229,24 @@ class Runtime:
             return self.agent.renew()
         if name == "jobs":
             return self.agent.relay("/v1/jobs", body)
+        if name == "catalog":
+            query = body["query"]
+            if self.coordinator is not None:
+                return self.coordinator.catalog(query)
+            return self.agent.relay("/v1/catalog" + ("?" + query if query else ""))
+        if name in {"shares", "set_shares", "inventory", "rescan"}:
+            if self.inventory is None:
+                raise ClusterError("cluster_unavailable", 503)
+            if name == "set_shares":
+                return self.inventory.set_shares(body)
+            if body:
+                raise ClusterError("invalid_request")
+            if name == "shares":
+                return self.inventory.shares()
+            if name == "inventory":
+                return self.inventory.status()
+            self.inventory.rescan()
+            return {"scheduled": True}
         if name == "nodes" and self.coordinator is None:
             return self.agent.relay("/v1/nodes")
         if name not in {"invite", "approve", "reject", "permissions", "revoke",

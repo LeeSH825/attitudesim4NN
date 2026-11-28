@@ -139,7 +139,7 @@ def _archived_selection(folder, digest):
 
 
 @lru_cache(maxsize=64)
-def _inspect(folder, filename, config_sig, model_sig):
+def _inspect(folder, filename, config_sig, model_sig, recover_width=True):
     import torch
 
     identifier = folder.relative_to(RUNS).as_posix()
@@ -160,7 +160,7 @@ def _inspect(folder, filename, config_sig, model_sig):
         if type(best_round) is not int or not 1 <= best_round <= cfg["rounds"]:
             raise ValueError("9단계 선택 라운드가 올바르지 않습니다.")
         selected = cfg.get("selected_step")
-        if sensor_nn and selected is None:
+        if recover_width and sensor_nn and selected is None:
             selected = _archived_selection(folder, digest)
         mode = "연계 학습" if joint else ("센서 고정" if sensor_nn else "원시 센서")
         label = f"Split · {mode}" + (" · FiLM" if features else "")
@@ -177,13 +177,15 @@ def _inspect(folder, filename, config_sig, model_sig):
     name = (result or {}).get("name") or identifier
     return Stage9Run(
         identifier, f"{label} ({name})", filename, profile, kind, sensor_nn, features, joint,
-        cfg["warmup"] if joint else 0, _training_width(cfg, folder), cfg["pretrain_updates"] if sensor_nn else 0,
+        cfg["warmup"] if joint else 0, _training_width(cfg, folder) if recover_width or "window_s" in cfg else None,
+        cfg["pretrain_updates"] if sensor_nn else 0,
         selected, best_round, digest, cfg["dataset"]["manifest_sha256"], cfg["dataset"]["split_sha256"],
         cfg.get("training_source"),
     )
 
 
-def get_stage9_run(identifier, expected_sha256=None):
+def get_stage9_run(identifier, expected_sha256=None, *, recover_width=True):
+    """recover_width=False restricts historical recovery to records inside the selected run."""
     folder = _run_folder(identifier)
     try:
         _web_result(folder)
@@ -191,7 +193,7 @@ def get_stage9_run(identifier, expected_sha256=None):
         config_sig = _signature(config_path)
         cfg = _read_json(config_path, config_sig)
         filename = "best.pt" if "sensor_nn" in cfg else "pretrain_selected.pt"
-        item = _inspect(folder, filename, config_sig, _signature(folder / filename))
+        item = _inspect(folder, filename, config_sig, _signature(folder / filename), recover_width)
     except (OSError, ImportError, EOFError, UnpicklingError, LookupError, AttributeError, TypeError, RuntimeError) as exc:
         raise ValueError(f"9단계 실행 {identifier}의 선택 가중치와 학습 설정을 읽을 수 없습니다.") from exc
     if expected_sha256 is not None and expected_sha256 != item.checkpoint_sha256:

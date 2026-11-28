@@ -19,9 +19,18 @@ ROUTES = {
     ("GET", "/v1/ca"), ("POST", "/v1/enroll"), ("POST", "/v1/enroll/status"),
     ("POST", "/v1/enroll/certificate"), ("POST", "/v1/renew"),
     ("GET", "/v1/nodes"), ("POST", "/v1/jobs"), ("POST", "/v1/heartbeat"),
+    ("GET", "/v1/catalog"), ("POST", "/v1/inventory"),
 }
 MAX_BODY = 65536
+MAX_INVENTORY_BODY = 1024 * 1024
 TIMEOUT = 5
+
+
+def _inventory_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate field")
+    return value
 
 
 def host_name(value):
@@ -60,7 +69,9 @@ def parse_endpoint(value):
 def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None, key=None):
     """Use only the enrolled CA. Unauthenticated TLS is limited to fetching its public PEM."""
     method = "GET" if body is None else "POST"
-    if (method, path) not in ROUTES or ca_certificate is None and path != "/v1/ca":
+    route, separator, _ = path.partition("?")
+    if ((method, route) not in ROUTES or separator and route != "/v1/catalog"
+            or ca_certificate is None and path != "/v1/ca"):
         raise ClusterError("invalid_request")
     host, port = parse_endpoint(endpoint)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -75,7 +86,12 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
         context.load_cert_chain(certificate, key)
     connection = http.client.HTTPSConnection(host, port, context=context, timeout=TIMEOUT)
     try:
-        wire = None if body is None else json.dumps(body, allow_nan=False).encode()
+        if route == "/v1/inventory":
+            wire = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        else:
+            wire = None if body is None else json.dumps(body, allow_nan=False).encode()
+        if wire and len(wire) > (MAX_INVENTORY_BODY if route == "/v1/inventory" else MAX_BODY):
+            raise ClusterError("invalid_request", 413)
         connection.request(method, path, wire, {"Content-Type": "application/json"})
         response = connection.getresponse()
         if response.headers.get_content_type() != "application/json":
@@ -94,6 +110,8 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
             if not isinstance(reason, str) or not re.fullmatch("[a-z_]{1,64}", reason):
                 raise ClusterError("invalid_response", 502)
             details = {"witness": data["witness"]} if "witness" in data else {}
+            if reason == "inventory_resync" and isinstance(data.get("detail"), str):
+                details["detail"] = data["detail"]
             raise ClusterError(reason, response.status, **details)
         return data
     except ssl.SSLCertVerificationError:
@@ -122,7 +140,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_request(self, code="-", size="-"):
         method = self.command if self.command in {"GET", "POST"} else "OTHER"
-        path = self.path if (method, self.path) in ROUTES else "/unknown"
+        route = self.path.partition("?")[0]
+        path = route if (method, route) in ROUTES else "/unknown"
         print(f"cluster {method} {path} {code}", flush=True)
 
     def handle_one_request(self):
@@ -146,10 +165,13 @@ class _Handler(BaseHTTPRequestHandler):
                 length = self.headers["Content-Length"]
                 if not length.isascii() or not length.isdigit() or len(length) > 8:
                     raise ClusterError("invalid_request")
-                if not 0 < int(length) <= MAX_BODY:
+                limit = MAX_INVENTORY_BODY if self.path == "/v1/inventory" else MAX_BODY
+                if not 0 < int(length) <= limit:
                     raise ClusterError("invalid_request", 413)
                 try:
-                    body = json.loads(self.rfile.read(int(length)))
+                    packet = self.rfile.read(int(length))
+                    body = (json.loads(packet, object_pairs_hook=_inventory_object)
+                            if self.path == "/v1/inventory" else json.loads(packet))
                 except (UnicodeError, ValueError, RecursionError):
                     raise ClusterError("invalid_request") from None
                 if not isinstance(body, dict):

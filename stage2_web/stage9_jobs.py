@@ -16,7 +16,7 @@ from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 
 from .collections import CollectionConflictError
-from .runs import IDENTIFIER, PROJECT, read_json, write_json
+from .runs import IDENTIFIER, PROJECT, inventory_changed, read_json, write_json
 from .stage9_sources import training_source
 
 
@@ -217,6 +217,7 @@ class TrainingJobs:
             if "group_id" not in record:
                 write_json(self.folder / key / "job.json", record)
                 self.records[key] = record
+                inventory_changed(self.store, "training", key)
                 return
             group = self.groups[record["group_id"]]
             jobs = []
@@ -233,7 +234,13 @@ class TrainingJobs:
         # 한 파일을 교체해야 묶음 전체가 등록된다. 복구 시에도 같은 작업 순서와 의존 관계를 읽는다.
         write_json(self.group_folder / (group["id"] + ".json"), group)
         self.groups[group["id"]] = group
+        changed = []
+        if getattr(self.store, "inventory_hook", None) is not None:
+            changed = [job["id"] for job in group["jobs"] if self.records.get(job["id"]) != job]
         self.records.update((job["id"], job) for job in group["jobs"])
+        inventory_changed(self.store, "training", group["id"])
+        for key in changed:
+            inventory_changed(self.store, "training", key)
 
     def create_group(self, payload):
         with training_source(self.store, payload.get("source_kind"), payload.get("source_id")) as (source, _, _):
@@ -322,6 +329,7 @@ class TrainingJobs:
             (self.folder / key).mkdir()
             write_json(self.folder / key / "job.json", job)
             self.records[key] = job
+            inventory_changed(self.store, "training", key)
             self.pool.submit(self._run, key)
         return job
 

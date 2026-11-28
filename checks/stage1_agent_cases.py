@@ -18,7 +18,7 @@ import uuid
 
 from checks.stage0_runtime import safe_state
 from stage2_web.cluster import db, ledger, pki, transport
-from stage2_web.cluster.agent import Agent, AgentStore
+from stage2_web.cluster.agent import AGENT_MIGRATIONS, Agent, AgentStore
 from stage2_web.cluster.coordinator import Coordinator
 from stage2_web.cluster.errors import ClusterError
 from stage2_web.cluster.config import ClusterSettings
@@ -154,7 +154,7 @@ class AgentCases(unittest.TestCase):
         AgentStore(path)
         self.assertEqual(hashlib.sha256(snapshot).digest(), hashlib.sha256(path.read_bytes()).digest())
         with closing(sqlite3.connect(path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], len(AGENT_MIGRATIONS))
             conn.execute("PRAGMA user_version=17")
         future = hashlib.sha256(path.read_bytes()).digest()
         with self.assertRaises(ValueError):

@@ -74,6 +74,8 @@ class ClusterTest(unittest.TestCase):
             import stage2_web.cluster
             for module in pkgutil.walk_packages(stage2_web.cluster.__path__, "stage2_web.cluster."):
                 importlib.import_module(module.name)
+            for name in ("artifacts", "artifact_scanners", "inventory", "catalog"):
+                assert "stage2_web.cluster." + name in sys.modules
             assert threading.enumerate() == before
             assert {"torch", "Basilisk"}.isdisjoint(sys.modules)
         """)

@@ -1,0 +1,82 @@
+{
+  "manifests": [
+    {
+      "input": {
+        "kind": "collection",
+        "schema": "scenario-collection-v1",
+        "files": [
+          {
+            "path": "z.json",
+            "bytes": 2,
+            "sha256": "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"
+          },
+          {
+            "path": "manifest.json",
+            "bytes": 2,
+            "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+          }
+        ],
+        "dependencies": {
+          "z": "594e519ae499312b29433b7dd8a97ff068defcba9755b6d5d00e84c524d67b06",
+          "a": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+        }
+      },
+      "canonical": "{\"dependencies\":{\"a\":\"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\",\"z\":\"594e519ae499312b29433b7dd8a97ff068defcba9755b6d5d00e84c524d67b06\"},\"files\":[{\"bytes\":2,\"path\":\"manifest.json\",\"sha256\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"},{\"bytes\":2,\"path\":\"z.json\",\"sha256\":\"fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603\"}],\"format\":\"orbit-studio-asset/1\",\"kind\":\"collection\",\"schema\":\"scenario-collection-v1\"}",
+      "asset_id": "9c9c4b6a149ce5e0404d6a54d34440b2032eb91cd53decc62e11f5af6c48593b"
+    },
+    {
+      "input": {
+        "kind": "dataset",
+        "schema": "bee-profile-data-v1",
+        "files": [
+          {
+            "path": "windows/0001/test.npz",
+            "bytes": 1,
+            "sha256": "4b68ab3847feda7d6c62c1fbcbeebfa35eab7351ed5e78f4ddadea5df64b8015"
+          },
+          {
+            "path": "manifest.json",
+            "bytes": 14,
+            "sha256": "1b8b4c0b6f6ad1d32565952720bc004eeb1f188f62045e4d5525ae2af8c78432"
+          },
+          {
+            "path": "A.json",
+            "bytes": 1,
+            "sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+          }
+        ],
+        "dependencies": {}
+      },
+      "canonical": "{\"dependencies\":{},\"files\":[{\"bytes\":1,\"path\":\"A.json\",\"sha256\":\"01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b\"},{\"bytes\":14,\"path\":\"manifest.json\",\"sha256\":\"1b8b4c0b6f6ad1d32565952720bc004eeb1f188f62045e4d5525ae2af8c78432\"},{\"bytes\":1,\"path\":\"windows/0001/test.npz\",\"sha256\":\"4b68ab3847feda7d6c62c1fbcbeebfa35eab7351ed5e78f4ddadea5df64b8015\"}],\"format\":\"orbit-studio-asset/1\",\"kind\":\"dataset\",\"schema\":\"bee-profile-data-v1\"}",
+      "asset_id": "4fbba563d9c5baaf50221a22d11607814510471a70b6fd7c2493ff07e5546a76"
+    }
+  ],
+  "provenance": [
+    {
+      "input": {
+        "format": "orbit-studio-provenance/1",
+        "physical_parent_id": "mission:abc",
+        "output_fingerprint": null,
+        "scenario_id": "parent:mission:abc",
+        "spacecraft_tag": "Cube",
+        "satellite_id": 25544,
+        "orbit_keys": [
+          "tag:cube",
+          "norad:25544"
+        ],
+        "epoch_utc": "2026-10-09T02:03:38Z",
+        "end_utc": "2026-10-09T02:04:58.500000Z",
+        "duration_s": "80.5",
+        "environment": {
+          "orbit_source": "tle",
+          "spacecraft": "Cube",
+          "attitude_model": "nadir",
+          "magnetic_model": "igrf"
+        },
+        "restrictions": []
+      },
+      "canonical": "{\"duration_s\":\"80.5\",\"end_utc\":\"2026-10-09T02:04:58.500000Z\",\"environment\":{\"attitude_model\":\"nadir\",\"magnetic_model\":\"igrf\",\"orbit_source\":\"tle\",\"spacecraft\":\"Cube\"},\"epoch_utc\":\"2026-10-09T02:03:38Z\",\"format\":\"orbit-studio-provenance/1\",\"orbit_keys\":[\"tag:cube\",\"norad:25544\"],\"output_fingerprint\":null,\"physical_parent_id\":\"mission:abc\",\"restrictions\":[],\"satellite_id\":25544,\"scenario_id\":\"parent:mission:abc\",\"spacecraft_tag\":\"Cube\"}",
+      "sha256": "db797c75f38bc8870d4fa97f84276ee83781ca4f5eafbdf2f91021470489fc8c"
+    }
+  ]
+}

@@ -72,12 +72,12 @@ class CoordinatorCases(unittest.TestCase):
             path = self.folder / (schema + "-version.sqlite3")
             db.migrate(path, migrations)
             with db.transaction(path, write=False) as conn:
-                self.assertEqual(1, conn.execute("PRAGMA user_version").fetchone()[0])
+                self.assertEqual(len(migrations), conn.execute("PRAGMA user_version").fetchone()[0])
             before = hashlib.sha256(path.read_bytes()).digest()
             db.migrate(path, migrations)
             self.assertTrue(before == hashlib.sha256(path.read_bytes()).digest())
             with db.transaction(path) as conn:
-                conn.execute("PRAGMA user_version=2")
+                conn.execute(f"PRAGMA user_version={len(migrations) + 1}")
             before = hashlib.sha256(path.read_bytes()).digest()
             with self.assertRaises(ValueError):
                 db.migrate(path, migrations)
@@ -91,7 +91,7 @@ class CoordinatorCases(unittest.TestCase):
             with self.subTest(steps=len(steps)), self.assertRaises(sqlite3.OperationalError):
                 db.migrate(self.path, COORDINATOR_MIGRATIONS + steps)
             with db.transaction(self.path, write=False) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], len(COORDINATOR_MIGRATIONS))
                 self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_schema WHERE name='test_v2'").fetchone())
             self.assertEqual(self.co.network(), original)
 
@@ -102,14 +102,14 @@ class CoordinatorCases(unittest.TestCase):
             migrated = Coordinator(self.path, self.ca_key)
             self.assertEqual(migrated.network(), original)
             with db.transaction(self.path) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], len(COORDINATOR_MIGRATIONS) + 1)
                 conn.execute("INSERT INTO test_v2 VALUES ('retained')")
             snapshot = self.path.read_bytes()
             Coordinator(self.path, self.ca_key)
             self.assertTrue(self.path.read_bytes() == snapshot)
             self.assertEqual(AgentStore(agent_path).read()["label"], "existing")
             with db.transaction(agent_path, write=False) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], len(AGENT_MIGRATIONS))
 
     def test_invite_boundaries_and_no_plaintext(self):
         invite = self.invite(ttl_s=1)

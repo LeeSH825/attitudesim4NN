@@ -333,7 +333,9 @@
     const tab = el("a", "노드");
     tab.href = "#cluster";
     tab.setAttribute("aria-current", "page");
-    tabs.append(tab);
+    const catalog = el("a", "공유 목록");
+    catalog.href = "#cluster/catalog";
+    tabs.append(tab, catalog);
     const warning = el("p", "", "alert");
     const feedback = el("p", "", "alert");
     for (const item of [warning, feedback]) { item.hidden = true; item.setAttribute("role", "alert"); }

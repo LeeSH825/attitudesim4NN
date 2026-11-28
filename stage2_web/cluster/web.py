@@ -127,11 +127,16 @@ def _dispatch(handler, cluster, name):
         raise ClusterError("operator_session_required", 401)
     if recover_session:
         return {"csrf": token}
-    if method == "GET" and name in ("nodes", "enrollments"):
+    if method == "GET" and name == "catalog":
+        from urllib.parse import urlsplit
+        body = {"query": urlsplit(handler.path).query}
+    elif method == "GET" and name in ("nodes", "enrollments", "inventory", "shares"):
         body = {}
     elif method == "POST" and name in ("network", "join", "invite", "approve", "reject", "permissions",
-                                       "revoke", "renew", "jobs", "invite_revoke"):
+                                       "revoke", "renew", "jobs", "invite_revoke", "rescan", "shares"):
         body = _body(handler)
+        if name == "shares":
+            name = "set_shares"
     else:
         raise ClusterError("not_found", 404)
     if not cluster.runtime or cluster.start_error:

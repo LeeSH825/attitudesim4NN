@@ -59,20 +59,11 @@ def _version():
 
 def _evaluation(manager):
     import psutil
-    from stage2_web.experiment_limits import worker_limits
+    from stage2_web.experiments import evaluation_reservation
 
-    with manager.lock:
-        reserved = int(manager.sensor_replay_lock.locked())
-        if manager.active_id:
-            try:
-                spec = manager.get(manager.active_id)
-            except FileNotFoundError:
-                spec = None  # The operator may have deleted a running experiment.
-            if spec:
-                limits = worker_limits()
-                reserved += min(spec.get("workers", limits["default_workers"]), spec["window_count"], limits["max_workers"])
-        if not reserved and not manager.active_id:
-            return {"used": 0, "reserved": 0}
+    reserved, active = evaluation_reservation(manager)
+    if not reserved and not active:
+        return {"used": 0, "reserved": 0}
     used = 0
     for child in psutil.Process().children():
         try:
@@ -86,10 +77,8 @@ def _evaluation(manager):
 def collect(store, training):
     import psutil
 
-    with store._lock:
-        generating = any(r["status"] == "running" for r in store._records.values())
-    with training.lock:
-        training_now = any(r["status"] == "running" for r in training.records.values())
+    generating = any(r["status"] == "running" for r in store.inventory_candidates())
+    training_now = any(r["status"] == "running" for r in training.list())
     volume = next(p for p in (STATE_ROOT, *STATE_ROOT.parents) if p.exists())
     return {
         "protocol_version": 1, "app_version": _version(),

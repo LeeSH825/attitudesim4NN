@@ -13,12 +13,13 @@ from cryptography.hazmat.primitives import serialization
 
 from . import db, ledger, pki, transport
 from .errors import ClusterError
+from .inventory import MIGRATION as INVENTORY_MIGRATION
 from .keys import ensure_key_dir, read_secret, write_secret
 
 
 AGENT_MIGRATIONS = ("""
 CREATE TABLE agent_state(id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL);
-""",)
+""", INVENTORY_MIGRATION)
 INITIAL = {"role": "unconfigured", "state": "unconfigured", "permissions": []}
 
 
@@ -84,6 +85,7 @@ class Agent:
         self.keys = Path(key_dir)
         self.store = AgentStore(self.folder / "agent.sqlite3")
         self.capabilities = capabilities
+        self.inventory = None
         self.lock = threading.RLock()
 
     def key_path(self, name):
@@ -251,6 +253,8 @@ class Agent:
                           next_key_name=None, next_certificate=None, next_csr=None,
                           retired_key=state["key_name"])
         self._remove_old_key(self.store.update(**fields))
+        if self.inventory is not None:
+            self.inventory.observe_cursor(result.get("inventory_cursor"), fields["permissions"])
 
     def tick(self):
         with self.lock:

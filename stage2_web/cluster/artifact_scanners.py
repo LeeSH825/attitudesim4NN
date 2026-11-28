@@ -1,0 +1,600 @@
+"""Read selected local records and publish content-addressed metadata under cluster/exports."""
+from contextvars import ContextVar
+from hashlib import sha256
+import json
+from pathlib import Path
+import math
+import re
+from tempfile import NamedTemporaryFile
+
+from .artifacts import (ChangedDuringScan, UnsupportedPath, asset_manifest, provenance_bytes, read_provenance, validate_model_id, validate_path)
+
+
+def _plain(path):
+    if path.resolve() != path:
+        raise UnsupportedPath("unsupported_path")
+    return path
+
+
+_read_signatures = ContextVar("artifact_read_signatures", default=None)
+
+
+def _signature(path):
+    try:
+        st = _plain(path).stat()
+    except FileNotFoundError:
+        return None
+    return st.st_size, st.st_mtime_ns, st.st_ino
+
+
+def _observe(path):
+    current = _signature(path)
+    seen = _read_signatures.get()
+    if seen is not None and seen.setdefault(path, current) != current:
+        raise ChangedDuringScan
+    return current
+
+
+def _exists(path):
+    return _observe(path) is not None
+
+
+def _json(path):
+    _observe(path)
+    doc = json.loads(_plain(path).read_bytes())
+    if not isinstance(doc, dict):
+        raise ValueError("invalid_record")
+    return doc
+
+
+def _export(path, data):
+    _plain(path)
+    try:
+        if path.read_bytes() == data:
+            return
+    except FileNotFoundError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def _track(ctx, kind, key):
+    update = getattr(ctx, "track_hash", None)
+    if update is not None:
+        update(kind, key)
+
+
+def _file(ctx, name, path):
+    validate_path(name)
+    signature = _observe(path)
+    if signature is None:
+        raise FileNotFoundError
+    return {"path": name, "bytes": signature[0], "sha256": ctx.hash_file(path)}
+
+
+def _asset(ctx, kind, schema, files, dependencies=None):
+    dependencies = dependencies or {}
+    data = asset_manifest(kind, schema, files, dependencies)
+    key = sha256(data).hexdigest()
+    _export(ctx.exports / "manifests" / (key + ".json"), data)
+    return dict(asset_id=key, kind=kind, schema=schema, bytes=sum(r["bytes"] for r in files),
+                file_count=len(files), dependencies=dependencies)
+
+
+def _item(kind, key, name, status):
+    return dict(kind=kind, local_id=key, display_name=name, status=status, asset=None, reason=None,
+                usable_for_training=False, restrictions=[])
+
+
+def _simple_files(ctx, item, kind, schema, directory, names, dependencies=None):
+    _track(ctx, item["kind"], item["local_id"])
+    rows, missing = [], []
+    for name in names:
+        try:
+            rows.append(_file(ctx, name, directory / name))
+        except FileNotFoundError:
+            missing.append(name)
+    if missing:
+        item.update(reason="missing_input", files=missing)
+    else:
+        item["asset"] = _asset(ctx, kind, schema, rows, dependencies)
+
+
+def _dataset_path(ctx, key):
+    from ..filter_data import PROJECT_DATASETS, SAMPLES
+    from ..runs import IDENTIFIER
+
+    if key in PROJECT_DATASETS or key in SAMPLES:
+        from srcs.configs.paths import STATE_ROOT
+        configured = (PROJECT_DATASETS | SAMPLES)[key]
+        return ctx.state_root / configured.relative_to(STATE_ROOT)
+    if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
+        raise UnsupportedPath("unsupported_path")
+    return _plain(ctx.store.jobs / key / "data" / "stage3")
+
+
+def _dataset_location(ctx, key):
+    from ..filter_data import PROJECT_DATASETS, SAMPLES, _local_dataset_info
+    root = _dataset_path(ctx, key)
+    if key in PROJECT_DATASETS or key in SAMPLES:
+        info = _local_dataset_info(key)
+        return root, info["label"], info["source"]
+    record = _json(root.parent.parent / "job.json")
+    return root, record.get("name", key), "workbench"
+
+
+def _arrays(row):
+    validate_path(row["truth"])
+    validate_path(row["field"])
+    yield row["truth"], row.get("truth_sha256")
+    yield row["field"], row.get("field_sha256")
+    for profile in row["profiles"].values():
+        name = profile if isinstance(profile, str) else profile["path"]
+        yield validate_path(name), None if isinstance(profile, str) else profile.get("sha256")
+
+
+def _dataset(ctx, key):
+    from ..filter_data import recorded_sensor_profiles
+    from srcs.datasets.collection_split import fingerprint
+
+    root, name, source = _dataset_location(ctx, key)
+    doc = _json(root / "manifest.json")
+    item = _item("dataset", key, name, doc.get("status", "unknown"))
+    if doc.get("status") != "READY" or doc.get("schema") != "bee-profile-data-v1":
+        return dict(item, reason="not_ready")
+    if source == "workbench" and _json(root.parent.parent / "job.json").get("status") != "done":
+        return dict(item, reason="not_ready")
+    # An expected digest makes its target mandatory, even when the file would otherwise be optional.
+    expected = {}
+    metadata = {"manifest.json"}
+    for rel, field in (("split_lock.json", "split_sha256"), ("protocol.json", "protocol_sha256"),
+                       ("profiles.json", "source_profiles_sha256")):
+        digest = doc.get(field)
+        if digest or _exists(root / rel):
+            expected[rel] = [digest] if digest else []
+    try:
+        mismatches = set()
+        seen_paths = {p.lower() for p in expected.keys() | metadata}
+        # A removed window directory accounts for all its missing arrays.
+        # Observe the parent so a concurrent addition invalidates this scan.
+        windows = root / "windows"
+        window_entries = None
+        try:
+            window_entries = {entry.name.lower() for entry in windows.iterdir()} if _exists(windows) else set()
+        except OSError:
+            pass  # Individual paths may still be readable without directory listing rights.
+        for row in doc["records"]:
+            if row["split"] == "GUARD":
+                continue
+            idx = row["id"]
+            if type(idx) is not int or idx < 0:
+                raise ValueError("invalid_window")
+            receipt = f"windows/{idx:04d}/receipt.json"
+            entries = list(_arrays(row))
+            paths = dict(entries)
+            all_names = [path.lower() for path, _ in entries]
+            if len(set(all_names)) != len(entries):
+                raise UnsupportedPath("unsupported_path")
+            if seen_paths.intersection(all_names) or any(p.startswith("orbit_export/") for p in all_names):
+                raise UnsupportedPath("unsupported_path")
+            seen_paths.update(all_names)
+            for rel, digest in paths.items():
+                expected[rel] = [digest] if digest else []
+            if (window_entries is None or f"{idx:04d}" in window_entries) and _exists(root / receipt):
+                if receipt in seen_paths:
+                    raise UnsupportedPath("unsupported_path")
+                seen_paths.add(receipt)
+                metadata.add(receipt)
+                other = dict(_arrays(_json(root / receipt)))
+                if other.keys() != paths.keys():
+                    mismatches.add(receipt)
+                for rel, digest in other.items():
+                    if rel in paths and digest:
+                        expected[rel].append(digest)
+        _track(ctx, "dataset", key)
+        files, missing, unverified = {}, [], []
+        for rel in sorted(metadata | expected.keys()):
+            parts = rel.split("/", 2)
+            if (window_entries is not None and len(parts) == 3 and parts[0] == "windows"
+                    and parts[1].lower() not in window_entries):
+                missing.append(rel)
+                continue
+            try:
+                entry = _file(ctx, rel, root / rel)
+            except FileNotFoundError:
+                missing.append(rel)
+                continue
+            files[rel] = entry
+            if rel in expected:
+                if not expected[rel]:
+                    unverified.append(rel)
+                elif any(digest != entry["sha256"] for digest in expected[rel]):
+                    mismatches.add(rel)
+        if missing:
+            return dict(item, reason="missing_input", files=missing)
+        if mismatches:
+            return dict(item, reason="source_mismatch", files=sorted(mismatches))
+        lock = _json(root / "split_lock.json") if "split_lock.json" in files else {}
+        if source == "workbench":
+            for ancillary in (root.parent / "attitude.npz", root.parent / "environment/run.json",
+                              *(root.parent.parent / k for k in ("configuration.json", "request.json", "results.zip"))):
+                _observe(ancillary)
+            env = root.parent / "environment/run.json"
+            config = root.parent.parent / "configuration.json"
+            # saved_settings tolerates damaged historical configurations in the local UI.
+            # A scoped scan must retain the previous identity when its evidence cannot be read.
+            if (not _exists(env) or not _json(env).get("config")) and _exists(config):
+                _json(config)
+        prov = provenance_bytes(root, doc, lock, source)
+        prov_file = ctx.exports / "dataset" / key / "provenance.json"
+        _export(prov_file, prov)
+        rel = "orbit_export/provenance.json"
+        files[rel] = {"path": rel, "bytes": len(prov), "sha256": sha256(prov).hexdigest()}
+        item["asset"] = _asset(ctx, "dataset", doc["schema"], list(files.values()))
+    except UnsupportedPath:
+        return dict(item, reason="unsupported_path")
+    verification = "partial" if unverified else "verified"
+    splits = files.get("split_lock.json", {}).get("sha256")
+    info = dict(manifest_sha256=files["manifest.json"]["sha256"], split_sha256=splits,
+                protocol_sha256=files.get("protocol.json", {}).get("sha256"),
+                fingerprint=fingerprint([files["manifest.json"]["sha256"], splits]) if splits else None)
+    item.update(summary=info, source_verification=verification, legacy_format=bool(unverified),
+                unverified_files=unverified, restrictions=read_provenance(prov)["restrictions"])
+    channels = recorded_sensor_profiles(doc)
+    width = doc.get("window_s")
+    if "scenario_group" in (lock.get("window_policy"), doc.get("window_policy")):
+        item["reason"] = "collection_only"
+    else:
+        item["usable_for_training"] = bool(lock.get("train") and lock.get("validation_selection_ids")
+            and isinstance(width, (int, float)) and width >= 70 and (width - 60) % 10 == 0
+            and set(channels.get("gyro", ())) & set(channels.get("mag", ())) & set(doc.get("profile_sigmas", ())))
+    return item
+
+
+def _dataset_observation(ctx, key):
+    try:
+        return _dataset(ctx, key)
+    except FileNotFoundError:
+        # Walk up to the first readable parent listing. Only the missing dataset anchor proves absence.
+        anchor = _dataset_path(ctx, key) / "manifest.json"
+        try:
+            while not _exists(anchor):
+                try:
+                    entries = list(_plain(anchor.parent).iterdir())
+                except FileNotFoundError:
+                    anchor = anchor.parent
+                    continue
+                if anchor not in entries:
+                    return dict(_item("dataset", key, key, "absent"), availability="absent", reason="missing_input")
+                break
+        except OSError:
+            pass
+        return dict(_item("dataset", key, key, "unknown"), availability="read_failed", error="read_failed")
+    except UnsupportedPath:
+        return dict(_item("dataset", key, key, "unknown"), reason="unsupported_path")
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(_item("dataset", key, key, "unknown"), availability="read_failed", error="read_failed")
+
+
+def _collection(ctx, key):
+    from srcs.datasets.collection_split import fingerprint
+    from ..collections import get_collection
+
+    _observe(ctx.store.folder / "collections" / key / "manifest.json")
+    doc = get_collection(ctx.store, key)
+    item = _item("collection", key, doc["name"], "READY")
+    deps, details, results = {}, [], []
+    profiles, widths, counts = None, set(), {"TRAIN": 0, "VALID": 0}
+    member_ids = set()
+    for member in doc["members"]:
+        local_id = member["id"]
+        try:
+            _dataset_path(ctx, local_id)
+        except (UnsupportedPath, TypeError):
+            return [dict(item, reason="unsupported_path")]
+        if local_id in member_ids:
+            raise ValueError("duplicate_member")
+        member_ids.add(local_id)
+        current = _dataset_observation(ctx, local_id)
+        results.append(dict(current, via="collection"))
+        asset, info = current.get("asset"), current.get("summary", {})
+        state, reason = current.get("availability", "confirmed"), current.get("reason")
+        if asset:
+            if any(member[k] != info.get(k) for k in ("manifest_sha256", "split_sha256", "protocol_sha256")
+                   if member.get(k) is not None):
+                reason = "source_mismatch"
+            else:
+                deps[local_id] = asset["asset_id"]
+        detail = dict(local_id=local_id, status=state, reason=reason, asset_id=deps.get(local_id))
+        if state == "read_failed":
+            prior = ctx.lookup_item("dataset", local_id) or {}
+            detail.update(reason=current["error"], last_success_at=prior.get("last_success_at"),
+                          asset_id=(prior.get("asset") or {}).get("asset_id"))
+        details.append(detail)
+        if member.get("split") in counts and local_id in deps:
+            counts[member["split"]] += len(member["windows"])
+            widths.add(member["window_s"])
+            try:
+                raw = _json(_dataset_location(ctx, local_id)[0] / "manifest.json")
+                from ..stage9_sources import _profiles
+                current_profiles = _profiles(raw)
+                profiles = current_profiles if profiles is None else {
+                    k: v for k, v in profiles.items() if current_profiles.get(k) == v}
+            except (FileNotFoundError, ValueError, KeyError, OSError):
+                profiles = {}
+    item["members"] = details
+    if len(deps) != len(doc["members"]) or not deps:
+        item["reason"] = "missing_dependency"
+        if details and all(m["status"] == "read_failed" or m["local_id"] in deps for m in details):
+            previous = ctx.lookup_item("collection", key)
+            if previous and previous.get("asset"):
+                # The current mapping is unknown. Keep the last confirmed version intact.
+                for field in ("asset", "summary", "status", "display_name", "reason", "usable_for_training"):
+                    item[field] = previous.get(field)
+    else:
+        _simple_files(ctx, item, "collection", "scenario-collection-v1", ctx.store.folder / "collections" / key,
+                      ["manifest.json"], deps)
+        item["summary"] = {"fingerprint": fingerprint([key, doc["preview_token"]])}
+        item["usable_for_training"] = bool(all(counts.values()) and len(widths) == 1 and profiles
+                                           and all(w >= 70 and (w - 60) % 10 == 0 for w in widths))
+    return [*results, item]
+
+
+def _public_error(value):
+    # Exceptions can contain OS paths, credentials or an entire request. Publish a stable reason in that case.
+    if not isinstance(value, str):
+        return None
+    if re.search(r"(?:[A-Za-z]:|[/\\]|PRIVATE KEY|token|password|cookie|challenge|csrf|[A-Za-z0-9_-]{40,})",
+                 value, re.I):
+        return "local_error"
+    return value[:400]
+
+
+def _generation(ctx, key):
+    directory = _plain(ctx.store.jobs / key)
+    job = _json(directory / "job.json")
+    status = job["status"]
+    item = _item("generation", key, job["name"], status)
+    request = _json(directory / "request.json") if _exists(directory / "request.json") else {}
+    extras, deps = [], {}
+    dataset = None
+    if status == "done":
+        dataset = _dataset_observation(ctx, key)
+        extras.append(dataset)
+        if request.get("orbit_source") == "external":
+            upload = request.get("upload_id")
+            if not isinstance(upload, str) or not re.fullmatch("[a-f0-9]{32}", upload):
+                item["reason"] = "missing_dependency"
+            else:
+                try:
+                    _track(ctx, "trajectory", upload)
+                    row = _file(ctx, "trajectory.npy", ctx.store.uploads / (upload + ".npy"))
+                except FileNotFoundError:
+                    item["reason"] = "missing_dependency"
+                else:
+                    trajectory = _item("trajectory", upload, upload, "READY")
+                    trajectory["asset"] = _asset(ctx, "trajectory", "orbit-studio-trajectory-npy/1", [row])
+                    deps["trajectory"] = trajectory["asset"]["asset_id"]
+                    extras.append(trajectory)
+        if not item["reason"]:
+            _simple_files(ctx, item, "generation_result", "orbit-studio-generation/1", directory,
+                          ["request.json", "configuration.json", "summary.json", "results.zip"], deps)
+    published = bool(dataset and dataset.get("status") == "READY" and dataset.get("reason") != "not_ready")
+    if dataset and dataset.get("availability") == "read_failed":
+        published = None
+    item["history"] = dict(local_run_id=key, status=status, created_at=job.get("created_at"),
+                           error=_public_error(job.get("error")), stage3_published=published,
+                           include_in_zip=(request.get("stage3") or {}).get("include_in_zip"),
+                           result_asset_id=(item["asset"] or {}).get("asset_id"))
+    return [item, *extras]
+
+_HISTORY_KEYS = ("group_id", "method", "mode", "features", "sensor_nn", "joint", "input", "split", "profile",
+                 "selected_round", "selected_step", "metrics", "error", "created_at", "result_asset_id",
+                 "last_record", "pretrained", "children", "methods")
+_SOURCE_KEYS = ("kind", "id", "label", "fingerprint", "manifest_sha256", "split_sha256")
+
+
+def _input(ctx, source):
+    if not source:
+        return None
+    info = {k: source.get(k) for k in _SOURCE_KEYS}
+    info["asset_id"] = None
+    if info["kind"] and info["id"]:
+        candidate = ctx.lookup_item(info["kind"], info["id"])
+        if candidate and candidate.get("asset"):
+            meta = candidate.get("summary", {})
+            recorded = [k for k in ("fingerprint", "manifest_sha256", "split_sha256") if info[k]]
+            if recorded and all(meta.get(k) == info[k] for k in recorded):
+                info["asset_id"] = candidate["asset"]["asset_id"]
+    fallback = getattr(ctx, "lookup_source_asset", None)
+    if info["asset_id"] is None and fallback is not None:
+        info["asset_id"] = fallback(info)
+    return info
+
+
+def _history(ctx, key, job):
+    data = dict.fromkeys(_HISTORY_KEYS)
+    source, params, result = (job.get(k) or {} for k in ("source", "request", "result"))
+    metrics = {k: result[k] for k in ("best_rms_deg", "mean_rms_deg", "val_rms") if k in result}
+    data.update(local_run_id=key, status=job["status"], created_at=job.get("created_at"), group_id=job.get("group_id"),
+                method=job.get("method"), mode=params.get("mode"), features=params.get("features"),
+                profile=params.get("profile", job.get("profile")), selected_step=result.get("selected_step"),
+                selected_round=result.get("best_round"), input=_input(ctx, source), metrics=metrics or None,
+                error=_public_error(job.get("error")), methods=job.get("methods"))
+    if "mode" in params:
+        data.update(sensor_nn=params["mode"] != "raw", joint=params["mode"] == "joint")
+    if "train_windows" in source or "validation_windows" in source:
+        data["split"] = {k: source.get(k) for k in ("train_windows", "validation_windows")}
+    if params.get("pretrained"):
+        data["pretrained"] = {"id": params["pretrained"], "sha256": params.get("pretrained_sha256")}
+    return data
+
+
+def _last_log(directory):
+    from ..stage9_jobs import _last_record
+
+    # Rows may contain local filenames or a training request. Only numerical log data is public.
+    logs = []
+    for filename in ("training.jsonl", "pretrain.jsonl", "validation.jsonl"):
+        path = directory / filename
+        if _exists(path):
+            logs.append((path.stat().st_mtime_ns, path))
+    def public_values(value, key=None):
+        if isinstance(value, dict):
+            return {k: public_values(v, k) for k, v in value.items() if k in public_fields}
+        if isinstance(value, list):
+            return [public_values(v, key) for v in value]
+        if type(value) in (int, bool):
+            return value
+        if type(value) is float and math.isfinite(value):
+            return value
+        if key in ("phase", "branch") and isinstance(value, str) and re.fullmatch("[a-zA-Z0-9_-]{1,24}", value):
+            return value
+        return None
+
+    public_fields = {"step", "validation", "value", "round", "round_index", "ids", "offset", "phases",
+                     "phase", "branch", "att", "objective", "gradient_norm", "clip", "eligible",
+                     "mean_rms_deg", "window_rms_deg", "lg", "lm", "loss"}
+    for _, path in sorted(logs, reverse=True):
+        last = public_values(_last_record(path))
+        if last:
+            return last
+    return None
+
+
+def _model(ctx, identifier, directory, item):
+    cfg = _json(directory / "config.json") if _exists(directory / "config.json") else None
+    if cfg is None:
+        item.update(reason="missing_input", files=["config.json"])
+        return
+    filename = "best.pt" if "sensor_nn" in cfg else "pretrain_selected.pt"
+    web = identifier.startswith("web_stage9/")
+    names = ["config.json", filename] + (["web_result.json"] if web else [])
+    _track(ctx, item["kind"], item["local_id"])
+    files, missing = [], []
+    for name in names:
+        try:
+            files.append(_file(ctx, name, directory / name))
+        except FileNotFoundError:
+            missing.append(name)
+    if missing:
+        item.update(reason="missing_input", files=missing)
+        return
+    # A malformed completion marker is an unreadable record. Keep its last successful observation.
+    result = _json(directory / "web_result.json") if web else {}
+    try:
+        record = ctx.validate_model(identifier)
+    except ValueError:
+        item["reason"] = "invalid_model"
+        return
+    if record["filename"] != filename or record["checkpoint_sha256"] != files[1]["sha256"]:
+        item["reason"] = "source_mismatch"
+        return
+    kind = record["kind"]
+    item["asset"] = _asset(ctx, "training_result", f"stage9-{kind}/1", files)
+    item["usable_for_training"] = kind == "sensor"
+    history = item["history"]
+    history["result_asset_id"] = item["asset"]["asset_id"]
+    for key, value in (("selected_round", record.get("best_round")), ("selected_step", record.get("selected_step")),
+                       ("profile", record.get("profile"))):
+        if value is not None:
+            history[key] = value
+    # A legacy Stage9Run supplies some defaults for inference. Publish only configuration evidence.
+    for key in ("features", "sensor_nn", "joint"):
+        if key in cfg:
+            history[key] = cfg[key]
+    source = record.get("training_source") or {}
+    if history["input"] is None:
+        history["input"] = _input(ctx, source or {k: record.get(k) for k in ("manifest_sha256", "split_sha256")})
+    if history["split"] is None and ("train_windows" in source or "validation_windows" in source):
+        history["split"] = {k: source.get(k) for k in ("train_windows", "validation_windows")}
+    if history["metrics"] is None and web:
+        history["metrics"] = {k: result[k] for k in ("best_rms_deg", "mean_rms_deg", "val_rms") if k in result} or None
+
+
+def _training_job(ctx, job):
+    key, status = job["id"], job["status"]
+    item = _item("training", key, job.get("name", key), status)
+    item["history"] = _history(ctx, key, job)
+    if status == "running":
+        item["history"]["last_record"] = _last_log(ctx.training.output / key)
+    if status == "done":
+        _model(ctx, f"web_stage9/{key}", ctx.training.output / key, item)
+    return item
+
+
+def _training(ctx, key):
+    group_path = ctx.training.group_folder / (key + ".json")
+    if _exists(group_path):
+        # An excluded child's log and checkpoint must never be opened while enumerating its group.
+        stored = _json(group_path)
+        job = next((group for group in ctx.training.list_groups() if group["id"] == key), None)
+        if job is None:
+            raise ValueError("unknown_group")
+        item = _item("training", key, job["name"], job["status"])
+        item["history"] = _history(ctx, key, job)
+        shared = getattr(ctx, "shared_child", None)
+        children = [r for r in stored["jobs"] if shared is None or shared("training", r["id"])]
+        item["history"]["children"] = [child["id"] for child in children]
+        items = [item]
+        for child in children:
+            try:
+                items.append(_training_job(ctx, ctx.training.get(child["id"])))
+            except (OSError, ValueError, KeyError, TypeError):
+                items.append(dict(_item("training", child["id"], child.get("name", child["id"]), child["status"]),
+                                  availability="read_failed", error="read_failed"))
+        return items
+    try:
+        job = ctx.training.get(key)
+    except KeyError:
+        path = ctx.training.folder / key / "job.json"
+        _json(path)
+        raise ValueError("unknown_job") from None
+    anchor = (ctx.training.group_folder / (job["group_id"] + ".json") if job.get("group_id")
+              else ctx.training.folder / key / "job.json")
+    _json(anchor)
+    return [_training_job(ctx, job)]
+
+
+def _scan_item(ctx, scope, local_id):
+    if scope == "stage9_model":
+        validate_model_id(local_id)
+        directory = _plain(ctx.state_root / "runs" / local_id)
+        directory.stat()
+        item = _item("training", local_id, local_id, "done")
+        item["history"] = _history(ctx, local_id, {"status": "done"})
+        _model(ctx, local_id, directory, item)
+        return [item]
+    validate_path(local_id)
+    if "/" in local_id:
+        raise UnsupportedPath("unsupported_path")
+    if scope in ("project_dataset", "sample_dataset"):
+        return [_dataset(ctx, local_id)]
+    if scope == "generation":
+        return _generation(ctx, local_id)
+    if scope == "collection":
+        return _collection(ctx, local_id)
+    if scope == "training":
+        return _training(ctx, local_id)
+    raise ValueError("unknown_scope")
+
+def scan_item(ctx, scope, local_id):
+    # Metadata can be replaced between reading its references and hashing its original bytes.
+    # Check all inputs again before handing the observations to the database transaction.
+    seen = {}
+    token = _read_signatures.set(seen)
+    try:
+        result = _scan_item(ctx, scope, local_id)
+        for path, signature in seen.items():
+            if _signature(path) != signature:
+                raise ChangedDuringScan
+        return result
+    finally:
+        _read_signatures.reset(token)

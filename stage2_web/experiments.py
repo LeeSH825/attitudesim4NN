@@ -130,6 +130,24 @@ def _window_metadata(member, window, group_id, spec):
     }
 
 
+def evaluation_reservation(manager):
+    """Return reserved worker slots and whether a local evaluation is active."""
+    from . import experiment_limits
+
+    with manager.lock:
+        reserved = int(manager.sensor_replay_lock.locked())
+        if manager.active_id:
+            try:
+                spec = manager.get(manager.active_id)
+            except FileNotFoundError:
+                spec = None
+            if spec:
+                limits = experiment_limits.worker_limits()
+                reserved += min(spec.get("workers", limits["default_workers"]), spec["window_count"],
+                                limits["max_workers"])
+        return reserved, bool(manager.active_id)
+
+
 class ExperimentManager:
     """한 서버의 평가 worker. 각 창의 결과, 재사용용 배열과 진행률을 한 트랜잭션으로 확정한다."""
 
