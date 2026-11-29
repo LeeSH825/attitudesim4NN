@@ -4,6 +4,7 @@ import json
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import sleep
 
 import numpy as np
 
@@ -52,7 +53,18 @@ def write_json(path, value):
             json.dump(value, stream, default=_json_number_or_array, ensure_ascii=True,
                       indent=2, allow_nan=False)
             stream.write("\n")
-        temp.replace(path)
+        # Windows에서는 다른 프로세스(실시간 검사 등)가 방금 만든 대상 파일을 잠시 열어 두는 동안
+        # 교체가 WinError 5/32/33으로 거부된다. 그 경우에만 약 10초까지 다시 시도한다.
+        for delay in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 3.2):
+            try:
+                temp.replace(path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                sleep(delay)
+        else:
+            temp.replace(path)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)

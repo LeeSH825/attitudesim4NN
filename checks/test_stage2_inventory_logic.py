@@ -207,5 +207,85 @@ class DatasetPublishCases(unittest.TestCase):
                 self.assertEqual((1, []), (staged.calls, waits))
 
 
+class MetadataWriteCases(unittest.TestCase):
+    """write_json replaces an existing file, e.g. the empty config.json created by training start_run."""
+
+    VALUE = {"b": [1, 2.5], "a": "센서"}
+
+    def setUp(self):
+        safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
+        temp = TemporaryDirectory(dir=os.environ["TEMP"])
+        self.addCleanup(temp.cleanup)
+        self.base = safe_state(Path(temp.name))
+        self.target = self.base / "config.json"
+        self.target.touch()
+        # The bytes the function wrote before the retry existed: UTF-8, LF, two-space indent, trailing LF.
+        self.expected = (json.dumps(self.VALUE, ensure_ascii=True, indent=2, allow_nan=False) + "\n").encode()
+
+    def leftovers(self):
+        return sorted(p.name for p in self.base.iterdir() if p.name != "config.json")
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing mode")
+    def test_replace_waits_for_a_reader_of_the_fresh_target(self):
+        from threading import Timer
+        from srcs.datasets import metadata
+
+        waits = []
+        real_sleep = metadata.sleep
+
+        def counted(delay):
+            waits.append(delay)
+            real_sleep(delay)
+
+        # A plain open shares read and write but not delete, like a scanner holding the new file.
+        reader = self.target.open("rb")
+        timer = Timer(0.3, reader.close)
+        timer.start()
+        try:
+            with patch.object(metadata, "sleep", counted):
+                metadata.write_json(self.target, self.VALUE)
+        finally:
+            timer.cancel()
+            reader.close()
+        self.assertTrue(waits, "the held handle did not force a retry")
+        self.assertEqual(self.expected, self.target.read_bytes())
+        self.assertEqual([], self.leftovers())
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing mode")
+    def test_replace_gives_up_after_the_budget_and_removes_the_temporary_file(self):
+        from srcs.datasets import metadata
+
+        waits = []
+        with self.target.open("rb"), patch.object(metadata, "sleep", side_effect=waits.append):
+            with self.assertRaises(PermissionError) as caught:
+                metadata.write_json(self.target, self.VALUE)
+        self.assertIn(getattr(caught.exception, "winerror", None), (5, 32, 33))
+        self.assertEqual(8, len(waits))
+        self.assertGreaterEqual(sum(waits), 9.0)
+        self.assertEqual(b"", self.target.read_bytes())
+        self.assertEqual([], self.leftovers())
+
+    def test_other_refusals_are_raised_without_retry(self):
+        from srcs.datasets import metadata
+
+        for winerror in (None, 1224, 13):
+            with self.subTest(winerror=winerror):
+                exc = PermissionError(13, "denied")
+                exc.winerror = winerror
+                calls, waits = [], []
+
+                def refuse(source, target):
+                    calls.append(target)
+                    raise exc
+
+                with patch.object(Path, "replace", refuse), patch.object(metadata, "sleep", side_effect=waits.append):
+                    with self.assertRaises(PermissionError):
+                        metadata.write_json(self.target, self.VALUE)
+                self.assertEqual((1, []), (len(calls), waits))
+                self.assertEqual([], self.leftovers())
+        metadata.write_json(self.target, self.VALUE)
+        self.assertEqual(self.expected, self.target.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()
