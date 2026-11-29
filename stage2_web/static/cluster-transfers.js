@@ -157,7 +157,7 @@
     const tabs = el("nav", null, "generation-modes");
     const active = link("전송", "#cluster/transfers");
     active.setAttribute("aria-current", "page");
-    tabs.append(link("노드", "#cluster"), link("공유 목록", "#cluster/catalog"), active);
+    tabs.append(link("노드", "#cluster"), link("공유 목록", "#cluster/catalog"), active, link("작업", "#cluster/jobs"));
     v.alert = el("p");
     v.alert.setAttribute("role", "status");
     const request = card("자산 받기");

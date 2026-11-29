@@ -227,11 +227,11 @@ class CacheCases(unittest.TestCase):
                 self.assertTrue(self.cache.is_local(args[0]))
 
     def test_unscanned_cache_directory_and_missing_object(self):
-        from stage2_web.cluster.inventory import Inventory, SCOPES
+        from stage2_web.cluster.inventory import Inventory, SHARE_SCOPES
         key, data, origin = self.stage(self.files)
         self.cache.publish(key, data, origin)
         inventory = Inventory(self.agent, self.store, self.store.training, state_root=self.base / "receiver")
-        inventory.set_shares({"selected": [{"scope": scope} for scope in SCOPES]})
+        inventory.set_shares({"selected": [{"scope": scope} for scope in SHARE_SCOPES]})
         inventory.scan()
         with db.transaction(inventory.path, write=False) as conn:
             self.assertIsNone(conn.execute("SELECT 1 FROM inventory_items WHERE last_asset_id=?", (key,)).fetchone())

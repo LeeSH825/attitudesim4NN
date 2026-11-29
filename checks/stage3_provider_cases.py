@@ -335,7 +335,7 @@ class ProviderCases(unittest.TestCase):
                           json.dumps({"display_name": "stale", "availability": "read_failed"}), self.now))
         self.assertEqual(self.plan()[0]["origin"]["local_id"], self.key)
         self.assertEqual(self.plan("0"*64)[0]["reason"], "unknown_asset")
-        self.seed_asset("1"*64, "trajectory", {})
+        self.seed_asset("1"*64, "generation_result", {})
         self.assertEqual(self.plan("1"*64)[0]["reason"], "unsupported_kind")
         target = self.register("fallback", ["serve"])
         target_id = target.store.read()["node_id"]

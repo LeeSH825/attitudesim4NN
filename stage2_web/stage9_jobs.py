@@ -169,7 +169,7 @@ def _last_record(path):
 
 
 class TrainingJobs:
-    def __init__(self, store, output_root=None):
+    def __init__(self, store, output_root=None, *, start=True):
         self.store = store
         self.folder = store.folder / "stage9"
         self.folder.mkdir(exist_ok=True)
@@ -177,7 +177,7 @@ class TrainingJobs:
         self.group_folder.mkdir(exist_ok=True)
         self.output = Path(output_root) if output_root else STATE_ROOT / "runs" / "web_stage9"
         self.lock = RLock()
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage9")
+        self.pool = None
         self.records = {}
         self.groups = {}
         self.active = None
@@ -191,25 +191,43 @@ class TrainingJobs:
                 group = read_json(path)
                 self.groups[group["id"]] = group
                 self.records.update((job["id"], job) for job in group["jobs"])
-        for job in list(self.records.values()):
-            if job["status"] == "running":
-                result = self.output / job["id"] / "web_result.json"
-                if result.is_file() or (self.folder / job["id"] / "result.json").is_file():
+        if start:
+            self.reconcile()
+            self.open_queue()
+
+    def classify(self):
+        with self.lock:
+            return {job["id"]: self._has_marker(job["id"]) for job in self.records.values()
+                    if job["status"] == "running"}
+
+    def _has_marker(self, key):
+        return (self.output / key / "web_result.json").is_file() or (self.folder / key / "result.json").is_file()
+
+    def reconcile(self):
+        with self.lock:
+            for key, has_marker in self.classify().items():
+                if has_marker:
                     try:
-                        self._finish(job["id"])
-                    except (OSError, ValueError) as exc:
-                        self._update(job["id"], status="failed", error=str(exc))
-                else:
-                    self._update(job["id"], status="failed", error="서버가 학습 중 종료되었습니다.")
+                        self._finish(key)
+                        continue
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
+                self._update(key, status="failed", error="서버가 학습 중 종료되었습니다.")
+
+    def open_queue(self):
         def queue_order(job):
             group = self.groups.get(job.get("group_id"))
             if group:
                 return group["created_at"], group["id"], job["method"]
             return job["created_at"], job["id"], ""
 
-        for job in sorted(self.records.values(), key=queue_order):
-            if job["status"] == "queued":
-                self.pool.submit(self._run, job["id"])
+        with self.lock:
+            if self.pool is not None:
+                return
+            self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage9")
+            for job in sorted(self.records.values(), key=queue_order):
+                if job["status"] == "queued":
+                    self.pool.submit(self._run, job["id"])
 
     def _update(self, key, **changes):
         with self.lock:
@@ -254,8 +272,9 @@ class TrainingJobs:
             if self.closing:
                 raise ValueError("서버 종료 중에는 새 학습을 시작할 수 없습니다.")
             self._save_group(group)
-            for job in group["jobs"]:
-                self.pool.submit(self._run, job["id"])
+            if self.pool is not None:
+                for job in group["jobs"]:
+                    self.pool.submit(self._run, job["id"])
             return self.get_group(group["id"])
 
     def list_groups(self):
@@ -296,12 +315,16 @@ class TrainingJobs:
                 result = read_json(marker)
             else:
                 result = read_json(self.folder / key / "result.json")
-            if "group_id" in self.records[key]:
-                filename = "pretrain_selected.pt" if self.records[key]["method"] == "c2" else "best.pt"
+            job = self.records[key]
+            filename = "pretrain_selected.pt" if job["request"]["mode"] == "sensor" else "best.pt"
+            if not (marker.parent / "config.json").is_file() or not (marker.parent / filename).is_file():
+                raise ValueError("학습 완료에 필요한 선택 가중치 또는 설정이 없습니다.")
+            if "checkpoint_sha256" in result or "group_id" in job:
                 digest = sha256_file(marker.parent / filename)
                 if result.get("checkpoint_sha256", digest) != digest:
                     raise ValueError("학습 완료 후 선택된 가중치가 변경되었습니다.")
-                result["checkpoint_sha256"] = digest
+                if "group_id" in job:
+                    result["checkpoint_sha256"] = digest
             if not marker.is_file() or "group_id" in self.records[key]:
                 write_json(marker, result)
             self._update(key, status="done", result=result)
@@ -330,7 +353,8 @@ class TrainingJobs:
             write_json(self.folder / key / "job.json", job)
             self.records[key] = job
             inventory_changed(self.store, "training", key)
-            self.pool.submit(self._run, key)
+            if self.pool is not None:
+                self.pool.submit(self._run, key)
         return job
 
     def cancel(self, key):
@@ -346,7 +370,8 @@ class TrainingJobs:
             self.closing = True
             if self.active and self.active[1].poll() is None:
                 self.active[1].terminate()
-        self.pool.shutdown(wait=True, cancel_futures=True)
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
 
     def _run(self, key):
         directory = self.folder / key

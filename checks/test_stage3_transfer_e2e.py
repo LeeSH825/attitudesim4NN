@@ -24,16 +24,8 @@ PROFILES = ["MTI2_COMMON_SPEC", "BNO086_RAW_REFERENCE"]
 RATIOS = {"TRAIN": 34, "VALID": 33, "TEST": 33}
 PROVIDER = {"bind_host": LOCAL, "advertise_host": LOCAL, "port": 0}
 # Store counts and digests only. In particular an interrupted child cannot leave a usable grant in TEMP.
-AUDIT = r"""
-import hashlib, http.client, sys
-stage3_read = http.client.HTTPResponse.read
-def count_payload(response, *args, **kwargs):
-    data = stage3_read(response, *args, **kwargs)
-    if data and response.headers.get_content_type() == "application/octet-stream":
-        with (temp / "payload-bytes").open("a", encoding="ascii") as report:
-            print(len(data), file=report)
-    return data
-http.client.HTTPResponse.read = count_payload
+GRANT_HEADER_AUDIT = r"""
+import hashlib, http.client
 stage3_header = http.client.HTTPConnection.putheader
 def remember_digest(conn, name, *values):
     if str(name).lower() in ("x-orbit-grant", "x-orbit-grant-signature"):
@@ -42,6 +34,19 @@ def remember_digest(conn, name, *values):
                 print(hashlib.sha256(v.encode("ascii") if isinstance(v,str) else v).hexdigest(), file=report)
     return stage3_header(conn, name, *values)
 http.client.HTTPConnection.putheader = remember_digest
+"""
+
+AUDIT = r"""
+import http.client, sys
+stage3_read = http.client.HTTPResponse.read
+def count_payload(response, *args, **kwargs):
+    data = stage3_read(response, *args, **kwargs)
+    if data and response.headers.get_content_type() == "application/octet-stream":
+        with (temp / "payload-bytes").open("a", encoding="ascii") as report:
+            print(len(data), file=report)
+    return data
+http.client.HTTPResponse.read = count_payload
+""" + GRANT_HEADER_AUDIT + r"""
 def blocked_link(event, args):
     if event == "socket.connect" and isinstance(args[1],tuple):
         marker = root / "blocked-port"

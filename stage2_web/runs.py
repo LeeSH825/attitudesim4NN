@@ -1,7 +1,7 @@
 """Persist local job history and run one isolated Basilisk process at a time."""
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -181,7 +181,7 @@ def inventory_changed(store, scope, local_id):
 
 
 class RunStore:
-    def __init__(self, folder):
+    def __init__(self, folder, *, start=True):
         from .batches import BatchManager
         from .experiments import ExperimentManager
         from .stage9_jobs import TrainingJobs
@@ -201,28 +201,102 @@ class RunStore:
         self._process_lock = Lock()
         self._process = None
         self._closing = False
-        for removed in self.jobs.glob(".deleting-*"):
-            self._purge(removed)
+        self._queues_open = start
+        self._withheld = set()
+        self.startup = None
+        if start:
+            self._purge_removed()
         for path in self.jobs.glob("*/job.json"):
             if not IDENTIFIER.fullmatch(path.parent.name) or path.resolve() != path:
                 continue
             record = read_json(path)
             _restore_metadata(path.parent, record)
-            if record["status"] == "running":
-                if (path.parent / "summary.json").is_file() and (path.parent / "results.zip").is_file():
-                    record.update(status="done", stage="done", progress=100)
-                else:
-                    record.update(status="failed", stage="failed", interrupted=True,
-                                  error="이전 서버 실행이 중단되었습니다.")
-                write_json(path, record)
             self._records[path.parent.name] = record
-        for record in sorted(self._records.values(), key=lambda item: item["created_at"]):
-            if record["status"] == "queued":
-                self._queue.put(record["id"])
+            if start:
+                self._recover_record(record)
+        if start:
+            self._enqueue_waiting()
         self._thread = Thread(target=self._consume, name="stage2-jobs", daemon=True)
         self.batches = BatchManager(self)
         self.experiments = ExperimentManager(self)
-        self.training = TrainingJobs(self)
+        self.training = TrainingJobs(self, start=start)
+        if start:
+            self._start_consumers()
+
+    def _purge_removed(self):
+        for removed in self.jobs.glob(".deleting-*"):
+            self._purge(removed)
+
+    def _enqueue_waiting(self, cluster_ids=None):
+        for record in sorted(self._records.values(), key=lambda item: item["created_at"]):
+            if record["status"] == "queued":
+                key = record["id"]
+                if cluster_ids is not None and "cluster" in record and key not in cluster_ids:
+                    self._withheld.add(key)
+                else:
+                    self._queue.put(key)
+
+    def resume_cluster(self, local_ids):
+        """Resume only withheld reservations belonging to the confirmed original identity."""
+        with self._lock:
+            for key in self._withheld.intersection(local_ids):
+                self._withheld.remove(key)
+                if self._records.get(key, {}).get("status") == "queued":
+                    self._queue.put(key)
+
+    def generation_busy(self):
+        with self._lock:
+            return any(key not in self._withheld and row["status"] in ("queued", "running")
+                       for key, row in self._records.items())
+
+    def _complete(self, key):
+        directory = self.jobs / key
+        return (directory / "summary.json").is_file() and (directory / "results.zip").is_file()
+
+    def _recover_record(self, record):
+        if record["status"] == "running":
+            if self._complete(record["id"]):
+                record.update(status="done", stage="done", progress=100)
+            else:
+                record.update(status="failed", stage="failed", interrupted=True,
+                              error="이전 서버 실행이 중단되었습니다.")
+            write_json(self.jobs / record["id"] / "job.json", record)
+
+    def classify(self):
+        """Observe completion evidence without recovering a record or scheduling work."""
+        with self._lock:
+            generation = {r["id"]: self._complete(r["id"]) for r in self._records.values()
+                          if r["status"] == "running"}
+        return {"generation": generation, "training": self.training.classify()}
+
+    def reconcile(self):
+        self._purge_removed()
+        with self._lock:
+            for record in self._records.values():
+                self._recover_record(record)
+        self.training.reconcile()
+        # The evaluation manager commits every window in its own database. Reuse
+        # that connection and lock to distinguish a fully committed run from an
+        # interrupted one before start() examines its waiting queue.
+        manager = self.experiments
+        with manager.lock, manager.db:
+            for experiment in manager.list():
+                if experiment["status"] == "running":
+                    complete = experiment["completed"] == experiment["total"]
+                    manager.db.execute("UPDATE experiments SET status=?, error=? WHERE id=? AND status='running'",
+                                       ("done" if complete else "failed",
+                                        None if complete else "서버가 실험 평가 중 종료되었습니다.", experiment["id"]))
+
+    def open_queues(self, *, cluster_ids=None):
+        with self._lock:
+            if self._queues_open:
+                return
+            self._enqueue_waiting(cluster_ids)
+            self._queues_open = True
+        self.training.open_queue()
+        self._start_consumers()
+
+    def _start_consumers(self):
         self._thread.start()
         self.batches.start()
         self.experiments.start()
@@ -235,8 +309,9 @@ class RunStore:
             self._closing = True
             if self._process is not None and self._process.poll() is None:
                 self._process.terminate()
-        self._queue.put(None)
-        self._thread.join()
+        if self._thread.is_alive():
+            self._queue.put(None)
+            self._thread.join()
 
     def upload_path(self, upload_id):
         if not isinstance(upload_id, str) or not IDENTIFIER.fullmatch(upload_id):
@@ -246,7 +321,27 @@ class RunStore:
             raise ValueError("업로드된 궤도를 찾을 수 없습니다. CSV를 다시 선택하세요.")
         return path
 
-    def submit(self, name, request, cfg, *, job_id=None, batch_id=None):
+    def find_cluster(self, local_id):
+        if not isinstance(local_id, str) or not IDENTIFIER.fullmatch(local_id):
+            raise ValueError("실행 식별자를 확인하세요.")
+        with self._lock:
+            path = self.jobs / local_id / "job.json"
+            return read_json(path) if path.is_file() else None
+
+    def cancel_queued(self, local_id):
+        with self._lock:
+            record = self._records.get(local_id)
+            if record is None or record["status"] != "queued":
+                return False
+            updated = dict(record, status="failed", stage="failed", cancelled=True,
+                           error="실행 대기 중 취소되었습니다.")
+            write_json(self.jobs / local_id / "job.json", updated)
+            self._records[local_id] = updated
+        self.jobs_changed.set()
+        inventory_changed(self, "generation", local_id)
+        return True
+
+    def submit(self, name, request, cfg, *, job_id=None, batch_id=None, cluster=None):
         job_id = uuid4().hex if job_id is None else job_id
         if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
             raise ValueError("실행 식별자를 확인하세요.")
@@ -259,7 +354,15 @@ class RunStore:
         }
         if batch_id is not None:
             record["batch_id"] = batch_id
+        if cluster is not None:
+            record["cluster"] = dict(cluster)
         with self._lock:
+            if cluster is not None and (directory / "job.json").is_file():
+                existing = read_json(directory / "job.json")
+                prior = existing.get("cluster", {})
+                if all(prior.get(k) == cluster[k] for k in ("attempt_id", "request_sha256")):
+                    return existing
+                raise ValueError("같은 식별자의 분산 실행 정보가 다릅니다.")
             if job_id in self._records:
                 if batch_id is not None and self._records[job_id].get("batch_id") == batch_id:
                     return dict(self._records[job_id])
@@ -270,9 +373,12 @@ class RunStore:
                 write_json(staged / "request.json", request)
                 write_json(staged / "configuration.json", cfg)
                 write_json(staged / "job.json", record)
-                staged.rename(directory)
+                from .jobs import _publish_output
+                _publish_output(staged, directory)
             self._records[job_id] = record
-        self._queue.put(job_id)
+            enqueue = self._queues_open
+        if enqueue:
+            self._queue.put(job_id)
         inventory_changed(self, "generation", job_id)
         return dict(record)
 
@@ -380,6 +486,17 @@ class RunStore:
 
         inventory_changed(self, "generation", job_id)
 
+    def _begin(self, job_id, resources):
+        with self._lock:
+            if job_id in self._withheld or self._records.get(job_id, {}).get("status") != "queued":
+                return None
+            log = resources.enter_context((self.jobs / job_id / "worker.log").open("wb"))
+            record = dict(self._records[job_id], status="running", stage="environment")
+            write_json(self.jobs / job_id / "job.json", record)
+            self._records[job_id] = record
+        inventory_changed(self, "generation", job_id)
+        return log
+
     def _consume(self):
         while True:
             job_id = self._queue.get()
@@ -387,11 +504,13 @@ class RunStore:
                 return
             directory = self.jobs / job_id
             try:
-                with (directory / "worker.log").open("wb") as log:
+                with ExitStack() as resources:
                     with self._process_lock:
                         if self._closing:
                             return
-                        self._update(job_id, status="running", stage="environment")
+                        log = self._begin(job_id, resources)
+                        if log is None:
+                            continue
                         self._process = subprocess.Popen(
                             [sys.executable, "-B", "-m", "stage2_web.runs", str(directory)],
                             cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT,

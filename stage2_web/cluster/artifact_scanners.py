@@ -60,7 +60,15 @@ def _export(path, data):
         try:
             stream.write(data)
             stream.close()
-            temp.replace(path)
+            if path.exists():
+                temp.replace(path)
+            else:
+                from ..jobs import _publish_output
+                try:
+                    _publish_output(temp, path)
+                except FileExistsError:
+                    if path.read_bytes() != data:
+                        raise ChangedDuringScan from None
         finally:
             temp.unlink(missing_ok=True)
 
@@ -359,6 +367,16 @@ def _public_error(value):
     return value[:400]
 
 
+def trajectory_item(ctx, upload):
+    if not isinstance(upload, str) or not re.fullmatch("[0-9a-f]{32}", upload):
+        raise ValueError("invalid_upload")
+    _track(ctx, "trajectory", upload)
+    row = _file(ctx, "trajectory.npy", ctx.store.uploads / (upload + ".npy"))
+    item = _item("trajectory", upload, upload, "READY")
+    item["asset"] = _asset(ctx, "trajectory", "orbit-studio-trajectory-npy/1", [row])
+    return item
+
+
 def _generation(ctx, key):
     directory = _plain(ctx.store.jobs / key)
     job = _json(directory / "job.json")
@@ -376,13 +394,10 @@ def _generation(ctx, key):
                 item["reason"] = "missing_dependency"
             else:
                 try:
-                    _track(ctx, "trajectory", upload)
-                    row = _file(ctx, "trajectory.npy", ctx.store.uploads / (upload + ".npy"))
+                    trajectory = trajectory_item(ctx, upload)
                 except FileNotFoundError:
                     item["reason"] = "missing_dependency"
                 else:
-                    trajectory = _item("trajectory", upload, upload, "READY")
-                    trajectory["asset"] = _asset(ctx, "trajectory", "orbit-studio-trajectory-npy/1", [row])
                     deps["trajectory"] = trajectory["asset"]["asset_id"]
                     extras.append(trajectory)
         if not item["reason"]:
@@ -579,6 +594,8 @@ def _scan_item(ctx, scope, local_id):
         raise UnsupportedPath("unsupported_path")
     if scope in ("project_dataset", "sample_dataset"):
         return [_dataset(ctx, local_id)]
+    if scope == "job_input":
+        return [trajectory_item(ctx, local_id)]
     if scope == "generation":
         return _generation(ctx, local_id)
     if scope == "collection":

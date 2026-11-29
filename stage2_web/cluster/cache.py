@@ -322,7 +322,7 @@ class VerifiedCache:
         with db.transaction(self.db_path, write=False) as conn:
             return [r[0] for r in conn.execute("""SELECT asset_id FROM cache_entries WHERE state='verified'
                 UNION SELECT last_asset_id FROM inventory_items WHERE last_asset_id IS NOT NULL
-                AND kind IN ('dataset','collection')""")]
+                AND kind IN ('dataset','collection','trajectory')""")]
 
     def local_ids(self):
         return [key for key in self.candidate_ids() if self.is_local(key)]

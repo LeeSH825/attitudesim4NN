@@ -142,6 +142,14 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get("Origin")
             if origin is not None and origin.lower() not in {f"http://{host}" for host in hosts}:
                 raise ClientError(403, "같은 로컬 페이지에서 요청하세요.")
+        startup = getattr(self.store, "startup", None)
+        if startup and startup.state == "blocked":
+            queues = ("/api/jobs", "/api/batches", "/api/stage9/jobs", "/api/stage9/groups", "/api/experiments")
+            queue_record = any(path.startswith(queue + "/") for queue in queues)
+            change = path.rsplit("/", 1)[-1] in ("cancel", "pause", "resume", "retry")
+            if ((self.command == "POST" and (path in queues or (queue_record and change)))
+                    or (self.command == "DELETE" and queue_record)):
+                raise ClientError(503, startup.status()["error"])
         if path == "/api/updates" or path.startswith("/api/updates/"):
             return self._update_request(path)
         if path.startswith("/api/filter/"):
@@ -563,13 +571,24 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler, bind_and_activate=False) as server:
         server.server_bind()
         server.server_activate()
+        startup = None
+        if settings.enabled:
+            from .cluster.ownership import Startup
+            startup = Startup()
         with own_storage(args.data_dir):
-            store = RunStore(args.data_dir)
+            if startup:
+                startup.mark("storage_lock")
+                store = RunStore(args.data_dir, start=False)
+                store.startup = startup
+                startup.mark("run_store")
+            else:
+                store = RunStore(args.data_dir)
             updates = ReleaseUpdates(os.environ.get("ORBIT_STUDIO_INSTALL_ROOT"))
             cluster = None
             if settings.enabled:
                 from .cluster.web import LocalCluster
                 cluster = LocalCluster(settings, store, server.server_port)
+                startup.start(store, cluster.runtime)
             server.RequestHandlerClass = partial(Handler, store=store, updates=updates, cluster=cluster)
             print(f"Stage 2 workspace: http://127.0.0.1:{server.server_port}/", flush=True)
             try:
@@ -578,6 +597,8 @@ def main():
                 pass
             finally:
                 try:
+                    if startup:
+                        startup.close()
                     if cluster:
                         cluster.close()
                 finally:

@@ -103,6 +103,7 @@ class AgentCases(unittest.TestCase):
 
     def test_lost_pickup_and_renewal_responses_resume_same_registration_and_key(self):
         rt = self._runtime(start=False)
+        rt.clock = lambda: self.now
         cfg = self._network(rt)
         folder = safe_state(self.root / "other" / "cluster")
         keys = safe_state(self.root / "other-keys")
@@ -132,11 +133,13 @@ class AgentCases(unittest.TestCase):
             agent.renew()
         staged_key = agent.store.read()["next_key_name"]
         agent = Agent(folder, keys, self._capabilities)
+        self.now += 3 * rt.config.heartbeat_s + 1  # 정상 재시작의 세션 인수 시각.
         with drop_after_commit("/v1/heartbeat"), self.assertRaises(ClusterError):
             agent.tick()
         # The coordinator already activated the new key upon that heartbeat.
         self.assertTrue(agent.relay("/v1/nodes")["nodes"])
         agent = Agent(folder, keys, self._capabilities)
+        self.now += 3 * rt.config.heartbeat_s + 1
         agent.tick()
         final = agent.store.read()
         self.assertEqual(final["node_id"], old["node_id"])

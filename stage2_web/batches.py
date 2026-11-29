@@ -46,7 +46,8 @@ class BatchManager:
         with self.lock:
             self.closing = True
         self.store.jobs_changed.set()
-        self.thread.join()
+        if self.thread.is_alive():
+            self.thread.join()
 
     def _record(self, batch_id):
         if not _identifier(batch_id) or batch_id not in self.records:

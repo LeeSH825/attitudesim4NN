@@ -1,0 +1,172 @@
+"""Identify previous local workers, wait for them, then activate recovered queues."""
+
+from hashlib import sha256
+import os
+from pathlib import Path
+from threading import Event, RLock, Thread
+import time
+
+from . import job_object
+
+
+PROTECTION_ERROR = ("분산 실행 보호(Job Object)를 설정하지 못해 이 서버는 작업을 시작하지 않습니다. "
+                    "분산 모드를 끄거나 오류를 해결한 뒤 다시 시작하세요.")
+_MODULES = {"stage2_web.runs": "generate", "stage2_web.stage9_worker": "train",
+            "stage2_web.experiment_worker": "experiment"}
+
+
+def installation_binding(folder):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                        access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+        guid = winreg.QueryValueEx(key, "MachineGuid")[0]
+    path = os.path.normcase(str(Path(folder).resolve()))
+    return {"machine_guid_sha256": sha256(guid.strip().lower().encode()).hexdigest(),
+            "state_root_sha256": sha256(path.encode()).hexdigest()}
+
+
+def _worker(process, store, user):
+    import psutil
+    from ..runs import PROJECT
+    if process.pid == os.getpid() or process.name().lower() not in ("python", "python.exe", "pythonw.exe"):
+        return None
+    if process.username().casefold() != user:
+        return None
+    result = {"pid": process.pid, "kind": None, "record_id": None, "ownership": "unknown"}
+    try:
+        arguments = process.cmdline()
+        if arguments[1:3] != ["-B", "-m"] or len(arguments) < 4 or arguments[3] not in _MODULES:
+            return None
+        kind = result["kind"] = _MODULES[arguments[3]]
+        if job_object.contains(process.pid):
+            return None
+        if Path(process.cwd()).resolve() != PROJECT:
+            return result
+        if kind == "experiment" and len(arguments) == 4:
+            state = process.environ().get("ORBIT_STUDIO_STATE_DIR")
+            state_root = Path(state).resolve() if state else None
+            matches = state_root is not None and store.folder in (state_root, state_root / "runtime")
+            if not matches:
+                matches = any(Path(f.path).resolve().is_relative_to(store.folder) for f in process.open_files())
+        elif kind in ("train", "generate") and len(arguments) == 5:
+            directory = Path(arguments[4]).resolve()
+            if kind == "train":
+                with store.training.lock:
+                    matches = directory.parent == store.training.folder and directory.name in store.training.records
+            else:
+                matches = directory.parent == store.jobs and directory.name in store.batch_job_states([directory.name])
+            if matches:
+                result["record_id"] = directory.name
+        else:
+            matches = False
+        if matches:
+            result["ownership"] = "owned_previous"
+        return result
+    except (psutil.AccessDenied, OSError):
+        return result
+
+
+def previous_workers(store):
+    import psutil
+    user = psutil.Process().username().casefold()
+    workers = {}
+    for process in psutil.process_iter():
+        try:
+            row = _worker(process, store, user)
+            if row is not None:
+                workers[process.pid] = (process, row)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return workers
+
+
+class Startup:
+    def __init__(self):
+        self.job = job_object.attach()
+        self.steps = {"job_object": time.time()}
+        self.lock = RLock()
+        self.workers = {}
+        self.reason = None if self.job["ok"] else "job_object_unavailable"
+        self.state = "reconciling" if self.job["ok"] else "blocked"
+        self.stop = Event()
+        self.thread = None
+
+    def mark(self, key):
+        with self.lock:
+            self.steps[key] = time.time()
+
+    def start(self, store, runtime):
+        self.store = store
+        if self.state == "blocked":
+            return
+        self.thread = Thread(target=self._start, args=(runtime,), name="cluster-reconcile", daemon=True)
+        self.thread.start()
+
+    def _start(self, runtime):
+        try:
+            self.store.classify()
+            if runtime:
+                runtime.classify()
+            self.mark("reconcile")
+            self.mark("previous_workers")
+            while not self.stop.is_set():
+                current = previous_workers(self.store)
+                with self.lock:
+                    self.workers = current
+                    waiting = any(row["ownership"] == "owned_previous" for _, row in current.values())
+                    self.state = "waiting_previous_workers" if waiting else "reconciling"
+                if not waiting:
+                    break
+                self.stop.wait(.4)
+            if self.stop.is_set():
+                return
+            self.store.reconcile()
+            if runtime:
+                runtime.reconcile()
+            self.mark("final_reconcile")
+            if self.stop.is_set():
+                return
+            with self.lock:
+                self.store.open_queues(cluster_ids=runtime.registered_ids() if runtime else set())
+                self.mark("queues_open")
+                self.state = "open"
+            if runtime:
+                runtime.wake.set()
+        except Exception:
+            with self.lock:
+                self.state, self.reason = "blocked", "recovery_failed"
+
+    def terminate(self, body):
+        import psutil
+        from .errors import ClusterError
+        pid = body.get("pid")
+        if set(body) - {"pid"} or ("pid" in body and (type(pid) is not int or pid <= 0)):
+            raise ClusterError("invalid_request")
+        with self.lock:
+            candidates = [p for p, row in self.workers.values() if row["ownership"] == "owned_previous"
+                          and (pid is None or p.pid == pid)]
+        ended = []
+        user = psutil.Process().username().casefold()
+        for p in candidates:
+            try:
+                if not p.is_running():
+                    continue
+                row = _worker(p, self.store, user)
+                if row and row["ownership"] == "owned_previous":
+                    p.terminate()  # psutil rechecks the process creation time against PID reuse.
+                    ended.append(p.pid)
+            except (psutil.AccessDenied, psutil.NoSuchProcess):
+                continue
+        return {"terminated": ended}
+
+    def status(self):
+        with self.lock:
+            error = PROTECTION_ERROR if self.reason == "job_object_unavailable" else (
+                "작업 기록 대조에 실패했습니다." if self.reason else None)
+            return {"state": self.state, "reason": self.reason, "error": error, "job_object": dict(self.job),
+                    "steps": dict(self.steps), "previous_workers": [row.copy() for _, row in self.workers.values()]}
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join()

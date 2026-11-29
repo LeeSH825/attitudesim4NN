@@ -41,7 +41,7 @@ CREATE TABLE inventory_pages(
     PRIMARY KEY(node_id,snapshot_id,page),
     FOREIGN KEY(node_id,snapshot_id) REFERENCES inventory_snapshots ON DELETE CASCADE);
 """
-SCOPES = {"generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model"}
+SCOPES = {"job_input", "generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model"}
 ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory"}
 HISTORY_KEYS = set("""local_run_id group_id method mode features sensor_nn joint status input split profile
     selected_round selected_step metrics error result_asset_id created_at last_record pretrained children

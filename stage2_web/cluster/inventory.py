@@ -16,7 +16,8 @@ from .artifacts import ChangedDuringScan, validate_model_id
 from .errors import ClusterError
 
 
-SCOPES = ("generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model")
+SHARE_SCOPES = ("generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model")
+SCOPES = (*SHARE_SCOPES, "job_input")
 MAX_BODY = 1024 * 1024
 PATH_PREVIEW = 50
 CHUNK = 1024 * 1024
@@ -114,7 +115,7 @@ def _rescan_interval():
 def _id_ok(scope, key):
     if not isinstance(key, str) or not 1 <= len(key) <= 512:
         return False
-    if scope in {"generation", "collection", "training"}:
+    if scope in {"generation", "collection", "training", "job_input"}:
         return JOB_ID.fullmatch(key) is not None
     if scope in {"project_dataset", "sample_dataset"}:
         return key in {scope.split("_")[0] + "-" + n + "s" for n in ("600", "3600")}
@@ -358,6 +359,8 @@ class Inventory:
 
     @staticmethod
     def _enabled(selection, scope, key):
+        if scope == "job_input":
+            return True
         return selection.get((scope, key), selection.get((scope, ""), False))
 
     def _roots(self, scope):
@@ -372,6 +375,8 @@ class Inventory:
         return [self.state_root / "data"]
 
     def _anchors(self, scope, key, training):
+        if scope == "job_input":
+            return [self.store.uploads / (key + ".npy")]
         if scope == "project_dataset":
             return [self.state_root / "data" / ("sensor_" + key.split("-")[1]) / "manifest.json"]
         if scope == "sample_dataset":
@@ -387,6 +392,10 @@ class Inventory:
 
     def _discover(self, scope, keys=None):
         """Success enumerating a parent never masks an I/O failure on a child."""
+        if scope == "job_input":
+            with db.transaction(self.path, write=False) as conn:
+                candidates = {row[0]: {} for row in conn.execute("SELECT DISTINCT local_id FROM job_inputs")}
+            return candidates if keys is None else {key: candidates[key] for key in keys if key in candidates}
         labels = {}
         roots = self._roots(scope)
         for root in roots:
@@ -457,6 +466,8 @@ class Inventory:
         return candidates
 
     def _present(self, scope, key, labels):
+        if scope == "job_input" and key not in labels:
+            return False
         metadata = labels.get(key, {})
         if metadata.get("excluded"):
             return False
@@ -488,7 +499,7 @@ class Inventory:
                        for r in conn.execute("SELECT scope,owner,item FROM inventory_observations "
                                              "WHERE owner=local_id")}
         rows = []
-        for scope in SCOPES:
+        for scope in SHARE_SCOPES:
             try:
                 candidates = self._discover(scope)
             except (OSError, ValueError):
@@ -514,7 +525,7 @@ class Inventory:
             if not isinstance(row, dict) or not {"scope"} <= row.keys() <= {"scope", "local_id", "enabled"}:
                 raise ClusterError("invalid_request")
             scope, key, enabled = row.get("scope"), row.get("local_id"), row.get("enabled", True)
-            if (scope not in SCOPES or type(enabled) is not bool
+            if (scope not in SHARE_SCOPES or type(enabled) is not bool
                     or key is not None and not _id_ok(scope, key) or (scope, key or "") in values):
                 raise ClusterError("invalid_request")
             values[(scope, key or "")] = enabled
@@ -611,7 +622,7 @@ class Inventory:
             if failed:
                 rows = [{**r, "availability": "read_failed", "error": "read_failed"} for r in prior.values()]
                 if not rows:
-                    kind = {"project_dataset": "dataset", "sample_dataset": "dataset", "stage9_model": "training"}.get(scope, scope)
+                    kind = {"job_input": "trajectory", "project_dataset": "dataset", "sample_dataset": "dataset", "stage9_model": "training"}.get(scope, scope)
                     rows = [{"kind": kind, "local_id": owner, "availability": "read_failed"}]
             touched = set(prior)
             scanned = {}
@@ -639,6 +650,8 @@ class Inventory:
             selection = self._selection()
             for scope in SCOPES:
                 selected = {key for (s, key), v in selection.items() if s == scope and v}
+                if scope == "job_input":
+                    selected = {""}
                 if not selected:
                     with db.transaction(self.path) as conn:
                         conn.execute("DELETE FROM inventory_scopes WHERE scope=?", (scope,))
@@ -670,6 +683,12 @@ class Inventory:
                             self._replace_owner(scope, owner, [])
                         else:
                             rows = list(scan_item(self, scope, owner))
+                            if scope == "job_input":
+                                with db.transaction(self.path, write=False) as conn:
+                                    pinned = conn.execute("SELECT 1 FROM job_inputs WHERE local_id=? AND asset_id=?",
+                                                          (owner, rows[0]["asset"]["asset_id"])).fetchone()
+                                if not pinned:
+                                    raise ValueError("input_changed")
                             self._replace_owner(scope, owner, rows)
                     except ChangedDuringScan:
                         self.enqueue(scope, owner)

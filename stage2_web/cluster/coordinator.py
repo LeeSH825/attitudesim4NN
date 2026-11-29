@@ -6,12 +6,13 @@ import os
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from uuid import uuid4
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
-from . import catalog, db, grants, ledger, pki, transport
+from . import catalog, db, grants, jobs, ledger, pki, transport
 from .errors import ClusterError
 
 PERMISSIONS = ("read", "submit", "execute", "serve", "admin")
@@ -44,7 +45,22 @@ CREATE TABLE transfer_grants(
     grant_id TEXT PRIMARY KEY, grant_sha256 TEXT NOT NULL, provider_node_id TEXT NOT NULL,
     recipient_node_id TEXT NOT NULL, asset_id TEXT NOT NULL, purpose TEXT NOT NULL,
     issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, generation INTEGER NOT NULL);
+""", jobs.MIGRATION, """
+ALTER TABLE nodes ADD COLUMN confirmed_session_conflict_at REAL;
 """)
+
+
+@contextmanager
+def _request_transaction(path, write):
+    rejection = None
+    with db.transaction(path, write=write) as conn:
+        try:
+            yield conn
+        except jobs.RecordedRejection as err:
+            # The warning/audit survives the HTTP 409. Other errors roll back normally.
+            rejection = err
+    if rejection is not None:
+        raise rejection
 
 
 def _digest(value):
@@ -87,7 +103,10 @@ def _capabilities(body):
     caps = body["capabilities"]
     _schema(caps, ("protocol_version", "app_version", "job_kinds", "slots", "evaluation", "cpu_count",
                    "cpu_percent", "memory_available", "disk_free", "reference_data"))
-    _protocol(caps)
+    # The heartbeat envelope must speak v1. A peer can still advertise a different
+    # execution protocol; keep it online and explain why it cannot claim a v1 job.
+    if type(caps["protocol_version"]) is not int or not 1 <= caps["protocol_version"] < 2**31:
+        raise ClusterError("unsupported_protocol", 400)
     version = _text(caps, "app_version", 120)
     if version != body["app_version"]:
         raise ClusterError("invalid_request", 400)
@@ -295,6 +314,9 @@ class Coordinator:
                 state = "offline" if now - seen > 3 * self.interval else "online"
             fields = ("node_id","display_no","label","last_seen","witness_seq","witness_warning")
             nodes.append({**{k: row[k] for k in fields}, "state": state,
+                          "duplicate_session": row["confirmed_session_conflict_at"] is not None,
+                          "last_session_conflict_at": (row["last_session_conflict_at"] if row["last_session_conflict_at"] is not None
+                                                       else row["confirmed_session_conflict_at"]),
                           "permissions": json.loads(row["permissions"]),
                           "capabilities": json.loads(row["capabilities"]) if row["capabilities"] else None})
         return {"nodes": nodes}
@@ -335,13 +357,17 @@ class Coordinator:
                                 WHERE invite_id=? AND state='pending'""", (iid,))
                 self._record(conn, cfg, "invite_revoked", iid, {})
                 return {"state": "revoked"}
-            if action not in ("revoke","permissions"):
+            if action not in ("revoke","permissions","clear_session_warning"):
                 raise ClusterError("not_found", 404)
             _schema(body, ("node_id","permissions") if action == "permissions" else ("node_id",))
             nid = _text(body, "node_id")
             node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (nid,)).fetchone()
             if not node:
                 raise ClusterError("unknown_node", 404)
+            if action == "clear_session_warning":
+                conn.execute("UPDATE nodes SET last_session_conflict_at=NULL, confirmed_session_conflict_at=NULL "
+                             "WHERE node_id=?", (nid,))
+                return {"node_id": nid, "duplicate_session": False}
             if node["revoked"]:
                 raise ClusterError("certificate_revoked", 403, witness=self._head(conn, cfg))
             if action == "permissions":
@@ -395,7 +421,7 @@ class Coordinator:
         return {"node_id": nid, "certificate": pem}
 
     def _heartbeat(self, conn, cfg, node, cert, body):
-        _schema(body, ("protocol_version","app_version","capabilities","witness"), ("provider",))
+        _schema(body, ("protocol_version","app_version","capabilities","witness"), ("provider","session_id","attempts"))
         provider = body.get("provider")
         endpoint = None
         if provider is not None:
@@ -406,6 +432,13 @@ class Coordinator:
         caps = _capabilities(body)
         report = body["witness"]
         nid = node["node_id"]
+        leases = {}
+        if "session_id" in body:
+            jobs.check_session(conn, node, body["session_id"], self.clock(), self.interval)
+        if "attempts" in body:
+            if not body.get("session_id"):
+                raise ClusterError("invalid_request")
+            leases["attempts"] = jobs.renew_leases(conn, nid, body["attempts"], self.clock(), self.interval)
         if report is not None:
             if (not isinstance(report, dict) or set(report) != {"head","signature"}
                     or not ledger.verify_head(report["head"], report["signature"], cfg["ca_certificate"],
@@ -422,11 +455,12 @@ class Coordinator:
                 conn.execute("UPDATE nodes SET witness_seq=?,witness=?,witness_warning=? WHERE node_id=?",
                              (seq,json.dumps(report),warning,nid))
         self._activate(conn, cfg, cert)
-        conn.execute("UPDATE nodes SET last_seen=?,capabilities=?,provider_endpoint=? WHERE node_id=?",
-                     (self.clock(),json.dumps(caps),endpoint,nid))
+        slot = caps["slots"]["generate"]
+        conn.execute("UPDATE nodes SET last_seen=?,capabilities=?,provider_endpoint=?,free_generate=? WHERE node_id=?",
+                     (self.clock(),json.dumps(caps),endpoint,max(0, slot["total"] - slot["used"]),nid))
         revoked = conn.execute("SELECT node_id,fingerprint,reason FROM certificates WHERE state='revoked'")
         return {"state": "online", "permissions": json.loads(node["permissions"]),
-                "inventory_cursor": catalog.cursor(conn, nid),
+                "inventory_cursor": catalog.cursor(conn, nid), **leases,
                 "witness": self._head(conn, cfg), "revocations": [dict(r) for r in revoked]}
 
     def _plan(self, conn, cfg, node, body):
@@ -505,9 +539,9 @@ class Coordinator:
 
     def dispatch(self, method, path, body, peer_der):
         path, separator, query = path.partition("?")
-        if separator and (method, path) != ("GET", "/v1/catalog"):
+        if separator and (method != "GET" or path not in ("/v1/jobs", "/v1/catalog")):
             raise ClusterError("invalid_request")
-        with db.transaction(self.path, write=path != "/v1/ca") as conn:
+        with _request_transaction(self.path, write=path != "/v1/ca") as conn:
             cfg = self._config(conn)
             if method == "GET" and path == "/v1/ca":
                 return {"ca_certificate": cfg["ca_certificate"]}
@@ -537,12 +571,35 @@ class Coordinator:
             if method == "POST" and path == "/v1/renew":
                 self._activate(conn, cfg, cert)
                 return self._renew(conn, cfg, cert, body)
-            if (method, path) in (("GET","/v1/nodes"),("POST","/v1/jobs")):
-                permission = "read" if path == "/v1/nodes" else "submit"
+            route = transport.route_template(method, path)
+            if route in ("/v1/jobs", "/v1/jobs/{id}", "/v1/jobs/{id}/cancel", "/v1/jobs/{id}/retry",
+                         "/v1/claims", "/v1/attempts/{id}/events", "/v1/nodes"):
+                if method == "GET":
+                    permission = "read"
+                elif route in ("/v1/claims", "/v1/attempts/{id}/events"):
+                    permission = "execute"
+                else:
+                    permission = "submit"
                 if permission not in json.loads(node["permissions"]):
                     raise ClusterError("permission_denied", 403)
-                if permission == "submit":
-                    raise ClusterError("not_implemented", 501)
+                now = self.clock()
+                if route == "/v1/jobs":
+                    if method == "POST":
+                        result = jobs.submit(conn, node, body, now, self.interval)
+                    else:
+                        result = jobs.list_jobs(conn, query, now, self.interval)
+                elif route == "/v1/jobs/{id}":
+                    result = jobs.detail(conn, path.split("/")[3], now, self.interval)
+                elif route == "/v1/jobs/{id}/cancel":
+                    result = jobs.cancel(conn, node, path.split("/")[3], body, now)
+                elif route == "/v1/jobs/{id}/retry":
+                    result = jobs.retry(conn, node, path.split("/")[3], body, now)
+                elif route == "/v1/claims":
+                    result = jobs.claim(conn, node, body, now, self.interval)
+                elif route == "/v1/attempts/{id}/events":
+                    result = jobs.record_events(conn, node, path.split("/")[3], body, now, self.interval)
+                else:
+                    result = self._nodes(conn)
                 self._activate(conn, cfg, cert)
-                return self._nodes(conn)
+                return result
             raise ClusterError("not_found", 404)

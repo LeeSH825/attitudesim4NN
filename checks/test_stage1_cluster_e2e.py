@@ -102,7 +102,7 @@ class Node:
         self.port = None
         self.cookie = self.csrf = ""
 
-    def start(self, mode="on"):
+    def start(self, mode="on", *, direct_python=False):
         (self.root / "stop").unlink(missing_ok=True)
         self.cookie = self.csrf = ""
         self.port = None
@@ -115,6 +115,9 @@ class Node:
                **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(self.temp)), **self.extra_env}
         env.pop("ORBIT_STUDIO_INSTALL_ROOT", None)
         command = [sys.executable, "-B", "-m", "stage2_web.server", "--port", "0"]
+        if direct_python:
+            command[0] = sys._base_executable
+            env["__PYVENV_LAUNCHER__"] = sys.executable
         self.process = subprocess.Popen(command, cwd=PROJECT, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         pipe = self.process.stdout
@@ -333,10 +336,10 @@ class ClusterProcessesTest(unittest.TestCase):
         self.assertEqual(len({first_id, second_id, third_id}), 3)
 
         reason(second.raw("jobs", {}), "permission_denied", 403)
-        reason(third.raw("jobs", {}), "not_implemented", 501)
+        reason(third.raw("jobs", {}), "invalid_request", 400)
         def remote_submissions():
             return sum(b"cluster POST /v1/jobs " in line for line in first.logs)
-        wait_for("제출 관문 로그", lambda: remote_submissions() >= 2)
+        self.assertEqual(remote_submissions(), 0)  # Local permission and document checks precede relay.
         submissions = remote_submissions()
         reason(second.raw("jobs", {}, csrf=False), "csrf_failed", 403)
         self.assertEqual(remote_submissions(), submissions)

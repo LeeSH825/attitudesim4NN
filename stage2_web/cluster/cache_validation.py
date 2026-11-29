@@ -52,6 +52,8 @@ class CacheValidationError(ValueError):
 
 def check_limits(manifest):
     files = manifest["files"]
+    if manifest.get("kind") == "trajectory" and (len(files) != 1 or files[0]["bytes"] > MAX_ARRAY_BYTES):
+        raise CacheValidationError("limit_exceeded")
     if (len(files) > MAX_FILES or sum(row["bytes"] for row in files) > MAX_BYTES
             or any(row["bytes"] > (MAX_JSON if row["path"].lower().endswith(".json") else MAX_FILE)
                    for row in files)):
@@ -156,6 +158,36 @@ def check_npz(path):
         raise CacheValidationError("limit_exceeded") from None
 
 
+def check_trajectory(path):
+    """Read only a bounded NPY header and cross-check the exact file length."""
+    from numpy.lib import format as npy
+
+    try:
+        size = plain(path).st_size
+        if size > MAX_ARRAY_BYTES:
+            raise ValueError
+        with path.open("rb") as stream:
+            version = npy.read_magic(stream)
+            if version not in ((1, 0), (2, 0), (3, 0)):
+                raise ValueError
+            width = 2 if version == (1, 0) else 4
+            length_bytes = stream.read(width)
+            length = int.from_bytes(length_bytes, "little")
+            if len(length_bytes) != width or not 0 < length <= MAX_NPY_HEADER:
+                raise ValueError
+            encoding = "utf8" if version == (3, 0) else "latin1"
+            header = ast.literal_eval(stream.read(length).decode(encoding).strip())
+            if (not isinstance(header, dict) or set(header) != {"shape", "descr", "fortran_order"}
+                    or header["fortran_order"] is not False or header["descr"] != "<f8"):
+                raise ValueError
+            shape = header["shape"]
+            if (not isinstance(shape, tuple) or len(shape) != 2 or any(type(n) is not int for n in shape)
+                    or shape[1] != 6 or shape[0] < 2 or stream.tell() + shape[0] * 48 != size):
+                raise ValueError
+    except (TypeError, ValueError, OverflowError, EOFError, SyntaxError, RecursionError):
+        raise CacheValidationError("invalid_trajectory") from None
+
+
 def _entries(record, optional):
     for field in ("truth", "field"):
         if not optional or field in record:
@@ -230,7 +262,7 @@ def verify_tree(root, manifest, lease):
     check_limits(manifest)
     files = manifest["files"]
     hashes = {row["path"]: row["sha256"] for row in files}
-    if tree_files(root) != hashes.keys() or "manifest.json" not in hashes:
+    if tree_files(root) != hashes.keys() or (manifest["kind"] != "trajectory" and "manifest.json" not in hashes):
         raise CacheValidationError("unsupported_path")
     signatures = []
     for row in files:
@@ -247,7 +279,9 @@ def verify_tree(root, manifest, lease):
     restriction = None
     try:
         deps = manifest["dependencies"]
-        if manifest["kind"] == "dataset" and not deps:
+        if manifest["kind"] == "trajectory" and not deps and set(hashes) == {"trajectory.npy"}:
+            check_trajectory(root / "trajectory.npy")
+        elif manifest["kind"] == "dataset" and not deps:
             restriction = _dataset(root, json.loads((root / "manifest.json").read_bytes()), hashes)
         elif manifest["kind"] == "collection":
             members = collection_document(root)["members"]

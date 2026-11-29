@@ -21,11 +21,21 @@ ROUTES = {
     ("GET", "/v1/nodes"), ("POST", "/v1/jobs"), ("POST", "/v1/heartbeat"),
     ("GET", "/v1/catalog"), ("POST", "/v1/inventory"),
     ("POST", "/v1/transfers"), ("POST", "/v1/transfers/verify"),
+    ("GET", "/v1/jobs"), ("GET", "/v1/jobs/{id}"), ("POST", "/v1/claims"),
+    ("POST", "/v1/jobs/{id}/cancel"), ("POST", "/v1/jobs/{id}/retry"),
+    ("POST", "/v1/attempts/{id}/events"),
 }
 MAX_BODY = 65536
 MAX_INVENTORY_BODY = 1024 * 1024
-LARGE_REQUESTS = {"/v1/inventory", "/v1/transfers"}
+LARGE_REQUESTS = {"/v1/inventory", "/v1/transfers", "/v1/jobs", "/v1/attempts/{id}/events"}
 TIMEOUT = 5
+
+
+def route_template(method, path):
+    if "{" in path or "}" in path:
+        return None
+    template = re.sub(r"^(/v1/(?:jobs|attempts))/[0-9a-f]{32}(?=/|$)", r"\1/{id}", path)
+    return template if (method, template) in ROUTES else None
 
 
 def _inventory_object(pairs):
@@ -72,7 +82,8 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
     """Use only the enrolled CA. Unauthenticated TLS is limited to fetching its public PEM."""
     method = "GET" if body is None else "POST"
     route, separator, _ = path.partition("?")
-    if ((method, route) not in ROUTES or separator and route != "/v1/catalog"
+    route = route_template(method, route)
+    if (route is None or separator and (method != "GET" or route not in ("/v1/jobs", "/v1/catalog"))
             or ca_certificate is None and path != "/v1/ca"):
         raise ClusterError("invalid_request")
     host, port = parse_endpoint(endpoint)
@@ -88,7 +99,7 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
         context.load_cert_chain(certificate, key)
     connection = http.client.HTTPSConnection(host, port, context=context, timeout=TIMEOUT)
     try:
-        if route in LARGE_REQUESTS:
+        if body is not None and route in LARGE_REQUESTS:
             wire = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         else:
             wire = None if body is None else json.dumps(body, allow_nan=False).encode()
@@ -98,7 +109,7 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
         response = connection.getresponse()
         if response.headers.get_content_type() != "application/json":
             raise ClusterError("invalid_response", 502)
-        response_limit = (16 if route == "/v1/transfers" else 4) * 1024 * 1024
+        response_limit = (16 if route in ("/v1/transfers", "/v1/jobs/{id}", "/v1/claims") else 4) * 1024 * 1024
         wire = response.read(response_limit + 1)
         if len(wire) > response_limit:
             raise ClusterError("invalid_response", 502)
@@ -108,13 +119,16 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
             raise ClusterError("invalid_response", 502) from None
         if not isinstance(data, dict):
             raise ClusterError("invalid_response", 502)
-        if response.status != 200:
+        success = 202 if (method, route) == ("POST", "/v1/jobs") else 200
+        if response.status != success:
             reason = data.get("reason")
             if not isinstance(reason, str) or not re.fullmatch("[a-z_]{1,64}", reason):
                 raise ClusterError("invalid_response", 502)
             details = {"witness": data["witness"]} if "witness" in data else {}
             if reason == "inventory_resync" and isinstance(data.get("detail"), str):
                 details["detail"] = data["detail"]
+            if reason == "event_gap" and type(data.get("expected_seq")) is int:
+                details["expected_seq"] = data["expected_seq"]
             raise ClusterError(reason, response.status, **details)
         return data
     except ssl.SSLCertVerificationError:
@@ -144,7 +158,7 @@ class _Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
         method = self.command if self.command in {"GET", "POST"} else "OTHER"
         route = self.path.partition("?")[0]
-        path = route if (method, route) in ROUTES else "/unknown"
+        path = route_template(method, route) or "/unknown"
         print(f"cluster {method} {path} {code}", flush=True)
 
     def handle_one_request(self):
@@ -168,19 +182,20 @@ class _Handler(BaseHTTPRequestHandler):
                 length = self.headers["Content-Length"]
                 if not length.isascii() or not length.isdigit() or len(length) > 8:
                     raise ClusterError("invalid_request")
-                limit = MAX_INVENTORY_BODY if self.path in LARGE_REQUESTS else MAX_BODY
+                large = route_template(self.command, self.path) in LARGE_REQUESTS
+                limit = MAX_INVENTORY_BODY if large else MAX_BODY
                 if not 0 < int(length) <= limit:
                     raise ClusterError("invalid_request", 413)
                 try:
                     packet = self.rfile.read(int(length))
                     body = (json.loads(packet, object_pairs_hook=_inventory_object)
-                            if self.path in LARGE_REQUESTS else json.loads(packet))
+                            if large else json.loads(packet))
                 except (UnicodeError, ValueError, RecursionError):
                     raise ClusterError("invalid_request") from None
                 if not isinstance(body, dict):
                     raise ClusterError("invalid_request")
             data = self.server.coordinator.dispatch(self.command, self.path, body, peer)
-            code = 200
+            code = 202 if (self.command, self.path) == ("POST", "/v1/jobs") else 200
         except ClusterError as err:
             code = err.status
             data = {"reason": err.reason, "error": str(err), **err.details}

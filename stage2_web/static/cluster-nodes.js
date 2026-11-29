@@ -205,6 +205,10 @@
     let lastPermissions;
     return {row, update(value) {
       info.replaceChildren(describeNode(value));
+      if (value.duplicate_session) {
+        info.append(el("p", "중복 실행 세션 감지 · " + date(value.last_session_conflict_at), "alert"));
+        if (coordinator) info.append(button("경고 지우기", () => request("clear_session_warning", {node_id: node.node_id})));
+      }
       const permissions = JSON.stringify(value.permissions);
       if (coordinator && value.state !== "revoked" && lastPermissions !== permissions) {
         controls?.remove();
@@ -254,6 +258,15 @@
     local.append(target.identity);
     if (status.node_id && status.state !== "revoked") local.append(button("인증서 갱신", () => request("renew", {})));
     content.append(local);
+    if (status.execution_state === "clone_suspected" || status.binding_confirmation_pending) {
+      window.ClusterJobs.cloneActions(local, request, button, status.binding_confirmation_pending);
+      return;
+    }
+    if (status.execution_state === "waiting_previous_workers") {
+      const jobs = el("a", "이전 워커 확인");
+      jobs.href = "#cluster/jobs";
+      local.append(jobs);
+    }
     if (status.role === "unconfigured" || status.state === "rejected") {
       content.append(setup());
       return;
@@ -285,7 +298,7 @@
         }
       }
       const mode = !status.enabled ? "off" : (!status.session || !csrf) ? "login" : "nodes";
-      const layout = [mode, status.role, !!status.node_id, status.state === "revoked", status.state === "rejected"].join("/");
+      const layout = [mode, status.role, status.execution_state, !!status.node_id, status.state === "revoked", status.state === "rejected"].join("/");
       if (layout !== target.layout) {
         target.layout = layout;
         target.pending = target.nodes = target.identity = null;
@@ -337,7 +350,9 @@
     catalog.href = "#cluster/catalog";
     const transfers = el("a", "전송");
     transfers.href = "#cluster/transfers";
-    tabs.append(tab, catalog, transfers);
+    const jobs = el("a", "작업");
+    jobs.href = "#cluster/jobs";
+    tabs.append(tab, catalog, transfers, jobs);
     const warning = el("p", "", "alert");
     const feedback = el("p", "", "alert");
     for (const item of [warning, feedback]) { item.hidden = true; item.setAttribute("role", "alert"); }

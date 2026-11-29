@@ -242,7 +242,7 @@
     const tabs = el("nav", null, "generation-modes");
     const tab = link("공유 목록", "#cluster/catalog");
     tab.setAttribute("aria-current", "page");
-    tabs.append(link("노드", "#cluster"), tab, link("전송", "#cluster/transfers"));
+    tabs.append(link("노드", "#cluster"), tab, link("전송", "#cluster/transfers"), link("작업", "#cluster/jobs"));
     v.alert = el("p");
     v.alert.setAttribute("role", "status");
     v.main = el("div", null, "cluster-content");

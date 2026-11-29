@@ -1,6 +1,8 @@
 """에이전트 신원, CSR 가입과 갱신, 서명된 보안 원장 증인의 영속 상태."""
 
+import hashlib
 import hmac
+import os
 import json
 from pathlib import Path
 import re
@@ -13,6 +15,7 @@ from cryptography.hazmat.primitives import serialization
 
 from . import db, ledger, pki, transport
 from .errors import ClusterError
+from .execution import SCHEMA as EXECUTION_SCHEMA
 from .inventory import MIGRATION as INVENTORY_MIGRATION
 from .cache import CACHE_SCHEMA
 from .transfer import TRANSFER_SCHEMA
@@ -21,7 +24,7 @@ from .keys import ensure_key_dir, read_secret, write_secret
 
 AGENT_MIGRATIONS = ("""
 CREATE TABLE agent_state(id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL);
-""", INVENTORY_MIGRATION, CACHE_SCHEMA + TRANSFER_SCHEMA)
+""", INVENTORY_MIGRATION, CACHE_SCHEMA + TRANSFER_SCHEMA, EXECUTION_SCHEMA)
 INITIAL = {"role": "unconfigured", "state": "unconfigured", "permissions": []}
 
 
@@ -87,6 +90,9 @@ class Agent:
         self.keys = Path(key_dir)
         self.store = AgentStore(self.folder / "agent.sqlite3")
         self.capabilities = capabilities
+        self.execution = None
+        self.session_id = uuid.uuid4().hex
+        self.binding = None
         self.inventory = None
         self.provider = None
         self.lock = threading.RLock()
@@ -193,7 +199,15 @@ class Agent:
             raise ClusterError("certificate_mismatch", 403)
         self.store.update(node_id=result["node_id"], network_id=result["network_id"],
                           generation=result["generation"], certificate=result["certificate"],
-                          state="active", reason=None)
+                          state="active", reason=None, **self.binding_fields())
+
+    def key_directory_digest(self):
+        return hashlib.sha256(os.path.normcase(str(self.keys.resolve())).encode()).hexdigest()
+
+    def binding_fields(self):
+        if not self.binding:
+            return {}
+        return {"installation_binding": self.binding(), "key_directory_sha256": self.key_directory_digest()}
 
     def _request(self, state, path, body=None, *, use_next=False):
         name = state["next_key_name" if use_next else "key_name"]
@@ -248,6 +262,8 @@ class Agent:
         result = self._request(state, "/v1/heartbeat", {
             "protocol_version": 1, "app_version": capabilities["app_version"],
             "capabilities": capabilities, "witness": state.get("witness"),
+            "session_id": self.session_id,
+            **({"attempts": self.execution.active()} if self.execution else {}),
             **({"provider": self.provider.advertised()} if self.provider is not None else {}),
         }, use_next=renewing)
         self.store.accept_witness(result.get("witness"))
@@ -261,6 +277,7 @@ class Agent:
         self._remove_old_key(self.store.update(**fields))
         if self.inventory is not None:
             self.inventory.observe_cursor(result.get("inventory_cursor"), fields["permissions"])
+        return result.get("attempts", [])
 
     def tick(self):
         with self.lock:
@@ -270,4 +287,5 @@ class Agent:
                 self._poll_enrollment(state)
                 state = self.store.read()
             if state["state"] == "active":
-                self._heartbeat(state)
+                return self._heartbeat(state)
+            return []

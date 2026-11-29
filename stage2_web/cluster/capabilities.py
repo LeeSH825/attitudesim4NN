@@ -37,11 +37,12 @@ def _reference_data():
     elif os.name == "posix":
         base = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
         roots.append(base / "bsk_support_data/supportData")
-    if all(any((root / file).is_file() for root in roots) for file in required):
+    unavailable = [Path(file).name for file in required if not any((root / file).is_file() for root in roots)]
+    if not unavailable:
         return {"state": "ready", "reason": ""}
     if not cache and os.name not in ("nt", "posix"):
         return {"state": "unknown", "reason": "Basilisk 기본 캐시의 지원 자료 위치를 확인할 수 없습니다."}
-    return {"state": "missing", "reason": "Basilisk 중력장·자기장 또는 천체력 파일이 없습니다."}
+    return {"state": "missing", "reason": "Basilisk 지원 파일 누락: " + ", ".join(unavailable)}
 
 
 def _version():
@@ -77,7 +78,7 @@ def _evaluation(manager):
 def collect(store, training):
     import psutil
 
-    generating = any(r["status"] == "running" for r in store.inventory_candidates())
+    generating = store.generation_busy()
     training_now = any(r["status"] == "running" for r in training.list())
     volume = next(p for p in (STATE_ROOT, *STATE_ROOT.parents) if p.exists())
     return {

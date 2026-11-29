@@ -1,1 +1,182 @@
-"""submissions의 로컬 제출 함수를 진입점으로 사용해 기존 생성·학습 매니저를 호출한다."""
+"""Preparation and publication adapter for the existing local generation manager."""
+import hashlib
+import json
+import shutil
+import time
+from tempfile import NamedTemporaryFile
+
+from . import db, jobs
+from .artifacts import asset_manifest
+from .errors import ClusterError
+from . import submitter
+
+
+def for_kind(runtime, kind):
+    """Return the local record owner and its preparation and publication functions."""
+    if kind == "generate":
+        return runtime.store, prepare, publish
+    raise ClusterError("unsupported_spec")
+
+
+def link_trajectory(source, destination, expected_asset, duration):
+    from pathlib import Path
+    import numpy as np
+    from ..jobs import _publish_output
+    from .cache_validation import check_trajectory, file_digest
+
+    def verify(path):
+        check_trajectory(path)
+        digest = file_digest(path)
+        files = [{"bytes": path.stat().st_size, "path": "trajectory.npy", "sha256": digest}]
+        manifest = asset_manifest("trajectory", "orbit-studio-trajectory-npy/1", files, {})
+        if hashlib.sha256(manifest).hexdigest() != expected_asset:
+            raise ClusterError("hash_mismatch")
+        array = np.load(path, allow_pickle=False, mmap_mode="r")
+        try:
+            if len(array) - 1 != duration:
+                raise ClusterError("config_mismatch", changed_keys=["duration_s"])
+            for first in range(0, len(array), 65536):
+                chunk = array[first:first + 65536]
+                if not np.isfinite(chunk).all() or (chunk[:, :3] == 0).all(axis=1).any():
+                    raise ClusterError("invalid_trajectory")
+        finally:
+            # A failed validation keeps its frame (and the last sliced view) in
+            # the exception traceback. Release the mapped file before unlinking.
+            array._mmap.close()
+
+    if destination.resolve() != destination:
+        raise ClusterError("unsupported_path")
+    if destination.exists():
+        verify(destination)
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(prefix=".trajectory-", dir=destination.parent, delete=False) as stream:
+        staged = Path(stream.name)
+    try:
+        shutil.copyfile(source, staged)
+        verify(staged)
+        _publish_output(staged, destination)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _trajectory(runtime, attempt, asset_id, document):
+    from .cache_validation import CacheValidationError
+
+    path = runtime.agent.store.path
+    request_id = attempt.get("transfer_request_id")
+    if not request_id:
+        try:
+            request_id = runtime.transfers.request(asset_id)
+        except ClusterError as err:
+            if err.status >= 500:
+                return dict(phase="input_transfer", stage="waiting", reason=err.reason, summary={"asset_id": asset_id})
+            raise
+        with db.transaction(path) as conn:
+            conn.execute("UPDATE execution_inbox SET transfer_request_id=? WHERE attempt_id=?",
+                         (request_id, attempt["attempt_id"]))
+        attempt["transfer_request_id"] = request_id
+    transfer = runtime.transfers.get_request(request_id)
+    if transfer["state"] == "failed":
+        raise ClusterError(transfer["reason"] or "transfer_failed", asset_id=asset_id)
+    if transfer["state"] not in ("verified", "local"):
+        with db.transaction(path, write=False) as conn:
+            row = conn.execute("SELECT received_bytes,total_bytes FROM transfer_assets WHERE asset_id=?",
+                               (asset_id,)).fetchone()
+        reason = transfer["reason"]
+        if reason == "unknown_asset":
+            reason = "no_provider"
+        return dict(phase="input_transfer", stage=transfer["state"], reason=reason,
+                    summary=dict(asset_id=asset_id, received_bytes=(row[0] or 0) if row else 0,
+                                 total_bytes=(row[1] or 0) if row else 0))
+    upload_id = attempt["upload_id"]
+    try:
+        with runtime.cache.lease(asset_id, "trajectory") as (root, info, _):
+            source = (root / (info["id"] + ".npy") if info["source"] == "cluster_origin" else root / "trajectory.npy")
+            link_trajectory(source, runtime.store.uploads / (upload_id + ".npy"), asset_id, document["duration_s"])
+    except FileNotFoundError:
+        # An operator may evict a completed transfer before the worker obtains its lease.
+        with db.transaction(path) as conn:
+            conn.execute("UPDATE execution_inbox SET transfer_request_id=NULL WHERE attempt_id=?", (attempt["attempt_id"],))
+        return dict(phase="input_transfer", stage="waiting", reason="missing_input", summary={"asset_id": asset_id})
+    except CacheValidationError as err:
+        raise ClusterError(err.reason) from None
+    document["upload_id"] = upload_id
+    return None
+
+
+def prepare(runtime, attempt):
+    from ..submissions import submit_generation
+    from .capabilities import _reference_data
+
+    spec = attempt["spec"]
+    try:
+        jobs.validate_spec(spec)
+        if jobs.request_digest(spec) != attempt["request_sha256"]:
+            raise ValueError
+    except (ValueError, ClusterError):
+        raise ClusterError("unsupported_spec") from None
+    reference_state = _reference_data()
+    if reference_state["state"] != "ready":
+        raise ClusterError("reference_data_missing", missing=[reference_state["reason"]])
+    params = spec["params"]
+    document = {**params["document"], "name": params["name"]}
+    expected_keys = document.pop(submitter.KEY_HASHES, None)
+    try:
+        actual_refs = submitter.references(document)
+    except (ValueError, KeyError):
+        raise ClusterError("reference_mismatch", files=["tle_histories.json"]) from None
+    expected_refs = params["references"]
+    differences = sorted(key for key in actual_refs.keys() | expected_refs.keys()
+                         if actual_refs.get(key) != expected_refs.get(key))
+    if differences:
+        raise ClusterError("reference_mismatch", files=differences)
+    asset = spec["inputs"].get("trajectory")
+    if asset:
+        waiting = _trajectory(runtime, attempt, asset, document)
+        if waiting:
+            return waiting
+
+    def validate(cfg):
+        cfg = submitter.json_config(cfg)
+        actual_keys = submitter.key_hashes(cfg)
+        changed = []
+        if isinstance(expected_keys, dict):
+            changed = sorted(key for key in expected_keys.keys() | actual_keys.keys()
+                             if expected_keys.get(key) != actual_keys.get(key))
+        if changed or jobs.request_digest(cfg) != params["config_sha256"]:
+            raise ClusterError("config_mismatch", changed_keys=changed)
+
+    cluster = {key: attempt[key] for key in ("attempt_id", "job_id", "request_sha256", "issuer_node_id")}
+    try:
+        submit_generation(runtime.store, document, *submitter.catalog_paths(runtime), job_id=attempt["local_id"],
+                          cluster=cluster, validate_config=validate)
+    except ValueError:
+        raise ClusterError("config_mismatch", changed_keys=[]) from None
+    return None
+
+
+def publish(runtime, attempt):
+    local_id = attempt["local_id"]
+    inventory = runtime.inventory
+    now = time.time()
+    with db.transaction(inventory.path) as conn:
+        inserted = conn.execute("INSERT OR IGNORE INTO inventory_shares VALUES('generation',?,1)", (local_id,)).rowcount
+    if inserted:
+        inventory.enqueue("generation", local_id)
+    item = inventory.lookup_item("generation", local_id) or {}
+    result = dict(node_id=runtime.agent.store.read()["node_id"], local_id=local_id)
+    if item.get("availability") == "confirmed" and item.get("asset"):
+        asset = item["asset"]
+        result["assets"] = {"generation_result": asset["asset_id"], **asset["dependencies"]}
+        dataset = inventory.lookup_item("dataset", local_id) or {}
+        if dataset.get("availability") == "confirmed" and dataset.get("asset"):
+            result["assets"]["dataset"] = dataset["asset"]["asset_id"]
+    elif now - attempt["updated_at"] >= 600:
+        result.update(assets=None, assets_reason="inventory_pending")
+    else:
+        return None
+    summary = json.loads((runtime.store.jobs / local_id / "summary.json").read_bytes())
+    return dict(result=result, summary={k: summary[k] for k in
+                ("duration_s", "environment_samples", "attitude_samples", "archive_bytes")
+                if type(summary.get(k)) is int and 0 <= summary[k] < 2**63})

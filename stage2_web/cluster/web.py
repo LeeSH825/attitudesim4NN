@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
 import json
+import re
 import sys
 from threading import Condition
 
@@ -14,6 +15,7 @@ from .operator import OperatorSessions
 class LocalCluster:
     def __init__(self, settings, store, port):
         self.runtime = self.sessions = None
+        self.startup = getattr(store, "startup", None)
         self.requests = Condition()
         self.closing = False
         self.active = 0
@@ -34,11 +36,14 @@ class LocalCluster:
         data = self.runtime.status() if self.runtime else {}
         diagnostic = data.pop("key_diagnostic", None)
         if not authenticated:
-            data = {k: data[k] for k in ("role", "error", "reason") if k in data}
+            data = {k: data[k] for k in ("role", "error", "reason", "execution_state") if k in data}
         elif diagnostic:
             data["error"] = diagnostic
         if self.start_error:
             data["error"] = self.start_error
+        if self.startup and self.startup.state == "blocked":
+            issue = self.startup.status()
+            data.update(execution_state="blocked", reason=issue["reason"], error=issue["error"])
         return {"role": "unconfigured", **data, "enabled": True, "session": authenticated}
 
     @contextmanager
@@ -71,14 +76,14 @@ def _cookie(handler):
         return None
 
 
-def _body(handler):
+def _body(handler, limit=65536):
     if handler.headers.get_content_type() != "application/json":
         raise ClusterError("invalid_request", 415)
     if handler.headers.get("Transfer-Encoding") or len(handler.headers.get_all("Content-Length", [])) != 1:
         raise ClusterError("invalid_request", 400)
     try:
         length = int(handler.headers["Content-Length"])
-        if not 0 < length <= 65536:
+        if not 0 < length <= limit:
             raise ClusterError("invalid_request", 413)
         value = json.loads(handler.rfile.read(length).decode("utf-8"))
         if not isinstance(value, dict):
@@ -127,15 +132,23 @@ def _dispatch(handler, cluster, name):
         raise ClusterError("operator_session_required", 401)
     if recover_session:
         return {"csrf": token}
-    if method == "GET" and name == "catalog":
+    if method == "GET" and name in ("catalog", "jobs"):
+        if name == "jobs":
+            name = "list_jobs"
         from urllib.parse import urlsplit
         body = {"query": urlsplit(handler.path).query}
+    elif method == "GET" and (name == "execution" or re.fullmatch(r"jobs/[0-9a-f]{32}", name)):
+        body = {}
+    elif method == "POST" and (name in ("clone/rejoin", "clone/confirm-original", "previous-workers/terminate",
+                                        "clear_session_warning") or re.fullmatch(r"jobs/[0-9a-f]{32}/(retry|cancel)", name)
+                               or re.fullmatch(r"submissions/[0-9a-f]{32}/resend", name)):
+        body = _body(handler)
     elif method == "GET" and name in ("nodes", "enrollments", "inventory", "shares", "provider", "transfers", "cache"):
         body = {}
     elif method == "POST" and name in ("network", "join", "invite", "approve", "reject", "permissions",
                                        "revoke", "renew", "jobs", "invite_revoke", "rescan", "shares",
                                        "provider", "transfers", "cache/settings", "cache/remove"):
-        body = _body(handler)
+        body = _body(handler, 1 << 20 if name == "jobs" else 65536)
         name = {"shares": "set_shares", "provider": "set_provider", "transfers": "request_transfer"}.get(name, name)
     else:
         raise ClusterError("not_found", 404)
@@ -154,10 +167,10 @@ def dispatch(handler, cluster, name):
             with cluster.serving():
                 result = _dispatch(handler, cluster, name)
         if result is not None:
-            handler._json(202 if (handler.command, name) == ("POST", "transfers") else 200, result)
+            handler._json(202 if handler.command == "POST" and (name in ("transfers", "jobs") or name.endswith("/resend")) else 200, result)
     except ClusterError as exc:
         # Signed revocation notices and enrollment challenges belong to the TLS peer.
-        visible = {k: v for k, v in exc.details.items() if k in ("received_fingerprint", "ca_fingerprint")}
+        visible = {k: v for k, v in exc.details.items() if k in ("received_fingerprint", "ca_fingerprint", "request_id", "expected_seq")}
         handler._json(exc.status, {**visible, "error": str(exc), "reason": exc.reason})
     except PrivateAccessError as exc:
         handler._json(403, {"error": str(exc), "reason": "insecure_key_permissions"})

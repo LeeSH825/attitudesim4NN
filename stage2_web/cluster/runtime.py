@@ -1,6 +1,8 @@
 """로컬 웹이 소유하는 분산 노드의 생성·참가 및 TLS 리스너/heartbeat 생명주기."""
 
 from pathlib import Path
+import re
+from uuid import uuid4
 import threading
 import time
 
@@ -10,6 +12,7 @@ from .agent import Agent
 from .cache import VerifiedCache
 from .coordinator import Coordinator
 from .errors import ClusterError
+from .execution import Execution
 from .keys import PrivateAccessError
 from .provider import Provider
 from .transfer import TransferManager
@@ -35,8 +38,13 @@ class Runtime:
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.lock = threading.RLock()
+        self.identity_lock = threading.Lock()
         self.failure = None
         self.key_diagnostic = None
+        self.execution = None
+        self.clone = False
+        self.awaiting_session = False
+        self.startup = getattr(store, "startup", None)
 
     def _reason(self, err, fallback):
         if isinstance(err, PrivateAccessError):
@@ -51,27 +59,60 @@ class Runtime:
             if coordinator_db.exists() and not agent_db.is_file():
                 raise ClusterError("cluster_state_incomplete", 503)
             self.agent = Agent(self.folder, self.keys, self.collect)
+            from .ownership import installation_binding
+            self.agent.binding = lambda: installation_binding(self.store.folder)
             state = self.agent.store.read()
+            if state["state"] == "active" or "installation_binding" in state:
+                binding = self.agent.binding()
+                if state.get("retiring_identity") or state.get("installation_binding", binding) != binding:
+                    self.clone = True
+                    return
+                if "installation_binding" not in state or "key_directory_sha256" not in state:
+                    self.agent.store.update(**self.agent.binding_fields())
             if coordinator_db.exists() and state["role"] != "coordinator":
                 self.agent = None
                 raise ClusterError("cluster_state_incomplete", 503)
             if state["role"] == "coordinator":
                 self._resume_listener()
+            self.awaiting_session = bool(state.get("binding_confirmation_pending"))
             if self.training is not None:
-                self.inventory = Inventory(self.agent, self.store, self.training, clock=self.clock)
-                self.inventory.start()
-                self.store.inventory_hook = self.inventory.enqueue
-                self.cache = VerifiedCache(self.store, self.agent, self.inventory, self.keys)
-                self.cache.start()
-                self.store.asset_resolver = self.cache
-                self.transfers = TransferManager(self.agent, self.cache, self.config.heartbeat_s)
-                self.transfers.start()
-                self.provider = Provider(self.agent, self.inventory, clock=self.clock)
-                self.provider.tick()
+                self.execution = self.agent.execution = Execution(self)
+                if not self.awaiting_session:
+                    self._start_services()
             self.thread = threading.Thread(target=self._run, name="cluster-heartbeat", daemon=True)
             self.thread.start()
         except Exception as err:
             self.failure = self._reason(err, "cluster_unavailable")
+
+    def _start_services(self):
+        self.inventory = Inventory(self.agent, self.store, self.training, clock=self.clock)
+        self.inventory.start()
+        self.store.inventory_hook = self.inventory.enqueue
+        self.cache = VerifiedCache(self.store, self.agent, self.inventory, self.keys)
+        self.cache.start()
+        self.store.asset_resolver = self.cache
+        self.transfers = TransferManager(self.agent, self.cache, self.config.heartbeat_s)
+        self.transfers.start()
+        self.provider = Provider(self.agent, self.inventory, clock=self.clock)
+        self.provider.tick()
+        self.execution.start()
+
+    def _confirm_session(self, replies):
+        if self.execution:
+            self.execution.notices(replies)
+            self.execution.verify_reservations()
+            try:
+                self._start_services()
+            except Exception as err:
+                self.failure = self._reason(err, "cluster_unavailable")
+                raise
+        self.agent.store.update(binding_confirmation_pending=False)
+        self.awaiting_session = False
+        if self.startup:
+            with self.startup.lock:
+                if self.startup.state == "open":
+                    self.reconcile()
+                    self.store.resume_cluster(self.registered_ids())
 
     def _resume_listener(self):
         with self.lock:
@@ -97,7 +138,18 @@ class Runtime:
                     raise ClusterError(self.failure, 503)
                 if self.provider:
                     self.provider.tick()
-                self.agent.tick()
+                replies = self.agent.tick()
+                if self.awaiting_session:
+                    with self.lock:
+                        if not self.stop.is_set() and self.agent.store.read()["state"] == "active":
+                            self._confirm_session(replies)
+                if self.execution and self.execution_state() == "open":
+                    state = self.agent.store.read()
+                    if state["state"] == "active" and "execute" in state["permissions"]:
+                        self.execution.notices(replies)
+                        self.execution.flush()
+                        self.execution.claim()
+                        self.execution.flush()
                 backoff = self.config.heartbeat_s
             except Exception as err:
                 reason = self._reason(err, "cluster_unavailable")
@@ -115,6 +167,8 @@ class Runtime:
         self.wake.set()
         if self.thread is not None:
             self.thread.join()
+        if self.execution:
+            self.execution.close()
         if self.provider:
             self.provider.close()
         if self.transfers:
@@ -130,6 +184,91 @@ class Runtime:
                 self.listener.close()
                 self.listener = None
 
+    def execution_state(self):
+        if self.clone:
+            return "clone_suspected"
+        if self.awaiting_session and (not self.startup or self.startup.state == "open"):
+            return "reconciling"
+        return self.startup.state if self.startup else "open"
+
+    def execution_status(self):
+        info = self.startup.status() if self.startup else {}
+        return {**info, "state": self.execution_state(), "binding_confirmation_pending": self.awaiting_session,
+                **(self.execution.status() if self.execution else {"submissions": [], "inbox": []})}
+
+    def registered_ids(self):
+        if self.clone or self.awaiting_session or not self.execution:
+            return set()
+        return self.execution.registered_ids()
+
+    def classify(self):
+        if not self.clone and self.training is not None and self.execution is None:
+            raise ClusterError("cluster_state_incomplete", 503)
+        if self.execution:
+            return self.execution.classify()
+        return {}
+
+    def reconcile(self):
+        if self.execution and not self.clone and not self.awaiting_session:
+            self.execution.reconcile()
+
+    def _resolve_clone(self, name):
+        from stage2_web.jobs import _publish_output
+        from .keys import ensure_key_dir, read_secret, write_secret
+
+        retiring_pending = False
+        with self.lock:
+            if name == "clone/rejoin" and self.awaiting_session:
+                self.clone = True
+                retiring_pending = True
+                self.stop.set()
+                self.wake.set()
+        if retiring_pending:
+            # Join outside the listener lock. No old session may race the identity archive.
+            self.close()
+            self.thread = self.execution = self.provider = self.transfers = self.cache = self.inventory = None
+            self.coordinator = None
+            self.failure = None
+            self.awaiting_session = False
+            self.stop.clear()
+        with self.lock:
+            if not self.clone:
+                raise ClusterError("invalid_request", 409)
+            state = self.agent.store.read()
+            suffix = state.get("retiring_identity")
+            if name == "clone/confirm-original":
+                if suffix:
+                    raise ClusterError("rejoin_in_progress", 409)
+                self.agent.store.update(binding_confirmation_pending=True, **self.agent.binding_fields())
+            else:
+                # Keep the recovery destination stable across a crash between individual key moves.
+                if not suffix:
+                    suffix = uuid4().hex
+                    self.agent.store.update(retiring_identity=suffix)
+                if not re.fullmatch("[0-9a-f]{32}", suffix):
+                    raise ClusterError("cluster_state_incomplete", 503)
+                archived = ensure_key_dir(self.keys / ("retired-" + suffix))
+                shared_keys = (state["installation_binding"]["machine_guid_sha256"] ==
+                               self.agent.binding()["machine_guid_sha256"] and state.get("key_directory_sha256") in
+                               (None, self.agent.key_directory_digest()))
+                keys = {self.agent.key_path(state[field]) for field in
+                        ("key_name", "next_key_name", "server_key_name", "ca_key_name") if state.get(field)}
+                for key in keys:
+                    destination = archived / key.name
+                    if destination.is_file() or not key.is_file():
+                        continue
+                    if shared_keys:
+                        # Another installation can still have this same private key open.
+                        staged = archived / (uuid4().hex + ".tmp")
+                        write_secret(staged, read_secret(key))
+                        _publish_output(staged, destination)
+                    else:
+                        _publish_output(key, destination)
+                _publish_output(self.folder, self.folder.with_name("cluster-retired-" + suffix))
+            self.clone = False
+            self.start()
+            return self.status()
+
     def status(self):
         state = {}
         if self.agent is not None:
@@ -142,8 +281,10 @@ class Runtime:
             "network_id", "generation", "ca_fingerprint", "public_key_sha256",
             "enrollment_id", "witness_warning",
         ) if key in state}
-        reason = self.failure or state.get("reason")
-        return {"enabled": True, "role": "unconfigured", **public, "state_dir": str(self.folder),
+        execution = self.startup.status() if self.startup else {}
+        reason = ("clone_suspected" if self.clone else None) or execution.get("reason") or self.failure or state.get("reason")
+        return {"enabled": True, "role": "unconfigured", **public, "execution_state": self.execution_state(),
+                "binding_confirmation_pending": self.awaiting_session, "state_dir": str(self.folder),
                 "cache_dir": str(self.cache.root) if self.cache else None,
                 "provider": self.provider.status() if self.provider else None,
                 "key_dir": str(self.keys), "reason": reason,
@@ -218,7 +359,7 @@ class Runtime:
                 identity = coordinator.self_identity()
                 self.agent.validate_identity(identity, network["ca_certificate"], state["key_name"])
                 state = self.agent.store.update(state="active", reason=None, **identity,
-                    network_id=network["network_id"], generation=network["generation"],
+                    **self.agent.binding_fields(), network_id=network["network_id"], generation=network["generation"],
                     ca_certificate=network["ca_certificate"], ca_fingerprint=network["ca_fingerprint"])
             if (state["network_id"], state["generation"], state["ca_fingerprint"]) != (
                 network["network_id"], network["generation"], network["ca_fingerprint"]
@@ -239,6 +380,17 @@ class Runtime:
     def action(self, name, body):
         if self.agent is None:
             raise ClusterError("cluster_unavailable", 503)
+        if name == "execution":
+            return self.execution_status()
+        if name in {"clone/rejoin", "clone/confirm-original"} and not body:
+            with self.identity_lock:
+                return self._resolve_clone(name)
+        if name == "previous-workers/terminate" and self.startup:
+            return self.startup.terminate(body)
+        if self.clone:
+            raise ClusterError("clone_suspected", 409)
+        if self.awaiting_session:
+            raise ClusterError("session_conflict", 409)
         if name in {"network", "join"}:
             with self.lock:
                 if name == "network":
@@ -278,7 +430,19 @@ class Runtime:
                 raise ClusterError("invalid_request")
             return self.transfers.get_request(self.transfers.request(body["asset_id"]))
         if name == "jobs":
-            return self.agent.relay("/v1/jobs", body)
+            from . import submitter
+            state = self.agent.store.read()
+            if state["state"] == "active" and "submit" not in state["permissions"]:
+                raise ClusterError("permission_denied", 403)
+            return submitter.submit(self, body)
+        if name == "list_jobs":
+            query = body["query"]
+            return self.agent.relay("/v1/jobs" + ("?" + query if query else ""))
+        if re.fullmatch(r"jobs/[0-9a-f]{32}(/cancel|/retry)?", name):
+            return self.agent.relay("/v1/" + name, {"protocol_version": 1, **body} if name.count("/") == 2 else None)
+        if re.fullmatch(r"submissions/[0-9a-f]{32}/resend", name) and not body:
+            from . import submitter
+            return submitter.resend(self, name.split("/")[1])
         if name == "catalog":
             query = body["query"]
             if self.coordinator is not None:
@@ -300,7 +464,7 @@ class Runtime:
         if name == "nodes" and self.coordinator is None:
             return self.agent.relay("/v1/nodes")
         if name not in {"invite", "approve", "reject", "permissions", "revoke",
-                        "invite_revoke", "enrollments", "nodes"}:
+                        "invite_revoke", "enrollments", "nodes", "clear_session_warning"}:
             raise ClusterError("not_found", 404)
         if self.coordinator is None:
             raise ClusterError("permission_denied", 403)

@@ -1,0 +1,15 @@
+{
+  "spec": {
+    "format": "orbit-studio-job/1",
+    "kind": "generate",
+    "target_node_id": "00000000-0000-4000-8000-000000000001",
+    "params": {
+      "name": "시험",
+      "document": {"duration_s": 120, "altitude_km": 530.5},
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "references": {"sensor.json": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+    },
+    "inputs": {}
+  },
+  "request_sha256": "143765155a8e0a3f68219a94dbab79a1281649e63af8a24295ce909fe0e26e74"
+}

@@ -233,7 +233,7 @@ class CoordinatorCases(unittest.TestCase):
         last = self.co.admin("nodes", {})["nodes"][0]
         self.assertEqual("offline", last["state"])
         self.assertEqual((first["last_seen"],first["capabilities"]), (last["last_seen"],last["capabilities"]))
-        for perms, code, status in ((["read"],"permission_denied",403), (["submit"],"not_implemented",501)):
+        for perms, code, status in ((["read"],"permission_denied",403), (["submit"],"invalid_request",400)):
             self.co.admin("permissions", dict(node_id=last["node_id"], permissions=perms))
             err = self.reason(code, self.co.dispatch, "POST", "/v1/jobs", {}, self.der)
             self.assertEqual(status, err.status)

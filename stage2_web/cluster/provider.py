@@ -59,10 +59,12 @@ def _source(inventory, item, aid, service=None):
     from .artifact_scanners import _dataset_path
     from .cache_validation import MAX_MANIFEST
     key = item["local_id"]
-    if item["kind"] == "collection" and not re.fullmatch("[0-9a-f]{32}", key):
+    if item["kind"] in {"trajectory", "collection"} and not re.fullmatch("[0-9a-f]{32}", key):
         raise ClusterError("unknown_asset", 404)
     root = (_dataset_path(inventory, key) if item["kind"] == "dataset" else
             inventory.store.folder / "collections" / key)
+    if item["kind"] == "trajectory":
+        root = inventory.store.uploads
     path = _plain(inventory, inventory.exports / "manifests" / (aid + ".json"))
     def read_manifest():
         with _pinned(path) as stream:
@@ -103,6 +105,10 @@ def _rescan(inventory, item):
 
 def _file_path(inventory, root, item, row):
     path = root / row["path"]
+    if item["kind"] == "trajectory":
+        if row["path"] != "trajectory.npy":
+            raise ClusterError("unsupported_path", 400)
+        path = root / (item["local_id"] + ".npy")
     if row["path"] == "orbit_export/provenance.json" and item["kind"] == "dataset":
         path = inventory.exports / "dataset" / item["local_id"] / "provenance.json"
     return _plain(inventory, path)

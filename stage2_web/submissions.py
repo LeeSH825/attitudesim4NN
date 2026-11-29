@@ -5,7 +5,7 @@ import numpy as np
 from .configuration import build_config, resolve_attitude_repeat
 
 
-def submit_generation(store, document, catalog_path, ground_station_catalog_path):
+def generation_configuration(store, document, catalog_path, ground_station_catalog_path):
     settings = document.copy()
     name = settings.pop("name", "")
     if not isinstance(name, str) or len(name) > 128:
@@ -22,7 +22,17 @@ def submit_generation(store, document, catalog_path, ground_station_catalog_path
     cfg = build_config(settings, catalog_path=catalog_path, ground_station_catalog_path=ground_station_catalog_path)
     if settings.get("orbit_source") == "external":
         resolve_attitude_repeat(cfg, initial_state=(data[0, :3], data[0, 3:]))
-    return store.submit(name.strip() or cfg["spacecraft"]["model_tag"], document, cfg)
+    return name.strip() or cfg["spacecraft"]["model_tag"], cfg
+
+
+def submit_generation(store, document, catalog_path, ground_station_catalog_path, *, job_id=None, cluster=None,
+                      validate_config=None):
+    name, cfg = generation_configuration(store, document, catalog_path, ground_station_catalog_path)
+    if cluster is None:
+        return store.submit(name, document, cfg)
+    if validate_config is not None:
+        validate_config(cfg)
+    return store.submit(name, document, cfg, job_id=job_id, cluster=cluster)
 
 
 def submit_training(store, payload):

@@ -1,0 +1,203 @@
+(() => {
+  "use strict";
+  const root = document.getElementById("cluster-nodes");
+  const labels = {
+    generate:"생성", queued:"배정 대기", preparing:"준비 중", running:"실행 중", publishing:"결과 게시 중",
+    failed:"실패", cancelled:"취소", succeeded:"완료", unknown:"미확정", abandoned:"포기한 시도",
+    waiting_claim:"대상 노드의 수령 대기", target_offline:"대상 오프라인", target_busy:"대상 생성 큐 사용 중",
+    target_not_permitted:"대상에 실행 권한 없음", target_incompatible:"대상 버전 또는 작업 종류 비호환",
+    target_session_conflict:"대상 실행 세션 충돌", delivered:"수령 확인 대기", input_check:"입력 확인",
+    input_transfer:"입력 전송", local_queue:"로컬 큐 대기", blocked:"차단", open:"열림", reconciling:"기록 대조 중",
+    waiting_previous_workers:"이전 워커 종료 대기", clone_suspected:"상태 폴더 복제 의심", no_provider:"공급 노드 대기",
+    reference_data_missing:"참조 자료 누락", reference_mismatch:"참조 파일 불일치", config_mismatch:"설정 불일치",
+    interrupted:"실행 중단", accepted:"수령 확인", registered:"로컬 등록", stale:"지난 시도", reserved:"예약 완료"
+  };
+  let view;
+  const label = value => labels[value] || value || "—";
+  function el(tag, text, cls) {
+    const n = document.createElement(tag);
+    if (text != null) n.textContent = text;
+    if (cls) n.className = cls;
+    return n;
+  }
+  function link(text, href) {
+    const a = el("a", text);
+    a.href = href;
+    return a;
+  }
+  function card(title) {
+    const c = el("section", null, "card cluster-card");
+    c.append(el("h2", title)); return c;
+  }
+  function line(parent, title, value) { parent.append(el("p", title + " · " + (value ?? "—"))); }
+  async function api(v, path, body) {
+    const options = {signal:v.abort.signal, credentials:"same-origin", cache:"no-store", redirect:"error"};
+    if (body !== undefined) Object.assign(options, {method:"POST",
+      headers:{"Content-Type":"application/json","X-Orbit-CSRF":v.csrf},body:JSON.stringify(body)});
+    const res = await fetch("/api/cluster/" + path, options);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "작업 정보를 읽을 수 없습니다.");
+    return data;
+  }
+  function button(title, fn) {
+    const b = el("button", title, "mini-button"), v = view;
+    b.type = "button";
+    b.onclick = async () => {
+      b.disabled = true;
+      try { await fn(); if (view === v) await refresh(v); }
+      catch (e) { if (view === v) v.warning.textContent = e.message; }
+      finally { b.disabled = false; }
+    };
+    return b;
+  }
+  function cloneActions(parent, request, control, pending = false) {
+    if (pending) {
+      parent.append(el("p","조정자가 이 설치의 실행 세션을 확인하기를 기다리고 있습니다."),
+        control("새 노드로 재가입", () => {
+          if (confirm("현재 신원을 보관하고 새 초대로 가입할까요?")) return request("clone/rejoin",{});
+        }));
+      return;
+    }
+    parent.append(el("p","이 노드 상태 폴더가 다른 PC 또는 다른 위치에서 복사되었습니다. 원래 PC를 확인한 뒤 이 PC는 새 노드로 등록하세요."),
+      control("새 노드로 재가입", () => {
+        if (confirm("현재 신원을 보관하고 새 초대로 가입할까요?")) return request("clone/rejoin",{});
+      }), control("옮긴 원래 노드로 확인", () => {
+        if (confirm("원래 노드를 옮긴 것이 맞습니까?")) return request("clone/confirm-original",{});
+      }));
+  }
+  function local(v, data) {
+    const section = card("이 노드의 실행 상태");
+    line(section,"큐",label(data.state));
+    if (data.error) section.append(el("p",data.error,"alert"));
+    if (data.state === "clone_suspected" || data.binding_confirmation_pending) {
+      cloneActions(section,(p,b) => api(v,p,b),button,data.binding_confirmation_pending);
+    }
+    for (const w of data.previous_workers || []) {
+      const owned = w.ownership === "owned_previous";
+      line(section,owned ? "이전 워커" : "소유 미확인", [w.pid,w.kind,w.record_id].filter(Boolean).join(" · "));
+      if (owned) section.append(button("이전 워커 종료", () => {
+        if (confirm("이전 워커를 종료할까요?")) return api(v,"previous-workers/terminate",{pid:w.pid});
+      }));
+    }
+    for (const r of data.inbox) line(section,r.local_id,[r.state,r.phase,r.reason].filter(Boolean).map(label).join(" · "));
+    v.local.replaceChildren(section);
+  }
+  function listing(jobs) {
+    const section = card("분산 작업");
+    if (!jobs.length) { section.append(el("p","접수한 작업이 없습니다.")); return section; }
+    const t = el("table"), h = t.createTHead().insertRow(), body = t.createTBody();
+    for (const name of ["작업 ID","종류","제출 노드","대상 노드","상태","대기 원인","시도"]) h.append(el("th",name));
+    for (const j of jobs) {
+      const tr = body.insertRow();
+      tr.insertCell().append(link(j.job_id.slice(0,12),"#cluster/jobs/" + j.job_id));
+      for (const value of [label(j.kind),j.issuer_node_id,j.target_node_id,label(j.status),label(j.wait_reason),j.current_attempt]) {
+        tr.insertCell().textContent = value;
+      }
+    }
+    section.append(t); return section;
+  }
+  function detail(v, j) {
+    const part = card(j.spec.params.name || "작업 상세");
+    line(part,"작업 ID",j.job_id);
+    line(part,"요청 해시",j.request_sha256);
+    line(part,"궤도 · 기간",label(j.spec.params.document.orbit_source) + " · " + j.spec.params.document.duration_s + "초");
+    line(part,"상태",j.cancel_requested ? "취소 확인 중" : label(j.status));
+    for (const a of j.attempts) {
+      const row = el("article",null,"cluster-row");
+      row.append(el("h3","시도 " + a.number));
+      line(row,"노드 · fence",a.node_id + " · " + a.fence);
+      line(row,"상태 · 단계",[a.state,a.phase].filter(Boolean).map(label).join(" · "));
+      line(row,"임대 만료",new Date(a.lease_until * 1000).toLocaleString("ko-KR"));
+      line(row,"로컬 ID",a.local_id);
+      line(row,"진행률 · 이유",[a.progress == null ? "" : a.progress + "%",a.reason && label(a.reason)].filter(Boolean).join(" · "));
+      if (a.result) {
+        line(row,"결과 위치",a.result.node_id + " · " + a.result.local_id);
+        const kinds = {generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적"};
+        for (const [kind,id] of Object.entries(a.result.assets || {})) line(row,kinds[kind] || kind,id);
+        if (a.result.assets_reason === "inventory_pending") line(row,"공유 목록","게시 확인 대기");
+      }
+      part.append(row);
+    }
+    const stop = button("취소", () => api(v,"jobs/" + j.job_id + "/cancel",{}));
+    stop.disabled = !["queued","preparing"].includes(j.status) || j.cancel_requested;
+    part.append(stop);
+    if (["running","publishing"].includes(j.status)) part.append(el("span"," 실행 중인 생성은 취소할 수 없습니다."));
+    if (["failed","cancelled","unknown"].includes(j.status)) {
+      const check = el("input");
+      if (j.status === "unknown") {
+        check.type = "checkbox";
+        const wrap = el("label"); wrap.append(check,el("span","이전 실행이 끝났음을 확인했습니다")); part.append(wrap);
+      }
+      const retry = button("재시도", () => {
+        if (j.status === "unknown" && !check.checked) return;
+        const key = "orbit-retry-" + j.job_id + "-" + j.current_attempt;
+        const retryKey = sessionStorage.getItem(key) || crypto.randomUUID().replaceAll("-","");
+        sessionStorage.setItem(key,retryKey);
+        return api(v,"jobs/" + j.job_id + "/retry",{retry_key:retryKey,expected_attempt:j.current_attempt,abandon_unknown:check.checked});
+      });
+      if (j.status === "unknown") { retry.disabled = true; check.onchange = () => { retry.disabled = !check.checked; }; }
+      part.append(retry);
+    }
+    part.append(el("h3","최근 이벤트"));
+    for (const ev of j.events) line(part,ev.seq,[label(ev.state),ev.phase && label(ev.phase),ev.stage,ev.reason,
+      ev.summary && JSON.stringify(ev.summary)].filter(Boolean).join(" · "));
+    return part;
+  }
+  async function refresh(v) {
+    const version = ++v.version, current = () => view === v && v.version === version;
+    const data = await api(v,"execution");
+    if (!current()) return;
+    v.receipts = data.submissions;
+    v.requests.replaceChildren(...v.receipts.map(r => el("option",r.request_id)));
+    local(v,data);
+    if (data.state === "clone_suspected" || data.binding_confirmation_pending) return;
+    const jobs = [];
+    let cursor;
+    do {
+      const page = await api(v,"jobs" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""));
+      if (!current()) return;
+      jobs.push(...page.jobs); cursor = page.next_cursor;
+    } while (cursor);
+    const job = v.id && await api(v,"jobs/" + v.id);
+    if (!current()) return;
+    v.list.replaceChildren(listing(jobs));
+    if (job && JSON.stringify(job) !== v.lastJob) {
+      v.lastJob = JSON.stringify(job); v.detail.replaceChildren(detail(v,job));
+    }
+    v.warning.textContent = "";
+  }
+  function leave() {
+    if (!view) return;
+    clearTimeout(view.timer); view.abort.abort(); view = null; root.replaceChildren();
+  }
+  async function open(id) {
+    leave();
+    const v = view = {abort:new AbortController(), id, receipts:[], version:0, warning:el("p","","alert"),
+      list:el("div"),local:el("div"),detail:el("div")};
+    const tabs = el("nav",null,"generation-modes");
+    tabs.append(link("노드","#cluster"),link("공유 목록","#cluster/catalog"),link("전송","#cluster/transfers"),link("작업","#cluster/jobs"));
+    tabs.lastChild.setAttribute("aria-current","page");
+    const receipt = card("기존 요청 확인"), input = el("input"), result = el("p");
+    v.requests = el("datalist"); v.requests.id = "cluster-request-ids";
+    input.placeholder = "요청 ID"; input.setAttribute("aria-label","요청 ID"); input.setAttribute("list",v.requests.id);
+    receipt.append(input,v.requests,button("확인", () => {
+      const r = v.receipts.find(row => row.request_id === input.value.trim());
+      result.replaceChildren();
+      if (!r) result.textContent = "이 노드에 해당 제출 영수증이 없습니다.";
+      else if (r.job_id) result.append(link(r.job_id,"#cluster/jobs/" + r.job_id));
+      else result.append(el("span","접수 확인 대기 "),button("저장한 요청 재전송",async () => {
+        const job = await api(v,"submissions/" + r.request_id + "/resend",{}); location.hash = "#cluster/jobs/" + job.job_id;
+      }));
+    }),result);
+    root.replaceChildren(el("h1","노드 네트워크"),tabs,v.warning,v.local,receipt,v.detail,v.list);
+    async function poll() {
+      if (view !== v) return;
+      try {
+        if (!document.hidden) { v.csrf ||= (await api(v,"session")).csrf; await refresh(v); }
+      } catch(e) { if (view === v) v.warning.textContent = e.message; }
+      if (view === v) v.timer = setTimeout(poll,3500);
+    }
+    await poll();
+  }
+  window.ClusterJobs = {open,leave,cloneActions};
+})();
