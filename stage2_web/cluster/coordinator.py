@@ -2,6 +2,8 @@
 import hashlib
 import hmac
 import json
+import os
+import re
 import secrets
 import time
 from uuid import uuid4
@@ -9,7 +11,7 @@ from uuid import uuid4
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
-from . import catalog, db, ledger, pki
+from . import catalog, db, grants, ledger, pki, transport
 from .errors import ClusterError
 
 PERMISSIONS = ("read", "submit", "execute", "serve", "admin")
@@ -36,7 +38,13 @@ CREATE TABLE enrollments(
     app_version TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
     node_id TEXT REFERENCES nodes(node_id), challenge_hash TEXT, certificate_fingerprint TEXT);
 CREATE INDEX enroll_by_invite ON enrollments(invite_id,state);
-""" + ledger.SCHEMA, catalog.MIGRATION)
+""" + ledger.SCHEMA, catalog.MIGRATION, """
+ALTER TABLE nodes ADD COLUMN provider_endpoint TEXT;
+CREATE TABLE transfer_grants(
+    grant_id TEXT PRIMARY KEY, grant_sha256 TEXT NOT NULL, provider_node_id TEXT NOT NULL,
+    recipient_node_id TEXT NOT NULL, asset_id TEXT NOT NULL, purpose TEXT NOT NULL,
+    issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, generation INTEGER NOT NULL);
+""")
 
 
 def _digest(value):
@@ -109,6 +117,10 @@ class Coordinator:
         self.ca_key = ca_key
         self.clock = clock
         self.interval = interval
+        ttl = os.environ.get("ORBIT_STUDIO_CLUSTER_TRANSFER_TTL_S", "300")
+        if not re.fullmatch("[0-9]{1,18}", ttl) or int(ttl) < 1:
+            raise ClusterError("invalid_request")
+        self.transfer_ttl = int(ttl)
         db.migrate(self.path, COORDINATOR_MIGRATIONS)
 
     @staticmethod
@@ -344,7 +356,7 @@ class Coordinator:
             self._record(conn, cfg, "node_revoked", nid, {})
             return {"state": "revoked"}
 
-    def _peer(self, conn, cfg, peer_der):
+    def _peer(self, conn, cfg, peer_der, *, revoked_reason="certificate_revoked"):
         if not peer_der:
             raise ClusterError("client_certificate_required", 401)
         peer = x509.load_der_x509_certificate(peer_der)
@@ -355,7 +367,7 @@ class Coordinator:
         nid = row["node_id"]
         node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (nid,)).fetchone()
         if row["state"] == "revoked" or node["revoked"]:
-            raise ClusterError("certificate_revoked", 403, witness=self._head(conn, cfg))
+            raise ClusterError(revoked_reason, 403, witness=self._head(conn, cfg))
         if row["state"] not in ("active","next") or not pki.matches_node(peer, nid):
             raise ClusterError("certificate_mismatch", 403)
         return row, node
@@ -383,7 +395,12 @@ class Coordinator:
         return {"node_id": nid, "certificate": pem}
 
     def _heartbeat(self, conn, cfg, node, cert, body):
-        _schema(body, ("protocol_version","app_version","capabilities","witness"))
+        _schema(body, ("protocol_version","app_version","capabilities","witness"), ("provider",))
+        provider = body.get("provider")
+        endpoint = None
+        if provider is not None:
+            _schema(provider, ("endpoint",))
+            endpoint = transport.endpoint_for(*transport.parse_endpoint(provider["endpoint"]))
         _protocol(body)
         _text(body, "app_version", 120)
         caps = _capabilities(body)
@@ -405,12 +422,81 @@ class Coordinator:
                 conn.execute("UPDATE nodes SET witness_seq=?,witness=?,witness_warning=? WHERE node_id=?",
                              (seq,json.dumps(report),warning,nid))
         self._activate(conn, cfg, cert)
-        conn.execute("UPDATE nodes SET last_seen=?,capabilities=? WHERE node_id=?",
-                     (self.clock(),json.dumps(caps),nid))
+        conn.execute("UPDATE nodes SET last_seen=?,capabilities=?,provider_endpoint=? WHERE node_id=?",
+                     (self.clock(),json.dumps(caps),endpoint,nid))
         revoked = conn.execute("SELECT node_id,fingerprint,reason FROM certificates WHERE state='revoked'")
         return {"state": "online", "permissions": json.loads(node["permissions"]),
                 "inventory_cursor": catalog.cursor(conn, nid),
                 "witness": self._head(conn, cfg), "revocations": [dict(r) for r in revoked]}
+
+    def _plan(self, conn, cfg, node, body):
+        _schema(body, ("protocol_version", "asset_id", "purpose", "local", "exclude"))
+        _protocol(body)
+        if (body["purpose"] != "input" or not grants.is_digest(body["asset_id"])
+                or not isinstance(body["local"], list) or not isinstance(body["exclude"], list)
+                or not all(grants.is_digest(aid) for aid in body["local"])):
+            raise ClusterError("invalid_request")
+        exclude = set()
+        for row in body["exclude"]:
+            _schema(row, ("asset_id", "node_id", "reason"))
+            if (not grants.is_digest(row["asset_id"]) or not grants.node_id(row["node_id"])
+                    or row["reason"] not in ("provider_unreachable", "hash_mismatch", "protocol_error",
+                                             "provider_not_authorized")):
+                raise ClusterError("invalid_request")
+            exclude.add((row["asset_id"], row["node_id"]))
+        local = set(body["local"])
+        now = self.clock()
+        recipient = node["node_id"]
+        plan = []
+        for asset in catalog.transfer_assets(conn, body["asset_id"]):
+            aid = asset["asset_id"]
+            asset.update(state="waiting", reason=None)
+            if asset["kind"] is None:
+                asset["reason"] = "unknown_asset"
+            elif asset["kind"] not in grants.KINDS:
+                asset["reason"] = "unsupported_kind"
+            elif aid in local:
+                asset["state"] = "local"
+            else:
+                provider = catalog.transfer_provider(conn, aid, recipient, exclude, now - 3 * self.interval)
+                if provider is None:
+                    asset["reason"] = "no_provider"
+                else:
+                    nid = provider["node_id"]
+                    asset["origin"] = catalog.transfer_origin(conn, aid, nid)
+                    grant, sig, digest = grants.sign_grant(self.ca_key, cfg, asset, nid, recipient,
+                                                           now, self.transfer_ttl)
+                    conn.execute("INSERT INTO transfer_grants VALUES(?,?,?,?,?,?,?,?,?)",
+                                 (grant["grant_id"], digest, nid, recipient, aid, "input",
+                                  grant["issued_at"], grant["expires_at"], cfg["generation"]))
+                    asset.update(state="granted", grant=grant, signature=sig, provider=provider)
+            plan.append(asset)
+        return {"plan": plan, "witness": self._head(conn, cfg)}
+
+    def _verify_transfer(self, conn, cfg, node, body):
+        _schema(body, ("protocol_version", "grant_id", "grant_sha256", "asset_id",
+                       "recipient_certificate_sha256"))
+        _protocol(body)
+        if (not re.fullmatch("[0-9a-f]{32}", _text(body, "grant_id", 32))
+                or not all(grants.is_digest(body[k]) for k in
+                           ("grant_sha256", "asset_id", "recipient_certificate_sha256"))):
+            raise ClusterError("invalid_request")
+        row = conn.execute("SELECT * FROM transfer_grants WHERE grant_id=?", (body["grant_id"],)).fetchone()
+        if not row:
+            raise ClusterError("grant_unknown", 403)
+        if (row["grant_sha256"] != body["grant_sha256"] or row["asset_id"] != body["asset_id"]
+                or row["provider_node_id"] != node["node_id"] or row["generation"] != cfg["generation"]):
+            raise ClusterError("grant_mismatch", 403)
+        if self.clock() >= row["expires_at"]:
+            raise ClusterError("grant_expired", 403)
+        cert = conn.execute("""SELECT c.state,n.permissions,n.revoked FROM certificates c
+                               JOIN nodes n USING(node_id) WHERE c.fingerprint=? AND c.node_id=?""",
+                            (body["recipient_certificate_sha256"], row["recipient_node_id"])).fetchone()
+        if not cert or cert["state"] not in ("active", "next") or cert["revoked"]:
+            raise ClusterError("certificate_revoked", 403)
+        if "read" not in json.loads(cert["permissions"]):
+            raise ClusterError("permission_denied", 403)
+        return {"state": "valid", "expires_at": row["expires_at"], "witness": self._head(conn, cfg)}
 
     def catalog(self, query=""):
         """The authenticated coordinator operator reads the same catalog as mTLS peers."""
@@ -429,7 +515,15 @@ class Coordinator:
                 return self._enroll(conn, body)
             if method == "POST" and path in ("/v1/enroll/status","/v1/enroll/certificate"):
                 return self._pickup(conn, cfg, path, body)
-            cert, node = self._peer(conn, cfg, peer_der)
+            verifying = (method, path) == ("POST", "/v1/transfers/verify")
+            cert, node = self._peer(conn, cfg, peer_der, revoked_reason=(
+                "provider_not_authorized" if verifying else "certificate_revoked"))
+            if method == "POST" and path in ("/v1/transfers", "/v1/transfers/verify"):
+                planning = path == "/v1/transfers"
+                if ("read" if planning else "serve") not in json.loads(node["permissions"]):
+                    raise ClusterError("permission_denied" if planning else "provider_not_authorized", 403)
+                self._activate(conn, cfg, cert)
+                return (self._plan if planning else self._verify_transfer)(conn, cfg, node, body)
             if (method, path) in (("GET", "/v1/catalog"), ("POST", "/v1/inventory")):
                 permission = "read" if path == "/v1/catalog" else "serve"
                 if permission not in json.loads(node["permissions"]):

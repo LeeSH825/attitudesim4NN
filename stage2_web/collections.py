@@ -63,8 +63,18 @@ def _run_physics(root):
     return config, output
 
 
-def member_origin_fields(root, manifest, lock, source):
+def member_origin_fields(root, manifest, lock, source, *, asset_id=None):
     """Read the grouping evidence used by both collection previews and portable provenance."""
+    if source == "cluster_cache":
+        from .cluster.artifacts import provenance_member_fields, read_provenance
+        try:
+            prov = read_provenance(saved_file(root / "orbit_export/provenance.json").read_bytes())
+            if not prov["restrictions"]:
+                return provenance_member_fields(prov)
+            reason = prov["restrictions"][0]
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            reason = "provenance_missing"
+        raise ValueError(f"새 묶음 구성 제한 · {reason} · {asset_id}")
     config, output = _run_physics(root) if source == "workbench" else ({}, None)
     spacecraft = (config.get("spacecraft") or {}).get("model_tag")
     satellite = (config.get("tle") or {}).get("satellite_id") if config.get("orbit_source") == "tle" else None
@@ -107,7 +117,7 @@ def _read_member(root, manifest, info):
     if manifest.get("protocol_sha256") and protocol_hash != manifest["protocol_sha256"]:
         raise CollectionConflictError("센서 생성 프로토콜이 원본 기록과 다릅니다.")
 
-    identity = member_origin_fields(root, manifest, lock, info["source"])
+    identity = member_origin_fields(root, manifest, lock, info["source"], asset_id=info.get("asset_id"))
     origins, epoch = identity["_origins"], identity["epoch_utc"]
     if not origins:
         raise ValueError("궤도·자세 참값 원본을 식별할 수 없어 이 데이터셋을 분할할 수 없습니다.")
@@ -157,7 +167,17 @@ def _preview(store, payload, stack):
         raise ValueError("같은 데이터셋이 두 번 포함되어 있습니다.")
     ratios, seed, overlaps = split_options(payload)
     members = [_read_member(*stack.enter_context(open_dataset(store, key))) for key in sorted(dataset_ids)]
-    groups, warnings = group_scenarios(members, overlaps)
+    # The grouping algorithm uses IDs to order equal UTC intervals and warning pairs.
+    # Preserve the origin's ordering when reading the same members from a cache.
+    aliases = {(m.get("origin") or {}).get("local_id") or m["id"]: m["id"] for m in members}
+    if any(m["source"] == "cluster_cache" for m in members) and len(aliases) == len(members):
+        originals = {m["id"]: m for m in members}
+        grouped = [dict(originals[aliases[k]], id=k) for k in sorted(aliases)]
+        groups, warnings = group_scenarios(grouped, overlaps)
+        for group in groups:
+            group["dataset_ids"] = [aliases[k] for k in group["dataset_ids"]]
+    else:
+        groups, warnings = group_scenarios(members, overlaps)
     split_order = payload.get("split_order", "seeded")
     groups, can_save = assign_splits(groups, ratios, seed, split_order=split_order)
     counts = {split: {"groups": 0, "datasets": 0, "windows": 0} for split in SPLITS}

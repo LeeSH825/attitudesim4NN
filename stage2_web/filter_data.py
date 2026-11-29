@@ -84,7 +84,16 @@ def open_dataset(store, dataset_id):
     """계산 중 원본 실행이 삭제되지 않도록 읽기 잠금을 같은 구간에 유지한다."""
     with ExitStack() as stack:
         local_datasets = PROJECT_DATASETS | SAMPLES
-        if dataset_id in local_datasets:
+        if isinstance(dataset_id, str) and dataset_id.startswith("asset:"):
+            resolver = getattr(store, "asset_resolver", None)
+            if resolver is None:
+                raise FileNotFoundError
+            root, resolved_info, _ = stack.enter_context(resolver.lease(dataset_id[6:], "dataset"))
+            if resolved_info["source"] == "cluster_origin":
+                yield stack.enter_context(open_dataset(store, resolved_info["id"]))
+                return
+            info = {k: resolved_info[k] for k in ("id", "label", "source", "asset_id", "origin")}
+        elif dataset_id in local_datasets:
             root = local_datasets[dataset_id]
             info = _local_dataset_info(dataset_id)
         elif isinstance(dataset_id, str) and IDENTIFIER.fullmatch(dataset_id):

@@ -449,6 +449,60 @@ def receive(conn, node, body, now):
     return {"cursor": current}
 
 
+def transfer_assets(conn, root):
+    """Postorder traversal also bounds and detects malformed catalog dependency graphs."""
+    stack = [(root, False)]
+    opened = {}
+    done = set()
+    while stack:
+        aid, leaving = stack.pop()
+        if aid in done:
+            continue
+        if leaving:
+            done.add(aid)
+            yield opened.pop(aid)
+            continue
+        if aid in opened or len(opened) + len(done) >= 4096:
+            raise ClusterError("invalid_request")
+        row = conn.execute("SELECT * FROM assets WHERE asset_id=?", (aid,)).fetchone()
+        asset = {"asset_id": aid, "kind": None, "schema": None, "bytes": 0, "files": 0, "dependencies": {}}
+        if row:
+            asset.update(kind=row["kind"], schema=row["schema"], bytes=row["bytes"],
+                         files=row["file_count"], dependencies=json.loads(row["dependencies"]))
+        opened[aid] = asset
+        stack.append((aid, True))
+        if asset["kind"] == "collection":
+            children = set(asset["dependencies"].values())
+            if len(children) >= 4096:
+                raise ClusterError("invalid_request")
+            stack.extend((child, False) for child in sorted(children, reverse=True))
+
+
+def transfer_provider(conn, aid, recipient, exclude, online_since):
+    rows = conn.execute("""SELECT n.node_id,n.provider_endpoint,n.permissions
+                           FROM replicas r JOIN nodes n USING(node_id) WHERE r.asset_id=?
+                           AND r.availability='confirmed' AND n.revoked=0 AND n.last_seen>=?
+                           AND n.provider_endpoint IS NOT NULL AND n.node_id!=?
+                           ORDER BY r.verified_at DESC,n.display_no""", (aid, online_since, recipient))
+    for row in rows:
+        nid = row["node_id"]
+        if (aid, nid) not in exclude and "serve" in json.loads(row["permissions"]):
+            certs = [r[0] for r in conn.execute("SELECT fingerprint FROM certificates WHERE node_id=? "
+                                                 "AND state IN ('active','next') ORDER BY state", (nid,))]
+            if certs:
+                return {"node_id": nid, "endpoint": row["provider_endpoint"], "certificate_sha256": certs}
+    return None
+
+
+def transfer_origin(conn, aid, nid):
+    row = conn.execute("SELECT local_id,item FROM aliases WHERE asset_id=? AND origin_node_id=? "
+                       "AND json_extract(item,'$.availability')='confirmed' ORDER BY local_id LIMIT 1",
+                       (aid, nid)).fetchone()
+    if row:
+        return {"node_id": nid, "local_id": row["local_id"], "display_name": json.loads(row["item"])["display_name"]}
+    return None
+
+
 def _cursor_token(after, filters):
     wire = _json([1, after, filters]).encode()
     return base64.urlsafe_b64encode(wire).decode().rstrip("=")

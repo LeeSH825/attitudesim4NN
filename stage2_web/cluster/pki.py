@@ -90,18 +90,18 @@ def issue(ca_cert, ca_key, public_key, identity, purpose, now):
     if purpose == "node":
         cn = NODE_URI + identity
         san = x509.UniformResourceIdentifier(cn)
-        eku = ExtendedKeyUsageOID.CLIENT_AUTH
+        eku = [ExtendedKeyUsageOID.CLIENT_AUTH, ExtendedKeyUsageOID.SERVER_AUTH]
     else:
         cn = "Orbit Studio coordinator"
         try:
             san = x509.IPAddress(ipaddress.ip_address(identity))
         except ValueError:
             san = x509.DNSName(identity)
-        eku = ExtendedKeyUsageOID.SERVER_AUTH
+        eku = [ExtendedKeyUsageOID.SERVER_AUTH]
     builder = _builder(_name(cn), ca_cert.subject, public_key, now, 365)
     return (builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
             .add_extension(x509.SubjectAlternativeName([san]), critical=False)
-            .add_extension(x509.ExtendedKeyUsage([eku]), critical=False)
+            .add_extension(x509.ExtendedKeyUsage(eku), critical=False)
             .add_extension(_usage(False), critical=True)
             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
                            critical=False)

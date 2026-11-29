@@ -14,12 +14,14 @@ from cryptography.hazmat.primitives import serialization
 from . import db, ledger, pki, transport
 from .errors import ClusterError
 from .inventory import MIGRATION as INVENTORY_MIGRATION
+from .cache import CACHE_SCHEMA
+from .transfer import TRANSFER_SCHEMA
 from .keys import ensure_key_dir, read_secret, write_secret
 
 
 AGENT_MIGRATIONS = ("""
 CREATE TABLE agent_state(id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL);
-""", INVENTORY_MIGRATION)
+""", INVENTORY_MIGRATION, CACHE_SCHEMA + TRANSFER_SCHEMA)
 INITIAL = {"role": "unconfigured", "state": "unconfigured", "permissions": []}
 
 
@@ -86,6 +88,7 @@ class Agent:
         self.store = AgentStore(self.folder / "agent.sqlite3")
         self.capabilities = capabilities
         self.inventory = None
+        self.provider = None
         self.lock = threading.RLock()
 
     def key_path(self, name):
@@ -199,8 +202,10 @@ class Agent:
             return transport.request(state["endpoint"], path, body, ca_certificate=state["ca_certificate"],
                                      certificate=self.cert_path(name, pem), key=self.key_path(name))
         except ClusterError as err:
-            if err.reason == "certificate_revoked":
-                self.store.update(state="revoked", reason=err.reason)
+            if ((err.reason == "certificate_revoked" and path != "/v1/transfers/verify")
+                    or (path == "/v1/transfers/verify" and "witness" in err.details
+                        and err.reason in ("provider_not_authorized", "certificate_revoked"))):
+                self.store.update(state="revoked", reason="certificate_revoked")
                 self.store.accept_witness(err.details.get("witness"), revocation=True)
             elif err.reason == "coordinator_untrusted" and state.get("reason") != err.reason:
                 self.store.update(reason=err.reason)
@@ -243,6 +248,7 @@ class Agent:
         result = self._request(state, "/v1/heartbeat", {
             "protocol_version": 1, "app_version": capabilities["app_version"],
             "capabilities": capabilities, "witness": state.get("witness"),
+            **({"provider": self.provider.advertised()} if self.provider is not None else {}),
         }, use_next=renewing)
         self.store.accept_witness(result.get("witness"))
         fields = {"state": "active", "permissions": result["permissions"], "reason": None}

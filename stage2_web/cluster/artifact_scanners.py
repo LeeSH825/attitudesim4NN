@@ -237,6 +237,8 @@ def _dataset(ctx, key):
         _export(prov_file, prov)
         rel = "orbit_export/provenance.json"
         files[rel] = {"path": rel, "bytes": len(prov), "sha256": sha256(prov).hexdigest()}
+        if hasattr(ctx, "confirm_export"):
+            ctx.confirm_export(prov_file, prov, files[rel]["sha256"])
         item["asset"] = _asset(ctx, "dataset", doc["schema"], list(files.values()))
     except UnsupportedPath:
         return dict(item, reason="unsupported_path")

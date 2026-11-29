@@ -1,0 +1,279 @@
+"""Validate full asset contents before publication and during crash recovery."""
+import ast
+from contextlib import contextmanager
+from contextvars import ContextVar
+import hashlib
+import json
+import math
+import re
+import stat
+import zipfile
+
+from .artifacts import read_provenance, validate_path
+
+
+MAX_FILES = 200_000
+MAX_BYTES = 128 << 30
+MAX_FILE = 8 << 30
+MAX_JSON = MAX_MANIFEST = 64 << 20
+MAX_NPY_ENTRIES = 256
+MAX_ARRAY_BYTES = 512 << 20
+MAX_NPZ_BYTES = 2 << 30
+MAX_NPY_HEADER = 16 << 10
+_transfer_stop = ContextVar("transfer_stop", default=None)
+
+
+class TransferInterrupted(Exception):
+    """Unwind through verification without classifying its partial tree as invalid."""
+
+
+@contextmanager
+def cancel_on_stop(event):
+    token = _transfer_stop.set(event)
+    try:
+        check_running()
+        yield
+    finally:
+        _transfer_stop.reset(token)
+
+
+def check_running():
+    event = _transfer_stop.get()
+    if event is not None and event.is_set():
+        raise TransferInterrupted
+
+
+class CacheValidationError(ValueError):
+    def __init__(self, reason, member_id=None):
+        self.reason = reason
+        self.member_id = member_id
+        super().__init__(reason)
+
+
+def check_limits(manifest):
+    files = manifest["files"]
+    if (len(files) > MAX_FILES or sum(row["bytes"] for row in files) > MAX_BYTES
+            or any(row["bytes"] > (MAX_JSON if row["path"].lower().endswith(".json") else MAX_FILE)
+                   for row in files)):
+        raise CacheValidationError("limit_exceeded")
+
+
+def plain(path):
+    """lstat also rejects Windows junctions (including dangling junctions)."""
+    check_running()
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise CacheValidationError("unsupported_path")
+    return st
+
+
+def confined(base, relative):
+    validate_path(relative)
+    current = base
+    plain(current)
+    for component in relative.split("/"):
+        current = current / component
+        try:
+            plain(current)
+        except FileNotFoundError:
+            break
+    return base / relative
+
+
+def tree_files(root):
+    """Never descend into an uninspected directory."""
+    if not stat.S_ISDIR(plain(root).st_mode):
+        raise CacheValidationError("unsupported_path")
+    todo, files = [root], set()
+    while todo:
+        for path in todo.pop().iterdir():
+            mode = plain(path).st_mode
+            if stat.S_ISDIR(mode):
+                todo.append(path)
+            elif stat.S_ISREG(mode):
+                files.add(path.relative_to(root).as_posix())
+            else:
+                raise CacheValidationError("unsupported_path")
+    return files
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        if _transfer_stop.get() is None:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        while True:
+            check_running()
+            chunk = stream.read(1 << 20)
+            if not chunk:
+                return digest.hexdigest()
+            digest.update(chunk)
+
+
+def check_npz(path):
+    from numpy.lib import format as npy
+
+    try:
+        # ZipFile eagerly reads the whole central directory. Bound it before opening.
+        with path.open("rb") as raw:
+            end = zipfile._EndRecData(raw)
+            if (not end or end[zipfile._ECD_ENTRIES_TOTAL] > MAX_NPY_ENTRIES
+                    or end[zipfile._ECD_SIZE] > (1 << 20)):
+                raise ValueError
+            with zipfile.ZipFile(raw) as archive:
+                entries = archive.infolist()
+                if (not 0 < len(entries) <= MAX_NPY_ENTRIES
+                        or len({entry.filename for entry in entries}) != len(entries)
+                        or sum(entry.file_size for entry in entries) > MAX_NPZ_BYTES):
+                    raise ValueError
+                for entry in entries:
+                    if (not entry.filename.endswith(".npy") or entry.is_dir()
+                            or entry.file_size > MAX_ARRAY_BYTES + MAX_NPY_HEADER):
+                        raise ValueError
+                    with archive.open(entry) as stream:
+                        version = npy.read_magic(stream)
+                        if version not in ((1, 0), (2, 0), (3, 0)):
+                            raise ValueError
+                        length_bytes = stream.read(2 if version == (1, 0) else 4)
+                        length = int.from_bytes(length_bytes, "little")
+                        if length > MAX_NPY_HEADER:
+                            raise ValueError
+                        encoding = "utf-8" if version == (3, 0) else "latin1"
+                        header = ast.literal_eval(stream.read(length).decode(encoding).strip())
+                        if (not isinstance(header, dict) or header.keys() != {"shape", "fortran_order", "descr"}
+                                or type(header["fortran_order"]) is not bool):
+                            raise ValueError
+                        shape = header["shape"]
+                        if not isinstance(shape, tuple) or any(type(n) is not int or n < 0 for n in shape):
+                            raise ValueError
+                        dtype = npy.descr_to_dtype(header["descr"])
+                        size = math.prod(shape) * dtype.itemsize
+                        if (dtype.hasobject or len(shape) > 64
+                                or size > MAX_ARRAY_BYTES or stream.tell() + size != entry.file_size):
+                            raise ValueError
+    except (ValueError, TypeError, EOFError, zipfile.BadZipFile, RuntimeError, OverflowError,
+            NotImplementedError, RecursionError, SyntaxError):
+        raise CacheValidationError("limit_exceeded") from None
+
+
+def _entries(record, optional):
+    for field in ("truth", "field"):
+        if not optional or field in record:
+            yield record[field], record.get(field + "_sha256")
+    profiles = record.get("profiles", {}) if optional else record["profiles"]
+    for profile in profiles.values():
+        if isinstance(profile, str):
+            yield profile, None
+        else:
+            yield profile["path"], profile.get("sha256")
+
+
+def _check_entries(record, hashes, *, optional=False):
+    names = set()
+    for path, expected in _entries(record, optional):
+        validate_path(path)
+        if (path not in hashes or path in names or not path.lower().endswith(".npz")
+                or path.lower().startswith("orbit_export/")):
+            raise CacheValidationError("unsupported_path")
+        if expected is not None and expected != hashes[path]:
+            raise CacheValidationError("source_mismatch")
+        names.add(path)
+    return names
+
+
+def _dataset(root, doc, hashes):
+    if doc.get("schema") != "bee-profile-data-v1" or doc.get("status") != "READY":
+        raise CacheValidationError("protocol_error")
+    for field, name in (("split_sha256", "split_lock.json"), ("protocol_sha256", "protocol.json"),
+                        ("source_profiles_sha256", "profiles.json")):
+        if doc.get(field) is not None and doc[field] != hashes.get(name):
+            raise CacheValidationError("split_mismatch" if name == "split_lock.json" else "source_mismatch")
+    seen = set()
+    for record in doc["records"]:
+        check_running()
+        idx = record["id"]
+        if type(idx) is not int or idx < 0:
+            raise CacheValidationError("protocol_error")
+        guard = record["split"] == "GUARD"
+        names = _check_entries(record, hashes, optional=guard)
+        if (not guard and set(record["profiles"]) != set(doc["profile_sigmas"])) or names.intersection(seen):
+            raise CacheValidationError("source_mismatch")
+        receipt = record.get("receipt", f"windows/{idx:04d}/receipt.json")
+        validate_path(receipt)
+        if "receipt" in record or "receipt_sha256" in record or receipt in hashes:
+            if receipt not in hashes or receipt in seen or receipt in names:
+                raise CacheValidationError("unsupported_path")
+            if record.get("receipt_sha256") is not None and record["receipt_sha256"] != hashes[receipt]:
+                raise CacheValidationError("source_mismatch")
+            other = json.loads((root / receipt).read_bytes())
+            if _check_entries(other, hashes, optional=guard) != names:
+                raise CacheValidationError("source_mismatch")
+            seen.add(receipt)
+        seen.update(names)
+    try:
+        provenance = read_provenance((root / "orbit_export/provenance.json").read_bytes())
+        return next(iter(provenance["restrictions"]), None)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return "provenance_missing"
+
+
+def collection_document(root, expected_id=None):
+    doc = json.loads((root / "manifest.json").read_bytes())
+    key = doc.get("id")
+    if (doc.get("schema") != "scenario-collection-v1" or not isinstance(key, str)
+            or not re.fullmatch("[0-9a-f]{32}", key) or (expected_id is not None and key != expected_id)):
+        raise CacheValidationError("protocol_error")
+    return doc
+
+
+def verify_tree(root, manifest, lease):
+    check_limits(manifest)
+    files = manifest["files"]
+    hashes = {row["path"]: row["sha256"] for row in files}
+    if tree_files(root) != hashes.keys() or "manifest.json" not in hashes:
+        raise CacheValidationError("unsupported_path")
+    signatures = []
+    for row in files:
+        path = root / row["path"]
+        st = plain(path)
+        if st.st_size != row["bytes"] or file_digest(path) != row["sha256"]:
+            raise CacheValidationError("hash_mismatch")
+        if path.suffix.lower() == ".npz":
+            check_npz(path)
+        current = plain(path)
+        if (current.st_size, current.st_mtime_ns, current.st_ino) != (st.st_size, st.st_mtime_ns, st.st_ino):
+            raise CacheValidationError("hash_mismatch")
+        signatures.append((row["path"], st.st_size, st.st_mtime_ns))
+    restriction = None
+    try:
+        deps = manifest["dependencies"]
+        if manifest["kind"] == "dataset" and not deps:
+            restriction = _dataset(root, json.loads((root / "manifest.json").read_bytes()), hashes)
+        elif manifest["kind"] == "collection":
+            members = collection_document(root)["members"]
+            if not deps or len(members) != len(deps) or {m["id"] for m in members} != deps.keys():
+                raise CacheValidationError("missing_dependency")
+            for member in members:
+                name = member["id"]
+                validate_path(name)
+                if "/" in name:
+                    raise CacheValidationError("unsupported_path")
+                try:
+                    with lease(deps[name], "dataset") as (member_root, _, _):
+                        for key, path in (("manifest_sha256", "manifest.json"), ("protocol_sha256", "protocol.json"),
+                                          ("split_sha256", "split_lock.json")):
+                            if key != "manifest_sha256" and member.get(key) is None:
+                                continue
+                            target = confined(member_root, path)
+                            if not target.is_file() or file_digest(target) != member[key]:
+                                reason = "split_mismatch" if key == "split_sha256" else "source_mismatch"
+                                raise CacheValidationError(reason, name)
+                except FileNotFoundError:
+                    raise CacheValidationError("missing_dependency", name) from None
+        else:
+            raise CacheValidationError("unsupported_kind")
+    except CacheValidationError:
+        raise
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError, RecursionError):
+        raise CacheValidationError("protocol_error") from None
+    return signatures, restriction

@@ -7,9 +7,12 @@ import time
 from . import capabilities, pki, transport
 from .inventory import Inventory
 from .agent import Agent
+from .cache import VerifiedCache
 from .coordinator import Coordinator
 from .errors import ClusterError
 from .keys import PrivateAccessError
+from .provider import Provider
+from .transfer import TransferManager
 
 
 class Runtime:
@@ -22,6 +25,9 @@ class Runtime:
         self.store = store
         self.training = training
         self.inventory = None
+        self.cache = None
+        self.transfers = None
+        self.provider = None
         self.coordinator = None
         self.listener = None
         self.agent = None
@@ -55,6 +61,13 @@ class Runtime:
                 self.inventory = Inventory(self.agent, self.store, self.training, clock=self.clock)
                 self.inventory.start()
                 self.store.inventory_hook = self.inventory.enqueue
+                self.cache = VerifiedCache(self.store, self.agent, self.inventory, self.keys)
+                self.cache.start()
+                self.store.asset_resolver = self.cache
+                self.transfers = TransferManager(self.agent, self.cache, self.config.heartbeat_s)
+                self.transfers.start()
+                self.provider = Provider(self.agent, self.inventory, clock=self.clock)
+                self.provider.tick()
             self.thread = threading.Thread(target=self._run, name="cluster-heartbeat", daemon=True)
             self.thread.start()
         except Exception as err:
@@ -82,6 +95,8 @@ class Runtime:
                     self._resume_listener()
                 if self.failure:
                     raise ClusterError(self.failure, 503)
+                if self.provider:
+                    self.provider.tick()
                 self.agent.tick()
                 backoff = self.config.heartbeat_s
             except Exception as err:
@@ -98,11 +113,18 @@ class Runtime:
     def close(self):
         self.stop.set()
         self.wake.set()
+        if self.thread is not None:
+            self.thread.join()
+        if self.provider:
+            self.provider.close()
+        if self.transfers:
+            self.transfers.close()
+        if self.cache:
+            self.store.asset_resolver = None
+            self.cache.close()
         if self.inventory is not None:
             self.store.inventory_hook = None
             self.inventory.close()
-        if self.thread is not None:
-            self.thread.join()
         with self.lock:
             if self.listener is not None:
                 self.listener.close()
@@ -122,6 +144,8 @@ class Runtime:
         ) if key in state}
         reason = self.failure or state.get("reason")
         return {"enabled": True, "role": "unconfigured", **public, "state_dir": str(self.folder),
+                "cache_dir": str(self.cache.root) if self.cache else None,
+                "provider": self.provider.status() if self.provider else None,
                 "key_dir": str(self.keys), "reason": reason,
                 "key_diagnostic": self.key_diagnostic if reason == "insecure_key_permissions" else None,
                 "error": str(ClusterError(reason)) if reason else None}
@@ -226,7 +250,33 @@ class Runtime:
         if name == "renew":
             if body:
                 raise ClusterError("invalid_request")
-            return self.agent.renew()
+            result = self.agent.renew()
+            self.wake.set()
+            return result
+        if name in {"provider", "set_provider"} and self.provider:
+            if name == "provider":
+                return self.provider.status()
+            result = self.provider.configure(body)
+            self.wake.set()
+            return result
+        if name in {"cache", "cache/settings", "cache/remove"} and self.cache:
+            if name == "cache":
+                return {**self.cache.status(), "available_bytes": self.transfers.available()}
+            key = "asset_id" if name == "cache/remove" else "cache_max_bytes"
+            if set(body) != {key}:
+                raise ClusterError("invalid_request")
+            if name == "cache/remove":
+                result = self.cache.remove(body[key])
+            else:
+                result = self.cache.settings(body[key])
+            self.transfers.wake()
+            return result
+        if name in {"transfers", "request_transfer"} and self.transfers:
+            if name == "transfers":
+                return self.transfers.status()
+            if set(body) != {"asset_id"}:
+                raise ClusterError("invalid_request")
+            return self.transfers.get_request(self.transfers.request(body["asset_id"]))
         if name == "jobs":
             return self.agent.relay("/v1/jobs", body)
         if name == "catalog":

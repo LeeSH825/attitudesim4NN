@@ -193,6 +193,7 @@ class RunStore:
         self.jobs.mkdir(parents=True, exist_ok=True)
         self._records = {}
         self.inventory_hook = None
+        self.asset_resolver = None
         self._readers = Counter()
         self._lock = Lock()
         self._queue = Queue()

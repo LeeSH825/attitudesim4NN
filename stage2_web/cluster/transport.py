@@ -20,9 +20,11 @@ ROUTES = {
     ("POST", "/v1/enroll/certificate"), ("POST", "/v1/renew"),
     ("GET", "/v1/nodes"), ("POST", "/v1/jobs"), ("POST", "/v1/heartbeat"),
     ("GET", "/v1/catalog"), ("POST", "/v1/inventory"),
+    ("POST", "/v1/transfers"), ("POST", "/v1/transfers/verify"),
 }
 MAX_BODY = 65536
 MAX_INVENTORY_BODY = 1024 * 1024
+LARGE_REQUESTS = {"/v1/inventory", "/v1/transfers"}
 TIMEOUT = 5
 
 
@@ -86,18 +88,19 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
         context.load_cert_chain(certificate, key)
     connection = http.client.HTTPSConnection(host, port, context=context, timeout=TIMEOUT)
     try:
-        if route == "/v1/inventory":
+        if route in LARGE_REQUESTS:
             wire = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         else:
             wire = None if body is None else json.dumps(body, allow_nan=False).encode()
-        if wire and len(wire) > (MAX_INVENTORY_BODY if route == "/v1/inventory" else MAX_BODY):
+        if wire and len(wire) > (MAX_INVENTORY_BODY if route in LARGE_REQUESTS else MAX_BODY):
             raise ClusterError("invalid_request", 413)
         connection.request(method, path, wire, {"Content-Type": "application/json"})
         response = connection.getresponse()
         if response.headers.get_content_type() != "application/json":
             raise ClusterError("invalid_response", 502)
-        wire = response.read(4 * 1024 * 1024 + 1)
-        if len(wire) > 4 * 1024 * 1024:
+        response_limit = (16 if route == "/v1/transfers" else 4) * 1024 * 1024
+        wire = response.read(response_limit + 1)
+        if len(wire) > response_limit:
             raise ClusterError("invalid_response", 502)
         try:
             data = json.loads(wire)
@@ -165,13 +168,13 @@ class _Handler(BaseHTTPRequestHandler):
                 length = self.headers["Content-Length"]
                 if not length.isascii() or not length.isdigit() or len(length) > 8:
                     raise ClusterError("invalid_request")
-                limit = MAX_INVENTORY_BODY if self.path == "/v1/inventory" else MAX_BODY
+                limit = MAX_INVENTORY_BODY if self.path in LARGE_REQUESTS else MAX_BODY
                 if not 0 < int(length) <= limit:
                     raise ClusterError("invalid_request", 413)
                 try:
                     packet = self.rfile.read(int(length))
                     body = (json.loads(packet, object_pairs_hook=_inventory_object)
-                            if self.path == "/v1/inventory" else json.loads(packet))
+                            if self.path in LARGE_REQUESTS else json.loads(packet))
                 except (UnicodeError, ValueError, RecursionError):
                     raise ClusterError("invalid_request") from None
                 if not isinstance(body, dict):

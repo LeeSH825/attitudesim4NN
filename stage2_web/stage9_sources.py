@@ -8,7 +8,7 @@ import numpy as np
 from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
-from .collections import get_collection, list_collections, verify_member
+from .collections import CollectionConflictError, get_collection, list_collections, verify_member
 from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, saved_file
 from .runs import read_json
 
@@ -40,7 +40,24 @@ def training_source(store, kind, key, *, stage=None):
             width, profiles, label = manifest["window_s"], _profiles(manifest), info["label"]
             identity = [sha256_file(root / "manifest.json"), sha256_file(lock_path)]
         elif kind == "collection":
-            collection = get_collection(store, key)
+            dependencies = None
+            if isinstance(key, str) and key.startswith("asset:"):
+                resolver = getattr(store, "asset_resolver", None)
+                if resolver is None:
+                    raise FileNotFoundError
+                from .cluster.cache_validation import collection_document
+                directory, info, dependencies = stack.enter_context(resolver.lease(key[6:], "collection"))
+                local_id = info.get("origin", {}).get("local_id") or (
+                    info["id"] if info["source"] == "cluster_origin" else None)
+                collection = collection_document(directory, local_id)
+                for member in collection["members"]:
+                    if member.get("split_sha256") is not None:
+                        directory, _, _ = stack.enter_context(resolver.lease(dependencies[member["id"]], "dataset"))
+                        lock_path = saved_file(directory / "split_lock.json")
+                        if not lock_path.is_file() or sha256_file(lock_path) != member["split_sha256"]:
+                            raise CollectionConflictError(f"split_mismatch · {member['id']}")
+            else:
+                collection = get_collection(store, key)
             label = f"{collection['name']} · v{collection['version']}"
             members = [m for m in collection["members"] if m["split"] in ("TRAIN", "VALID")]
             widths = {m["window_s"] for m in members}
@@ -49,13 +66,14 @@ def training_source(store, kind, key, *, stage=None):
             width = widths.pop()
             train = sum(len(m["windows"]) for m in members if m["split"] == "TRAIN")
             valid = min(VALIDATION_SELECTION_LIMIT, sum(len(m["windows"]) for m in members if m["split"] == "VALID"))
-            identity = [key, collection["preview_token"]]
+            identity = [collection["id"], collection["preview_token"]]
             profiles = None
             records = []
             splits = {"train": [], "valid": [], "test": [], "guard": []}
             for member in members:
                 dataset = member["id"]
-                directory, manifest, _ = stack.enter_context(open_dataset(store, dataset))
+                member_key = "asset:" + dependencies[dataset] if dependencies is not None else dataset
+                directory, manifest, _ = stack.enter_context(open_dataset(store, member_key))
                 verify_member(collection, dataset, manifest, directory, split=member["split"])
                 current = _profiles(manifest)
                 profiles = current if profiles is None else {
@@ -79,7 +97,7 @@ def training_source(store, kind, key, *, stage=None):
                 root.mkdir(exist_ok=True)
                 chosen = [splits["valid"][i] for i in np.linspace(0, len(splits["valid"]) - 1, valid, dtype=int)]
                 write_json(root / "split_lock.json", dict(splits, window_s=width, validation_selection_ids=chosen,
-                                                           collection_id=key, preview_token=collection["preview_token"]))
+                                                           collection_id=collection["id"], preview_token=collection["preview_token"]))
                 write_json(root / "manifest.json", dict(window_s=width, profile_sigmas=profiles, records=records,
                            split_sha256=sha256_file(root / "split_lock.json"),
                            source_manifests={m["id"]: m["manifest_sha256"] for m in members}))
@@ -93,6 +111,8 @@ def training_source(store, kind, key, *, stage=None):
             raise ValueError("TRAIN·VALID에 공통인 자이로·자력계 프로파일과 같은 표본 잡음 설정이 필요합니다.")
         summary = dict(kind=kind, id=key, label=label, window_s=width, train_windows=train, validation_windows=valid,
                        profiles=sorted(profiles), fingerprint=fingerprint(identity))
+        if isinstance(key, str) and key.startswith("asset:"):
+            summary["asset_id"] = key[6:]
         if kind == "dataset":
             summary.update(manifest_sha256=identity[0], split_sha256=identity[1])
         yield summary, root, roots

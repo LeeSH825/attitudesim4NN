@@ -1594,8 +1594,9 @@ function route() {
   if (!batch) window.DatasetBatches.leave();
   if (!experiments) window.FilterExperiments.leave();
   if (!trainingGroups) window.FilterTrainingGroups.leave();
-  if (!cluster || mode === "catalog") window.ClusterNodes.leave();
+  if (!cluster || ["catalog", "transfers"].includes(mode)) window.ClusterNodes.leave();
   if (!cluster || mode !== "catalog") window.ClusterCatalog.leave();
+  if (!cluster || mode !== "transfers") window.ClusterTransfers.leave();
   ++state.tabJobs;
   if (history) {
     if (location.hash.startsWith("#history/") && location.hash !== "#history/" + state.job?.id) {
@@ -1603,6 +1604,8 @@ function route() {
       result(null);
     } else if (state.job) result(state.job);
     refreshHistory();
+  } else if (cluster && mode === "transfers") {
+    window.ClusterTransfers.open();
   } else if (cluster && mode === "catalog") {
     window.ClusterCatalog.open();
   } else if (cluster) {

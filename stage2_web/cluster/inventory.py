@@ -220,6 +220,21 @@ class Inventory:
     def track_hash(self, kind, local_id):
         self.hash_alias = (kind, local_id)
 
+    def confirm_export(self, path, expected, digest):
+        """Attach the bytes already hashed by the exporter to their actual file identity."""
+        key = self._key(path)
+        with path.open("rb") as stream:
+            signature = _signature(os.fstat(stream.fileno()))
+            if (stream.read(len(expected) + 1) != expected or _signature(os.fstat(stream.fileno())) != signature
+                    or _signature(path.stat()) != signature):
+                raise ChangedDuringScan
+        with db.transaction(self.path) as conn:
+            conn.execute("""INSERT INTO inventory_hashes VALUES (?,?,?,?,?)
+                ON CONFLICT(path) DO UPDATE SET bytes=excluded.bytes,mtime_ns=excluded.mtime_ns,
+                ino=excluded.ino,digest=excluded.digest WHERE inventory_hashes.mtime_ns!=excluded.mtime_ns
+                OR inventory_hashes.ino!=excluded.ino OR inventory_hashes.digest!=excluded.digest""",
+                         (key, *signature, digest))
+
     def hash_file(self, path):
         path = Path(path)
         key = self._key(path)

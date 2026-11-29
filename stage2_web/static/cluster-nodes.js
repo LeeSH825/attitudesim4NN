@@ -335,7 +335,9 @@
     tab.setAttribute("aria-current", "page");
     const catalog = el("a", "공유 목록");
     catalog.href = "#cluster/catalog";
-    tabs.append(tab, catalog);
+    const transfers = el("a", "전송");
+    transfers.href = "#cluster/transfers";
+    tabs.append(tab, catalog, transfers);
     const warning = el("p", "", "alert");
     const feedback = el("p", "", "alert");
     for (const item of [warning, feedback]) { item.hidden = true; item.setAttribute("role", "alert"); }

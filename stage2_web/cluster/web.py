@@ -130,13 +130,13 @@ def _dispatch(handler, cluster, name):
     if method == "GET" and name == "catalog":
         from urllib.parse import urlsplit
         body = {"query": urlsplit(handler.path).query}
-    elif method == "GET" and name in ("nodes", "enrollments", "inventory", "shares"):
+    elif method == "GET" and name in ("nodes", "enrollments", "inventory", "shares", "provider", "transfers", "cache"):
         body = {}
     elif method == "POST" and name in ("network", "join", "invite", "approve", "reject", "permissions",
-                                       "revoke", "renew", "jobs", "invite_revoke", "rescan", "shares"):
+                                       "revoke", "renew", "jobs", "invite_revoke", "rescan", "shares",
+                                       "provider", "transfers", "cache/settings", "cache/remove"):
         body = _body(handler)
-        if name == "shares":
-            name = "set_shares"
+        name = {"shares": "set_shares", "provider": "set_provider", "transfers": "request_transfer"}.get(name, name)
     else:
         raise ClusterError("not_found", 404)
     if not cluster.runtime or cluster.start_error:
@@ -154,7 +154,7 @@ def dispatch(handler, cluster, name):
             with cluster.serving():
                 result = _dispatch(handler, cluster, name)
         if result is not None:
-            handler._json(200, result)
+            handler._json(202 if (handler.command, name) == ("POST", "transfers") else 200, result)
     except ClusterError as exc:
         # Signed revocation notices and enrollment challenges belong to the TLS peer.
         visible = {k: v for k, v in exc.details.items() if k in ("received_fingerprint", "ca_fingerprint")}
