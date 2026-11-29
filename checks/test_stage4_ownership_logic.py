@@ -1,5 +1,7 @@
 """Recovery, process containment and atomic registration on an isolated Windows state root."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -7,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 import unittest
 from unittest.mock import patch
@@ -15,7 +17,7 @@ from uuid import uuid4
 
 from checks.stage0_runtime import PROJECT, safe_state
 from stage2_web.cluster import job_object
-from stage2_web.runs import RunStore, write_json
+from stage2_web.runs import RunBusyError, RunStore, write_json
 
 
 CFG = {"duration_s": 2, "orbit_source": "elements", "attitude": {"model": "test"}}
@@ -236,6 +238,121 @@ time.sleep(float(sys.argv[2]))
         with patch.object(Path, "rename", side_effect=error) as rename, self.assertRaises(PermissionError):
             self.submit()
         rename.assert_called_once()
+
+
+@unittest.skipUnless(os.name == "nt", "Windows file sharing")
+class RunDeletionTests(unittest.TestCase):
+    def setUp(self):
+        ensure_scratch()
+        root = tempfile.TemporaryDirectory(dir=safe_state(os.environ["TEMP"]))
+        self.addCleanup(root.cleanup)
+        self.store = RunStore(safe_state(Path(root.name) / "runtime"), start=False)
+        self.addCleanup(self.store.close)
+        self.key = self.completed_record()
+        self.directory = self.store.jobs / self.key
+        self.removed = self.store.jobs / (".deleting-" + self.key)
+
+    def completed_record(self):
+        key = self.store.submit("삭제 시험", {}, CFG)["id"]
+        write_json(self.store.jobs / key / "summary.json", {"attitude_preview": []})
+        self.store._update(key, status="done", stage="done", progress=100)
+        return key
+
+    def test_delete_retries_without_blocking_other_reads(self):
+        other = self.completed_record()
+        opened = Event()
+        retrying = Event()
+
+        def hold_file():
+            # The Windows CRT opens regular files without FILE_SHARE_DELETE.
+            with (self.directory / "job.json").open("rb"):
+                opened.set()
+                self.assertTrue(retrying.wait(5))
+                time.sleep(.3)
+
+        def read_during_backoff():
+            self.assertTrue(retrying.wait(5))
+            return {record["id"] for record in self.store.list()}, self.store.get(other)["id"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            holder = pool.submit(hold_file)
+            reader = pool.submit(read_during_backoff)
+
+            def backoff(delay):
+                if not retrying.is_set():
+                    retrying.set()
+                    # Keep this retry in its wait until the reader finishes. A normal 0.3 s
+                    # handle release alone would let a lock-holding implementation pass 0.5 s.
+                    try:
+                        observed = reader.result(timeout=.5)
+                    except TimeoutError:
+                        self.fail("삭제 재시도 대기 중 list/get이 0.5초 안에 완료되지 않았습니다.")
+                    self.assertEqual(observed, ({self.key, other}, other))
+                time.sleep(delay)
+
+            try:
+                self.assertTrue(opened.wait(5))
+                with self.assertRaises(PermissionError) as busy:
+                    self.directory.rename(self.removed)
+                self.assertIn(busy.exception.winerror, (5, 32, 33))
+                with patch("stage2_web.runs.sleep", side_effect=backoff) as pause:
+                    self.assertEqual(self.store.delete(self.key), {"id": self.key})
+                self.assertTrue(pause.called)
+            finally:
+                retrying.set()
+                holder.result(timeout=5)
+        with self.assertRaises(KeyError):
+            self.store.get(self.key)
+        self.assertFalse(self.directory.exists())
+        self.assertFalse(self.removed.exists())
+
+    def test_delete_persistent_handle_exhausts_backoff(self):
+        before = (self.directory / "job.json").read_bytes()
+        with (
+            (self.directory / "job.json").open("rb"),
+            patch.object(Path, "rename", autospec=True, side_effect=Path.rename) as rename,
+            patch("stage2_web.runs.sleep", wraps=time.sleep) as pause,
+        ):
+            start = time.monotonic()
+            with self.assertRaises(RunBusyError) as busy:
+                self.store.delete(self.key)
+            self.assertGreaterEqual(time.monotonic() - start, 9)
+        self.assertEqual(str(busy.exception), "실행 파일이 사용 중입니다. 잠시 후 다시 시도하세요.")
+        self.assertEqual(rename.call_count, 9)
+        self.assertEqual([call.args[0] for call in pause.call_args_list], [.05, .1, .2, .4, .8, 1.6, 3.2, 3.2])
+        self.assertEqual(self.store.get(self.key)["status"], "done")
+        self.assertEqual((self.directory / "job.json").read_bytes(), before)
+        self.assertFalse(self.removed.exists())
+
+    def test_delete_other_permission_errors_do_not_retry(self):
+        for winerror in (None, 13):
+            problem = PermissionError("rename denied")
+            if winerror is not None:
+                problem.winerror = winerror
+            with (
+                self.subTest(winerror=winerror),
+                patch.object(Path, "rename", side_effect=problem) as rename,
+                patch("stage2_web.runs.sleep") as pause,
+            ):
+                with self.assertRaises(RunBusyError) as busy:
+                    self.store.delete(self.key)
+                self.assertIs(busy.exception.__cause__, problem)
+                rename.assert_called_once_with(self.removed)
+                pause.assert_not_called()
+                self.assertTrue(self.directory.is_dir())
+                self.assertFalse(self.removed.exists())
+
+    def test_delete_rechecks_readers_before_retry(self):
+        with ExitStack() as readers, ThreadPoolExecutor(max_workers=1) as pool, (self.directory / "job.json").open("rb"):
+            def new_reader(delay):
+                pool.submit(readers.enter_context, self.store.read_record(self.key)).result(timeout=1)
+
+            with patch("stage2_web.runs.sleep", side_effect=new_reader) as pause:
+                with self.assertRaisesRegex(RunBusyError, "실행 결과를 읽거나 다운로드"):
+                    self.store.delete(self.key)
+            pause.assert_called_once_with(.05)
+        self.assertEqual(self.store.get(self.key)["status"], "done")
+        self.assertFalse(self.removed.exists())
 
 
 # PowerShell is a native child in the server's innermost Job. Unlike Windows'

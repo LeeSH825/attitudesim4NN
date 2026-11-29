@@ -429,26 +429,32 @@ class RunStore:
         return True
 
     def delete(self, job_id):
-        if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
-            raise KeyError(job_id)
-        with self._lock:
-            record = self._records[job_id]
-            if record["status"] not in ("done", "failed"):
-                raise RunBusyError("대기 중이거나 실행 중인 기록은 작업이 끝난 뒤 삭제할 수 있습니다.")
-            if self._readers[job_id]:
-                raise RunBusyError("실행 결과를 읽거나 다운로드하고 있습니다. 잠시 후 다시 시도하세요.")
-            directory = self.jobs / job_id
-            removed = self.jobs / (".deleting-" + job_id)
-            if directory.resolve() != directory or removed.resolve() != removed:
-                raise ValueError("실행 기록 폴더의 경로를 확인하세요.")
-            if removed.exists():
-                raise RunBusyError("이 기록의 이전 삭제 작업이 남아 있습니다. 서버를 다시 시작한 뒤 다시 시도하세요.")
-            # The rename commits the deletion atomically, including across a server restart.
-            try:
-                directory.rename(removed)
-            except PermissionError as exc:
-                raise RunBusyError("실행 파일이 사용 중입니다. 잠시 후 다시 시도하세요.") from exc
-            del self._records[job_id]
+        for delay in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 3.2, None):
+            with self._lock:
+                if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
+                    raise KeyError(job_id)
+                record = self._records[job_id]
+                if record["status"] not in ("done", "failed"):
+                    raise RunBusyError("대기 중이거나 실행 중인 기록은 작업이 끝난 뒤 삭제할 수 있습니다.")
+                if self._readers[job_id]:
+                    raise RunBusyError("실행 결과를 읽거나 다운로드하고 있습니다. 잠시 후 다시 시도하세요.")
+                directory = self.jobs / job_id
+                removed = self.jobs / (".deleting-" + job_id)
+                if directory.resolve() != directory or removed.resolve() != removed:
+                    raise ValueError("실행 기록 폴더의 경로를 확인하세요.")
+                if removed.exists():
+                    raise RunBusyError("이 기록의 이전 삭제 작업이 남아 있습니다. 서버를 다시 시작한 뒤 다시 시도하세요.")
+                # The rename commits the deletion atomically, including across a server restart.
+                try:
+                    directory.rename(removed)
+                except PermissionError as exc:
+                    if (delay is None or getattr(exc, "winerror", None) not in (5, 32, 33)
+                            or removed.exists() or not directory.is_dir()):
+                        raise RunBusyError("실행 파일이 사용 중입니다. 잠시 후 다시 시도하세요.") from exc
+                else:
+                    del self._records[job_id]
+                    break
+            sleep(delay)
         result = {"id": job_id}
         if not self._purge(removed):
             result.update(cleanup_pending=True,
