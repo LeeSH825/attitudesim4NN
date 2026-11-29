@@ -181,7 +181,7 @@ def inventory_changed(store, scope, local_id):
 
 
 class RunStore:
-    def __init__(self, folder, *, start=True):
+    def __init__(self, folder, *, start=True, resources=None):
         from .batches import BatchManager
         from .experiments import ExperimentManager
         from .stage9_jobs import TrainingJobs
@@ -194,6 +194,7 @@ class RunStore:
         self._records = {}
         self.inventory_hook = None
         self.asset_resolver = None
+        self.resources = resources
         self._readers = Counter()
         self._lock = Lock()
         self._queue = Queue()
@@ -243,6 +244,7 @@ class RunStore:
                 self._withheld.remove(key)
                 if self._records.get(key, {}).get("status") == "queued":
                     self._queue.put(key)
+        self.training.resume_cluster(local_ids)
 
     def generation_busy(self):
         with self._lock:
@@ -293,7 +295,10 @@ class RunStore:
                 return
             self._enqueue_waiting(cluster_ids)
             self._queues_open = True
-        self.training.open_queue()
+        if cluster_ids is None:
+            self.training.open_queue()
+        else:
+            self.training.open_queue(cluster_ids=cluster_ids)
         self._start_consumers()
 
     def _start_consumers(self):
@@ -302,6 +307,8 @@ class RunStore:
         self.experiments.start()
 
     def close(self):
+        if self.resources is not None:
+            self.resources.close()
         self.training.close()
         self.batches.close()
         self.experiments.close()
@@ -503,6 +510,10 @@ class RunStore:
         inventory_changed(self, "generation", job_id)
         return log
 
+    def _generation_cancelled(self, job_id):
+        with self._lock:
+            return self._closing or self._records.get(job_id, {}).get("status") != "queued"
+
     def _consume(self):
         while True:
             job_id = self._queue.get()
@@ -511,6 +522,14 @@ class RunStore:
             directory = self.jobs / job_id
             try:
                 with ExitStack() as resources:
+                    if self.resources is not None:
+                        from .cluster.resources import GENERATION_CPU, GENERATION_MEMORY_MIB, ReservationCancelled
+                        try:
+                            resources.enter_context(self.resources.reserve(
+                                "generate", job_id, GENERATION_CPU, GENERATION_MEMORY_MIB,
+                                cancelled=lambda: self._generation_cancelled(job_id)))
+                        except ReservationCancelled:
+                            continue
                     with self._process_lock:
                         if self._closing:
                             return
@@ -521,7 +540,12 @@ class RunStore:
                             [sys.executable, "-B", "-m", "stage2_web.runs", str(directory)],
                             cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT,
                         )
-                    code = self._process.wait()
+                    try:
+                        code = self._process.wait()
+                    finally:
+                        if self.resources is not None and self._process.poll() is None:
+                            self._process.terminate()
+                            self._process.wait()
                 if code:
                     error_file = directory / "error.json"
                     if self._closing:
@@ -535,7 +559,10 @@ class RunStore:
                     self._update(job_id, status="done", stage="done", progress=100)
             except Exception as exc:
                 try:
-                    self._update(job_id, status="failed", stage="failed", error=str(exc))
+                    failure = {}
+                    if getattr(exc, "reason", None) == "resource_exceeds_budget" and "cluster" in self._records[job_id]:
+                        failure["reason"] = exc.reason
+                    self._update(job_id, status="failed", stage="failed", error=str(exc), **failure)
                 except OSError as save_error:
                     # 디스크의 마지막 체크포인트를 유지하며 현재 프로세스에는 실패를 알린다.
                     with self._lock:

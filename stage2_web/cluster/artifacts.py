@@ -52,6 +52,15 @@ def validate_model_id(identifier):
     return identifier
 
 
+def model_run_id(item):
+    key = item["local_id"]
+    if item.get("scope") == "training":
+        if not re.fullmatch("[0-9a-f]{32}", key):
+            raise ValueError("invalid_model_id")
+        key = "web_stage9/" + key
+    return validate_model_id(key)
+
+
 def is_digest(value):
     return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
 

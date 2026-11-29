@@ -23,6 +23,7 @@ from srcs.configs.spacecraft import (
 from .attitude_preview import saved_attitude_preview
 from .batches import create_batch, get_batch, list_batches, pause_batch, preview_batch, resume_batch, retry_batch
 from .cluster.config import read_cluster_settings
+from .cluster.resources import ResourceUnavailable
 from .collections import (
     CollectionConflictError, create_collection, get_collection, list_collections,
     list_sources, preview_collection, verify_member, verify_window_inputs,
@@ -545,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(exc.status, {"error": str(exc)})
         except CollectionConflictError as exc:
             self._json(409, {"error": str(exc)})
+        except ResourceUnavailable as exc:
+            self._json(503, {"error": str(exc)})
         except FileNotFoundError as exc:
             self._json(404, {"error": str(exc)})
         except (ValueError, TypeError, OverflowError, IndexError, KeyError) as exc:
@@ -565,6 +568,9 @@ def main():
     args = parser.parse_args()
     try:
         settings = read_cluster_settings(args.data_dir)
+        if settings.enabled:
+            from .cluster.resources import ResourceLedger
+            resources = ResourceLedger.from_environment()
     except ValueError as exc:
         parser.error(str(exc))
     # Reserve the local port before a new instance touches persistent job history.
@@ -578,7 +584,7 @@ def main():
         with own_storage(args.data_dir):
             if startup:
                 startup.mark("storage_lock")
-                store = RunStore(args.data_dir, start=False)
+                store = RunStore(args.data_dir, start=False, resources=resources)
                 store.startup = startup
                 startup.mark("run_store")
             else:

@@ -35,6 +35,10 @@ def run(directory):
         result = {key: stats[key] for key in ("rounds", "best_round", "best_rms_deg")}
     config = json.loads((dest / "config.json").read_bytes())
     result.update(name=request["name"], selected_step=config["selected_step"], pretrain_updates=config["pretrain_updates"])
+    if job.get("record_checkpoint_sha256"):
+        from srcs.datasets.metadata import sha256_file
+        selected = "pretrain_selected.pt" if request["mode"] == "sensor" else "best.pt"
+        result["checkpoint_sha256"] = sha256_file(dest / selected)
     write_json(Path(job["result_path"]) if "result_path" in job else dest / "web_result.json", result)
 
 

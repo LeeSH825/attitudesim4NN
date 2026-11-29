@@ -28,10 +28,11 @@ def check_workflow():
                  "checks.test_stage1_cluster_logic checks.test_stage1_cluster_e2e",
                  "checks.test_stage2_inventory_logic checks.test_stage2_inventory_e2e",
                  "checks.test_stage3_transfer_logic checks.test_stage3_transfer_e2e",
-                 "checks.test_stage4_jobs_logic checks.test_stage4_jobs_e2e checks.test_stage4_ownership_e2e"],
+                 "checks.test_stage4_jobs_logic checks.test_stage4_jobs_e2e checks.test_stage4_ownership_e2e",
+                 "checks.test_stage5_training_logic", "checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41"],
         "http-regression": ["checks.stage0_ci support-data", "checks.prepare_http_sample",
                             "checks.test_experiment_routes checks.test_web_stage3"],
-        "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare"],
+        "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage5_training_e2e"],
     }
     assert set(workflow["jobs"]) == set(commands)
     for name, job in workflow["jobs"].items():

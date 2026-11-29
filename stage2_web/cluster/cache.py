@@ -190,6 +190,9 @@ class VerifiedCache:
 
     def _register_existing(self, key, manifest, origin, manifest_bytes=None):
         root = self._folder(f"objects/{key}")
+        if manifest["kind"] == "training_result":
+            from .cache_validation import model_origin
+            origin = model_origin(manifest, origin)
         with self.lock:
             signatures, restriction = verify_tree(root, manifest, self.lease)
             if manifest_bytes is not None:
@@ -201,6 +204,9 @@ class VerifiedCache:
             raise CacheValidationError("limit_exceeded")
         manifest = read_asset_manifest(manifest_bytes, expected_asset_id=asset_id)
         check_limits(manifest)
+        if manifest["kind"] == "training_result":
+            from .cache_validation import model_origin
+            origin = model_origin(manifest, origin)
         if not is_digest(asset_id):
             raise CacheValidationError("protocol_error")
         target = self._folder(f"objects/{asset_id}")
@@ -288,6 +294,8 @@ class VerifiedCache:
                 info = dict(id="asset:" + key, asset_id=key, label=origin.get("display_name") or key,
                             kind=row["kind"], source="cluster_cache",
                             origin={k: origin.get(k) for k in ("node_id", "local_id")})
+                if row["kind"] == "training_result":
+                    info["origin"] = origin
                 return root, info, json.loads(row["dependencies"])
         origin = self._origin(key)
         if not origin:
@@ -297,6 +305,8 @@ class VerifiedCache:
             raise FileNotFoundError
         info = dict(id=item["local_id"], label=item["display_name"], source="cluster_origin",
                     asset_id=key, kind=item["kind"])
+        if item["kind"] == "training_result":
+            info["origin"] = item["origin"]
         if item["kind"] == "dataset" and root.is_relative_to(self.store.jobs):
             try:
                 stack.enter_context(self.store.read_record(item["local_id"]))
@@ -322,7 +332,7 @@ class VerifiedCache:
         with db.transaction(self.db_path, write=False) as conn:
             return [r[0] for r in conn.execute("""SELECT asset_id FROM cache_entries WHERE state='verified'
                 UNION SELECT last_asset_id FROM inventory_items WHERE last_asset_id IS NOT NULL
-                AND kind IN ('dataset','collection','trajectory')""")]
+                AND kind IN ('dataset','collection','trajectory','training')""")]
 
     def local_ids(self):
         return [key for key in self.candidate_ids() if self.is_local(key)]

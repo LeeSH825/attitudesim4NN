@@ -57,6 +57,15 @@ class AgentStore:
 
     def accept_witness(self, witness, *, revocation=False):
         """Verify the pinned CA signature and durably retain only a higher sequence."""
+        scope = self.read()
+        new = witness.get("head") if isinstance(witness, dict) else None
+        old = scope.get("witness", {}).get("head")
+        if (isinstance(new, dict) and old is not None and new.get("seq") == old["seq"]
+                and new.get("chain_sha256") == old["chain_sha256"]
+                and set(witness) == {"head", "signature"}
+                and ledger.verify_head(new, witness["signature"], scope["ca_certificate"],
+                                       scope["network_id"], scope["generation"])):
+            return
         with db.transaction(self.path) as conn:
             state = self._read(conn)
             valid = (isinstance(witness, dict) and set(witness) == {"head", "signature"}
@@ -95,6 +104,7 @@ class Agent:
         self.binding = None
         self.inventory = None
         self.provider = None
+        self.verify_channel = transport.VerifyConnection()
         self.lock = threading.RLock()
 
     def key_path(self, name):
@@ -214,7 +224,9 @@ class Agent:
         pem = state["next_certificate" if use_next else "certificate"]
         try:
             return transport.request(state["endpoint"], path, body, ca_certificate=state["ca_certificate"],
-                                     certificate=self.cert_path(name, pem), key=self.key_path(name))
+                                     certificate=self.cert_path(name, pem), key=self.key_path(name),
+                                     **({"verify_channel": self.verify_channel, "certificate_pem": pem}
+                                        if path == "/v1/transfers/verify" else {}))
         except ClusterError as err:
             if ((err.reason == "certificate_revoked" and path != "/v1/transfers/verify")
                     or (path == "/v1/transfers/verify" and "witness" in err.details

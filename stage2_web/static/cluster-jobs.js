@@ -4,7 +4,9 @@
   const labels = {
     generate:"생성", queued:"배정 대기", preparing:"준비 중", running:"실행 중", publishing:"결과 게시 중",
     failed:"실패", cancelled:"취소", succeeded:"완료", unknown:"미확정", abandoned:"포기한 시도",
-    waiting_claim:"대상 노드의 수령 대기", target_offline:"대상 오프라인", target_busy:"대상 생성 큐 사용 중",
+    waiting_claim:"대상 노드의 수령 대기", target_offline:"대상 오프라인", target_busy:"대상 작업 슬롯 사용 중", target_resources:"대상 계산 자원 부족",
+    train_single:"단일 필터 학습", train_group:"여러 필터 학습", training_queue:"앞선 로컬 학습 대기",
+    resource_wait:"계산 자원 대기", resource_exceeds_budget:"노드 자원 예산 초과", done:"완료",
     target_not_permitted:"대상에 실행 권한 없음", target_incompatible:"대상 버전 또는 작업 종류 비호환",
     target_session_conflict:"대상 실행 세션 충돌", delivered:"수령 확인 대기", input_check:"입력 확인",
     input_transfer:"입력 전송", local_queue:"로컬 큐 대기", blocked:"차단", open:"열림", reconciling:"기록 대조 중",
@@ -96,11 +98,40 @@
     }
     section.append(t); return section;
   }
+  function trainingRows(part, job, attempt) {
+    const result = attempt.result || {};
+    const events = attempt.number === job.current_attempt ? job.events : [];
+    const summary = [...events].reverse().find(e => e.summary?.children || e.summary?.training)?.summary || {};
+    const progress = summary.children || [];
+    const single = job.kind === "train_single";
+    const methods = {c2:"C2 · 센서 NN + MEKF", c3:"C3 · 원시 센서 + Split", c4:"C4 · 센서 고정 + Split",
+      c5:"C5 · 센서 고정 + Split FiLM", c6:"C6 · 센서 연계 + Split", c7:"C7 · 센서 연계 + Split FiLM"};
+    const settings = job.spec.params.training;
+    const method = {sensor:"c2", raw:"c3", frozen:settings.features ? "c5" : "c4",
+      joint:settings.features ? "c7" : "c6"}[settings.mode];
+    const rows = single ? [{...summary.training, ...result.run, local_id:attempt.local_id}]
+      : (result.children || progress).map(r => ({...progress.find(p => p.local_id === r.local_id), ...r}));
+    if (!rows.length) return;
+    const table = el("table"), header = table.createTHead().insertRow(), body = table.createTBody();
+    for (const name of ["방법","의존 전용","부모","상태","스텝 / 라운드","VALID RMS (도)","선택 스텝 / 라운드",
+                        "체크포인트 SHA","결과 자산 ID","오류"]) header.append(el("th",name));
+    for (const r of rows) {
+      const row = body.insertRow();
+      for (const value of [methods[r.method || method], r.dependency_only ? "예" : "—",
+                           r.depends_on, label(r.status || attempt.state), r.round ?? r.pretrain_step ?? r.rounds,
+                           r.val_rms_deg ?? r.best_rms_deg, r.selected_round ?? r.selected_step,
+                           r.checkpoint_sha256?.slice(0,16), r.result_asset_id, r.error]) {
+        row.insertCell().textContent = value ?? "—";
+      }
+    }
+    part.append(table);
+  }
   function detail(v, j) {
     const part = card(j.spec.params.name || "작업 상세");
     line(part,"작업 ID",j.job_id);
     line(part,"요청 해시",j.request_sha256);
-    line(part,"궤도 · 기간",label(j.spec.params.document.orbit_source) + " · " + j.spec.params.document.duration_s + "초");
+    if (j.wait_reason) line(part,"대기 원인",label(j.wait_reason));
+    if (j.kind === "generate") line(part,"궤도 · 기간",label(j.spec.params.document.orbit_source) + " · " + j.spec.params.document.duration_s + "초");
     line(part,"상태",j.cancel_requested ? "취소 확인 중" : label(j.status));
     for (const a of j.attempts) {
       const row = el("article",null,"cluster-row");
@@ -116,12 +147,13 @@
         for (const [kind,id] of Object.entries(a.result.assets || {})) line(row,kinds[kind] || kind,id);
         if (a.result.assets_reason === "inventory_pending") line(row,"공유 목록","게시 확인 대기");
       }
+      if (j.kind !== "generate") trainingRows(row,j,a);
       part.append(row);
     }
     const stop = button("취소", () => api(v,"jobs/" + j.job_id + "/cancel",{}));
-    stop.disabled = !["queued","preparing"].includes(j.status) || j.cancel_requested;
+    stop.disabled = !(["queued","preparing"].includes(j.status) || (j.kind !== "generate" && j.status === "running")) || j.cancel_requested;
     part.append(stop);
-    if (["running","publishing"].includes(j.status)) part.append(el("span"," 실행 중인 생성은 취소할 수 없습니다."));
+    if (j.kind === "generate" && ["running","publishing"].includes(j.status)) part.append(el("span"," 실행 중인 생성은 취소할 수 없습니다."));
     if (["failed","cancelled","unknown"].includes(j.status)) {
       const check = el("input");
       if (j.status === "unknown") {

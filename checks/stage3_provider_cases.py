@@ -189,7 +189,7 @@ class ProviderCases(unittest.TestCase):
         self.denied("grant_mismatch", headers={"X-Orbit-Grant-Signature": base64.b64encode(os.urandom(32)).decode()})
         for update, reason in [({"provider_node_id": str(uuid4())}, "grant_mismatch"),
                                ({"generation": original["generation"]+1}, "grant_mismatch"),
-                               ({"kind": "training_result"}, "unsupported_kind"),
+                               ({"kind": "generation_result"}, "unsupported_kind"),
                                ({"expires_at": int(self.now)-1, "issued_at": int(self.now)-9}, "grant_expired"),
                                ({"grant_id": uuid4().hex}, "grant_unknown")]:
             changed = dict(original, **update)

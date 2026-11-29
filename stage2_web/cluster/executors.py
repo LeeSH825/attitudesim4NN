@@ -15,6 +15,9 @@ def for_kind(runtime, kind):
     """Return the local record owner and its preparation and publication functions."""
     if kind == "generate":
         return runtime.store, prepare, publish
+    if kind in ("train_single", "train_group"):
+        from . import training_exec
+        return runtime.training, training_exec.prepare, training_exec.publish
     raise ClusterError("unsupported_spec")
 
 

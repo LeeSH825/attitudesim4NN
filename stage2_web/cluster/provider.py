@@ -65,6 +65,9 @@ def _source(inventory, item, aid, service=None):
             inventory.store.folder / "collections" / key)
     if item["kind"] == "trajectory":
         root = inventory.store.uploads
+    elif item["kind"] == "training":
+        from .artifacts import model_run_id
+        root = inventory.state_root / "runs" / model_run_id(item)
     path = _plain(inventory, inventory.exports / "manifests" / (aid + ".json"))
     def read_manifest():
         with _pinned(path) as stream:
@@ -89,7 +92,8 @@ def _source(inventory, item, aid, service=None):
                 service.last_manifest = (signature, data, doc)
             else:
                 _, data, doc = service.last_manifest
-    if doc["kind"] != item["kind"]:
+    expected_kind = "training_result" if item["kind"] == "training" else item["kind"]
+    if doc["kind"] != expected_kind or doc["kind"] != item["asset"]["kind"]:
         raise ClusterError("unknown_asset", 404)
     return root, data, doc
 
@@ -134,6 +138,11 @@ def verified_origin(inventory, asset_id):
                 path = _file_path(inventory, root, item, row)
                 if not _matches(inventory, conn, path, path.stat(), row):
                     return None
+        if doc["kind"] == "training_result":
+            from .artifacts import model_run_id
+            from .cache_validation import model_origin
+            item = {**item, "kind": doc["kind"], "origin": model_origin(doc, {
+                "run_id": model_run_id(item), "node_id": inventory.agent.store.read()["node_id"]})}
         return root, {**item, "dependencies": doc["dependencies"]}
     except (OSError, ClusterError, ValueError):
         return None
@@ -208,7 +217,8 @@ class _Handler(BaseHTTPRequestHandler):
             route = ROUTE.fullmatch(target)
             if route is None:
                 raise ClusterError("unknown_asset", 404)
-            self._serve(route.group(1), route.group(3))
+            with db.connection_scope(self.server.service.inventory.path):
+                self._serve(route.group(1), route.group(3))
         except ClusterError as err:
             if not self.started:
                 self._error(err)
@@ -347,14 +357,16 @@ class _Handler(BaseHTTPRequestHandler):
                 if hashed is not None:
                     hashed.update(chunk)
                 if pending >= 4 * 1024**2:
-                    record_bytes(handler.service.inventory.path, "sent", kind, peer, aid, pending)
+                    with handler.service.stats_lock:
+                        record_bytes(handler.service.inventory.path, "sent", kind, peer, aid, pending)
                     pending = 0
             if hashed is not None and hashed.hexdigest() != digest:
                 print("cluster provider asset_changed", flush=True)
                 raise ClusterError("asset_changed", 409)
         finally:
             if pending:
-                record_bytes(handler.service.inventory.path, "sent", kind, peer, aid, pending)
+                with handler.service.stats_lock:
+                    record_bytes(handler.service.inventory.path, "sent", kind, peer, aid, pending)
 
 
 class _Listener(ThreadingHTTPServer):
@@ -516,3 +528,5 @@ class Provider:
             self.closed = True
             self._close_listener()
             self.agent.provider = None
+            with self.agent.lock:
+                self.agent.verify_channel.close()

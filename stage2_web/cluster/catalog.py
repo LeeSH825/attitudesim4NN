@@ -250,7 +250,26 @@ def _item(value):
             if member["asset_id"] is not None:
                 _hash(member["asset_id"])
     if value.get("summary") is not None:
-        _keys(value["summary"], (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint"))
+        summary = value["summary"]
+        if kind == "training":
+            _keys(summary, (), ("profile", "sha256", "input_asset_id"))
+            for key in ("sha256", "input_asset_id"):
+                if summary.get(key) is not None:
+                    _hash(summary[key])
+            if summary.get("profile") is not None:
+                _text(summary["profile"])
+        else:
+            _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
+                                "window_s", "train_windows", "validation_windows", "profiles"))
+            for key in ("train_windows", "validation_windows"):
+                if key in summary:
+                    _integer(summary[key])
+            if summary.get("window_s") is not None:
+                _require(type(summary["window_s"]) in (int, float))
+            if "profiles" in summary:
+                _require(isinstance(summary["profiles"], list))
+                for profile in summary["profiles"]:
+                    _text(profile)
     return value
 
 
@@ -499,7 +518,12 @@ def transfer_origin(conn, aid, nid):
                        "AND json_extract(item,'$.availability')='confirmed' ORDER BY local_id LIMIT 1",
                        (aid, nid)).fetchone()
     if row:
-        return {"node_id": nid, "local_id": row["local_id"], "display_name": json.loads(row["item"])["display_name"]}
+        item = json.loads(row["item"])
+        origin = {"node_id": nid, "local_id": row["local_id"], "display_name": item["display_name"]}
+        if item.get("kind") == "training":
+            from .artifacts import model_run_id
+            origin["run_id"] = model_run_id(item)
+        return origin
     return None
 
 

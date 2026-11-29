@@ -73,6 +73,10 @@ def references(document):
 
 
 def _snapshot(runtime, body):
+    if body["kind"] in ("train_single", "train_group"):
+        from .training_spec import snapshot
+        return snapshot(runtime, body)
+
     from srcs.configs.ground_stations import (ground_station_settings, load_ground_station_catalog,
                                              select_ground_station_profile)
     from ..submissions import generation_configuration
@@ -137,14 +141,18 @@ def submit(runtime, body):
         else:
             if body.keys() - {"request_id"} != {"kind", "params", "target_node_id"}:
                 raise ClusterError("invalid_request")
-            if body["kind"] in ("train_single", "train_group"):
-                raise ClusterError("unsupported_kind")
-            if body["kind"] != "generate":
+            if body["kind"] not in ("generate", "train_single", "train_group"):
                 raise ClusterError("invalid_request")
             try:
                 spec = _snapshot(runtime, body)
             except ValueError as exc:
-                raise InvalidGeneration(str(exc)) from None
+                if body["kind"] == "generate":
+                    raise InvalidGeneration(str(exc)) from None
+                err = ClusterError("invalid_training")
+                message = _public_error(str(exc))
+                if message and message != "local_error":
+                    err.args = (message,)
+                raise err from None
             except (OSError, KeyError, TypeError, OverflowError, RecursionError):
                 raise ClusterError("invalid_request", 400) from None
             stamp = time.time()
@@ -153,10 +161,10 @@ def submit(runtime, body):
                     kind,job_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,NULL,'pending',?,?)""",
                              (key, digest, jobs.canonical_bytes(spec).decode(), jobs.request_digest(spec),
                               spec["target_node_id"], spec["kind"], stamp, stamp))
-                if spec["inputs"]:
+                if "trajectory" in spec["inputs"]:
                     conn.execute("INSERT INTO job_inputs(job_id,asset_id,kind,local_id) VALUES(?,?,'trajectory',?)",
                                  ("request:" + key, spec["inputs"]["trajectory"], body["params"]["document"]["upload_id"]))
-            if spec["inputs"]:
+            if "trajectory" in spec["inputs"]:
                 runtime.inventory.enqueue("job_input", body["params"]["document"]["upload_id"])
     return resend(runtime, key)
 

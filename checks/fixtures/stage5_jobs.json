@@ -1,0 +1,73 @@
+[
+  {
+    "spec": {
+      "format": "orbit-studio-job/1",
+      "target_node_id": "00000000-0000-4000-8000-000000000003",
+      "inputs": {
+        "source": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "kind": "train_single",
+      "params": {
+        "name": "A 단건",
+        "source": {
+          "kind": "dataset",
+          "origin_node_id": "00000000-0000-4000-8000-000000000005",
+          "origin_local_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "manifest_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "split_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        "training": {
+          "mode": "raw",
+          "profile": "MTI2_COMMON_SPEC",
+          "features": false,
+          "batch": 1,
+          "threads": 1,
+          "cache_mib": 16,
+          "pretrain_updates": null,
+          "passes": 1,
+          "rounds": 1,
+          "warmup": 0,
+          "validate_every": 1
+        }
+      }
+    },
+    "request_sha256": "c76fbbc2b9367592b105b24537e1e213a1f2f4256edd03a1b7f8be7dfd46777b"
+  },
+  {
+    "spec": {
+      "format": "orbit-studio-job/1",
+      "target_node_id": "00000000-0000-4000-8000-000000000003",
+      "inputs": {
+        "source": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "kind": "train_group",
+      "params": {
+        "name": "A 묶음",
+        "source": {
+          "kind": "collection",
+          "origin_node_id": "00000000-0000-4000-8000-000000000005",
+          "origin_local_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "manifest_sha256": null,
+          "split_sha256": null
+        },
+        "profile": "MTI2_COMMON_SPEC",
+        "methods": [
+          "c4",
+          "c5"
+        ],
+        "training": {
+          "batch": 1,
+          "threads": 1,
+          "cache_mib": 16,
+          "pretrain_updates": 1,
+          "passes": 1,
+          "rounds": 1,
+          "validate_every": 1
+        }
+      }
+    },
+    "request_sha256": "7f628f49d2ce489227f2638f15709034dd9dfd70cc4fb59b2f91919ce98f01e3"
+  }
+]

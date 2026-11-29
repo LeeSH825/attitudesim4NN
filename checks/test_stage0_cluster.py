@@ -76,7 +76,7 @@ class ClusterTest(unittest.TestCase):
                 importlib.import_module(module.name)
             for name in ("artifacts", "artifact_scanners", "inventory", "catalog", "provider",
                          "cache", "cache_validation", "transfer", "grants", "jobs", "execution",
-                         "executors", "submitter", "ownership", "job_object"):
+                         "executors", "submitter", "ownership", "job_object", "training_spec", "training_exec", "resources"):
                 assert "stage2_web.cluster." + name in sys.modules
             assert threading.enumerate() == before
             assert {"torch", "Basilisk"}.isdisjoint(sys.modules)

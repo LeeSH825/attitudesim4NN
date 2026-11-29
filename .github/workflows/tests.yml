@@ -50,6 +50,8 @@ jobs:
       - run: python -B -m unittest checks.test_stage2_inventory_logic checks.test_stage2_inventory_e2e
       - run: python -B -m unittest checks.test_stage3_transfer_logic checks.test_stage3_transfer_e2e
       - run: python -B -m unittest checks.test_stage4_jobs_logic checks.test_stage4_jobs_e2e checks.test_stage4_ownership_e2e
+      - run: python -B -m unittest checks.test_stage5_training_logic
+      - run: python -B -m checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
@@ -129,6 +131,7 @@ jobs:
       - name: Fetch Basilisk gravity, magnetic field and SPICE files
         run: python -B -m checks.stage0_ci support-data
       - run: python -B -m checks.stage0_baseline --compare
+      - run: python -B -m unittest checks.test_stage5_training_e2e
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs

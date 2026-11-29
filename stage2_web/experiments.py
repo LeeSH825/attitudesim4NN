@@ -378,7 +378,8 @@ class ExperimentManager:
         if diagnostics is not None:
             return diagnostics
         # Fill all missing sensor fields in one verified replay, including gyro-only legacy traces.
-        with self.sensor_replay_lock:
+        ledger = getattr(self.store, "resources", None)
+        with ledger.replay(self.sensor_replay_lock, spec["id"]) if ledger else self.sensor_replay_lock:
             row = self._trace_row(*key)
             diagnostics = saved_fields(row["trace"])
             if diagnostics is not None:
@@ -506,7 +507,14 @@ class ExperimentManager:
 
         limits = worker_limits()
         count = min(spec.get("workers", limits["default_workers"]), limits["max_workers"], spec["window_count"])
-        with ThreadPoolExecutor(max_workers=count, thread_name_prefix="filter-window") as lanes:
+        with ExitStack() as workers:
+            ledger = getattr(self.store, "resources", None)
+            if ledger is not None:
+                from .cluster.resources import EVALUATION_MEMORY_PER_WORKER_MIB
+                workers.enter_context(ledger.reserve("evaluation", identifier, count,
+                                                     count * EVALUATION_MEMORY_PER_WORKER_MIB,
+                                                     cancelled=lambda: not self._running(identifier)))
+            lanes = workers.enter_context(ThreadPoolExecutor(max_workers=count, thread_name_prefix="filter-window"))
             futures = [lanes.submit(run_lane) for _ in range(count)]
             for future in futures:
                 future.result()

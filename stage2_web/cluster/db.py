@@ -1,10 +1,12 @@
 """클러스터 SQLite의 버전 검사와 요청 단위 트랜잭션."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 import sqlite3
 from threading import Lock
 
 _migration_lock = Lock()
+_scoped = ContextVar("cluster_db_connection", default=None)
 
 
 def read_only(path, *, backup=False):
@@ -52,13 +54,35 @@ def _migrate(path, migrations):
         db.execute("COMMIT")
 
 
-@contextmanager
-def transaction(path, *, write=True):
-    """BEGIN IMMEDIATE로 상태와 원장을 함께 확정한 뒤 반환한다."""
-    with closing(sqlite3.connect(path, isolation_level=None, timeout=10)) as db:
+def _connection(path):
+    db = sqlite3.connect(path, isolation_level=None, timeout=10)
+    try:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+@contextmanager
+def connection_scope(path):
+    """Keep the WAL open across a sequence of independently durable file transactions."""
+    with closing(_connection(path)) as connection:
+        token = _scoped.set((path, connection))
+        try:
+            yield
+        finally:
+            _scoped.reset(token)
+
+
+@contextmanager
+def transaction(path, *, write=True):
+    """BEGIN IMMEDIATE로 상태와 원장을 함께 확정한 뒤 반환한다."""
+    scope = _scoped.get()
+    reuse = scope and scope[0] == path and not scope[1].in_transaction
+    with nullcontext(scope[1]) if reuse else closing(_connection(path)) as db:
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         try:
             yield db

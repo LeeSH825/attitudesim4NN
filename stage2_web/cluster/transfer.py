@@ -1,6 +1,7 @@
 """Authenticated, resumable whole-asset downloads and durable per-request progress."""
 
 from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor, wait
 import errno
 import hashlib
 import http.client
@@ -20,6 +21,8 @@ from .grants import grant_headers, sign_grant, verify_grant
 
 
 WORKERS = 2
+FILE_WORKERS = 4
+PARALLEL_FILE_THRESHOLD = 32
 MAX_PLAN_ASSETS = 4096
 BLOCK = 16 * 1024
 CHECKPOINT = 4 * 1024 * 1024
@@ -136,6 +139,9 @@ class TransferManager:
         self.retry_at = {}
         self.backoff = {}
         self.sockets = set()
+        self.progress_lock = threading.Lock()
+        self.client_identity = self.client_context = None
+        self.files = ThreadPoolExecutor(max_workers=FILE_WORKERS, thread_name_prefix="cluster-input-file")
 
     @property
     def closed(self):
@@ -167,6 +173,7 @@ class TransferManager:
         # final fsync and lease cleanup; abandoning a live thread would race a restart.
         for worker in self.workers:
             worker.join()
+        self.files.shutdown(wait=True)
         with self.condition:
             self.condition.wait_for(lambda: not self.callers)
 
@@ -435,7 +442,8 @@ class TransferManager:
             try:
                 if self._pin(leases, asset):
                     continue
-                self._download(item)
+                with db.connection_scope(self.path):
+                    self._download(item)
                 if not self._pin(leases, asset):
                     self._blocked(root, asset, "missing_dependency")
                     return
@@ -494,16 +502,20 @@ class TransferManager:
 
         peer = item["provider"]
         host, port = transport.parse_endpoint(peer["endpoint"])
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.sslsocket_class = _DownloadSocket
-        context.check_hostname = False
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
         with self.agent.lock:
             state = self.agent.store.read()
-            context.load_verify_locations(cadata=state["ca_certificate"])
             name = state.get("next_key_name") if state.get("next_certificate") else state["key_name"]
             pem = state.get("next_certificate") or state["certificate"]
-            context.load_cert_chain(self.agent.cert_path(name, pem), self.agent.key_path(name))
+            identity = state["ca_certificate"], name, pem
+            if self.client_identity != identity:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.sslsocket_class = _DownloadSocket
+                context.check_hostname = False
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                context.load_verify_locations(cadata=state["ca_certificate"])
+                context.load_cert_chain(self.agent.cert_path(name, pem), self.agent.key_path(name))
+                self.client_context, self.client_identity = context, identity
+            context = self.client_context
         connection = http.client.HTTPSConnection(host, port, context=context, timeout=transport.TIMEOUT)
         sock = None
         try:
@@ -620,11 +632,7 @@ class TransferManager:
                 self._reserve(asset, sum(s["bytes"] - offset for _,s,_,offset,_ in files))
             self._mark(asset, "downloading", received_bytes=sum(r[3] for r in files),
                        available_bytes=None, required_bytes=None)
-            for index, spec, path, offset, done in files:
-                if self.closed:
-                    raise ClusterError("interrupted", 503)
-                if not done:
-                    self._file(item, index, spec, path, offset)
+            self._download_files(item, [entry[:4] for entry in files if not entry[4]])
             with db.transaction(self.path) as conn:
                 conn.execute("UPDATE transfer_assets SET publish_ready=1 WHERE asset_id=?", (asset,))
         self._mark(asset, "verifying")
@@ -634,8 +642,42 @@ class TransferManager:
                 received_bytes=total_bytes,required_bytes=NULL,available_bytes=NULL WHERE asset_id=?""", (asset,))
             conn.execute("DELETE FROM transfer_files WHERE asset_id=?", (asset,))
 
+    def _download_files(self, item, pending):
+        # Keep a single request in flight for small assets. All larger transfers
+        # share four slots, including simultaneous downloads with a common provider.
+        if len(pending) < PARALLEL_FILE_THRESHOLD:
+            for entry in pending:
+                check_running()
+                self._file(item, *entry)
+            return
+        # Validate the first file response before opening the other streams.
+        self._file(item, *pending[0])
+        entries = iter(pending[1:])
+        lock = threading.Lock()
+        stopped = threading.Event()
+
+        def receive():
+            with cancel_on_stop(self.stop), db.connection_scope(self.path):
+                while not stopped.is_set():
+                    check_running()
+                    with lock:
+                        entry = next(entries, None)
+                    if entry is None:
+                        return
+                    try:
+                        self._file(item, *entry)
+                    except BaseException:
+                        stopped.set()
+                        raise
+
+        workers = [self.files.submit(receive) for _ in range(FILE_WORKERS)]
+        # Quiesce every file before reporting a provider failure or retrying.
+        wait(workers)
+        for worker in workers:
+            worker.result()
+
     def _save(self, asset, index, etag, offset, verified, peer, received):
-        with db.transaction(self.path) as conn:
+        with self.progress_lock, db.transaction(self.path) as conn:
             prev = conn.execute("SELECT completed FROM transfer_files WHERE asset_id=? AND file_index=?",
                                 (asset,index)).fetchone()
             conn.execute("""INSERT INTO transfer_files VALUES (?,?,?,?,?) ON CONFLICT(asset_id,file_index)

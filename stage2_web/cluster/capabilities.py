@@ -62,7 +62,11 @@ def _evaluation(manager):
     import psutil
     from stage2_web.experiments import evaluation_reservation
 
-    reserved, active = evaluation_reservation(manager)
+    resources = getattr(getattr(manager, "store", None), "resources", None)
+    if resources is None:
+        reserved, active = evaluation_reservation(manager)
+    else:
+        reserved, active = resources.evaluation_workers(), False
     if not reserved and not active:
         return {"used": 0, "reserved": 0}
     used = 0
@@ -79,13 +83,15 @@ def collect(store, training):
     import psutil
 
     generating = store.generation_busy()
-    training_now = any(r["status"] == "running" for r in training.list())
+    busy = getattr(training, "training_busy", None)
+    training_now = busy() if busy else any(r["status"] in ("queued", "running") for r in training.list())
     volume = next(p for p in (STATE_ROOT, *STATE_ROOT.parents) if p.exists())
     return {
         "protocol_version": 1, "app_version": _version(),
         "job_kinds": ["generate", "train_single", "train_group"],
         "slots": {"generate": {"total": 1, "used": int(generating)}, "train": {"total": 1, "used": int(training_now)}},
         "evaluation": _evaluation(store.experiments),
+        **({"resources": store.resources.heartbeat()} if getattr(store, "resources", None) else {}),
         "cpu_count": psutil.cpu_count() or 1, "cpu_percent": psutil.cpu_percent(),
         "memory_available": psutil.virtual_memory().available,
         "disk_free": shutil.disk_usage(volume).free, "reference_data": _reference_data(),

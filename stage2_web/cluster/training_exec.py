@@ -1,0 +1,239 @@
+"""Prepare pinned training inputs and publish local Stage 9 results."""
+from contextlib import ExitStack
+import json
+import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+
+from . import db, jobs
+from .errors import ClusterError
+
+
+def _save_transfers(runtime, attempt, ids):
+    value = json.dumps(ids, separators=(",", ":"))
+    with db.transaction(runtime.agent.store.path) as conn:
+        conn.execute("UPDATE execution_inbox SET transfer_request_id=? WHERE attempt_id=?",
+                     (value, attempt["attempt_id"]))
+    attempt["transfer_request_id"] = value
+
+
+def _transfer(runtime, attempt, name, asset, ids):
+    request_id = ids.get(name)
+    summary = dict(asset_id=asset, received_bytes=0, total_bytes=0)
+    if request_id is None:
+        try:
+            request_id = runtime.transfers.request(asset)
+        except ClusterError as err:
+            if err.status < 500:
+                raise
+            return dict(phase="input_transfer", stage="waiting", reason=err.reason, summary=summary)
+        ids[name] = request_id
+        _save_transfers(runtime, attempt, ids)
+    transfer = runtime.transfers.get_request(request_id)
+    if transfer["state"] == "failed":
+        raise ClusterError(transfer["reason"] or "transfer_failed", asset_id=asset)
+    if transfer["state"] in ("local", "verified"):
+        return None
+    with db.transaction(runtime.agent.store.path, write=False) as conn:
+        row = conn.execute("SELECT received_bytes,total_bytes FROM transfer_assets WHERE asset_id=?", (asset,)).fetchone()
+        if row:
+            summary.update(received_bytes=row[0] or 0, total_bytes=row[1] or 0)
+    reason = transfer.get("reason")
+    return dict(phase="input_transfer", stage=transfer["state"],
+                reason="no_provider" if reason == "unknown_asset" else reason, summary=summary)
+
+
+def _validate_data(source, root, roots, profile):
+    from srcs.training import TrainingData
+    from ..filter_data import saved_file
+    from ..runs import read_json
+
+    data = TrainingData(root, profile, cache_mib=0, member_roots=roots or None)
+    if source["kind"] == "dataset":
+        expected = source["manifest_sha256"], source["split_sha256"]
+    else:
+        from srcs.datasets.metadata import sha256_file
+        expected = sha256_file(root / "manifest.json"), sha256_file(root / "split_lock.json")
+    if (data.manifest_sha256, data.split_sha256) != expected:
+        raise ClusterError("source_mismatch")
+    train = data.ids("TRAIN")
+    if not train or not data.validation_ids:
+        raise ValueError("9단계 학습에는 TRAIN 창과 선택된 VALID 창이 각각 하나 이상 필요합니다.")
+    legacy = False
+    for directory in roots.values() if roots else [root]:
+        path = saved_file(Path(directory) / "protocol.json")
+        protocol = read_json(path) if path.is_file() else {}
+        for field, expected in (("gyro_rate_hz", 10), ("mag_rate_hz", 1)):
+            rate = protocol.get(field)
+            if rate is None:
+                legacy = True
+            elif type(rate) not in (int, float) or rate != expected:
+                raise ValueError("학습 입력에는 자이로 10 Hz, 자력계 1 Hz 격자가 필요합니다.")
+    if legacy:
+        data.window(train[0])
+    return data
+
+
+def _check_model(run, source, data, profile):
+    recorded = run.training_source or {}
+    if run.kind != "sensor" or run.profile != profile:
+        raise ClusterError("pretrained_mismatch")
+    if recorded.get("asset_id") is not None:
+        matches = source["asset_id"] == recorded["asset_id"]
+    else:
+        matches = (run.manifest_sha256, run.split_sha256) == (data.manifest_sha256, data.split_sha256)
+        if source["kind"] == "collection":
+            matches = matches and recorded.get("fingerprint") == source["fingerprint"]
+    if not matches:
+        raise ClusterError("pretrained_mismatch")
+
+
+def prepare(runtime, attempt):
+    from ..stage9_checkpoints import stage9_asset
+    from ..stage9_jobs import _settings, _group_plan
+    from ..stage9_sources import training_source
+    from .artifact_scanners import _public_error
+
+    spec = attempt["spec"]
+    try:
+        jobs.validate_spec(spec)
+        if jobs.request_digest(spec) != attempt["request_sha256"]:
+            raise ValueError
+    except (ValueError, ClusterError):
+        raise ClusterError("unsupported_spec") from None
+    params, inputs = spec["params"], spec["inputs"]
+    pinned = params["source"]
+    group = spec["kind"] == "train_group"
+    ids = json.loads(attempt.get("transfer_request_id") or "{}")
+    model = inputs.get("pretrained")
+    payload = dict(params["training"], name=params["name"], source_kind=pinned["kind"],
+                   source_id="asset:" + inputs["source"])
+    if group:
+        payload.update(methods=params["methods"], profile=params["profile"], request_id=attempt["local_id"])
+    if model:
+        payload.update(pretrained="asset:" + model, pretrained_sha256=params["pretrained"]["sha256"])
+    cluster = {k: attempt[k] for k in ("attempt_id", "job_id", "request_sha256", "issuer_node_id")}
+    cluster["origin"] = dict(node_id=pinned["origin_node_id"], local_id=pinned["origin_local_id"])
+    with ExitStack() as pins, ExitStack() as leases:
+        for name in ("source", "pretrained"):
+            if name not in inputs:
+                continue
+            asset = inputs[name]
+            pending = _transfer(runtime, attempt, name, asset, ids)
+            if pending:
+                return pending
+            try:
+                pins.enter_context(runtime.store.asset_resolver.lease(
+                    asset, pinned["kind"] if name == "source" else "training_result"))
+            except FileNotFoundError:
+                ids.pop(name)
+                _save_transfers(runtime, attempt, ids)
+                return dict(phase="input_transfer", stage="waiting", reason="missing_input",
+                            summary=dict(asset_id=asset, received_bytes=0, total_bytes=0))
+        stage = leases.enter_context(TemporaryDirectory(dir=runtime.training.folder, prefix=".checking-"))
+        try:
+            source, root, roots = leases.enter_context(training_source(
+                runtime.store, pinned["kind"], payload["source_id"], stage=Path(stage)))
+            if any(source.get(k) != pinned[k] for k in ("fingerprint", "manifest_sha256", "split_sha256")):
+                raise ClusterError("source_mismatch")
+            if group:
+                _group_plan(payload, source)
+            else:
+                settings = _settings(payload, source, pretrained_asset=model)
+                actual = {k: v for k, v in settings.items()
+                          if k not in ("name", "source_kind", "source_id", "pretrained", "pretrained_sha256")}
+                changed = sorted(k for k in actual.keys() | params["training"].keys() if
+                                 k not in actual or k not in params["training"] or actual[k] != params["training"][k])
+                if changed:
+                    raise ClusterError("training_mismatch", changed_keys=changed)
+            data = _validate_data(source, root, roots, payload["profile"])
+            if model:
+                try:
+                    leased = leases.enter_context(stage9_asset(runtime.store, model, payload["pretrained_sha256"]))
+                except (ValueError, KeyError) as err:
+                    cause = err.__cause__
+                    if isinstance(cause, PermissionError) and getattr(cause, "winerror", None) in (5, 32, 33):
+                        raise cause
+                    raise ClusterError("pretrained_mismatch") from None
+                _check_model(leased.run, source, data, payload["profile"])
+            with runtime.training.lock:
+                if group:
+                    runtime.training.create_group(payload, cluster=cluster)
+                else:
+                    runtime.training.submit(payload, job_id=attempt["local_id"], cluster=cluster, pretrained_asset=model)
+                runtime.training.retain_inputs(attempt["local_id"], pins)
+        except (ValueError, TypeError, KeyError, FileNotFoundError) as err:
+            raise ClusterError("invalid_training", error=_public_error(str(err))) from None
+    return None
+
+
+def _numbers(record):
+    progress = record.get("progress", {})
+    values = dict(pretrain_step=progress.get("pretrain_step"), round=progress.get("round"),
+                  val_rms_deg=progress.get("val_rms"))
+    return {k: n for k, n in values.items() if type(n) in (int, float) and math.isfinite(n)}
+
+
+def _child(record):
+    return dict(local_id=record["id"], method=record["method"], dependency_only=record["dependency_only"],
+                depends_on=record["depends_on"], status=record["status"])
+
+
+def progress(record):
+    if "jobs" in record:
+        return {"children": [dict(_child(child), **_numbers(child)) for child in record["jobs"]]}
+    return {"training": _numbers(record)}
+
+
+def publish(runtime, attempt):
+    from .artifact_scanners import _public_error
+
+    record = runtime.training.find_cluster(attempt["local_id"])
+    children = record.get("jobs", [record])
+    keys = {record["id"], *(child["id"] for child in children)}
+    inventory = runtime.inventory
+    added = []
+    with db.transaction(inventory.path) as conn:
+        for key in sorted(keys):
+            row = conn.execute("""INSERT INTO inventory_shares VALUES('training',?,1)
+                ON CONFLICT(scope,local_id) DO UPDATE SET enabled=1 WHERE enabled=0""", (key,))
+            if row.rowcount:
+                added.append(key)
+    for key in added:
+        inventory.enqueue("training", key)
+    items = {key: inventory.lookup_item("training", key) or {} for key in keys}
+    final = {entry["id"]: entry["status"] for entry in [record, *children]}
+    pending = any(item.get("availability") != "confirmed" or item.get("status") != final[key]
+                  for key, item in items.items())
+    runs = []
+    for child in children:
+        item = items[child["id"]]
+        asset = (item.get("asset") or {}).get("asset_id") if item.get("availability") == "confirmed" else None
+        outcome = child.get("result", {})
+        if child["status"] == "done" and not asset:
+            pending = True
+        runs.append(dict(method=child.get("method"), status=child["status"], selected_step=outcome.get("selected_step"),
+                         selected_round=outcome.get("best_round"), best_rms_deg=outcome.get("best_rms_deg"),
+                         rounds=outcome.get("rounds"), checkpoint_sha256=outcome.get("checkpoint_sha256"),
+                         result_asset_id=asset, error=_public_error(child.get("error"))))
+    if not pending:
+        placeholders = ",".join("?" for _ in keys)
+        with db.transaction(inventory.path, write=False) as conn:
+            pending = conn.execute(f"""
+                SELECT 1 FROM inventory_events AS e
+                WHERE e.seq > (SELECT acked_seq FROM inventory_state)
+                  AND coalesce(json_extract(e.body, '$.item.kind'), json_extract(e.body, '$.kind'))='training'
+                  AND coalesce(json_extract(e.body, '$.item.local_id'), json_extract(e.body, '$.local_id'))
+                      IN ({placeholders}) LIMIT 1""", tuple(keys)).fetchone() is not None
+    if pending and time.time() - attempt["updated_at"] < 600:
+        return None
+    result = dict(node_id=runtime.agent.store.read()["node_id"], local_id=record["id"],
+                  assets=dict(attempt["spec"]["inputs"]))
+    if "jobs" in record:
+        result["children"] = [dict(_child(child), **run) for child, run in zip(children, runs)]
+    else:
+        result["run"] = runs[0]
+    if pending:
+        result["assets_reason"] = "inventory_pending"
+    return {"result": result}

@@ -1,5 +1,6 @@
 """노드 사이의 TLS 연결, 요청 크기 제한 및 고정 경로의 JSON 통신."""
 
+from contextlib import ExitStack
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -9,6 +10,7 @@ import re
 import socket
 import ssl
 import threading
+import time
 from urllib.parse import urlsplit
 
 from .errors import ClusterError
@@ -78,15 +80,7 @@ def parse_endpoint(value):
     return host, port
 
 
-def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None, key=None):
-    """Use only the enrolled CA. Unauthenticated TLS is limited to fetching its public PEM."""
-    method = "GET" if body is None else "POST"
-    route, separator, _ = path.partition("?")
-    route = route_template(method, route)
-    if (route is None or separator and (method != "GET" or route not in ("/v1/jobs", "/v1/catalog"))
-            or ca_certificate is None and path != "/v1/ca"):
-        raise ClusterError("invalid_request")
-    host, port = parse_endpoint(endpoint)
+def _client_context(ca_certificate, certificate, key):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     if ca_certificate is None:
@@ -97,7 +91,52 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
     if certificate is not None:
         read_secret(key)
         context.load_cert_chain(certificate, key)
-    connection = http.client.HTTPSConnection(host, port, context=context, timeout=TIMEOUT)
+    return context
+
+
+class VerifyConnection:
+    """One serialized control channel, bound to the loaded certificate generation."""
+
+    def __init__(self):
+        self.identity = self.connection = None
+        self.last_used = 0
+
+    def acquire(self, host, port, ca, certificate, key, certificate_pem):
+        identity = (host, port, ca, certificate, key, certificate_pem)
+        if identity != self.identity:
+            if self.connection:
+                self.connection.close()
+            context = _client_context(ca, certificate, key)
+            self.connection = http.client.HTTPSConnection(host, port, context=context, timeout=TIMEOUT)
+            self.identity = identity
+        elif time.monotonic() - self.last_used > 1:
+            self.connection.close()
+        return self.connection
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+        self.identity = self.connection = None
+
+
+def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None, key=None, verify_channel=None,
+            certificate_pem=None):
+    """Use only the enrolled CA. Unauthenticated TLS is limited to fetching its public PEM."""
+    method = "GET" if body is None else "POST"
+    route, separator, _ = path.partition("?")
+    route = route_template(method, route)
+    if (route is None or separator and (method != "GET" or route not in ("/v1/jobs", "/v1/catalog"))
+            or ca_certificate is None and path != "/v1/ca"):
+        raise ClusterError("invalid_request")
+    host, port = parse_endpoint(endpoint)
+    if verify_channel is not None:
+        if path != "/v1/transfers/verify":
+            raise ClusterError("invalid_request")
+        connection = verify_channel.acquire(host, port, ca_certificate, certificate, key, certificate_pem)
+    else:
+        connection = http.client.HTTPSConnection(host, port, context=_client_context(ca_certificate, certificate, key),
+                                                 timeout=TIMEOUT)
+    keep = False
     try:
         if body is not None and route in LARGE_REQUESTS:
             wire = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
@@ -130,16 +169,27 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
             if reason == "event_gap" and type(data.get("expected_seq")) is int:
                 details["expected_seq"] = data["expected_seq"]
             raise ClusterError(reason, response.status, **details)
+        keep = verify_channel is not None and not response.will_close
         return data
     except ssl.SSLCertVerificationError:
         raise ClusterError("coordinator_untrusted", 502) from None
     except (OSError, http.client.HTTPException):
         raise ClusterError("coordinator_unreachable", 503) from None
     finally:
-        connection.close()
+        if keep:
+            verify_channel.last_used = time.monotonic()
+        else:
+            connection.close()
 
 
 class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def handle(self):
+        with ExitStack() as self.lifetime:
+            self.verify_database_open = False
+            super().handle()
     def send_error(self, code, message=None, explain=None):
         # Parser failures must never echo arbitrary request lines or methods.
         wire = json.dumps(ClusterError("invalid_request").payload(), ensure_ascii=False).encode()
@@ -147,6 +197,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(wire)))
         self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(wire)
@@ -194,7 +245,13 @@ class _Handler(BaseHTTPRequestHandler):
                     raise ClusterError("invalid_request") from None
                 if not isinstance(body, dict):
                     raise ClusterError("invalid_request")
-            data = self.server.coordinator.dispatch(self.command, self.path, body, peer)
+            coordinator = self.server.coordinator
+            if (self.path == "/v1/transfers/verify" and not self.verify_database_open
+                    and getattr(coordinator, "path", None) is not None):
+                from . import db
+                self.lifetime.enter_context(db.connection_scope(coordinator.path))
+                self.verify_database_open = True
+            data = coordinator.dispatch(self.command, self.path, body, peer)
             code = 202 if (self.command, self.path) == ("POST", "/v1/jobs") else 200
         except ClusterError as err:
             code = err.status
@@ -204,6 +261,13 @@ class _Handler(BaseHTTPRequestHandler):
             data = {"reason": "internal_error", "error": "조정자 요청 처리에 실패했습니다."}
         wire = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(code)
+        self.requests_served = getattr(self, "requests_served", 0) + 1
+        if self.path != "/v1/transfers/verify" or code != 200 or self.requests_served >= 256:
+            self.close_connection = True
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        else:
+            self.connection.settimeout(2)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(wire)))

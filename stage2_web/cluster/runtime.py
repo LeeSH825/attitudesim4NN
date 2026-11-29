@@ -88,9 +88,10 @@ class Runtime:
         self.inventory = Inventory(self.agent, self.store, self.training, clock=self.clock)
         self.inventory.start()
         self.store.inventory_hook = self.inventory.enqueue
-        self.cache = VerifiedCache(self.store, self.agent, self.inventory, self.keys)
-        self.cache.start()
-        self.store.asset_resolver = self.cache
+        cache = VerifiedCache(self.store, self.agent, self.inventory, self.keys)
+        cache.start()
+        self.training.restore_inputs(cache, self.execution.rows(active_only=True))
+        self.cache = self.store.asset_resolver = cache
         self.transfers = TransferManager(self.agent, self.cache, self.config.heartbeat_s)
         self.transfers.start()
         self.provider = Provider(self.agent, self.inventory, clock=self.clock)
@@ -286,6 +287,7 @@ class Runtime:
         return {"enabled": True, "role": "unconfigured", **public, "execution_state": self.execution_state(),
                 "binding_confirmation_pending": self.awaiting_session, "state_dir": str(self.folder),
                 "cache_dir": str(self.cache.root) if self.cache else None,
+                "resources": self.store.resources.status() if getattr(self.store, "resources", None) else None,
                 "provider": self.provider.status() if self.provider else None,
                 "key_dir": str(self.keys), "reason": reason,
                 "key_diagnostic": self.key_diagnostic if reason == "insecure_key_permissions" else None,

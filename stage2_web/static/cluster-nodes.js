@@ -184,6 +184,16 @@
     const slot = key => c.slots?.[key] ? c.slots[key].used + " / " + c.slots[key].total : "미상";
     const referenceStates = {ready: "준비됨", missing: "누락", unknown: "확인 필요"};
     const ref = c.reference_data;
+    const resources = c.resources;
+    const waits = {target_resources: "계산 자원 부족", target_busy: "학습 큐 사용 중"};
+    const kinds = {generate: "생성", training: "학습", evaluation: "실험 평가", sensor_replay: "센서 재평가"};
+    const waiting = resources?.waiting.map(item => {
+      const holders = item.holders.map(h => (kinds[h.kind] || h.kind) + " " + h.local_id).join(", ");
+      return (kinds[item.kind] || item.kind) + " " + item.local_id +
+        " · 필요 CPU " + item.cpu_needed + "개, 메모리 " + item.memory_needed_mib +
+        " MiB · 여유 CPU " + item.cpu_free + "개, 메모리 " + item.memory_free_mib +
+        " MiB" + (holders ? " · 점유 작업 " + holders : "");
+    });
     return details([
       ["고정 노드 ID", node.node_id], ["연결 상태", states[node.state] || node.state],
       ["조정자 마지막 수신", date(node.last_seen)], ["권한", node.permissions.map(p => permissionNames[p]).join(" · ") || "없음"],
@@ -191,6 +201,9 @@
       ["지원 작업", c.job_kinds?.map(k => jobNames[k] || k).join(" · ")],
       ["생성 슬롯 (사용 / 전체)", slot("generate")], ["학습 슬롯 (사용 / 전체)", slot("train")],
       ["평가 워커 (사용 / 예약)", c.evaluation ? c.evaluation.used + " / " + c.evaluation.reserved : "미상"],
+      ["CPU 예산 (예약 / 전체)", resources && resources.cpu_reserved + " / " + resources.cpu_total],
+      ["메모리 예산 (예약 / 전체)", resources && resources.memory_reserved_mib + " / " + resources.memory_total_mib + " MiB"],
+      ["학습 수령 대기", waits[node.train_wait_reason]], ["계산 자원 대기", waiting?.join(" · ")],
       ["논리 CPU · 사용률", c.cpu_count ? c.cpu_count + "개 · " + c.cpu_percent + "%" : "미상"],
       ["사용 가능 메모리", dataSize(c.memory_available)], ["디스크 여유", dataSize(c.disk_free)],
       ["참조 데이터", ref ? [referenceStates[ref.state] || ref.state, ref.reason].filter(Boolean).join(" · ") : "미상"],

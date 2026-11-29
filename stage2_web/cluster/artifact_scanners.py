@@ -259,12 +259,17 @@ def _dataset(ctx, key):
                 unverified_files=unverified, restrictions=read_provenance(prov)["restrictions"])
     channels = recorded_sensor_profiles(doc)
     width = doc.get("window_s")
+    from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
+    profiles = sorted(set(channels.get("gyro", ())) & set(channels.get("mag", ())) & set(doc.get("profile_sigmas", ())))
+    info.update(window_s=width, train_windows=len(lock.get("train", [])),
+                validation_windows=min(VALIDATION_SELECTION_LIMIT, len(lock.get("validation_selection_ids", []))),
+                profiles=profiles)
     if "scenario_group" in (lock.get("window_policy"), doc.get("window_policy")):
         item["reason"] = "collection_only"
     else:
         item["usable_for_training"] = bool(lock.get("train") and lock.get("validation_selection_ids")
             and isinstance(width, (int, float)) and width >= 70 and (width - 60) % 10 == 0
-            and set(channels.get("gyro", ())) & set(channels.get("mag", ())) & set(doc.get("profile_sigmas", ())))
+            and profiles)
     return item
 
 
@@ -294,6 +299,7 @@ def _dataset_observation(ctx, key):
 
 
 def _collection(ctx, key):
+    from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
 
@@ -351,7 +357,11 @@ def _collection(ctx, key):
     else:
         _simple_files(ctx, item, "collection", "scenario-collection-v1", ctx.store.folder / "collections" / key,
                       ["manifest.json"], deps)
-        item["summary"] = {"fingerprint": fingerprint([key, doc["preview_token"]])}
+        item["summary"] = dict(fingerprint=fingerprint([key, doc["preview_token"]]),
+                               window_s=next(iter(widths)) if len(widths) == 1 else None,
+                               train_windows=counts["TRAIN"],
+                               validation_windows=min(VALIDATION_SELECTION_LIMIT, counts["VALID"]),
+                               profiles=sorted(profiles or {}))
         item["usable_for_training"] = bool(all(counts.values()) and len(widths) == 1 and profiles
                                            and all(w >= 70 and (w - 60) % 10 == 0 for w in widths))
     return [*results, item]
@@ -422,6 +432,9 @@ def _input(ctx, source):
     if not source:
         return None
     info = {k: source.get(k) for k in _SOURCE_KEYS}
+    from .artifacts import is_digest
+    if is_digest(source.get("asset_id")) and info["id"] == "asset:" + source["asset_id"]:
+        return dict(info, asset_id=source["asset_id"])
     info["asset_id"] = None
     if info["kind"] and info["id"]:
         candidate = ctx.lookup_item(info["kind"], info["id"])
@@ -530,6 +543,8 @@ def _model(ctx, identifier, directory, item):
     source = record.get("training_source") or {}
     if history["input"] is None:
         history["input"] = _input(ctx, source or {k: record.get(k) for k in ("manifest_sha256", "split_sha256")})
+    item["summary"] = dict(profile=history["profile"], sha256=record["checkpoint_sha256"],
+                           input_asset_id=(history["input"] or {}).get("asset_id"))
     if history["split"] is None and ("train_windows" in source or "validation_windows" in source):
         history["split"] = {k: source.get(k) for k in ("train_windows", "validation_windows")}
     if history["metrics"] is None and web:

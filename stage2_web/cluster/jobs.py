@@ -113,19 +113,21 @@ def _public(value):
 def validate_spec(spec):
     _fields(spec, ("format", "target_node_id", "kind", "inputs", "params"))
     _require(spec["format"] == FORMAT and grants.node_id(spec["target_node_id"]))
-    if spec["kind"] in ("train_single", "train_group"):
-        raise ClusterError("unsupported_kind")
-    _require(spec["kind"] == "generate")
     inputs, params = spec["inputs"], spec["params"]
-    _fields(inputs, (), ("trajectory",))
-    if "trajectory" in inputs:
-        _require(grants.is_digest(inputs["trajectory"]))
-    _fields(params, ("name", "document", "config_sha256", "references"))
-    _require(isinstance(params["name"], str) and len(params["name"]) <= 128)
-    doc, refs = params["document"], params["references"]
-    _require(isinstance(doc, dict) and (doc.get("orbit_source") == "external") == ("trajectory" in inputs))
-    _require(grants.is_digest(params["config_sha256"]) and isinstance(refs, dict)
-             and all(isinstance(k, str) and k and grants.is_digest(v) for k, v in refs.items()))
+    if spec["kind"] in ("train_single", "train_group"):
+        from .training_spec import validate
+        validate(spec["kind"], inputs, params)
+    else:
+        _require(spec["kind"] == "generate")
+        _fields(inputs, (), ("trajectory",))
+        if "trajectory" in inputs:
+            _require(grants.is_digest(inputs["trajectory"]))
+        _fields(params, ("name", "document", "config_sha256", "references"))
+        _require(isinstance(params["name"], str) and len(params["name"]) <= 128)
+        doc, refs = params["document"], params["references"]
+        _require(isinstance(doc, dict) and (doc.get("orbit_source") == "external") == ("trajectory" in inputs))
+        _require(grants.is_digest(params["config_sha256"]) and isinstance(refs, dict)
+                 and all(isinstance(k, str) and k and grants.is_digest(v) for k, v in refs.items()))
     if len(canonical_bytes(spec)) > MAX_SPEC:
         raise ClusterError("invalid_request", 413)
     _require(_public(spec))
@@ -157,12 +159,11 @@ def check_session(conn, node, session, now, interval):
                  (session, now, clash, confirmed, node["node_id"]))
 
 
-def _busy(conn, target):
-    # Hold a new delivery until ACK. Input transfers and completed computations waiting
-    # for publication use their own managers and do not consume the local generation slot.
-    return conn.execute("""SELECT count(*) FROM attempts WHERE node_id=? AND
-                        (state='running' OR (state='preparing' AND
-                         (acked_at IS NULL OR phase='local_queue')))""", (target,)).fetchone()[0]
+def _busy(conn, target, slot="generate"):
+    return conn.execute("""SELECT count(*) FROM attempts a JOIN jobs j USING(job_id)
+                        WHERE a.node_id=? AND (CASE WHEN j.kind='generate' THEN 'generate' ELSE 'train' END)=?
+                        AND (a.state='running' OR (a.state='preparing' AND
+                        (a.acked_at IS NULL OR a.phase='local_queue')))""", (target, slot)).fetchone()[0]
 
 
 def _wait(conn, target, kind, now, interval):
@@ -176,11 +177,38 @@ def _wait(conn, target, kind, now, interval):
     caps = json.loads(target["capabilities"] or "{}")
     if caps.get("protocol_version") != 1 or kind not in caps.get("job_kinds", ()):
         return "target_incompatible"
-    slot = caps["slots"][kind]
-    if (target["free_generate"] == 0 or slot["used"] >= slot["total"]
-            or _busy(conn, target["node_id"]) >= slot["total"]):
+    slot_name = "generate" if kind == "generate" else "train"
+    slot = caps["slots"][slot_name]
+    if slot["used"] >= slot["total"] or _busy(conn, target["node_id"], slot_name) >= slot["total"]:
+        return "target_busy"
+    if slot_name == "train" and caps.get("resources"):
+        from .resources import TRAINING_OVERHEAD_MIB
+        r = caps["resources"]
+        if (r["cpu_reserved"] >= r["cpu_total"] or r["waiting"]
+                or r["memory_total_mib"] - r["memory_reserved_mib"] < TRAINING_OVERHEAD_MIB):
+            return "target_resources"
+    if target["free_" + slot_name] == 0:
         return "target_busy"
     return "waiting_claim"
+
+
+def _reject_over_budget(conn, target, now, interval):
+    """Reject a known impossible reservation even when this node cannot claim a minimal training job."""
+    caps = json.loads(target["capabilities"] or "{}")
+    resources = caps.get("resources")
+    if (not resources or caps.get("protocol_version") != 1 or target["revoked"] or
+            "execute" not in json.loads(target["permissions"]) or target["last_seen"] is None or
+            now - target["last_seen"] > 3 * interval):
+        return
+    from .resources import TRAINING_OVERHEAD_MIB
+    for kind in ("train_single", "train_group"):
+        if kind in caps["job_kinds"]:
+            conn.execute("""UPDATE jobs SET status='failed',wait_reason='resource_exceeds_budget',updated_at=?
+                            WHERE target_node_id=? AND status='queued' AND kind=? AND
+                            (json_extract(spec,'$.params.training.threads') > ? OR
+                             json_extract(spec,'$.params.training.cache_mib') > ?)""",
+                         (now, target["node_id"], kind, resources["cpu_total"],
+                          resources["memory_total_mib"] - TRAINING_OVERHEAD_MIB))
 
 
 def _job(conn, jid):
@@ -225,6 +253,9 @@ def submit(conn, node, body, now, interval):
                         kind,spec,status,wait_reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                      (jid, node["node_id"], rid, digest, target["node_id"], spec["kind"], encoded.decode(),
                       status, _wait(conn, target, spec["kind"], now, interval), now, now))
+        if spec["kind"] != "generate":
+            _reject_over_budget(conn, target, now, interval)
+            status = _job(conn, jid)["status"]
     return {"job_id": jid, "request_id": rid, "request_sha256": digest, "created": existing is None, "status": status}
 
 
@@ -236,7 +267,15 @@ def _summary(conn, row, now, interval, *, spec=False):
         del doc["spec"]
     doc["cancel_requested"] = bool(doc["cancel_requested"])
     doc["result"] = json.loads(doc["result"]) if doc["result"] else None
-    doc["status"] = _status(row, _attempt(conn, row), now)
+    attempt = _attempt(conn, row)
+    doc["status"] = _status(row, attempt, now)
+    if row["kind"] != "generate" and attempt:
+        latest = conn.execute("""SELECT json_extract(payload,'$.summary') FROM attempt_events
+                               WHERE attempt_id=? AND json_type(payload,'$.summary')='object'
+                               ORDER BY event_seq DESC LIMIT 1""", (attempt["attempt_id"],)).fetchone()
+        doc["summary"] = json.loads(latest[0]) if latest else None
+    if doc["status"] == "failed" and doc["wait_reason"] == "resource_exceeds_budget":
+        doc["reason"] = doc["wait_reason"]
     if doc["status"] == "queued":
         node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (row["target_node_id"],)).fetchone()
         doc["wait_reason"] = _wait(conn, node, row["kind"], now, interval)
@@ -338,21 +377,32 @@ def renew_leases(conn, nid, entries, now, interval):
 
 def claim(conn, node, body, now, interval):
     _protocol(body, ("session_id", "cursor", "active", "free"))
-    _fields(body["free"], ("generate",))
-    free, cursor = body["free"]["generate"], body["cursor"]
-    _require(_uint(free) and _uint(cursor))
+    _fields(body["free"], ("generate",), ("train",))
+    free, cursor = body["free"], body["cursor"]
+    _require(all(_uint(v) for v in free.values()) and _uint(cursor))
     active = _active_list(body["active"])
     nid = node["node_id"]
     check_session(conn, node, body["session_id"], now, interval)
     notices = renew_leases(conn, nid, active, now, interval)
-    conn.execute("UPDATE nodes SET free_generate=? WHERE node_id=?", (free, nid))
+    conn.execute("UPDATE nodes SET free_generate=?, free_train=? WHERE node_id=?",
+                 (free["generate"], free.get("train", 0), nid))
     node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (nid,)).fetchone()
-    if free and _wait(conn, node, "generate", now, interval) == "waiting_claim":
-        slot = json.loads(node["capabilities"])["slots"]["generate"]
-        free = min(free, slot["total"] - max(slot["used"], _busy(conn, nid)))
-        queue = conn.execute("""SELECT job_id,current_attempt FROM jobs WHERE target_node_id=?
-                              AND status='queued' AND kind='generate' ORDER BY created_at,rowid LIMIT ?""",
-                             (nid, free)).fetchall()
+    _reject_over_budget(conn, node, now, interval)
+    for slot_name, kinds in (("generate", ("generate",)), ("train", ("train_single", "train_group"))):
+        available = free.get(slot_name, 0)
+        if not available:
+            continue
+        slot = json.loads(node["capabilities"] or "{}").get("slots", {}).get(slot_name, {})
+        limit = min(available, slot.get("total", 0) - max(slot.get("used", 0), _busy(conn, nid, slot_name)))
+        if limit <= 0:
+            continue
+        allowed = [kind for kind in kinds if _wait(conn, node, kind, now, interval) == "waiting_claim"]
+        if not allowed:
+            continue
+        placeholders = ",".join("?" for _ in allowed)
+        queue = conn.execute(f"""SELECT job_id,current_attempt FROM jobs WHERE target_node_id=?
+                             AND status='queued' AND kind IN ({placeholders}) ORDER BY created_at,rowid LIMIT ?""",
+                             (nid, *allowed, limit)).fetchall()
         for job in queue:
             aid = secrets.token_hex(16)
             fence, sequence = conn.execute("""UPDATE job_counters SET fence=fence+1,delivery_seq=delivery_seq+1
@@ -380,7 +430,7 @@ def claim(conn, node, body, now, interval):
             "stale": [e["attempt_id"] for e in notices if e["state"] in ("stale", "unknown_attempt")]}
 
 
-def _event_payload(event):
+def _event_payload(event, kind="generate"):
     _fields(event, ("seq", "state"), ("phase", "stage", "progress", "reason", "summary", "result"))
     _require(_uint(event["seq"]) and event["seq"] > 0 and event["state"] in ("accepted", *ACTIVE, *TERMINAL))
     if event.get("phase") is not None:
@@ -394,14 +444,22 @@ def _event_payload(event):
         _require(type(event["progress"]) in (float, int) and 0 <= event["progress"] <= 100)
     if event.get("summary") is not None:
         _require(isinstance(event["summary"], dict) and len(canonical_bytes(event["summary"])) <= 65536)
+        if kind != "generate" and event["state"] == "running":
+            from .training_spec import validate_progress
+            validate_progress(kind, event["summary"])
     if event.get("result") is not None:
         result = event["result"]
-        _fields(result, ("node_id", "local_id"), ("assets", "assets_reason"))
+        if kind != "generate":
+            _require(event["state"] in TERMINAL)
+            from .training_spec import validate_result
+            validate_result(kind, result, event["state"])
+        else:
+            _fields(result, ("node_id", "local_id"), ("assets", "assets_reason"))
         _require(grants.node_id(result["node_id"]) and _id(result["local_id"]))
-        if result.get("assets") is not None:
+        if kind == "generate" and result.get("assets") is not None:
             _fields(result["assets"], ("generation_result",), ("dataset", "trajectory"))
             _require(all(grants.is_digest(v) for v in result["assets"].values()))
-        if "assets_reason" in result:
+        if kind == "generate" and "assets_reason" in result:
             _require(result.get("assets") is None and result["assets_reason"] == "inventory_pending")
     data = canonical_bytes(event)
     _require(_public(event))
@@ -419,12 +477,12 @@ def record_events(conn, node, aid, body, now, interval):
     _protocol(body, ("session_id", "fence", "local_id", "events"))
     lid, batch, fence = body["local_id"], body["events"], body["fence"]
     _require(_id(lid) and _uint(fence) and fence > 0 and isinstance(batch, list) and batch)
-    packets = [_event_payload(e) for e in batch]
     attempt = conn.execute("SELECT * FROM attempts WHERE attempt_id=? AND node_id=?", (aid, node["node_id"])).fetchone()
     if attempt is None:
         raise ClusterError("unknown_attempt", 404)
     check_session(conn, node, body["session_id"], now, interval)
     job = _job(conn, attempt["job_id"])
+    packets = [_event_payload(e, job["kind"]) for e in batch]
     if job["current_attempt"] != attempt["number"] or fence != attempt["fence"] or job["status"] == "queued":
         _audit(conn, aid, body, "stale_fence", now)
     if attempt["local_id"] and attempt["local_id"] != lid:
@@ -436,6 +494,8 @@ def record_events(conn, node, aid, body, now, interval):
     for event, packet in zip(batch, packets):
         if event.get("result") is not None:
             _require(event["result"]["node_id"] == node["node_id"] and event["result"]["local_id"] == lid)
+            if job["kind"] != "generate":
+                _require(event["result"]["assets"] == json.loads(job["spec"])["inputs"])
         seq = event["seq"]
         if seq <= last:
             prior = new.get(seq)
@@ -483,7 +543,7 @@ def cancel(conn, node, jid, body, now):
     _protocol(body, ())
     job = _owned_job(conn, node, jid)
     status = job["status"]
-    if status in ("running", "publishing"):
+    if job["kind"] == "generate" and status in ("running", "publishing"):
         raise ClusterError("cancel_unsupported_running", 409)
     if status not in TERMINAL:
         status = "cancelled" if status == "queued" else status

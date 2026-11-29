@@ -32,6 +32,16 @@ CREATE TABLE job_inputs(job_id TEXT NOT NULL,asset_id TEXT NOT NULL,kind TEXT NO
 FINISHED = {"succeeded", "failed", "cancelled", "stale"}
 
 
+def _temporary_storage_error(error):
+    if isinstance(error, PermissionError):
+        return getattr(error, "winerror", None) in (5, 32, 33)
+    if isinstance(error, sqlite3.OperationalError):
+        code = getattr(error, "sqlite_errorcode", 0) & 0xff
+        return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(error).lower() in (
+            "database is locked", "database table is locked", "database is busy", "database schema is locked")
+    return False
+
+
 class Execution:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -41,6 +51,7 @@ class Execution:
         self.stop = threading.Event()
         self.thread = None
         self.initial_journal = None
+        self.storage_errors = {}
         with db.transaction(self.path) as conn:
             conn.execute("UPDATE execution_cursor SET session_id=?", (self.session_id,))
 
@@ -104,6 +115,8 @@ class Execution:
             current = conn.execute("SELECT state FROM execution_inbox WHERE attempt_id=?", (key,)).fetchone()
             if current[0] not in FINISHED:
                 self._append(conn, key, state, **fields)
+        if state in FINISHED:
+            self.storage_errors.pop(key, None)
 
     def reserve(self, response):
         """같은 트랜잭션에 시도별 로컬 ID, 첫 이벤트, 수령 커서를 기록한다."""
@@ -149,8 +162,13 @@ class Execution:
             cursor = conn.execute("SELECT delivery_seq FROM execution_cursor").fetchone()[0]
         active = self.active()
         busy = self.runtime.store.generation_busy()
+        from .resources import TRAINING_OVERHEAD_MIB
+        training = getattr(self.runtime, "training", None)
+        ledger = getattr(self.runtime.store, "resources", None)
+        free_train = training is not None and ledger is not None and not training.training_busy() and ledger.available(
+            1, TRAINING_OVERHEAD_MIB)
         response = self.runtime.agent.relay("/v1/claims", dict(protocol_version=1, session_id=self.session_id,
-            cursor=cursor, active=active, free={"generate": int(not busy)}))
+            cursor=cursor, active=active, free={"generate": int(not busy), "train": int(free_train)}))
         with self.lock:
             self.reserve(response)
 
@@ -220,9 +238,15 @@ class Execution:
             cluster = record.get("cluster") or {}
             if (cluster.get("attempt_id"), cluster.get("request_sha256")) != (row["attempt_id"], row["request_sha256"]):
                 raise ClusterError("local_id_mismatch")
-        if row["cancel_requested"] and (record is None or store.cancel_queued(local_id)):
-            self.event(row, "cancelled")
-            return
+        training = row["kind"] in ("train_single", "train_group")
+        if row["cancel_requested"]:
+            if record is None or (not training and store.cancel_queued(local_id)):
+                self.event(row, "cancelled")
+                return
+            if training and record["status"] in ("queued", "running", "cancelled"):
+                if not store.cancel_cluster(local_id):
+                    return
+                record = store.find_cluster(local_id)
         if record is None:
             if row["state"] == "reserved":
                 with db.transaction(self.path, write=False) as conn:
@@ -240,12 +264,21 @@ class Execution:
             return
         if row["state"] in ("reserved", "preparing"):
             self.event(row, "preparing", phase="local_queue", local_state="registered")
+        if training:
+            self._advance_training(row, record, publish)
+            return
         status = record["status"]
-        if status == "failed":
+        if status == "queued":
+            ledger = getattr(store, "resources", None)
+            waiting = ledger.waiting_for(local_id) if ledger else None
+            if waiting:
+                self.event(row, "preparing", phase="local_queue", local_state="registered",
+                           reason="resource_wait", summary=waiting)
+        elif status == "failed":
             if record.get("cancelled"):
                 self.event(row, "cancelled")
             else:
-                reason = "interrupted" if record.get("interrupted") else "generation_failed"
+                reason = record.get("reason") or ("interrupted" if record.get("interrupted") else "generation_failed")
                 self.event(row, "failed", reason=reason, summary={"error": _public_error(record.get("error"))})
         elif status == "running":
             if row["state"] != "running" or time.time() - row["updated_at"] >= 1:
@@ -261,6 +294,41 @@ class Execution:
             if result is not None:
                 self.event(row, "succeeded", **result)
 
+    def _advance_training(self, row, record, publish):
+        from .training_exec import progress
+
+        status = record["status"]
+        children = record.get("jobs", [record])
+        if status == "queued":
+            ledger = self.runtime.store.resources
+            waiting = next((info for child in children if (info := ledger.waiting_for(child["id"]))), None)
+            reason, summary = None, None
+            if waiting:
+                reason, summary = "resource_wait", waiting
+            else:
+                preceding = self.runtime.training.queue_predecessor(record["id"])
+                if preceding is not None:
+                    reason, summary = "training_queue", {"preceding_local_id": preceding}
+            self.event(row, "preparing", phase="local_queue", local_state="registered", reason=reason, summary=summary)
+        elif status == "running":
+            if row["state"] != "running" or time.time() - row["updated_at"] >= 1:
+                self.event(row, "running", summary=progress(record))
+        elif status in ("done", "failed", "cancelled"):
+            if not self.runtime.training.settled(record["id"]):
+                return
+            if row["state"] != "publishing":
+                if status == "done" and row["state"] != "running":
+                    self.event(row, "running", summary=progress(record))
+                self.event(row, "publishing")
+                return
+            outcome = publish(self.runtime, row)
+            if outcome is not None:
+                reason = None
+                if status == "failed":
+                    reason = ("resource_exceeds_budget" if any(c.get("reason") == "resource_exceeds_budget"
+                                                               for c in children) else "training_failed")
+                self.event(row, "succeeded" if status == "done" else status, reason=reason, **outcome)
+
     def reconcile(self):
         with self.lock:
             for row in self.rows(active_only=True):
@@ -268,8 +336,22 @@ class Execution:
                     self.advance(row)
                 except ClusterError as err:
                     self.event(row, "failed", reason=err.reason, summary=err.details or None)
-                except (ValueError, OSError, KeyError):
+                except (ValueError, OSError, KeyError, sqlite3.OperationalError) as err:
+                    transient = _temporary_storage_error(err)
+                    key = row["attempt_id"]
+                    now = time.monotonic()
+                    elapsed, last = self.storage_errors.get(key, (0, None))
+                    elapsed += now - last if last is not None else 0
+                    if transient and elapsed < 60:
+                        self.storage_errors[key] = elapsed, now
+                        continue
                     self.event(row, "failed", reason="local_storage_error")
+                    self.storage_errors.pop(key, None)
+                else:
+                    key = row["attempt_id"]
+                    if key in self.storage_errors:
+                        elapsed, last = self.storage_errors[key]
+                        self.storage_errors[key] = elapsed + (time.monotonic() - last if last is not None else 0), None
 
     def start(self):
         def observe():

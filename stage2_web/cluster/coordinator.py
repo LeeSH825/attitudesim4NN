@@ -47,7 +47,7 @@ CREATE TABLE transfer_grants(
     issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, generation INTEGER NOT NULL);
 """, jobs.MIGRATION, """
 ALTER TABLE nodes ADD COLUMN confirmed_session_conflict_at REAL;
-""")
+""", "ALTER TABLE nodes ADD COLUMN free_train INTEGER;")
 
 
 @contextmanager
@@ -99,10 +99,36 @@ def _counts(values, names):
         raise ClusterError("invalid_request", 400)
 
 
+def _resource_capacity(report):
+    counts = ("cpu_total", "cpu_reserved", "memory_total_mib", "memory_reserved_mib")
+    _schema(report, (*counts, "waiting"))
+    _counts({k: report[k] for k in counts}, counts)
+    if (not report["cpu_total"] or not report["memory_total_mib"] or
+            report["cpu_reserved"] > report["cpu_total"] or report["memory_reserved_mib"] > report["memory_total_mib"] or
+            not isinstance(report["waiting"], list)):
+        raise ClusterError("invalid_request")
+
+    def owner(item):
+        if (item["kind"] not in ("generate", "training", "evaluation", "sensor_replay") or
+                not jobs._id(item["local_id"])):
+            raise ClusterError("invalid_request")
+
+    needs = ("cpu_needed", "cpu_free", "memory_needed_mib", "memory_free_mib")
+    for entry in report["waiting"]:
+        _schema(entry, ("kind", "local_id", *needs, "holders"))
+        _counts({k: entry[k] for k in needs}, needs)
+        owner(entry)
+        if not isinstance(entry["holders"], list):
+            raise ClusterError("invalid_request")
+        for item in entry["holders"]:
+            _schema(item, ("kind", "local_id"))
+            owner(item)
+
+
 def _capabilities(body):
     caps = body["capabilities"]
     _schema(caps, ("protocol_version", "app_version", "job_kinds", "slots", "evaluation", "cpu_count",
-                   "cpu_percent", "memory_available", "disk_free", "reference_data"))
+                   "cpu_percent", "memory_available", "disk_free", "reference_data"), ("resources",))
     # The heartbeat envelope must speak v1. A peer can still advertise a different
     # execution protocol; keep it online and explain why it cannot claim a v1 job.
     if type(caps["protocol_version"]) is not int or not 1 <= caps["protocol_version"] < 2**31:
@@ -117,6 +143,8 @@ def _capabilities(body):
     for slot in caps["slots"].values():
         _counts(slot, ("total", "used"))
     _counts(caps["evaluation"], ("used", "reserved"))
+    if "resources" in caps:
+        _resource_capacity(caps["resources"])
     names = ("cpu_count", "memory_available", "disk_free")
     _counts({k: caps[k] for k in names}, names)
     percent = caps["cpu_percent"]
@@ -313,12 +341,15 @@ class Coordinator:
             if not row["revoked"] and seen is not None:
                 state = "offline" if now - seen > 3 * self.interval else "online"
             fields = ("node_id","display_no","label","last_seen","witness_seq","witness_warning")
+            caps = json.loads(row["capabilities"]) if row["capabilities"] else None
             nodes.append({**{k: row[k] for k in fields}, "state": state,
+                          **({"train_wait_reason": jobs._wait(conn, row, "train_single", now, self.interval)}
+                             if caps and "resources" in caps else {}),
                           "duplicate_session": row["confirmed_session_conflict_at"] is not None,
                           "last_session_conflict_at": (row["last_session_conflict_at"] if row["last_session_conflict_at"] is not None
                                                        else row["confirmed_session_conflict_at"]),
                           "permissions": json.loads(row["permissions"]),
-                          "capabilities": json.loads(row["capabilities"]) if row["capabilities"] else None})
+                          "capabilities": caps})
         return {"nodes": nodes}
 
     def _revoke_cert(self, conn, cfg, cert, reason):

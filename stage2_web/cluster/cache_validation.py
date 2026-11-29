@@ -17,6 +17,7 @@ MAX_BYTES = 128 << 30
 MAX_FILE = 8 << 30
 MAX_JSON = MAX_MANIFEST = 64 << 20
 MAX_NPY_ENTRIES = 256
+MAX_MODEL = 512 << 20
 MAX_ARRAY_BYTES = 512 << 20
 MAX_NPZ_BYTES = 2 << 30
 MAX_NPY_HEADER = 16 << 10
@@ -50,8 +51,33 @@ class CacheValidationError(ValueError):
         super().__init__(reason)
 
 
+def model_origin(manifest, origin):
+    """Bind the original run identifier to the verified checkpoint and completion marker."""
+    from .artifacts import validate_model_id
+    from .grants import node_id
+
+    try:
+        run_id = validate_model_id(origin["run_id"])
+        nid = origin["node_id"]
+        if not node_id(nid):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise CacheValidationError("protocol_error") from None
+    web = run_id.startswith("web_stage9/")
+    selected = "pretrain_selected.pt" if manifest["schema"] == "stage9-sensor/1" else "best.pt"
+    files = {f["path"]: f for f in manifest["files"]}
+    expected = {"config.json", selected}
+    if web:
+        expected.add("web_result.json")
+    if files.keys() != expected:
+        raise CacheValidationError("protocol_error")
+    return dict(node_id=nid, run_id=run_id, web=web, marker=web, sha256=files[selected]["sha256"])
+
+
 def check_limits(manifest):
     files = manifest["files"]
+    if manifest.get("kind") == "training_result" and any(f["bytes"] > MAX_MODEL for f in files):
+        raise CacheValidationError("limit_exceeded")
     if manifest.get("kind") == "trajectory" and (len(files) != 1 or files[0]["bytes"] > MAX_ARRAY_BYTES):
         raise CacheValidationError("limit_exceeded")
     if (len(files) > MAX_FILES or sum(row["bytes"] for row in files) > MAX_BYTES
@@ -262,7 +288,7 @@ def verify_tree(root, manifest, lease):
     check_limits(manifest)
     files = manifest["files"]
     hashes = {row["path"]: row["sha256"] for row in files}
-    if tree_files(root) != hashes.keys() or (manifest["kind"] != "trajectory" and "manifest.json" not in hashes):
+    if tree_files(root) != hashes.keys() or (manifest["kind"] in ("dataset", "collection") and "manifest.json" not in hashes):
         raise CacheValidationError("unsupported_path")
     signatures = []
     for row in files:
@@ -281,6 +307,14 @@ def verify_tree(root, manifest, lease):
         deps = manifest["dependencies"]
         if manifest["kind"] == "trajectory" and not deps and set(hashes) == {"trajectory.npy"}:
             check_trajectory(root / "trajectory.npy")
+        elif manifest["kind"] == "training_result" and not deps:
+            selected = "pretrain_selected.pt" if manifest["schema"] == "stage9-sensor/1" else "best.pt"
+            expected = {"config.json", selected}
+            if set(hashes) not in (expected, expected | {"web_result.json"}):
+                raise CacheValidationError("protocol_error")
+            for name in hashes:
+                if name.endswith(".json") and not isinstance(json.loads((root / name).read_bytes()), dict):
+                    raise CacheValidationError("protocol_error")
         elif manifest["kind"] == "dataset" and not deps:
             restriction = _dataset(root, json.loads((root / "manifest.json").read_bytes()), hashes)
         elif manifest["kind"] == "collection":

@@ -98,7 +98,7 @@ class JobLedgerCases(unittest.TestCase):
         for bad in (float("nan"), float("inf"), float("-inf"), -0.0, (1,), b"x", {3: None}):
             self.reject("invalid_request", 400, jobs.canonical_bytes, [bad])
         for kind in ("train_single", "train_group", "other"):
-            self.reject("invalid_request" if kind == "other" else "unsupported_kind",
+            self.reject("invalid_request",
                         400, self.submit, kind=kind)
         self.assertFalse(self.get("jobs")["jobs"])
         created = self.post("jobs", self.body)

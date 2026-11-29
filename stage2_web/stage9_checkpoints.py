@@ -1,6 +1,7 @@
 """프로젝트 runs 아래에서 9단계가 선택한 센서와 Split 가중치를 찾는다."""
 
-from dataclasses import asdict, dataclass
+from contextlib import contextmanager
+from dataclasses import InitVar, asdict, dataclass
 from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
@@ -37,13 +38,17 @@ class Stage9Run:
     manifest_sha256: str
     split_sha256: str
     training_source: dict | None
+    verified_folder: InitVar[Path | None] = None
+
+    def __post_init__(self, verified_folder):
+        object.__setattr__(self, "_folder", verified_folder)
 
     def public(self):
         return asdict(self)
 
     @property
     def path(self):
-        path = _run_folder(self.id) / self.filename
+        path = (self._folder or _run_folder(self.id)) / self.filename
         _signature(path)
         return path
 
@@ -67,8 +72,8 @@ def _run_folder(identifier):
     return path
 
 
-def _web_result(folder):
-    if folder.relative_to(RUNS).parts[0] == "web_stage9":
+def _web_result(folder, web):
+    if web:
         path = folder / "web_result.json"
         if not path.is_file():
             raise ValueError("웹 학습이 완료되어 선택된 가중치가 준비될 때까지 기다리세요.")
@@ -139,10 +144,9 @@ def _archived_selection(folder, digest):
 
 
 @lru_cache(maxsize=64)
-def _inspect(folder, filename, config_sig, model_sig, recover_width=True):
+def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, recover_width):
     import torch
 
-    identifier = folder.relative_to(RUNS).as_posix()
     cfg = _read_json(folder / "config.json", config_sig)
     data = (folder / filename).read_bytes()
     digest = sha256(data).hexdigest()
@@ -173,32 +177,56 @@ def _inspect(folder, filename, config_sig, model_sig, recover_width=True):
         label = "MEKF · 센서 사전학습"
     profile = cfg["dataset"]["profile"]
     profile_filename(profile)
-    result = _web_result(folder)
+    result = _read_json(folder / "web_result.json", marker_sig) if marker_sig else None
     name = (result or {}).get("name") or identifier
     return Stage9Run(
         identifier, f"{label} ({name})", filename, profile, kind, sensor_nn, features, joint,
         cfg["warmup"] if joint else 0, _training_width(cfg, folder) if recover_width or "window_s" in cfg else None,
         cfg["pretrain_updates"] if sensor_nn else 0,
         selected, best_round, digest, cfg["dataset"]["manifest_sha256"], cfg["dataset"]["split_sha256"],
-        cfg.get("training_source"),
+        cfg.get("training_source"), None if folder == RUNS / identifier else folder,
     )
 
 
 def get_stage9_run(identifier, expected_sha256=None, *, recover_width=True):
     """recover_width=False restricts historical recovery to records inside the selected run."""
-    folder = _run_folder(identifier)
+    return inspect_checkpoint(_run_folder(identifier), identifier=identifier, web=identifier.split("/")[0] == "web_stage9",
+                              expected_sha256=expected_sha256, recover_width=recover_width)
+
+
+def inspect_checkpoint(folder, *, identifier, web, expected_sha256=None, recover_width=False):
+    """Inspect model bytes inside the leased directory. Local history recovery is opt-in."""
     try:
-        _web_result(folder)
+        _web_result(folder, web)
+        marker_sig = _signature(folder / "web_result.json") if web else None
         config_path = folder / "config.json"
         config_sig = _signature(config_path)
         cfg = _read_json(config_path, config_sig)
         filename = "best.pt" if "sensor_nn" in cfg else "pretrain_selected.pt"
-        item = _inspect(folder, filename, config_sig, _signature(folder / filename), recover_width)
+        item = _inspect(folder, identifier, filename, config_sig, _signature(folder / filename), marker_sig, recover_width)
     except (OSError, ImportError, EOFError, UnpicklingError, LookupError, AttributeError, TypeError, RuntimeError) as exc:
         raise ValueError(f"9단계 실행 {identifier}의 선택 가중치와 학습 설정을 읽을 수 없습니다.") from exc
     if expected_sha256 is not None and expected_sha256 != item.checkpoint_sha256:
         raise ValueError("선택한 9단계 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
     return item
+
+
+@dataclass(frozen=True)
+class ModelAsset:
+    run: Stage9Run
+    path: Path
+    origin: dict
+
+
+@contextmanager
+def stage9_asset(store, asset_id, expected_sha256):
+    """Keep a verified model leased until its last consumer has finished."""
+    with store.asset_resolver.lease(asset_id, "training_result") as (root, info, _):
+        origin = info["origin"]
+        if origin["sha256"] != expected_sha256 or (origin["web"] and not origin["marker"]):
+            raise ValueError("선택한 9단계 가중치의 출처나 SHA-256이 다릅니다.")
+        run = inspect_checkpoint(root, identifier=origin["run_id"], web=origin["web"], expected_sha256=expected_sha256)
+        yield ModelAsset(run, root / run.filename, dict(origin))
 
 
 def stage9_catalog():

@@ -1,5 +1,7 @@
 """9단계 웹 학습 요청, 실행 이력과 진행 상태. 학습별 NN·난수·스레드는 자식 프로세스에 둔다."""
 
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
@@ -37,7 +39,7 @@ def _integer(params, key, minimum):
     return value
 
 
-def _settings(payload, source, *, auto_warmup=False):
+def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
     name = payload.get("name", "")
     if not isinstance(name, str) or len(name) > 100:
         raise ValueError("학습 이름은 100자 이내로 지정하세요.")
@@ -59,15 +61,19 @@ def _settings(payload, source, *, auto_warmup=False):
         expected = payload.get("pretrained_sha256")
         if not isinstance(expected, str) or len(expected) != 64:
             raise ValueError("선택한 사전학습 가중치의 SHA-256이 필요합니다.")
-        run = get_stage9_run(pretrained, expected)
-        if run.kind != "sensor" or run.profile != profile:
-            raise ValueError("같은 프로파일의 사전학습 센서를 선택하세요.")
-        if source["kind"] == "dataset":
-            matched = (source["manifest_sha256"], source["split_sha256"]) == (run.manifest_sha256, run.split_sha256)
+        if pretrained_asset is not None:
+            if pretrained != "asset:" + pretrained_asset:
+                raise ValueError("선택한 사전학습 가중치의 자산 ID가 다릅니다.")
         else:
-            matched = (run.public().get("training_source") or {}).get("fingerprint") == source["fingerprint"]
-        if not matched:
-            raise ValueError("같은 데이터와 고정 분할에서 사전학습한 센서를 선택하세요.")
+            run = get_stage9_run(pretrained, expected)
+            if run.kind != "sensor" or run.profile != profile:
+                raise ValueError("같은 프로파일의 사전학습 센서를 선택하세요.")
+            if source["kind"] == "dataset":
+                matched = (source["manifest_sha256"], source["split_sha256"]) == (run.manifest_sha256, run.split_sha256)
+            else:
+                matched = (run.public().get("training_source") or {}).get("fingerprint") == source["fingerprint"]
+            if not matched:
+                raise ValueError("같은 데이터와 고정 분할에서 사전학습한 센서를 선택하세요.")
         params.update(pretrained=pretrained, pretrained_sha256=expected)
     params["pretrain_updates"] = (_integer(payload, "pretrain_updates", int(mode == "sensor"))
                                   if mode != "raw" and pretrained is None else None)
@@ -85,8 +91,8 @@ def _settings(payload, source, *, auto_warmup=False):
     return params
 
 
-def _job(params, source):
-    key = uuid4().hex
+def _job(params, source, key=None):
+    key = key or uuid4().hex
     return dict(id=key, name=params["name"], run_id=f"web_stage9/{key}", status="queued", request=params,
                 source=source, created_at=datetime.now(timezone.utc).isoformat())
 
@@ -181,6 +187,9 @@ class TrainingJobs:
         self.records = {}
         self.groups = {}
         self.active = None
+        self.dispatching = set()
+        self.withheld = set()
+        self.input_leases = {}
         self.closing = False
         for path in sorted(self.folder.glob("*/job.json")):
             if IDENTIFIER.fullmatch(path.parent.name):
@@ -213,21 +222,87 @@ class TrainingJobs:
                     except (OSError, ValueError, KeyError, TypeError):
                         pass
                 self._update(key, status="failed", error="서버가 학습 중 종료되었습니다.")
+            for local_id in list(self.input_leases):
+                self._release_finished_inputs(local_id)
 
-    def open_queue(self):
-        def queue_order(job):
-            group = self.groups.get(job.get("group_id"))
-            if group:
-                return group["created_at"], group["id"], job["method"]
-            return job["created_at"], job["id"], ""
+    def _queue_order(self, job):
+        group = self.groups.get(job.get("group_id"))
+        if group:
+            return group["created_at"], group["id"], job["method"]
+        return job["created_at"], job["id"], ""
 
+    def _recover_input_leases(self, owner, resolver):
+        if owner in self.input_leases:
+            return True
+        record = self.groups.get(owner) or self.records[owner]
+        source = record["source"]
+        with ExitStack() as pins:
+            try:
+                pins.enter_context(resolver.lease(source.get("asset_id"), source["kind"]))
+                model = record.get("request", {}).get("pretrained")
+                if model and model.startswith("asset:"):
+                    pins.enter_context(resolver.lease(model[6:], "training_result"))
+            except FileNotFoundError:
+                return False
+            self.retain_inputs(owner, pins)
+            return True
+
+    def restore_inputs(self, resolver, attempts):
+        """Pin unfinished owners after cache recovery and before serving cache removal."""
+        with self.lock:
+            # cache.start() removed the old process's lease tokens. Retrying
+            # service startup on this manager must rebuild them as well.
+            while self.input_leases:
+                _, old = self.input_leases.popitem()
+                old.close()
+            for attempt in attempts:
+                if attempt["kind"] not in ("train_single", "train_group"):
+                    continue
+                owner = attempt["local_id"]
+                record = self.groups.get(owner) or self.records.get(owner)
+                if record is None:
+                    continue
+                cluster = record.get("cluster") or {}
+                if any(cluster.get(k) != attempt[k] for k in ("attempt_id", "request_sha256")):
+                    continue
+                if any(j["status"] in ("queued", "running") for j in record.get("jobs", [record])):
+                    self._recover_input_leases(owner, resolver)
+
+    def _dispatch_recovered(self, key):
+        job = self.records[key]
+        if job["status"] != "queued":
+            return
+        if "cluster" in job:
+            owner = job.get("group_id") or key
+            resolver = getattr(self.store, "asset_resolver", None)
+            if resolver is None:
+                self.withheld.add(key)
+                return
+            if not self._recover_input_leases(owner, resolver):
+                self._update(key, status="failed", error="복구할 학습 입력 또는 사전학습 모델 사본을 찾을 수 없습니다.")
+                return
+        self.pool.submit(self._run, key)
+
+    def open_queue(self, *, cluster_ids=None):
         with self.lock:
             if self.pool is not None:
                 return
             self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage9")
-            for job in sorted(self.records.values(), key=queue_order):
+            for job in sorted(self.records.values(), key=self._queue_order):
                 if job["status"] == "queued":
-                    self.pool.submit(self._run, job["id"])
+                    owner = job.get("group_id") or job["id"]
+                    if cluster_ids is not None and "cluster" in job and owner not in cluster_ids:
+                        self.withheld.add(job["id"])
+                    else:
+                        self._dispatch_recovered(job["id"])
+
+    def resume_cluster(self, local_ids):
+        with self.lock:
+            for key in sorted(self.withheld, key=lambda k: self._queue_order(self.records[k])):
+                job = self.records[key]
+                if (job.get("group_id") or key) in local_ids:
+                    self.withheld.remove(key)
+                    self._dispatch_recovered(key)
 
     def _update(self, key, **changes):
         with self.lock:
@@ -260,12 +335,21 @@ class TrainingJobs:
         for key in changed:
             inventory_changed(self.store, "training", key)
 
-    def create_group(self, payload):
+    def create_group(self, payload, *, cluster=None):
         with training_source(self.store, payload.get("source_kind"), payload.get("source_id")) as (source, _, _):
             group = _group_plan(payload, source)
         with self.lock:
+            if cluster is not None:
+                if group["id"] in self.records:
+                    from .cluster.errors import ClusterError
+                    raise ClusterError("local_id_mismatch")
+                group["cluster"] = dict(cluster)
+                for job in group["jobs"]:
+                    job["cluster"] = dict(cluster)
             existing = self.groups.get(group["id"])
             if existing:
+                if cluster is not None:
+                    self._check_attempt(existing, cluster)
                 if existing["request_sha256"] != group["request_sha256"]:
                     raise CollectionConflictError("이미 저장한 학습 요청 ID의 기법, 설정 또는 입력이 다릅니다.")
                 return self.get_group(group["id"])
@@ -300,6 +384,7 @@ class TrainingJobs:
             self._save_group(dict(group, jobs=jobs))
             if self.active and self.records[self.active[0]].get("group_id") == key and self.active[1].poll() is None:
                 self.active[1].terminate()
+            self._release_finished_inputs(key)
             return self.get_group(key)
 
     def list(self):
@@ -319,13 +404,13 @@ class TrainingJobs:
             filename = "pretrain_selected.pt" if job["request"]["mode"] == "sensor" else "best.pt"
             if not (marker.parent / "config.json").is_file() or not (marker.parent / filename).is_file():
                 raise ValueError("학습 완료에 필요한 선택 가중치 또는 설정이 없습니다.")
-            if "checkpoint_sha256" in result or "group_id" in job:
+            if "checkpoint_sha256" in result or "group_id" in job or "cluster" in job:
                 digest = sha256_file(marker.parent / filename)
                 if result.get("checkpoint_sha256", digest) != digest:
                     raise ValueError("학습 완료 후 선택된 가중치가 변경되었습니다.")
-                if "group_id" in job:
+                if "group_id" in job or "cluster" in job:
                     result["checkpoint_sha256"] = digest
-            if not marker.is_file() or "group_id" in self.records[key]:
+            if not marker.is_file() or "group_id" in job or "cluster" in job:
                 write_json(marker, result)
             self._update(key, status="done", result=result)
 
@@ -341,16 +426,114 @@ class TrainingJobs:
                                       round=training.get("round"), val_rms=val.get("mean_rms_deg"))
         return record
 
-    def submit(self, payload):
+    @staticmethod
+    def _check_attempt(record, cluster):
+        from .cluster.errors import ClusterError
+        prior = record.get("cluster") or {}
+        if any(prior.get(k) != cluster[k] for k in ("attempt_id", "request_sha256")):
+            raise ClusterError("local_id_mismatch")
+
+    def find_cluster(self, local_id):
+        with self.lock:
+            if local_id in self.groups:
+                return self.get_group(local_id)
+            if local_id in self.records:
+                return self.get(local_id)
+            return None
+
+    def training_busy(self):
+        with self.lock:
+            return bool(self.dispatching or any(key not in self.withheld and job["status"] in ("queued", "running")
+                                                for key, job in self.records.items()))
+
+    def queue_predecessor(self, local_id):
+        """Identify the other record occupying the single training executor."""
+        with self.lock:
+            group = self.groups.get(local_id)
+            if group:
+                if any(job["status"] != "queued" for job in group["jobs"]):
+                    return None
+            elif self.records.get(local_id, {}).get("status") != "queued":
+                return None
+            for key in self.dispatching:
+                if key != local_id and self.records[key].get("group_id") != local_id:
+                    return key
+            return None
+
+    def retain_inputs(self, local_id, leases):
+        """Transfer prepared leases to their local owner across queue and group-child gaps."""
+        with self.lock:
+            record = self.groups.get(local_id) or self.records[local_id]
+            children = record.get("jobs", [record])
+            if (local_id not in self.input_leases and not self.closing and
+                    any(j["status"] in ("queued", "running") for j in children)):
+                self.input_leases[local_id] = leases.pop_all()
+
+    def _release_finished_inputs(self, local_id):
+        if local_id not in self.input_leases or not self.settled(local_id):
+            return
+        record = self.groups.get(local_id) or self.records[local_id]
+        if all(j["status"] not in ("queued", "running") for j in record.get("jobs", [record])):
+            self.input_leases.pop(local_id).close()
+
+    def settled(self, local_id):
+        with self.lock:
+            group = self.groups.get(local_id)
+            keys = {job["id"] for job in group["jobs"]} if group else {local_id}
+            return not self.dispatching.intersection(keys)
+
+    def cancel_cluster(self, local_id):
+        """Report cancellation only after the worker has waited and released all leases."""
+        with self.lock:
+            record = self.find_cluster(local_id)
+            if record is None:
+                return True
+            if local_id in self.groups:
+                keys = {job["id"] for job in record["jobs"]}
+                if record["status"] in ("running", "queued"):
+                    self.cancel_group(local_id)
+            else:
+                keys = {local_id}
+                if record["status"] in ("running", "queued"):
+                    self.cancel(local_id)
+            return not self.dispatching.intersection(keys)
+
+    def cancel_queued(self, local_id):
+        return self.cancel_cluster(local_id)
+
+    def submit(self, payload, *, job_id=None, cluster=None, pretrained_asset=None):
+        if job_id is not None or cluster is not None:
+            if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
+                raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")
+        if cluster is not None:
+            with self.lock:
+                existing = self.find_cluster(job_id)
+                if existing is not None:
+                    self._check_attempt(existing, cluster)
+                    return existing
         with training_source(self.store, payload.get("source_kind"), payload.get("source_id")) as (source, _, _):
-            params = _settings(payload, source)
-        job = _job(params, source)
+            params = _settings(payload, source, pretrained_asset=pretrained_asset)
+        job = _job(params, source, job_id)
+        if cluster is not None:
+            job["cluster"] = dict(cluster)
         key = job["id"]
         with self.lock:
             if self.closing:
                 raise ValueError("서버 종료 중에는 새 학습을 시작할 수 없습니다.")
-            (self.folder / key).mkdir()
-            write_json(self.folder / key / "job.json", job)
+            if cluster is None:
+                (self.folder / key).mkdir()
+                write_json(self.folder / key / "job.json", job)
+            else:
+                existing = self.find_cluster(key)
+                if existing is not None:
+                    self._check_attempt(existing, cluster)
+                    return existing
+                from .jobs import _publish_output
+                with TemporaryDirectory(prefix=".submitting-", dir=self.folder) as temp:
+                    staged = Path(temp) / key
+                    staged.mkdir()
+                    write_json(staged / "job.json", job)
+                    _publish_output(staged, self.folder / key)
             self.records[key] = job
             inventory_changed(self.store, "training", key)
             if self.pool is not None:
@@ -363,6 +546,7 @@ class TrainingJobs:
                 self._update(key, status="cancelled")
                 if self.active and self.active[0] == key and self.active[1].poll() is None:
                     self.active[1].terminate()
+            self._release_finished_inputs(self.records[key].get("group_id") or key)
         return self.get(key)
 
     def close(self):
@@ -372,6 +556,10 @@ class TrainingJobs:
                 self.active[1].terminate()
         if self.pool is not None:
             self.pool.shutdown(wait=True, cancel_futures=True)
+        with self.lock:
+            while self.input_leases:
+                _, lease = self.input_leases.popitem()
+                lease.close()
 
     def _run(self, key):
         directory = self.folder / key
@@ -389,16 +577,26 @@ class TrainingJobs:
                         raise ValueError("공통 센서 사전학습이 완료되지 않았습니다.")
                     params = dict(params, pretrained=parent["run_id"], pretrained_sha256=parent["result"]["checkpoint_sha256"],
                                   pretrain_updates=None)
-                self._update(key, status="running", request=params)
+                resources = getattr(self.store, "resources", None)
+                self.dispatching.add(key)
+                if resources is None:
+                    self._update(key, status="running", request=params)
             directory.mkdir(exist_ok=True)
-            with training_source(self.store, params["source_kind"], params["source_id"], stage=directory) as opened:
-                source, root, roots = opened
+            with ExitStack() as leases:
+                source, root, roots = leases.enter_context(training_source(
+                    self.store, params["source_kind"], params["source_id"], stage=directory))
                 if source != self.records[key]["source"]:
                     raise ValueError("대기 중 학습 데이터가 바뀌었습니다. 원본을 확인하고 다시 시작하세요.")
                 worker = dict(source=source, request=params, dataset=str(root), member_roots=roots, output=str(out),
                               result_path=str(directory / "result.json"))
+                if job.get("cluster"):
+                    worker["record_checkpoint_sha256"] = True
                 if dependency:
                     worker["pretrained_path"] = str(self.output / dependency / "pretrain_selected.pt")
+                elif job.get("cluster") and (params.get("pretrained") or "").startswith("asset:"):
+                    from .stage9_checkpoints import stage9_asset
+                    asset = leases.enter_context(stage9_asset(self.store, params["pretrained"][6:], params["pretrained_sha256"]))
+                    worker["pretrained_path"] = str(asset.path)
                 elif params.get("pretrained"):
                     from .stage9_checkpoints import get_stage9_run
                     worker["pretrained_path"] = str(get_stage9_run(params["pretrained"], params["pretrained_sha256"]).path)
@@ -406,26 +604,51 @@ class TrainingJobs:
                 env = os.environ.copy()
                 for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
                     env[var] = str(params["threads"])
+                if resources is not None:
+                    from .cluster.resources import TRAINING_OVERHEAD_MIB
+                    def cancelled():
+                        return self.closing or self.records[key]["status"] == "cancelled"
+                    leases.enter_context(resources.reserve("training", key, params["threads"],
+                        params["cache_mib"] + TRAINING_OVERHEAD_MIB, cancelled=cancelled))
                 with (directory / "worker.log").open("wb") as log:
                     with self.lock:
                         if self.records[key]["status"] == "cancelled":
                             return
                         if self.closing:
                             raise ValueError("서버가 종료되었습니다.")
+                        if resources is not None:
+                            self._update(key, status="running", request=params)
                         process = subprocess.Popen([sys.executable, "-B", "-m", "stage2_web.stage9_worker", str(directory)],
                                                    cwd=PROJECT, env=env, stdin=subprocess.DEVNULL,
                                                    stdout=log, stderr=subprocess.STDOUT,
                                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                         self.active = key, process
-                    code = process.wait()
+                    try:
+                        code = process.wait()
+                    except BaseException:
+                        try:
+                            if process.poll() is None:
+                                process.terminate()
+                        finally:
+                            process.wait()
+                        raise
                 if code:
                     error = directory / "error.json"
                     raise ValueError(read_json(error)["error"] if error.exists() else f"학습 프로세스 종료 코드 {code}")
                 self._finish(key)
         except Exception as exc:
             with self.lock:
-                if self.records[key]["status"] != "cancelled":
-                    self._update(key, status="failed", error=str(exc))
+                status = self.records[key]["status"]
+                if status != "cancelled" and not (self.closing and status == "queued"):
+                    if self.records[key].get("cluster"):
+                        from .cluster.artifact_scanners import _public_error
+                        reason = getattr(exc, "reason", None)
+                        detail = {"reason": reason} if reason == "resource_exceeds_budget" else {}
+                        self._update(key, status="failed", error=_public_error(str(exc)), **detail)
+                    else:
+                        self._update(key, status="failed", error=str(exc))
         finally:
             with self.lock:
+                self.dispatching.discard(key)
                 self.active = None
+                self._release_finished_inputs(self.records[key].get("group_id") or key)
