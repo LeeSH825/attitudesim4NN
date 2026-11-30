@@ -1,7 +1,7 @@
-"""3단계 센서·데이터셋 설정. 값을 바꾼 뒤 새 Python 실행에 적용한다.
+"""센서·데이터셋 설정. 값을 바꾼 뒤 새 Python 실행에 적용한다.
 
 센서별 계수, 온도와 활성 프로파일은 이 폴더의 sensor_model.jsonc에서 편집한다.
-2단계 원본의 시작 UTC는 해당 실행의 run.json에서 읽는다. 메모리 API에는
+데이터 생성 원본의 시작 UTC는 해당 실행의 run.json에서 읽는다. 메모리 API에는
 같은 실행의 epoch_utc를 명시해야 한다.
 """
 
@@ -13,7 +13,7 @@ from .truth import TRUTH_CONFIG
 
 
 # 입력과 출력. 둘 다 지정하면 python -m srcs.datasets 만으로 저장을 시작할 수 있다.
-STAGE2_SOURCE_DIR = None     # 2단계 작업 폴더 또는 results.zip을 푼 폴더
+STAGE2_SOURCE_DIR = None     # 데이터 생성 작업 폴더 또는 results.zip을 푼 폴더
 DATASET_OUTPUT_DIR = None    # 새 폴더 또는 빈 폴더
 SENSOR_MODEL_PATH = Path(__file__).with_name("sensor_model.jsonc")
 RECEIPTS_PATH = Path(__file__).resolve().parents[2] / "data" / "beacon" / "bee1012_bcn_receipts_20261125.csv"
@@ -24,7 +24,7 @@ WEB_DEFAULT_SENSOR_TYPES = ("gyro", "mag")  # 처음 배치할 센서 종류. ()
 WINDOW_S = 600               # 한 창의 길이 [s]. 3600도 지원한다.
 SEED = 11                    # 임무 전체의 기준 시드
 NOISE_SCALE = 1.0
-GYRO_HZ = TRUTH_CONFIG["gyro_rate_hz"]  # 자이로 주파수는 2단계와 함께 truth.py에서 변경한다.
+GYRO_HZ = TRUTH_CONFIG["gyro_rate_hz"]  # 자이로 주파수는 참값 생성과 공유하므로 truth.py에서 변경한다.
 MAG_HZ = TRUTH_CONFIG["mag_rate_hz"]    # v1 데이터셋은 정수 초마다 자력계 1표본을 저장한다.
 
 # 센서 종류별 생성 화면과 저장 형식. 키는 sensor_model.jsonc의 장치별 계수 그룹 이름이다.
@@ -49,7 +49,7 @@ NONLINEAR_REFERENCE_UT = 50.0  # 계수가 정의된 입력 [µT]. 변경 시 JS
 REFERENCE_C = 25.0             # 독립 V5 함수 호출의 기준 온도 [°C]
 
 # 독립 V5 검산을 실행할 때 affine_output의 temperature_config에 하나를 선택해 넘긴다.
-# 3b 확장 모델은 sensor_model.jsonc의 그림자 온도 이력을 사용한다.
+# 센서 데이터셋의 확장 모델은 sensor_model.jsonc의 그림자 온도 이력을 사용한다.
 V5_TEMPERATURE_CONFIGS = {
     "constant": {"kind": "constant", "value_C": 25.0, "reference_C": REFERENCE_C},
     "sinusoid": {"kind": "sinusoid", "mean_C": 25.0, "amplitude_C": 15.0,
@@ -71,11 +71,11 @@ def sensor_types_for_model(*, native):
 
 
 def validate_sensor_settings():
-    """3단계 실행 전에 표본 격자, 물리량과 독립 난수열 번호를 확인한다."""
+    """센서 데이터셋 생성 전에 표본 격자, 물리량과 독립 난수열 번호를 확인한다."""
     if isinstance(GYRO_HZ, bool) or not isinstance(GYRO_HZ, Integral) or GYRO_HZ < 1:
         raise ValueError("자이로 주파수는 양의 정수 Hz여야 합니다.")
     if isinstance(MAG_HZ, bool) or not isinstance(MAG_HZ, Integral) or MAG_HZ != 1:
-        raise ValueError("3단계 v1 형식은 1 Hz 자력계 참값이 필요합니다. configs/truth.py를 확인하세요.")
+        raise ValueError("센서 데이터셋 v1 형식은 1 Hz 자력계 참값이 필요합니다. configs/truth.py를 확인하세요.")
     for name, value in (("EARTH_RADIUS_M", EARTH_RADIUS_M), ("NONLINEAR_REFERENCE_UT", NONLINEAR_REFERENCE_UT)):
         if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value <= 0:
             raise ValueError(f"{name}에는 유한한 양수를 지정해야 합니다.")

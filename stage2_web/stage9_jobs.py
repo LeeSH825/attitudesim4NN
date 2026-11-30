@@ -1,4 +1,4 @@
-"""9단계 웹 학습 요청, 실행 이력과 진행 상태. 학습별 NN·난수·스레드는 자식 프로세스에 둔다."""
+"""웹 학습 요청, 실행 이력과 진행 상태. 학습별 NN·난수·스레드는 자식 프로세스에 둔다."""
 
 from contextlib import ExitStack
 from tempfile import TemporaryDirectory

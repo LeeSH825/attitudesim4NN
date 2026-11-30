@@ -17,7 +17,7 @@ class GyroNet(nn.Module):
 
     def __init__(self, norm):
         super().__init__()
-        # 9단계 시드는 CPU에서 float32로 초기화한 뒤 double로 올리는 순서를 사용한다.
+        # 학습 시드는 CPU에서 float32로 초기화한 뒤 double로 올리는 순서를 사용한다.
         factory = {"device": "cpu", "dtype": torch.float32}
         layers = [nn.ReplicationPad1d((GYRO_HISTORY_SAMPLES, 0))]
         in_channels = 3

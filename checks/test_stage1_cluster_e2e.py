@@ -153,7 +153,7 @@ class Node:
             with pipe:
                 for line in pipe:
                     self.logs.append(line)
-                    match = re.fullmatch(rb"Stage 2 workspace: http://127\.0\.0\.1:(\d+)/", line.strip())
+                    match = re.fullmatch(rb"Orbit Studio: http://127\.0\.0\.1:(\d+)/", line.strip())
                     if match:
                         self.port = int(match[1])
 
@@ -302,7 +302,7 @@ class ClusterProcessesTest(unittest.TestCase):
                     line = raw.decode("utf-8", "replace").strip()
                     if re.fullmatch(r"cluster (GET|POST) /(?:v1/[a-z/]+|unknown) [1-5][0-9]{2}", line):
                         tail.append(line)
-                    elif line.startswith("Stage 2 workspace:"):
+                    elif line.startswith("Orbit Studio:"):
                         tail.append("로컬 웹 시작")
                     elif match := re.match(r'^File ".*[/\\]([a-zA-Z_]+\.py)", line (\d+)', line):
                         tail.append(f"{match[1]} {match[2]}행")

@@ -11,7 +11,7 @@
 | [attitude.py](attitude.py) | 자세 유도 모델, 목표 자세 보간점 간격, 태양·지구·지상국 지향 축, 전환 일정과 명령 |
 | [actuator.py](actuator.py) | 휠 배치, 회전 관성, 최대 모터 토크, 최대·초기 회전 속도, 제어 주기와 이득 |
 | [truth.py](truth.py) | 자이로 및 자력계 참값의 표본 주파수, 한 번에 생성할 구간 길이 |
-| [stage3.py](stage3.py) | 3단계 입출력 경로, 창 길이, 시드·잡음 배율, 데이터 분할, 물리 모델과 난수열 번호 |
+| [stage3.py](stage3.py) | 센서 데이터셋 입출력 경로, 창 길이, 시드·잡음 배율, 데이터 분할, 물리 모델과 난수열 번호 |
 | [sensor_model.jsonc](sensor_model.jsonc) | 센서별 활성 여부, 축별 오차 계수, 잡음 크기, 열 모델, 히터와 자체 자기장 |
 
 ## 구현 파일 찾기
@@ -27,7 +27,7 @@
 | `attitude/` | 지상국 시선, 이름별 목표 가중치, 유지·전환 일정의 목표 자세 | [ground_station.py](../attitude/ground_station.py), [schedule.py](../attitude/schedule.py), [timed.py](../attitude/timed.py) |
 | `truth/` | 참값 시각과 쿼터니언 부호, 구간 평균 각속도, 순간 자기장·위치 | [signals.py](../truth/signals.py), [gyro.py](../truth/gyro.py), [environment.py](../truth/environment.py) |
 | `sensors/` | 프로파일과 단위 변환, 그림자·온도·바이어스, 센서 응답과 표본 생성 | [profiles.py](../sensors/profiles.py), [processes.py](../sensors/processes.py), [response.py](../sensors/response.py), [measurements.py](../sensors/measurements.py), [simulation.py](../sensors/simulation.py) |
-| `datasets/` | 저장된 2단계 실행 읽기, 비콘 시각별 분할, 참값과 측정값의 창별 저장 및 필터 입력 변환 | [stage2.py](../datasets/stage2.py), [split.py](../datasets/split.py), [writer.py](../datasets/writer.py), [windows.py](../datasets/windows.py) |
+| `datasets/` | 저장된 데이터 생성 결과 읽기, 비콘 시각별 분할, 참값과 측정값의 창별 저장 및 필터 입력 변환 | [stage2.py](../datasets/stage2.py), [split.py](../datasets/split.py), [writer.py](../datasets/writer.py), [windows.py](../datasets/windows.py) |
 
 시나리오 구성, 궤도·환경 전파, 태양지향 자세 계산에 필요한 공개 함수는 `srcs.api`에서 가져올 수 있습니다.
 
@@ -100,7 +100,7 @@ env = environment_from_states({"epoch_utc_iso": "2026-10-08T10:56:32Z"}, r, v)
 att = make_attitude(env)
 ```
 
-선택한 자기장 모델과 SPICE 천체 위치·지구 회전을 각 행의 시각에 계산합니다. 결과는 `propagate_environment`와 같은 환경 배열이므로 2b와 2c에서 그대로 사용할 수 있습니다.
+선택한 자기장 모델과 SPICE 천체 위치·지구 회전을 각 행의 시각에 계산합니다. 결과는 `propagate_environment`와 같은 환경 배열이므로 자세 유도와 참값 생성에 그대로 사용할 수 있습니다.
 
 ### 유효면적을 사용하는 힘
 
@@ -127,7 +127,7 @@ cfg = scenario_config(
 
 항력은 지구와 함께 회전하는 지수 대기와 일정 투영면적을 사용합니다. 태양복사압에는 지구 그림자에 따른 태양 가시율을 적용합니다. 자세에 따라 면적이 달라지는 모델은 해당 시각의 자세를 공급하는 사용자 정의 힘으로 연결할 수 있습니다.
 
-### 2b 자세 유도
+### 자세 유도
 
 BEE-1012는 지구 그림자 안에서도 본체 +X축을 위성에서 본 태양 방향으로 향하게 합니다. +Y축은 궤도면 법선을 태양 방향에 수직인 평면에 투영한 방향입니다. `make_attitude`는 기본 1초 간격의 프레임을 연결하며, 환경 출력 사이의 시각에서도 자세와 그 도함수를 반환합니다.
 
@@ -186,7 +186,7 @@ wheel_speed = att.telemetry["wheel_speed_rad_s"]   # 시각 × 휠, 본체에 �
 - **휠 배치와 조정**은 `actuator.wheel`에 공통 설정을, `actuator.wheels`에 본체 기준 회전축 `axis_B`와 개별 휠의 설정을 지정합니다. 같은 항목은 개별 휠 값이 우선합니다. 네 개의 기울어진 휠을 쓰면 세 방향을 제어할 수 있도록 네 회전축을 모두 입력합니다.
 - **본체·제어기**는 [위성 물성](../../config/spacecraft.json)에 지정한 휠 고정 상태의 위성 전체 관성텐서와 [actuator.py](actuator.py)의 `gains`를 씁니다. `K`는 자세 오차, `P`는 각속도 오차에 대한 이득입니다. `control_step_s`는 제어·동역학·상태 기록 주기이며, `attitude.knot_step_s`는 움직이는 태양·지구 **목표**를 보간하는 간격입니다.
 - **Basilisk 폐루프**에서는 `attTrackingError`가 목표와 현재 상태를 비교하고, `mrpFeedback`이 본체 토크를 계산합니다. `rwMotorTorque`가 토크를 개별 휠에 배분하면 `reactionWheelStateEffector`와 `Spacecraft`가 휠과 본체의 운동을 함께 적분합니다. 최대 모터 토크는 휠별로 제한됩니다. 속도 한계에 도달하면 추가 가속 방향의 명령을 차단하므로 이산 제어 한 스텝 동안 속도가 한계를 소폭 넘을 수 있습니다. [Basilisk 공식 폐루프 예제](https://avslab.github.io/basilisk/examples/scenarioAttitudeFeedbackRW.html) · [휠 모델](https://avslab.github.io/basilisk/Documentation/simulation/dynamics/reactionWheels/reactionWheelStateEffector.html)
-- **모델 범위**는 2a의 궤도와 태양 위치를 입력으로 받는 별도 회전 동역학입니다. 균형 휠, 이상적인 상태 피드백, 본체 외란 토크 0을 가정합니다. `att(t, 1)`은 실제 본체 각속도이며 기록 시각에서는 적분값을 그대로 재현합니다. 기록 사이의 자세와 도함수는 자세·각속도를 함께 사용하는 Hermite 보간으로 구합니다. `att(t, 2)`는 그 보간의 각가속도입니다.
+- **모델 범위**는 궤도·환경 계산에서 얻은 궤도와 태양 위치를 입력으로 받는 별도 회전 동역학입니다. 균형 휠, 이상적인 상태 피드백, 본체 외란 토크 0을 가정합니다. `att(t, 1)`은 실제 본체 각속도이며 기록 시각에서는 적분값을 그대로 재현합니다. 기록 사이의 자세와 도함수는 자세·각속도를 함께 사용하는 Hermite 보간으로 구합니다. `att(t, 2)`는 그 보간의 각가속도입니다.
 
 ### 지상국 지향과 시간 지정 전환
 
@@ -240,7 +240,7 @@ phase = phase_ids([0, 10, 40, 80, 110], schedule)                    # [0, 1, 2,
 
 가중치는 각 전환의 5차 곡선을 따릅니다. 구간 번호는 시간 순서로 부여하며 짝수는 유지, 홀수는 전환입니다. 경계 시각은 새 구간에 속합니다. `[a, b, c, d]`는 태양→지구→태양의 두 전환을 뜻하는 단축 형식이며, 이때 `schedule_weight(t, schedule)`는 지구 가중치입니다. 이름별 일정에서는 `target=`을 생략하면 첫 번째 전환의 도착 목표에 대한 가중치를 얻습니다. 빈 일정은 구간 번호와 기본 가중치를 모두 0으로 반환합니다.
 
-### 2c 자세·각속도·자기장 참값
+### 자세·각속도·자기장 참값
 
 ```python
 from srcs.api import make_attitude, propagate_environment, scenario_config, truth_signals
@@ -251,7 +251,7 @@ att = make_attitude(env, cfg)
 truth = truth_signals(att, env, 0, 600, cfg=cfg)
 ```
 
-기본 설정에서 600초 구간의 자세는 0초와 600초를 포함해 6001개입니다. 본체 각속도는 각 0.1초 구간의 평균 6000개를, 자기장은 1초부터 600초까지의 순간값 600개를 얻습니다. 반작용휠 모드에서는 2b가 적분한 본체 자세와 각속도를 사용합니다.
+기본 설정에서 600초 구간의 자세는 0초와 600초를 포함해 6001개입니다. 본체 각속도는 각 0.1초 구간의 평균 6000개를, 자기장은 1초부터 600초까지의 순간값 600개를 얻습니다. 반작용휠 모드에서는 자세 유도에서 적분한 본체 자세와 각속도를 사용합니다.
 
 | 반환 키 | 시각·좌표계·단위 |
 |---|---|
@@ -263,13 +263,13 @@ truth = truth_signals(att, env, 0, 600, cfg=cfg)
 
 긴 실행에서는 `iter_truth_chunks(att, env, cfg=cfg)`를 순회해 기본 하루 분량씩 처리할 수 있습니다. 인접 구간은 끝·시작 자세 하나를 공유합니다. 이어 붙일 때는 두 번째 구간부터 `t_gyro_edges_s`와 `q_true_wxyz`의 첫 행을 한 번씩 제외합니다. `truth_signals`로 구간을 따로 계산할 때는 앞 구간의 `q_true_wxyz[-1]`을 `previous_q`로 넘겨 부호를 잇습니다.
 
-실행별로 표본 주파수와 분할 길이를 바꾸려면 `scenario_config(truth={"gyro_rate_hz": 20, "mag_rate_hz": 2, "chunk_duration_s": 600})`로 설정한 뒤 참값 함수에 `cfg=cfg`를 전달합니다. 주파수는 양의 정수 Hz이고 자이로 주파수는 자력계 주파수의 정수배입니다. 2a 환경 격자 사이의 자력계 시각에서는 자기장을 3차 스플라인으로, 위치를 위치·속도 Hermite 스플라인으로 보간합니다. TLE가 갱신되면 수신 시각에서 구간을 나눕니다. 수신 직전의 위치와 자기장은 이전 TLE 구간의 값만으로 계산하며, 수신 순간부터는 새 TLE 위치·속도와 그 위치에서 구한 자기장을 사용합니다.
+실행별로 표본 주파수와 분할 길이를 바꾸려면 `scenario_config(truth={"gyro_rate_hz": 20, "mag_rate_hz": 2, "chunk_duration_s": 600})`로 설정한 뒤 참값 함수에 `cfg=cfg`를 전달합니다. 주파수는 양의 정수 Hz이고 자이로 주파수는 자력계 주파수의 정수배입니다. 환경 격자 사이의 자력계 시각에서는 자기장을 3차 스플라인으로, 위치를 위치·속도 Hermite 스플라인으로 보간합니다. TLE가 갱신되면 수신 시각에서 구간을 나눕니다. 수신 직전의 위치와 자기장은 이전 TLE 구간의 값만으로 계산하며, 수신 순간부터는 새 TLE 위치·속도와 그 위치에서 구한 자기장을 사용합니다.
 
 마지막 1초 표본과 다음 수신 사이에 자력계 표본이 있으면, 이전 구간의 마지막 두 표본에서 구한 가속도와 자기장 변화율로 남은 시간을 외삽합니다. 이전 구간에 한 점만 있는 경우에는 그 점의 속도와 자기장을 유지합니다.
 
-### 3a 자이로·자력계 측정값
+### 자이로·자력계 측정값
 
-`iter_truth_chunks`가 2단계 궤도·자세를 센서가 보는 본체 축 참값으로 바꾸고, `iter_sensor_chunks`가 여기에 센서 오차를 적용합니다. 같은 `env`가 두 함수에 들어가는 이유가 있습니다. 2c는 궤도상의 관성계 자기장 `B_I_uT`를 자세로 회전시켜 본체 축 자기장을 구합니다. 3a는 위성 위치 `r_I_m`와 태양 위치 `sun_I_m`로 일조 여부를 구해 센서 온도와 위성 자체 자기장을 계산합니다. [2c 참값 생성](../truth/signals.py) · [3a 측정값 생성](../sensors/simulation.py)
+`iter_truth_chunks`가 궤도·자세를 센서가 보는 본체 축 참값으로 바꾸고, `iter_sensor_chunks`가 여기에 센서 오차를 적용합니다. 같은 `env`가 두 함수에 들어가는 이유가 있습니다. 참값 생성에서는 궤도상의 관성계 자기장 `B_I_uT`를 자세로 회전시켜 본체 축 자기장을 구합니다. 측정값 생성에서는 위성 위치 `r_I_m`와 태양 위치 `sun_I_m`로 일조 여부를 구해 센서 온도와 위성 자체 자기장을 계산합니다. [참값 생성](../truth/signals.py) · [측정값 생성](../sensors/simulation.py)
 
 ```python
 from srcs.api import (
@@ -278,16 +278,16 @@ from srcs.api import (
 )
 
 cfg = scenario_config(duration_s=600)
-env = propagate_environment(cfg)                 # 2a. 궤도와 환경을 1초 간격으로 계산
-att = make_attitude(env, cfg)                    # 2b. 시각별 본체 자세와 각속도
-truth_chunks = iter_truth_chunks(att, env, cfg=cfg)  # 2c. 구간 평균 각속도와 본체 축 자기장
+env = propagate_environment(cfg)                 # 궤도와 환경을 1초 간격으로 계산
+att = make_attitude(env, cfg)                    # 시각별 본체 자세와 각속도
+truth_chunks = iter_truth_chunks(att, env, cfg=cfg)  # 구간 평균 각속도와 본체 축 자기장
 
 for raw in iter_sensor_chunks(truth_chunks, env, "MTI2_COMMON_SPEC"):
     gyro_t, gyro = raw["gyro_t_s"], raw["gyro_raw_rad_s"]  # 시간 [s], 본체 xyz [rad/s]
     mag_t, mag = raw["mag_t_s"], raw["mag_raw_uT"]        # 시간 [s], 본체 xyz [µT]
 ```
 
-이미 0초부터의 2c 참값 딕셔너리 하나를 가지고 있다면 `truth_chunks` 자리에 `[truth]`를 넘깁니다. 예제의 600초 동안 자이로는 10 Hz로 6,000개, 자력계는 1 Hz로 600개의 3축 측정값을 생성합니다. `window_s`는 백색 잡음의 시드를 바꾸는 간격입니다. 기본값은 600초이고, 3600초 또는 연속 난수열(`None`)도 쓸 수 있습니다. 온도와 느린 바이어스는 전체 구간에서 이어집니다.
+이미 0초부터의 참값 딕셔너리 하나를 가지고 있다면 `truth_chunks` 자리에 `[truth]`를 넘깁니다. 예제의 600초 동안 자이로는 10 Hz로 6,000개, 자력계는 1 Hz로 600개의 3축 측정값을 생성합니다. `window_s`는 백색 잡음의 시드를 바꾸는 간격입니다. 기본값은 600초이고, 3600초 또는 연속 난수열(`None`)도 쓸 수 있습니다. 온도와 느린 바이어스는 전체 구간에서 이어집니다.
 
 #### 설정 계수가 측정식에 들어가는 위치
 
@@ -316,9 +316,9 @@ B_s = 본체 축 지구 자기장 + 일조 시 태양전지 자기장 + 히터 �
 | `nonlinear_a2_uT_at_50uT`, `nonlinear_a3_uT_at_50uT` | 기준 자기장 `NONLINEAR_REFERENCE_UT`의 제곱·세제곱으로 나누어 `a2`, `a3`를 구합니다. 기본 50 µT 기준에서 x축 설정이 둘 다 5 µT이고 `B_s,x = +25 µT`이면 x축 비선형 오차는 `5 × (25/50)² + 5 × (25/50)³ = 1.875 µT`입니다. |
 | `noise_asd_deg_s_sqrt_hz`, `noise_rms_uT` | 자이로는 잡음밀도를 rad/s/√Hz로 환산해 `√(GYRO_HZ / 2)`(기본 10 Hz에서 `√5`)를 곱하고, 자력계는 RMS 값을 그대로 씁니다. 여기에 `NOISE_SCALE`을 곱한 `σ_g`, `σ_m`로 표준정규 난수 `z`의 크기를 정합니다. |
 
-### 3b 센서 데이터셋 생성
+### 센서 데이터셋 생성
 
-반복해서 쓸 값은 `srcs/configs/stage3.py`에서 설정하고 Python을 새로 실행합니다. 2단계 결과 ZIP을 푼 폴더 또는 `stage2_web/runtime/jobs/<작업 ID>`를 입력으로 사용합니다. 출력은 새 폴더나 빈 폴더를 지정합니다. [3단계 실행 설정](stage3.py)
+반복해서 쓸 값은 `srcs/configs/stage3.py`에서 설정하고 Python을 새로 실행합니다. 데이터 생성 결과 ZIP을 푼 폴더 또는 `stage2_web/runtime/jobs/<작업 ID>`를 입력으로 사용합니다. 출력은 새 폴더나 빈 폴더를 지정합니다. [센서 데이터셋 생성 설정](stage3.py)
 
 | 설정 | 적용 위치와 초기값 |
 |---|---|
@@ -330,7 +330,7 @@ B_s = 본체 축 지구 자기장 + 일조 시 태양전지 자기장 + 히터 �
 | `WINDOW_S`, `SEED`, `NOISE_SCALE` | 한 창은 기본 600초입니다. 기본 시드는 11이고 백색 잡음 표준편차 배율은 1.0입니다. |
 | `GUARD_WINDOWS`, `TRAIN_FRACTION`, `GUARD_TRAIN_VAL_BOUNDARY` | TEST 창 양쪽에서 기본 1개씩 제외합니다. 남은 창 중 시간순으로 앞 80%를 TRAIN, 나머지를 VAL로 둡니다. 경계 보호가 켜져 있고 두 집합이 모두 있으면 마지막 TRAIN 창 하나를 GUARD로 옮깁니다. |
 | `VALIDATION_SELECTION_LIMIT`, `TAIL_POLICY` | VAL에서 시간순으로 고르게 최대 16개를 선택합니다. v1에서 지원하는 꼬리 정책은 `"discard"`로, 마지막 불완전 창을 제외합니다. |
-| `GYRO_HZ`, `MAG_HZ` | [truth.py](truth.py)의 `TRUTH_CONFIG`를 공유합니다. 3단계 데이터 생성에는 설정과 같은 자이로 격자(기본 10 Hz, 양의 정수)와 정수 초마다 한 표본인 1 Hz 자력계·환경 격자가 필요합니다. |
+| `GYRO_HZ`, `MAG_HZ` | [truth.py](truth.py)의 `TRUTH_CONFIG`를 공유합니다. 센서 데이터셋 생성에는 설정과 같은 자이로 격자(기본 10 Hz, 양의 정수)와 정수 초마다 한 표본인 1 Hz 자력계·환경 격자가 필요합니다. |
 | `EARTH_RADIUS_M`, `NONLINEAR_REFERENCE_UT`, `REFERENCE_C` | 원통 그림자의 지구 반경, 비선형 계수의 기준 자기장(기본 50 µT), 독립 V5 함수의 기준 온도입니다. 확장 센서 모델의 기준 온도는 JSONC의 `reference_C`입니다. |
 | `V5_TEMPERATURE_CONFIGS` | 독립 V5 검산용 상수·사인파 온도 설정입니다. `affine_output`의 `temperature_config`에 `V5_TEMPERATURE_CONFIGS["constant"]` 또는 `["sinusoid"]`를 넘깁니다. 직접 작성하는 경우 기준 온도 `reference_C`와 사인파의 `phase_rad`까지 명시합니다. |
 | `GYRO_WHITE_ID`, `MAG_WHITE_ID`, `GYRO_BIAS_ID`, `MAG_BIAS_ID` | 각 난수열에 부여한 고유 번호입니다. 백색 잡음은 창마다, 느린 바이어스는 임무 전체에서 각 센서의 난수열을 사용합니다. |
@@ -355,7 +355,7 @@ DATASET_OUTPUT_DIR = Path("data/sensor_600s")
 
 파일 입력에서는 `environment/run.json`의 `config.epoch_utc_iso`가 이 임무의 시작 시각입니다. 이 값으로 비콘 수신 UTC를 임무 경과 초로 바꿔 TEST 창을 정하고, `manifest.json`과 실행 기록에서 기간을 대조합니다. 마지막에 제외된 구간의 길이는 `split_lock.json`의 `tail_policy.discarded_s`에 기록됩니다.
 
-메모리에서 직접 `write_dataset`을 호출할 때는 해당 참값을 생성한 2단계 설정의 `epoch_utc_iso`를 필수 인자 `epoch_utc`로 넘깁니다.
+메모리에서 직접 `write_dataset`을 호출할 때는 해당 참값을 생성한 시나리오 설정의 `epoch_utc_iso`를 필수 인자 `epoch_utc`로 넘깁니다.
 
 ```python
 from srcs.api import iter_truth_chunks, write_dataset
@@ -375,7 +375,7 @@ manifest = write_dataset(
 | `profiles.json`, `protocol.json` | 센서 계수와 온도 설정, 시드·난수열 규칙·잡음 배율·창 길이·분할 개수 |
 | `manifest.json` | 완료 상태 `READY`, 창 경로와 해시, 프로파일별 잡음 표준편차. `generator_files_sha256`은 `srcs/sensors/*.py` 각 파일의 해시이고, `generator_sha256`은 경로와 해시를 정렬한 목록 전체의 해시입니다. |
 
-GUARD 구간도 3a의 온도와 느린 바이어스 계산을 진행해 다음 저장 창의 시작 상태를 잇습니다. 창 파일에는 임무 시작 기준 시각을 저장합니다. 기존 데이터셋을 `to_run_input(window_dir, profile)`로 읽으면 저장된 시각과 표본 수에서 당시의 자이로 주파수를 확인하고 각 센서의 시각을 창 시작 기준으로 바꿉니다. 이후 설정에서 자이로 주파수를 바꿔도 이전 데이터셋의 시간 간격을 복원할 수 있습니다. [저장](../datasets/writer.py) · [창 분할](../datasets/split.py) · [2단계 파일 읽기](../datasets/stage2.py)
+GUARD 구간도 센서 온도와 느린 바이어스 계산을 진행해 다음 저장 창의 시작 상태를 잇습니다. 창 파일에는 임무 시작 기준 시각을 저장합니다. 기존 데이터셋을 `to_run_input(window_dir, profile)`로 읽으면 저장된 시각과 표본 수에서 당시의 자이로 주파수를 확인하고 각 센서의 시각을 창 시작 기준으로 바꿉니다. 이후 설정에서 자이로 주파수를 바꿔도 이전 데이터셋의 시간 간격을 복원할 수 있습니다. [저장](../datasets/writer.py) · [창 분할](../datasets/split.py) · [데이터 생성 결과 파일 읽기](../datasets/stage2.py)
 
 센서별 선택으로 생성한 데이터는 `manifest.json`의 `sensor_profiles`에서 각 종류에 저장된 프로파일을 확인할 수 있습니다. 예를 들어 Gyro와 Mag의 장치가 다르면 `to_run_input(window_dir, gyro_name, mag_profile=mag_name)`으로 두 파일을 같은 창에서 읽습니다.
 

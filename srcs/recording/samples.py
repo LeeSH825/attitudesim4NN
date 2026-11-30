@@ -1,4 +1,4 @@
-"""Stage 2a recorder for Earth-centered J2000 output on the one-second grid."""
+"""Orbit and environment recorder for Earth-centered J2000 output on the one-second grid."""
 
 from math import isclose, ulp
 from numbers import Real

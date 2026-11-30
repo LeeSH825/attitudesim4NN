@@ -1,4 +1,4 @@
-"""3b 센서 데이터셋의 9단계 학습. 명령행 사용법은 python -m srcs.training --help."""
+"""센서 데이터셋을 사용한 학습. 명령행 사용법은 python -m srcs.training --help."""
 
 __all__ = ["TrainingData", "fit_norm", "make_batch", "train", "pretrain", "resume_training"]
 

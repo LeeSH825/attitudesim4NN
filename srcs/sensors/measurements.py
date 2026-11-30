@@ -1,4 +1,4 @@
-"""2단계 참값으로 백색 잡음 모델 또는 V5 온도 모델의 자이로·자력계 측정값을 만든다."""
+"""참값으로 백색 잡음 모델 또는 V5 온도 모델의 자이로·자력계 측정값을 만든다."""
 
 from .common import make_rng, truth_arrays
 from .profiles import profile_enabled, profile_sigmas

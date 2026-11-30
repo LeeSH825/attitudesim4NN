@@ -1,4 +1,4 @@
-"""Stage 2c truth sampled on a common mission clock from 2a and 2b."""
+"""Body-axis truth sampled on a common mission clock from the orbit, environment and attitude."""
 
 from math import floor, isfinite
 from numbers import Real
@@ -40,7 +40,7 @@ def _previous_quaternion(value):
 
 
 def _sample_chunk(att, sampler, left, right, previous_q, settings):
-    """2a 환경의 자기장과 2b 자세로 3a 센서에 입력할 본체 축 참값을 만든다."""
+    """궤도 환경의 자기장과 자세로 센서 모델에 입력할 본체 축 참값을 만든다."""
     gyro_hz, mag_hz = settings["gyro_rate_hz"], settings["mag_rate_hz"]
     first_edge = left * gyro_hz
     last_edge = right * gyro_hz

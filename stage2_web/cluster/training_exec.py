@@ -1,4 +1,4 @@
-"""Prepare pinned training inputs and publish local Stage 9 results."""
+"""Prepare pinned training inputs and publish local training results."""
 from contextlib import ExitStack
 import json
 import math
@@ -59,7 +59,7 @@ def _validate_data(source, root, roots, profile):
         raise ClusterError("source_mismatch")
     train = data.ids("TRAIN")
     if not train or not data.validation_ids:
-        raise ValueError("9단계 학습에는 TRAIN 창과 선택된 VALID 창이 각각 하나 이상 필요합니다.")
+        raise ValueError("학습에는 TRAIN 창과 선택된 VALID 창이 각각 하나 이상 필요합니다.")
     legacy = False
     for directory in roots.values() if roots else [root]:
         path = saved_file(Path(directory) / "protocol.json")

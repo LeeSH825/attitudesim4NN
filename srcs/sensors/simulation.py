@@ -1,4 +1,4 @@
-"""2단계 궤도 환경과 본체 참값으로 3a 확장 센서 모델의 연속 측정값을 만든다."""
+"""궤도 환경과 본체 참값으로 확장 센서 모델의 연속 측정값을 만든다."""
 
 from collections.abc import Mapping
 from numbers import Integral
@@ -21,7 +21,7 @@ class SensorStream:
     """한 프로파일의 온도, 느린 바이어스와 난수열을 임무 시작부터 이어 가는 센서 모델.
 
     config에는 load_sensor_config 또는 validate_profiles로 확인한 확장 센서 설정을 넘긴다.
-    sample(truth)에 인접한 2c 구간을 시각순으로 한 번씩 넘긴다. GUARD처럼 저장하지
+    sample(truth)에 인접한 참값 구간을 시각순으로 한 번씩 넘긴다. GUARD처럼 저장하지
     않는 구간도 처리해야 다음 창이 같은 열 이력과 바이어스 궤적에서 시작한다.
     """
 
@@ -62,12 +62,12 @@ class SensorStream:
         """자이로 경계·자력계 시각과 환경이 같은 구간을 덮는지 확인한다."""
         right = self.left + len(times)  # 자력계와 환경은 1초 격자를 쓴다.
         if right >= len(self.positions):
-            raise ValueError("2a 환경 이력에 요청한 2c 구간의 양 끝점이 필요합니다.")
+            raise ValueError("궤도·환경 이력에 요청한 참값 구간의 양 끝점이 필요합니다.")
         seconds = np.arange(self.left, right + 1, dtype=np.int64)
         gyro_hz = stage3.GYRO_HZ
         gyro_grid = np.arange(self.left * gyro_hz, right * gyro_hz + 1, dtype=np.int64) / gyro_hz
         if not on_grid(edges, gyro_grid) or not on_grid(times, seconds[1:]):
-            raise ValueError(f"2c 입력은 {self.left}초부터 자이로 {gyro_hz} Hz·자력계 1 Hz 격자로 이어져야 합니다.")
+            raise ValueError(f"참값 입력은 {self.left}초부터 자이로 {gyro_hz} Hz·자력계 1 Hz 격자로 이어져야 합니다.")
         if self.env_times is not None and not on_grid(self.env_times[self.left:right + 1], seconds):
             raise ValueError("환경 t_s의 k번째 행은 임무 시작 후 k초에 해당해야 합니다.")
         return seconds
@@ -141,7 +141,7 @@ class SensorStream:
 
 def iter_sensor_chunks(truth_chunks, env, profile_name, *, config=None, seed=stage3.SEED,
                        window_s=stage3.WINDOW_S, noise_scale=stage3.NOISE_SCALE):
-    """임무 0초부터 이어지는 2c 참값과 같은 임무의 2a 환경을 받아 측정값을 차례로 반환한다.
+    """임무 0초부터 이어지는 참값과 같은 임무의 궤도·환경을 받아 측정값을 차례로 반환한다.
 
     자이로는 각 구간의 평균 각속도를 끝 시각으로 표시하고, 자력계는 정수 초 순간의
     본체 자기장을 관측한다. time 배열의 단위는 초, 측정값의 단위는 rad/s와 µT다.

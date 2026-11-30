@@ -99,7 +99,7 @@ def _group_runs(group):
 
 
 def matrix_response(options, *, training_group=None):
-    """기존 조합과 같은 입력·필터 잡음으로 평가할 수 있는 9단계 체크포인트를 덧붙인다."""
+    """기존 조합과 같은 입력·필터 잡음으로 평가할 수 있는 학습 체크포인트를 덧붙인다."""
     conditions = build_matrix(options)
     if training_group is not None:
         conditions = [c for c in conditions if c["id"] == "mekf-raw60-raw"]

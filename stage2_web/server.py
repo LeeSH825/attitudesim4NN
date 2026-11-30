@@ -1,4 +1,4 @@
-"""Local HTTP entry points for the stage 2 workspace."""
+"""Local HTTP entry points for the Orbit Studio web app."""
 
 import argparse
 from functools import partial
@@ -612,7 +612,7 @@ def main():
             tle_sync = DailyTleSync()
             server.RequestHandlerClass = partial(Handler, store=store, updates=updates, cluster=cluster,
                                                  tle_sync=tle_sync)
-            print(f"Stage 2 workspace: http://127.0.0.1:{server.server_port}/", flush=True)
+            print(f"Orbit Studio: http://127.0.0.1:{server.server_port}/", flush=True)
             try:
                 tle_sync.start()
                 server.serve_forever()

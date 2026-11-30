@@ -1,4 +1,4 @@
-"""고정 데이터셋 또는 저장한 묶음 버전의 TRAIN·VALID를 9단계 학습기에 연결한다."""
+"""고정 데이터셋 또는 저장한 묶음 버전의 TRAIN·VALID를 학습기에 연결한다."""
 
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -104,9 +104,9 @@ def training_source(store, kind, key, *, stage=None):
         else:
             raise ValueError("학습 데이터의 종류를 선택하세요.")
         if not train or not valid:
-            raise ValueError("9단계 학습에는 TRAIN 창과 선택된 VALID 창이 각각 하나 이상 필요합니다.")
+            raise ValueError("학습에는 TRAIN 창과 선택된 VALID 창이 각각 하나 이상 필요합니다.")
         if width < 70 or (width - 60) % 10:
-            raise ValueError("9단계에는 raw60 뒤에 10초 단위 구간이 있는 70초 이상의 창이 필요합니다.")
+            raise ValueError("학습에는 raw60 뒤에 10초 단위 구간이 있는 70초 이상의 창이 필요합니다.")
         if not profiles:
             raise ValueError("TRAIN·VALID에 공통인 자이로·자력계 프로파일과 같은 표본 잡음 설정이 필요합니다.")
         summary = dict(kind=kind, id=key, label=label, window_s=width, train_windows=train, validation_windows=valid,

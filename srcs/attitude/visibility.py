@@ -109,7 +109,7 @@ def _arc_intervals(times, margins, value_at):
 def visibility_intervals(env, station, min_elevation_deg):
     """Intervals on the mission clock with geometric elevation >= threshold.
 
-    Use native 2a states, Hermite interpolation of the orbit, and rotations
+    Use native orbit and environment states, Hermite interpolation of the orbit, and rotations
     interpolated on SO(3). A TLE reset starts a new arc at its effective time.
     An isolated threshold touch has zero duration and does not command a slew.
     """

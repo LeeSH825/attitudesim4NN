@@ -1,4 +1,4 @@
-"""Generate the BEE-1012 elevation-duration figure from the local Stage 2 implementation."""
+"""Generate the BEE-1012 elevation-duration figure using the local orbit and visibility models."""
 
 import argparse
 from collections import Counter

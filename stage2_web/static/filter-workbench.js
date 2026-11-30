@@ -525,7 +525,7 @@ window.FilterWorkbench = (() => {
     if (!menu.value) {
       resetDataset();
       finish(collection ? "이 분할에 배정된 데이터셋이 없습니다." : missingJob ? "이 실행에서 사용할 수 있는 센서 데이터셋을 찾을 수 없습니다."
-        : "데이터 생성에서 3단계 센서 측정값을 포함해 실행하세요.");
+        : "데이터 생성에서 센서 측정값을 포함해 실행하세요.");
     } else if (menu.value === detail?.id && settings) {
       await loadSettings();
     } else await loadDataset();

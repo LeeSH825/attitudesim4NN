@@ -41,6 +41,7 @@ jobs:
       - name: Install runtime and workflow test dependencies
         run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
       - run: python -B -m checks.stage0_ci workflow
+      - run: python -B -m unittest checks.test_dev_stage_labels
       # The existing web publication regression runs a two-second Basilisk scenario.
       - name: Fetch Basilisk gravity, magnetic field and SPICE files
         run: python -B -m checks.stage0_ci support-data
@@ -237,6 +238,7 @@ jobs:
       - run: python -B -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu
       - run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
       - run: python -B -m checks.stage0_ci workflow
+      - run: python -B -m unittest checks.test_dev_stage_labels
       - run: python -B -m checks.stage0_ci support-data
       - run: python -B -m unittest checks.test_stage8_single_mode_logic
       - run: python -B -m checks.stage7_linux_lane --set ci --require-systemd --report .tmp/lane-linux.json

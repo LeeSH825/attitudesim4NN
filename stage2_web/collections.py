@@ -1,4 +1,4 @@
-"""완료된 3단계 데이터에서 시나리오 분할을 미리보고 고정 버전을 발행한다."""
+"""생성이 완료된 센서 데이터셋에서 시나리오 분할을 미리보고 고정 버전을 발행한다."""
 
 from contextlib import ExitStack
 from datetime import timedelta

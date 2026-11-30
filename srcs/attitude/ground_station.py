@@ -1,4 +1,4 @@
-"""Ground-station positions on the WGS 84 ellipsoid in the 2a Earth-fixed frame."""
+"""Ground-station positions on the WGS 84 ellipsoid in the Earth-fixed frame."""
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -24,7 +24,7 @@ class EarthOrientation:
 
     def __init__(self, env):
         if env is None or "C_EarthFixed_from_I" not in env:
-            raise ValueError("Ground-station pointing needs env['C_EarthFixed_from_I'] from stage 2a")
+            raise ValueError("Ground-station pointing needs env['C_EarthFixed_from_I'] from the orbit and environment simulation")
         self.times = np.asarray(env["t_s"], dtype=np.float64)
         if (self.times.ndim != 1 or len(self.times) < 2 or not np.isfinite(self.times).all()
                 or np.any(np.diff(self.times) <= 0)):

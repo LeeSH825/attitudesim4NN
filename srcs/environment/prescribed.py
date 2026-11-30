@@ -24,7 +24,7 @@ class PrescribedStates(sysModel.SysModel):
 
     def UpdateState(self, current_ns):
         index = current_ns // 1_000_000_000
-        # The supplied point is the body's origin and center of mass, as in 2a.
+        # The supplied point is the body's origin and center of mass, as in orbit propagation.
         self._payload.r_BN_N = self._payload.r_CN_N = self.position[index].tolist()
         self._payload.v_BN_N = self._payload.v_CN_N = self.velocity[index].tolist()
         self.scStateOutMsg.write(self._payload, current_ns, self.moduleID)

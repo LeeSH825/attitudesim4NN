@@ -1,4 +1,4 @@
-"""BEE-1012의 2a 궤도 전파, 자기장, SPICE 위치 조회 및 기록 설정."""
+"""BEE-1012의 궤도 전파, 자기장, SPICE 위치 조회 및 기록 설정."""
 
 DYNAMICS_CONFIG = {
     "earth_gravity": "j2",  # "j2", "point_mass" 또는 지구 중력 설정 함수

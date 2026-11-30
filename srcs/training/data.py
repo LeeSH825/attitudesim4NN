@@ -1,4 +1,4 @@
-"""9단계의 고정 분할, 10 Hz/1 Hz 학습 묶음과 TRAIN 전용 정규화."""
+"""학습용 고정 분할, 10 Hz/1 Hz 학습 묶음과 TRAIN 전용 정규화."""
 
 from functools import lru_cache
 from hashlib import sha256
@@ -40,7 +40,7 @@ def _verified_arrays(root, relative, digest, names):
 
 
 class TrainingData:
-    """3b 데이터셋의 TRAIN·VAL 창만 읽고 raw60 결과를 창 번호별로 보관한다."""
+    """센서 데이터셋의 TRAIN·VAL 창만 읽고 raw60 결과를 창 번호별로 보관한다."""
 
     def __init__(self, path, profile, *, cache_mib=DEFAULT_CACHE_MIB, member_roots=None):
         """cache_mib는 복원한 창 배열의 캐시 예산(MiB)이며 0이면 캐시하지 않는다."""
@@ -61,7 +61,7 @@ class TrainingData:
             raise ValueError("manifest와 split_lock.json의 SHA-256이 일치하지 않습니다.")
         lock = json.loads(lock_bytes)
         if lock.get("window_policy") == "scenario_group":
-            raise ValueError("9단계에는 TRAIN과 VAL 창이 배정된 고정 분할이 필요합니다.")
+            raise ValueError("학습에는 TRAIN과 VAL 창이 배정된 고정 분할이 필요합니다.")
         self.window_s = int(manifest["window_s"])
         if self.window_s <= 0 or self.window_s != lock["window_s"]:
             raise ValueError("manifest와 split_lock.json에 같은 양의 창 길이가 필요합니다.")

@@ -1,4 +1,4 @@
-"""Configure the initial orbit and stage 2a simulation scenario."""
+"""Configure the initial orbit and environment simulation scenario."""
 
 from .builder import SCENARIO_CONFIG, TLE_CONFIG, bee1012_config, scenario_config
 

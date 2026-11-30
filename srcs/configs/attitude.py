@@ -1,4 +1,4 @@
-"""BEE-1012의 2b 자세 유도 설정. 축 벡터는 위성 본체 좌표계 성분이다."""
+"""BEE-1012의 자세 유도 설정. 축 벡터는 위성 본체 좌표계 성분이다."""
 
 from collections.abc import Mapping
 from math import isfinite

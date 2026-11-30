@@ -209,10 +209,10 @@ def main():
                               "Vallado GMST with UT1 approximated by UTC, zero polar motion, WGS84 local ENU. "
                               "Each TLE arc is bracketed at 10 s with refined summits and root solving. "
                               "Passes touching the observation endpoints are excluded; zero passes yield a null mean.",
-        "snapshot_method": "For each of five dates, center a 20-minute Stage 2 run on the highest pass from a "
+        "snapshot_method": "For each of five dates, center a 20-minute orbit simulation on the highest pass from a "
                            "30-second SGP4 preview. Reseed at the run start with the latest available TLE and reset "
                            "on arrival thereafter. Use J2, 1 s integration, no third bodies, drag, or SRP. Compare "
-                           "Stage 2 crossings with independent cubic interpolation of the same 1 Hz Earth-fixed "
+                           "the simulated crossings with independent cubic interpolation of the same 1 Hz Earth-fixed "
                            "Cartesian states and an independent direct SGP4 model. Intervals are mission seconds.",
         "limitations": "These are TLE predictions. Publication and fetch times proxy availability. No tracker or "
                        "local radio contact timings are used. The direct comparison has distinct propagation and "

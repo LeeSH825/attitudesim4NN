@@ -1,4 +1,4 @@
-"""3b 센서 데이터셋의 시간창 분할, 저장과 필터 입력 변환."""
+"""센서 데이터셋의 시간창 분할, 저장과 필터 입력 변환."""
 
 from .split import read_receipt_seconds, split_windows
 from .stage2 import write_stage2_dataset

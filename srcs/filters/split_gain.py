@@ -81,7 +81,7 @@ class SplitGainNet(nn.Module):
                     modulator.bias.zero_()
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
-        # 기존 단독 7단계 이득망은 GRU·이득 파라미터와 초기 hidden만 저장했다.
+        # 기존 단독 Split 필터 이득망은 GRU·이득 파라미터와 초기 hidden만 저장했다.
         scales = ("mag_scale", "D", "gmean", "gscale", "mmean", "mscale")
         if (prefix == "" and local_metadata.get("version") == 1 and not self.use_context
                 and all(prefix + key not in state_dict for key in scales)):

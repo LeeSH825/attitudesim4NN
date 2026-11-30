@@ -1,4 +1,4 @@
-"""Save a Stage 2a environment and the settings used to generate it."""
+"""Save the orbit and environment data and the settings used to generate them."""
 
 from datetime import date, datetime
 from functools import partial

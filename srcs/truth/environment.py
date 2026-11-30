@@ -37,7 +37,7 @@ class EnvironmentSampler:
         if times.ndim != 1 or not np.isfinite(times).all():
             raise ValueError("Magnetometer times must be finite seconds in a one-dimensional array")
 
-        # 2a records integer nanoseconds multiplied by 1e-9. A nominal integer
+        # The environment recorder stores integer nanoseconds multiplied by 1e-9. A nominal integer
         # second on that grid can differ from the sensor timestamp by one ULP.
         tolerance = 4 * np.spacing(np.maximum(1.0, np.abs(times)))
         if np.any((times < self.times[0] - tolerance) | (times > self.times[-1] + tolerance)):

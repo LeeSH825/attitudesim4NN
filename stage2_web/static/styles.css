@@ -1159,25 +1159,23 @@ input[type="checkbox"] {
   padding: 0;
 }
 
-.pipeline li:has(+ li:not([hidden])):before {
+.pipeline li:has(+ li:not([hidden]))::after {
   content: "";
   position: absolute;
-  top: 25px;
-  bottom: 0;
-  left: 13px;
+  top: 14px;
+  bottom: -5px;
+  left: 4px;
   width: 1px;
   background: var(--line);
 }
 
-.pipeline li > span {
-  height: 25px;
-  width: 27px;
-  background: var(--soft);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  color: var(--text);
-  text-align: center;
-  font: 600 12px/23px var(--mono);
+.pipeline li::before {
+  content: "";
+  flex: 0 0 9px;
+  height: 9px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--line);
 }
 
 .pipeline small {

@@ -1,4 +1,4 @@
-"""3b 데이터셋의 분할 기록, 창별 파일 경로와 SHA-256, 최종 목록을 기록한다."""
+"""센서 데이터셋의 분할 기록, 창별 파일 경로와 SHA-256, 최종 목록을 기록한다."""
 
 import json
 from hashlib import file_digest, sha256
@@ -134,7 +134,7 @@ def write_manifest(root, records, profile_sigmas, *, seed, window_s, duration_s,
 
     profile_sigmas에는 실제 생성한 프로파일별 백색 잡음 표준편차(rad/s, µT)가 들어간다.
     sensor_dir 안의 모든 Python 파일과 창 저장 코드 prepare_path를 기록한다.
-    저장된 2단계 입력을 사용했다면 source_manifest_sha256에 해당 목록의 해시를 기록한다.
+    저장된 데이터 생성 결과를 입력으로 사용했다면 source_manifest_sha256에 해당 목록의 해시를 기록한다.
     """
     root = Path(root)
     split_path = root / "split_lock.json"

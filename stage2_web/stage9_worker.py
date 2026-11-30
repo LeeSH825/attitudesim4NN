@@ -1,4 +1,4 @@
-"""서버와 분리한 CPU 프로세스에서 9단계 학습을 실행한다."""
+"""서버와 분리한 CPU 프로세스에서 학습을 실행한다."""
 
 import json
 from pathlib import Path

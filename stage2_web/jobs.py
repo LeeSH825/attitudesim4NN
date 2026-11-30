@@ -1,4 +1,4 @@
-"""2단계 참값과 센서 측정값을 로컬에 저장하고, 선택한 데이터로 결과 ZIP을 만든다."""
+"""참값과 센서 측정값을 로컬에 저장하고, 선택한 데이터로 결과 ZIP을 만든다."""
 
 from collections.abc import Callable
 import json
@@ -169,14 +169,14 @@ def run_job(directory: Path, cfg: dict, external_states: tuple[np.ndarray, np.nd
                                   "wheel_torque_Nm": "Motor torques [N m]", "wheel_speed_rad_s": "Wheel speeds [rad/s]"}
         archive_manifest = data / "manifest.json"
         if make_sensors and not include_sensors:
-            # ZIP에는 실제로 함께 전달하는 파일만 가리키는 2단계 목록을 넣는다.
+            # ZIP에는 실제로 함께 전달하는 파일만 가리키는 목록을 넣는다.
             archive_manifest = staging / "manifest.json"
             archive_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         if make_sensors:
-            # 3단계는 이 목록의 SHA-256을 기록한다. 상대 경로를 먼저 확정하고 이후 목록을 다시 쓰지 않는다.
+            # 센서 데이터셋에 이 목록의 SHA-256을 기록한다. 상대 경로를 먼저 확정하고 이후 목록을 다시 쓰지 않는다.
             manifest["stage3"] = {"manifest": "stage3/manifest.json"}
         (data / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        del attitude, env, telemetry  # 3단계는 저장된 환경과 참값 청크만 차례로 다시 읽는다.
+        del attitude, env, telemetry  # 센서 데이터셋을 생성할 때는 저장된 환경과 참값 청크만 차례로 다시 읽는다.
         summary["attitude_preview"] = read_attitude_preview(data / "attitude.npz")
 
         if make_sensors:

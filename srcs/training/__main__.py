@@ -1,4 +1,4 @@
-"""3b 데이터셋으로 센서를 사전학습하거나 Split 필터를 학습한다."""
+"""센서 데이터셋으로 센서를 사전학습하거나 Split 필터를 학습한다."""
 
 import argparse
 from functools import partial
@@ -22,7 +22,7 @@ def main():
     for name, summary in (("pretrain", "공유할 센서 사전학습"), ("train", "Split 이득·센서 학습"),
                           ("resume", "저장한 round부터 이어 학습")):
         sub = commands.add_parser(name, help=summary)
-        sub.add_argument("dataset", type=Path, help="3b manifest.json이 있는 폴더")
+        sub.add_argument("dataset", type=Path, help="센서 데이터셋의 manifest.json이 있는 폴더")
         sub.add_argument("out", type=Path, help="학습 실행의 출력 폴더")
         if name == "resume":
             continue

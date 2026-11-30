@@ -77,7 +77,7 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
             nn_reasons.append(_sensor_nn_reason(manifest, path))
     nn_reason = " ".join(dict.fromkeys(filter(None, nn_reasons)))
     if run is not None and run.sensor_nn and (gyro_hz != 10 or mag_hz != 1):
-        nn_reason = "9단계 센서에는 10 Hz 자이로와 1 Hz 자력계 데이터가 필요합니다."
+        nn_reason = "학습한 센서 보정 모델에는 10 Hz 자이로와 1 Hz 자력계 데이터가 필요합니다."
     reason = config.unavailable_reason or nn_reason
     if not reason and raw60 and manifest["window_s"] < RAW60_SECONDS:
         reason = "raw60 초기화에는 60초 이상의 데이터 창이 필요합니다."
@@ -291,7 +291,7 @@ _FILTER_RUNNERS = {"mekf": _run_mekf, "split_kalmannet": _run_split}
 
 def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw_mekf", weights_set=None,
                    *, config=None, metrics_only=False, attitude_only=False, prepared=None):
-    """3단계에서 저장한 각 센서의 측정값으로 필터 초기화부터 추적까지 실행한다."""
+    """센서 데이터셋에 저장한 각 센서의 측정값으로 필터 초기화부터 추적까지 실행한다."""
     config = _config_for(manifest, config, profile, initial, method, weights_set)
     settings = filter_settings(manifest, config=config)
     if not settings["available"]:

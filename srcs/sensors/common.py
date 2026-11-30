@@ -9,7 +9,7 @@ def make_rng(*entropy):
 
 
 def truth_arrays(truth):
-    """2c 참값의 자이로 경계[s]·구간 평균 각속도[rad/s], 자력계 시각[s]·자기장[µT]을 읽는다."""
+    """참값의 자이로 경계[s]·구간 평균 각속도[rad/s], 자력계 시각[s]·자기장[µT]을 읽는다."""
     edges = np.asarray(truth["t_gyro_edges_s"], dtype=np.float64)
     rates = np.asarray(truth["omega_true_BI_B"], dtype=np.float64)
     times = np.asarray(truth["t_mag_s"], dtype=np.float64)

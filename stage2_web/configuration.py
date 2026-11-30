@@ -1,4 +1,4 @@
-"""Translate settings from the local web form to the Stage 2 scenario API."""
+"""Translate settings from the local web form to the scenario API."""
 
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -57,7 +57,7 @@ def _sensor_model():
     try:
         return load_sensor_config(stage3.SENSOR_MODEL_PATH)
     except (OSError, ValueError) as exc:
-        raise ValueError(f"3단계 센서 설정 파일을 확인하세요. {stage3.SENSOR_MODEL_PATH} ({exc})") from exc
+        raise ValueError(f"센서 설정 파일을 확인하세요. {stage3.SENSOR_MODEL_PATH} ({exc})") from exc
 
 
 def _available_profiles(sensor_model):
@@ -143,7 +143,7 @@ def options(*, catalog_path=SPACECRAFT_CATALOG_PATH, ground_station_catalog_path
         selection = _default_sensor_selection(types)
         choices["stage3_sensor_model"] = _selected_sensor_model(model, profiles)
     except ValueError as exc:
-        # 선택 기능인 센서 설정에 오류가 있어도 기존 2단계 작업은 생성할 수 있다.
+        # 선택 기능인 센서 설정에 오류가 있어도 기존 참값 생성 작업은 생성할 수 있다.
         profiles = []
         types, selection = [], {}
         choices["stage3_error"] = str(exc)
@@ -199,7 +199,7 @@ def _check_model_section(submitted, original, editable, path):
 
 
 def _edited_sensor_model(submitted, original):
-    """실행에 선택한 장치만 편집하며 계수 범위와 난수열 번호는 3단계 공통 규칙으로 검사한다."""
+    """실행에 선택한 장치만 편집하며 계수 범위와 난수열 번호는 센서 데이터셋 공통 규칙으로 검사한다."""
     native = original.get("schema") == SENSOR_MODEL_SCHEMA
     top_fields = {"profiles", "reference_C", "temperature"} if native else {"profiles"}
     _check_model_section(submitted, original, top_fields, "sensor_model")
@@ -246,16 +246,16 @@ def _stage3_output(requested, cfg):
     """센서 설정을 실행 기록에 고정하고, 출력을 요청한 경우 생성 조건도 확인한다."""
     defaults = _stage3_defaults([])
     output = {**defaults, **_fields(requested, {*defaults, "sensor_model", "sensors", "include_in_zip",
-                                              "window_policy"}, "3단계 출력")}
+                                              "window_policy"}, "센서 데이터셋 출력")}
     if output.get("window_policy", "beacon") not in ("beacon", "scenario_group"):
         raise ValueError("센서 창 배정 방식은 beacon 또는 scenario_group이어야 합니다.")
     enabled = output["enabled"]
     if type(enabled) is not bool:
-        raise ValueError("3단계 출력의 enabled에는 true 또는 false를 지정하세요.")
+        raise ValueError("센서 데이터셋 출력의 enabled에는 true 또는 false를 지정하세요.")
     # ZIP 선택을 따로 보내지 않았던 요청은 생성한 데이터셋을 항상 ZIP에도 담았다.
     include_in_zip = requested.get("include_in_zip", enabled)
     if type(include_in_zip) is not bool:
-        raise ValueError("3단계 출력의 include_in_zip에는 true 또는 false를 지정하세요.")
+        raise ValueError("센서 데이터셋 출력의 include_in_zip에는 true 또는 false를 지정하세요.")
     if include_in_zip and not enabled:
         raise ValueError("결과 ZIP에 센서 데이터셋을 포함하려면 로컬에서 센서 데이터를 생성해야 합니다.")
     output["include_in_zip"] = include_in_zip
@@ -266,18 +266,18 @@ def _stage3_output(requested, cfg):
         return {"enabled": False, "include_in_zip": False}
 
     if type(output["window_s"]) is not int or output["window_s"] < 1:
-        raise ValueError("3단계 창 길이는 1초 이상의 정수여야 합니다.")
+        raise ValueError("센서 데이터셋 창 길이는 1초 이상의 정수여야 합니다.")
     if enabled and output["window_s"] > cfg["duration_s"]:
-        raise ValueError("3단계 창 길이는 1초 이상이며 시나리오 생성 기간 이하인 정수여야 합니다.")
+        raise ValueError("센서 데이터셋 창 길이는 1초 이상이며 시나리오 생성 기간 이하인 정수여야 합니다.")
     if type(output["seed"]) is not int or output["seed"] < 0:
-        raise ValueError("3단계 난수 시드는 0 이상의 정수여야 합니다.")
-    if _number(output["noise_scale"], "3단계 백색 잡음 배율") < 0:
-        raise ValueError("3단계 백색 잡음 배율은 0 이상이어야 합니다.")
+        raise ValueError("센서 데이터셋 난수 시드는 0 이상의 정수여야 합니다.")
+    if _number(output["noise_scale"], "센서 데이터셋 백색 잡음 배율") < 0:
+        raise ValueError("센서 데이터셋 백색 잡음 배율은 0 이상이어야 합니다.")
     if enabled:
         stage3.validate_sensor_settings()
         truth = cfg["truth"]
         if truth["gyro_rate_hz"] != stage3.GYRO_HZ or truth["mag_rate_hz"] != stage3.MAG_HZ:
-            raise ValueError(f"3단계 센서 출력에는 자이로 {stage3.GYRO_HZ} Hz, 자력계 {stage3.MAG_HZ} Hz가 필요합니다.")
+            raise ValueError(f"센서 데이터셋 출력에는 자이로 {stage3.GYRO_HZ} Hz, 자력계 {stage3.MAG_HZ} Hz가 필요합니다.")
 
     if not enabled and requested.get("sensors") == {} and output["profiles"] == [] and "sensor_model" not in requested:
         # 센서를 모두 제거하고 계수 스냅샷도 생략한 참값 전용 요청.
@@ -288,7 +288,7 @@ def _stage3_output(requested, cfg):
     if "sensors" in requested:
         selection = _sensor_selection(requested["sensors"], _sensor_types(model, available))
         if enabled and not selection:
-            raise ValueError("3단계 데이터셋에 사용할 센서를 하나 이상 추가하세요.")
+            raise ValueError("센서 데이터셋에 사용할 센서를 하나 이상 추가하세요.")
         selected_names = list(dict.fromkeys(sensor["profile"] for sensor in selection.values()))
     else:
         # 종전 여러 장치 일괄 생성 요청은 장치별로 모든 센서를 생성한다.
@@ -296,9 +296,9 @@ def _stage3_output(requested, cfg):
     names = requested.get("profiles", selected_names)
     if (not isinstance(names, list) or (enabled and not names)
             or any(not isinstance(name, str) or name not in available for name in names)):
-        raise ValueError("3단계 출력에서 활성 센서 프로파일을 하나 이상 선택하세요.")
+        raise ValueError("센서 데이터셋 출력에서 활성 센서 프로파일을 하나 이상 선택하세요.")
     if len(names) != len(set(names)):
-        raise ValueError("3단계 센서 프로파일은 중복 없이 선택하세요.")
+        raise ValueError("센서 프로파일은 중복 없이 선택하세요.")
     if selection is not None and set(names) != set(selected_names):
         raise ValueError("stage3.profiles가 센서별로 선택한 프로파일 목록과 일치해야 합니다.")
     selected = _selected_sensor_model(model, names)

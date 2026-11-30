@@ -170,7 +170,7 @@ def parse_filter_config(params, window_s):
     if preset:
         allowed = {"stage9_run", "stage9_sha256", "gyro_profile", "mag_profile"}
     if params.keys() - (common | allowed):
-        raise ValueError("9단계 실행, 센서별 설정 또는 기존 단일 프로파일 설정 중 한 형식으로 요청하세요.")
+        raise ValueError("학습 실행, 센서별 설정 또는 기존 단일 프로파일 설정 중 한 형식으로 요청하세요.")
     initial = params.get("initial", "raw60" if preset else None)
     if initial not in ("direct", "raw60"):
         raise ValueError("필터 초기화 방식을 선택하세요.")

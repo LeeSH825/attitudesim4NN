@@ -1,4 +1,4 @@
-"""Earth magnetic models for the Stage 2a environment.
+"""Earth magnetic models for the orbit environment simulation.
 
 Register a builder in MAGNETIC_FIELD_MODELS or pass it as the model setting.
 Its signature is builder(epoch, end, satellite_state, body_states, epoch_msg, **options).

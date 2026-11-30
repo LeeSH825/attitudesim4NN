@@ -22,7 +22,7 @@ def check_workflow():
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["env"]["PYTHONUTF8"] == "1"
     commands = {
-        "fast": ["checks.stage0_ci workflow", "checks.stage0_ci support-data",
+        "fast": ["checks.stage0_ci workflow", "checks.test_dev_stage_labels", "checks.stage0_ci support-data",
                  "checks.test_stage9_groups checks.test_web_publish checks.test_release_web",
                  "checks.test_stage0_services checks.test_stage0_cluster",
                  "checks.test_stage1_cluster_logic checks.test_stage1_cluster_e2e",
@@ -56,6 +56,7 @@ def check_workflow():
                 assert text in manager, text
             expected = [manager, "pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu",
                         "pip install -r requirements.txt PyYAML==6.0.3", "checks.stage0_ci workflow",
+                        "checks.test_dev_stage_labels",
                         "checks.stage0_ci support-data", "checks.test_stage8_single_mode_logic", "checks.stage7_linux_lane --set ci --require-systemd --report",
                         commands["fast"][-1]]
         else:

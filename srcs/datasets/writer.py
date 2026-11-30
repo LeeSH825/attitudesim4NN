@@ -1,4 +1,4 @@
-"""2c 참값과 3a 센서 출력을 같은 전역 창에 맞춰 3b 데이터셋으로 저장한다."""
+"""참값과 센서 출력을 같은 전역 창에 맞춰 센서 데이터셋으로 저장한다."""
 
 from collections.abc import Mapping
 from numbers import Integral
@@ -138,11 +138,11 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
                   seed=stage3.SEED, *, epoch_utc, env=None, timestamps_path=None, noise_scale=stage3.NOISE_SCALE,
                   physical_parent_id=None, source_manifest_sha256=None, sensor_profiles=None,
                   window_policy="beacon"):
-    """2단계 참값에서 창별 NPZ와 분할·출처 목록을 저장하고 완성된 manifest를 반환한다.
+    """참값에서 창별 NPZ와 분할·출처 목록을 저장하고 완성된 manifest를 반환한다.
 
     truth_window는 iter_truth_chunks의 출력, 0초부터의 참값 dict 또는
     (left, right) -> 참값 dict 함수다. 기본 확장 모델에는 같은 임무의 1 Hz env가 필요하다.
-    epoch_utc에 이 참값의 임무 시작 UTC를 지정한다. 저장된 2단계 결과는 write_stage2_dataset이 읽는다.
+    epoch_utc에 이 참값의 임무 시작 UTC를 지정한다. 저장된 데이터 생성 결과는 write_stage2_dataset이 읽는다.
     sensor_profiles={"gyro": [장치명]}을 주면 자이로만 생성한다. 자력계만 선택하거나 함께 넣을 수도 있다.
     생략하면 모든 활성 프로파일의 자이로와 자력계를 함께 저장한다.
     receipt_s를 생략하면 timestamps_path(기본값은 고정 비콘 CSV)에서 수신 시각을 읽는다.
@@ -178,7 +178,7 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
         keys = [stage3.SENSOR_TYPES[kind]["sigma_key"] for kind in kinds]
         sigmas[name] = {key: available_sigmas[name][key] for key in keys}
     if model and env is None:
-        raise ValueError("그림자와 느린 바이어스를 계산하려면 같은 임무의 2단계 환경 env가 필요합니다.")
+        raise ValueError("그림자와 느린 바이어스를 계산하려면 같은 임무의 궤도·환경 env가 필요합니다.")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     # 같은 파일시스템에서 완성본만 공개한다. 예외 발생 시 임시 출력만 정리되어 재실행할 수 있다.

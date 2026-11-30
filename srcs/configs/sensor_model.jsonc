@@ -1,5 +1,5 @@
 // BEE-1012 sensor model baseline, 2026-11-25.
-// The stage 3 sensor equations note (my_filter/3*.md) gives the equations and parsing rules in section 3.4 and the source data in section 1.7.
+// The sensor-data equations note (my_filter/3*.md) gives the equations and parsing rules in section 3.4 and the source data in section 1.7.
 // Manufacturer datasheets in Thesis/output/pdf/sensor_datasheets/ are D1 LSM6DSV320X DS14623, D2 LIS2MDL DS12144, D3 BMF055 and BNO08X, D4 MTi, and D5 CubeADCS and CubeMag.
 // This file uses JSON with // line comments. The reader strips // through the end of the line outside quoted strings, then calls json.loads.
 //

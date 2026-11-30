@@ -1,6 +1,6 @@
 """자이로·자력계 측정 모델과 신경망 보정의 공개 인터페이스.
 
-2단계의 자세·환경으로 얻은 iter_truth_chunks(att, env)의 출력을
+자세·환경으로 얻은 iter_truth_chunks(att, env)의 출력을
 iter_sensor_chunks에 같은 env와 함께 넘기면 본체 축의 원시 측정값을 얻는다.
 프로파일의 오차 계수와 단위 변환은 profiles, 측정식은 response에 있다.
 학습된 보정 가중치는 load_sensor로 읽는다.

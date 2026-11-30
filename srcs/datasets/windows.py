@@ -1,4 +1,4 @@
-"""2c의 연속 참값을 창별로 자르고 학습·필터 입력의 배열 형식으로 변환한다."""
+"""연속 참값을 창별로 자르고 학습·필터 입력의 배열 형식으로 변환한다."""
 
 from collections.abc import Mapping
 from contextlib import ExitStack
@@ -31,7 +31,7 @@ def _rows(values, shape, key):
 
 
 def _checked_truth(truth, left, right):
-    """요청한 구간의 전역 시계와 2c 좌표계별 행 수를 확인한다."""
+    """요청한 구간의 전역 시계와 참값의 좌표계별 행 수를 확인한다."""
     edges, rates, times, fields = truth_arrays(truth)
     duration = right - left
     if duration < 0 or len(times) != MAG_HZ * duration or len(rates) != GYRO_HZ * duration:
@@ -51,7 +51,7 @@ def _checked_truth(truth, left, right):
 
 
 class TruthWindowSource:
-    """2c 참값 딕셔너리 또는 0초부터의 iter_truth_chunks 출력을 순방향으로 읽는다.
+    """참값 딕셔너리 또는 0초부터의 iter_truth_chunks 출력을 순방향으로 읽는다.
 
     source(left, right)는 [left, right]의 자세 경계와 (left, right]의 센서 표본을
     반환한다. 창 사이 구간을 건너뛸 수 있다. 메모리에는 현재 입력 청크와 요청한
@@ -72,7 +72,7 @@ class TruthWindowSource:
         right = left + len(chunk["t_mag_s"])
         arrays = _checked_truth(chunk, left, right)
         if self._current is not None:
-            # 2c가 경계에서 넘긴 쿼터니언 부호를 보존한다. 따로 만든 청크의 부호 반전을 검출한다.
+            # 참값 청크가 경계에서 넘긴 쿼터니언 부호를 보존한다. 따로 만든 청크의 부호 반전을 검출한다.
             if not np.allclose(self._current["q_true_wxyz"][-1], arrays["q_true_wxyz"][0],
                                rtol=0, atol=1e-12):
                 raise ValueError(f"{left}초 청크 경계에서 q_true_wxyz의 자세 또는 부호가 이어지지 않습니다.")
@@ -112,7 +112,7 @@ class TruthWindowSource:
 
 
 def window_arrays(truth, left, right):
-    """창의 2c 참값을 (truth.npz 배열, field_reference.npz 배열)로 변환한다."""
+    """창의 참값을 (truth.npz 배열, field_reference.npz 배열)로 변환한다."""
     arrays = _checked_truth(truth, _second(left), _second(right))
     truth_npz = {
         # 자이로 자세 경계에서 정수 초만 선택한다. 시작과 끝 자세를 모두 저장한다.

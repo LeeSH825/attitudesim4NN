@@ -1,4 +1,4 @@
-"""프로젝트 runs 아래에서 9단계가 선택한 센서와 Split 가중치를 찾는다."""
+"""프로젝트 runs 아래에서 학습에서 선택한 센서와 Split 가중치를 찾는다."""
 
 from contextlib import contextmanager
 from dataclasses import InitVar, asdict, dataclass
@@ -55,20 +55,20 @@ class Stage9Run:
 
 def _signature(path):
     if path.resolve() != path:
-        raise ValueError("9단계 가중치와 설정은 runs 안의 일반 파일이어야 합니다.")
+        raise ValueError("학습 가중치와 설정은 runs 안의 일반 파일이어야 합니다.")
     stat = path.stat()
     return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
 
 
 def _run_folder(identifier):
     if not isinstance(identifier, str) or not identifier:
-        raise ValueError("9단계 학습 실행을 선택하세요.")
+        raise ValueError("학습 실행을 선택하세요.")
     parts = identifier.split("/")
     for part in parts:
         profile_filename(part)  # 빈 성분, .., 드라이브 문자와 Windows 장치명 등을 거부한다.
     path = RUNS.joinpath(*parts)
     if path.resolve() != path or not path.is_dir():
-        raise ValueError("저장된 9단계 실행을 찾을 수 없습니다.")
+        raise ValueError("저장된 학습 실행을 찾을 수 없습니다.")
     return path
 
 
@@ -104,7 +104,7 @@ def _training_width(config, folder):
     if "window_s" in config:
         width = config["window_s"]
         if type(width) is not int or width <= 0:
-            raise ValueError("9단계 학습 창 길이가 올바르지 않습니다.")
+            raise ValueError("학습 창 길이가 올바르지 않습니다.")
         return width
     # 초기 실행에는 창 길이가 없었다. 같은 원본 manifest 또는 한 묶음 전체의 실제 기록을 사용한다.
     for root in (*PROJECT_DATASETS.values(), *SAMPLES.values()):
@@ -155,14 +155,14 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
     if kind == "split":
         sensor_nn, features, joint = (cfg[k] for k in ("sensor_nn", "features", "joint"))
         if not all(type(v) is bool for v in (sensor_nn, features, joint)) or ((features or joint) and not sensor_nn):
-            raise ValueError("9단계 실행의 센서·FiLM·연계 설정이 올바르지 않습니다.")
+            raise ValueError("학습 실행의 센서·FiLM·연계 설정이 올바르지 않습니다.")
         if (not isinstance(saved["gain"], dict) or
                 ("split.project_g.weight" in saved["gain"]) != features or
                 isinstance(saved["sensor"], dict) != sensor_nn):
-            raise ValueError("9단계 센서·이득 가중치가 기록된 학습 구성과 다릅니다.")
+            raise ValueError("센서·이득 가중치가 기록된 학습 구성과 다릅니다.")
         best_round = saved["round"]
         if type(best_round) is not int or not 1 <= best_round <= cfg["rounds"]:
-            raise ValueError("9단계 선택 라운드가 올바르지 않습니다.")
+            raise ValueError("선택한 학습 라운드가 올바르지 않습니다.")
         selected = cfg.get("selected_step")
         if recover_width and sensor_nn and selected is None:
             selected = _archived_selection(folder, digest)
@@ -205,9 +205,9 @@ def inspect_checkpoint(folder, *, identifier, web, expected_sha256=None, recover
         filename = "best.pt" if "sensor_nn" in cfg else "pretrain_selected.pt"
         item = _inspect(folder, identifier, filename, config_sig, _signature(folder / filename), marker_sig, recover_width)
     except (OSError, ImportError, EOFError, UnpicklingError, LookupError, AttributeError, TypeError, RuntimeError) as exc:
-        raise ValueError(f"9단계 실행 {identifier}의 선택 가중치와 학습 설정을 읽을 수 없습니다.") from exc
+        raise ValueError(f"학습 실행 {identifier}의 선택 가중치와 학습 설정을 읽을 수 없습니다.") from exc
     if expected_sha256 is not None and expected_sha256 != item.checkpoint_sha256:
-        raise ValueError("선택한 9단계 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
+        raise ValueError("선택한 학습 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
     return item
 
 
@@ -224,7 +224,7 @@ def stage9_asset(store, asset_id, expected_sha256):
     with store.asset_resolver.lease(asset_id, "training_result") as (root, info, _):
         origin = info["origin"]
         if origin["sha256"] != expected_sha256 or (origin["web"] and not origin["marker"]):
-            raise ValueError("선택한 9단계 가중치의 출처나 SHA-256이 다릅니다.")
+            raise ValueError("선택한 학습 가중치의 출처나 SHA-256이 다릅니다.")
         run = inspect_checkpoint(root, identifier=origin["run_id"], web=origin["web"], expected_sha256=expected_sha256)
         yield ModelAsset(run, root / run.filename, dict(origin))
 
@@ -259,7 +259,7 @@ def _models(path, digest, kind, features, sensor_nn):
 
     data = path.read_bytes()
     if sha256(data).hexdigest() != digest:
-        raise ValueError("9단계 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
+        raise ValueError("학습 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
     saved = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
     try:
         gain = sensor = None
@@ -273,5 +273,5 @@ def _models(path, digest, kind, features, sensor_nn):
             sensor.load_state_dict(saved["sensor"], strict=True)
             sensor.eval().requires_grad_(False)
     except (KeyError, ValueError, RuntimeError, TypeError) as exc:
-        raise ValueError(f"9단계 실행 {path.parent.name}의 모델을 복원할 수 없습니다.") from exc
+        raise ValueError(f"학습 실행 {path.parent.name}의 모델을 복원할 수 없습니다.") from exc
     return sensor, gain

@@ -51,7 +51,7 @@ class SplitKalmanNet(nn.Module):
         self.eval()
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
-        # 초기 7단계 모델은 자기장 척도와 이득망을 각각 별도 이름으로 저장했다.
+        # 초기 Split 필터 모델은 자기장 척도와 이득망을 각각 별도 이름으로 저장했다.
         old_scale = prefix + "mag_scale_uT"
         old_net, net = prefix + "gain_net.", prefix + "split."
         if (not self.split.use_context and old_scale in state_dict

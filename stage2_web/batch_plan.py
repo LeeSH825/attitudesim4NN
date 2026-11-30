@@ -33,7 +33,7 @@ def _iso(instant):
 
 
 def _disk_estimate(cfg, windows):
-    # 환경·자세·2단계 청크와 그 ZIP, 3단계 관측·참값 및 창별 파일의 대략적인 비압축 크기.
+    # 환경·자세·참값 청크와 그 ZIP, 센서 데이터셋의 관측·참값 및 창별 파일의 대략적인 비압축 크기.
     seconds, truth, stage3 = cfg["duration_s"], cfg["truth"], cfg["stage3"]
     gyro, mag = truth["gyro_rate_hz"], truth["mag_rate_hz"]
     sensors = stage3.get("sensors")

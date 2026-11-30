@@ -146,7 +146,7 @@ def _sample_environment(cfg, prescribed=None):
     if duration < 0 or duration != cfg["duration_s"]:
         raise ValueError("duration_s must be a nonnegative whole number of seconds")
     if cfg["environment_step_s"] != 1:
-        raise ValueError("Stage 2a uses a one-second environment step")
+        raise ValueError("Environment sampling uses a one-second step")
     epoch = datetime.fromisoformat(cfg["epoch_utc_iso"])
     if epoch.tzinfo is None:
         raise ValueError("epoch_utc_iso must specify UTC or a UTC offset")

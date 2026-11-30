@@ -46,7 +46,7 @@ const stageNames = {
   environment: "궤도·환경 생성",
   attitude: "자세·지향 생성",
   truth: "참값 신호 생성",
-  sensors: "3단계 센서 데이터셋 생성",
+  sensors: "센서 데이터셋 생성",
   archive: "데이터 압축",
   done: "데이터 생성 완료",
   failed: "실행 실패",
@@ -203,7 +203,7 @@ function sensorControls(settings) {
   const rateHint = hint("참값을 생성할 때 자이로의 샘플링 주파수는 자력계 주파수의 정수 배수여야 합니다.");
   if (catalog?.stage3_error || !settings?.sensors || !catalog?.stage3_truth ||
       !Array.isArray(catalog.stage3_sensor_types) || !catalog.stage3_sensor_model) {
-    // 센서 모델 설정을 읽지 못해도 2단계 참값의 표본율은 조정할 수 있다.
+    // 센서 모델 설정을 읽지 못해도 참값의 표본율은 조정할 수 있다.
     const cards = [["gyro", "Gyro · 자이로"], ["mag", "Mag · 자력계"]].map(([kind, label]) =>
       `<fieldset class="sensor-channel"><legend>${label}</legend>${sensorRateField(kind)}</fieldset>`).join("");
     const message = catalog?.stage3_error || "센서 모델 설정을 불러오려면 웹 서버를 다시 시작한 뒤 새로고침하세요.";
@@ -214,7 +214,7 @@ function sensorControls(settings) {
     `센서 데이터셋을 생성할 때는 Gyro ${esc(rates.gyro_rate_hz)} Hz, Mag ${esc(rates.mag_rate_hz)} Hz가 필요합니다.`);
   const manage = '<button type="button" id="manage-sensors" class="mini-button" aria-haspopup="dialog" aria-controls="sensor-list-dialog">센서 추가·제거</button>';
   return section("센서 설정", "signal",
-    '<div class="sensor-cards" id="stage3-profiles"></div><p id="stage3-no-sensors" class="hint" hidden>선택한 센서가 없어 2단계 참값까지만 생성합니다.</p>' +
+    '<div class="sensor-cards" id="stage3-profiles"></div><p id="stage3-no-sensors" class="hint" hidden>선택한 센서가 없어 참값까지만 생성합니다.</p>' +
     generationHint + rateHint + sensorModelEditor(catalog.stage3_sensor_model), manage) +
     section("센서 데이터셋 설정", "layers",
       grid(number("stage3-window", "창 길이 (s)", settings.window_s, 1, 1) +
@@ -825,7 +825,7 @@ function mergeSettings(base, override) {
 }
 function validateStage3(cfg) {
   if (Object.hasOwn(cfg, "stage3") && !get("stage3-enabled"))
-    throw new Error(state.options.choices?.stage3_error || "3단계 설정을 사용하려면 웹 서버를 다시 시작한 뒤 새로고침하세요.");
+    throw new Error(state.options.choices?.stage3_error || "센서 데이터셋 설정을 사용하려면 웹 서버를 다시 시작한 뒤 새로고침하세요.");
   if (!cfg.stage3) return;
   const output = cfg.stage3;
   function invalid(fieldId, message) {
@@ -840,16 +840,16 @@ function validateStage3(cfg) {
       invalid("manage-sensors", "센서 추가·제거에서 생성할 센서를 하나 이상 선택하세요.");
     for (const [kind, selection] of Object.entries(output.sensors)) {
       const type = types.find(item => item.id === kind);
-      if (!type) invalid("manage-sensors", "3단계 출력에 사용할 센서 종류를 확인하세요.");
+      if (!type) invalid("manage-sensors", "센서 데이터셋 출력에 사용할 센서 종류를 확인하세요.");
       if (!type.profiles.includes(selection?.profile) || typeof selection.use_temperature !== "boolean" ||
           (selection.use_temperature && !type.supports_temperature))
         invalid("manage-sensors", type.label + " 프로파일과 온도 설정을 확인하세요.");
     }
   } else if (!Array.isArray(output.profiles) || (output.enabled && !output.profiles.length)) {
-    invalid("manage-sensors", "3단계에 사용할 센서 프로파일을 하나 이상 선택하세요.");
+    invalid("manage-sensors", "센서 데이터셋에 사용할 센서 프로파일을 하나 이상 선택하세요.");
   }
   if (!Number.isSafeInteger(output.window_s) || output.window_s < 1 || (output.enabled && output.window_s > cfg.duration_s))
-    invalid("stage3-window", "3단계 창 길이는 1초 이상이며 전체 실행 기간 이하여야 합니다.");
+    invalid("stage3-window", "센서 데이터셋 창 길이는 1초 이상이며 전체 실행 기간 이하여야 합니다.");
   if (!Number.isSafeInteger(output.seed) || output.seed < 0)
     invalid("stage3-seed", "난수 시드는 정확하게 표현할 수 있는 0 이상의 정수여야 합니다.");
   if (!Number.isFinite(output.noise_scale) || output.noise_scale < 0)
@@ -1397,7 +1397,7 @@ function result(job) {
     ["참값 청크", fmt(summary.truth_chunks)],
   ];
   if (summary.stage3) metrics.push(
-    ["3단계 창 길이", durationText(summary.stage3.window_s)],
+    ["센서 데이터셋 창 길이", durationText(summary.stage3.window_s)],
     ["저장된 센서 창", fmt(summary.stage3.saved_windows)],
     ["센서 프로파일", fmt(summary.stage3.profiles.length) + "개"]
   );

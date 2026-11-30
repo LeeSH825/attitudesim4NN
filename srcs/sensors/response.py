@@ -77,7 +77,7 @@ def gyro_additive_bias(T_g, b_g, si, reference_C=stage3.REFERENCE_C):
 def gyro_clean(omega, T_g, b_g, si, reference_C=stage3.REFERENCE_C):
     """자이로 출력 [rad/s] = apply_clean(ω, T_g) + b_g.
 
-    ω는 2단계가 구한 자이로 표본 구간의 본체 평균 각속도, T_g는 구간 중점 온도 [°C],
+    ω는 자이로 표본 구간의 본체 평균 각속도, T_g는 구간 중점 온도 [°C],
     b_g는 그 표본의 느린 바이어스 [rad/s]다.
     """
     return apply_clean(omega, T_g, si["gyro"], reference_C) + b_g
@@ -86,7 +86,7 @@ def gyro_clean(omega, T_g, b_g, si, reference_C=stage3.REFERENCE_C):
 def mag_clean(m_B, T_m, b_m, m_p, si, reference_C=stage3.REFERENCE_C):
     """자력계 출력 [µT] = apply_clean(B_s, T_m) + f(B_s) + b_m.
 
-    m_B는 2단계가 본체 좌표계로 회전한 지구 자기장이고, m_p는 위성 전류가 만드는
+    m_B는 본체 좌표계로 회전한 지구 자기장이고, m_p는 위성 전류가 만드는
     본체 자기장이다. T_m은 측정 순간의 온도 [°C], b_m은 느린 바이어스 [µT]다.
     """
     # 센서에 실제로 걸리는 B_s는 두 자기장의 합이다. 기본 응답과 비선형 항 모두 이 합을 입력받는다.

@@ -67,7 +67,7 @@ function sensorModelSection(key, title, values, open = false) {
 }
 
 function sensorRate(kind) {
-  // 센서 카드를 제거해도 2단계는 두 참값을 계속 생성한다.
+  // 센서 카드를 제거해도 두 참값을 계속 생성한다.
   return get(kind)?.value ?? state.sensorRates[kind];
 }
 
