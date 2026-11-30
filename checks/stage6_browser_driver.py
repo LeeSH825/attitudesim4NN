@@ -513,9 +513,11 @@ class Driver:
 
     def navigation(self, page, key, jid):
         self.phase = "live-navigation"
-        states = re.compile(r"^상태 · (준비 중|실행 중)$")
+        # A short generation can pass from queued to done within one 3.5 s page poll,
+        # so any job-page state is accepted before the navigation checks.
+        states = re.compile(r"^상태 · (배정 대기|준비 중|실행 중|결과 게시 중|완료)$")
         expect(page.get_by_text(states).first).to_be_visible(timeout=180000)
-        self.shot(page,"running")
+        self.shot(page,"job-page")
         url = page.url
         page.reload()
         expect(page.get_by_text("작업 ID · " + jid,exact=True)).to_be_visible()
