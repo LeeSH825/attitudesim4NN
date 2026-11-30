@@ -96,7 +96,7 @@
   }
   function loginCard() {
     const card = section("운영자 로그인");
-    card.append(el("p", window.ClusterHelp.entries["login-code"].text));
+    card.append(el("p", "로그인 파일의 주소를 붙여 넣으세요."));
     const form = el("form");
     const input = field(form, "login-code", "code", "일회용 로그인 주소 또는 코드", "password");
     submit(form, "login", "로그인", ({code}) => { input.value = ""; return login(code); });

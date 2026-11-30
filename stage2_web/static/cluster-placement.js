@@ -246,6 +246,7 @@ window.ClusterPlacement = (() => {
         }
       } finally {send.disabled = cancel.disabled = false;}
     });
+    send.className = "button";
     dialog.append(feedback,cancel,send);
     const leave = () => { if (dialog.open) dialog.close(); };
     window.addEventListener("hashchange",leave,{once:true});

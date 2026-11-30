@@ -171,11 +171,49 @@ class Screens:
         self.credentials.update(cookie["value"] for cookie in self.ctx.cookies(self.origin))
         self.page.locator("input[name=code]").wait_for(state="detached")
 
-    def shot(self, name, key, scope="#cluster-nodes"):
+    def check_button_colors(self, panel, required, *, hover=False):
+        from playwright.sync_api import expect
+
+        # CSS variables hold hex colors. Resolve them to the same format as computed styles.
+        colors = panel.evaluate("""root => {
+          const probe = root.appendChild(document.createElement('span'));
+          const colors = {};
+          for (const name of ['action-bg', 'action-text', 'action-hover', 'surface']) {
+            probe.style.color = 'var(--' + name + ')';
+            colors[name] = getComputedStyle(probe).color;
+          }
+          probe.remove();
+          return colors;
+        }""")
+        self.page.mouse.move(1, 1)
+        primary = "button.button:not(.secondary):visible"
+        for key in required:
+            expect(panel.locator(f'{primary}[data-help-key="{key}"]')).to_have_count(1)
+        for button in panel.locator(primary).all():
+            expect(button).to_have_css("background-color", colors["action-bg"])
+            expect(button).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+            expect(button).to_have_css("color", colors["action-text"])
+            if hover:
+                button.hover()
+                if button.is_disabled():
+                    expect(button).to_have_css("cursor", "not-allowed")
+                    expect(button).to_have_css("opacity", "0.55")
+                    button.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+                    expect(button).to_have_css("background-color", colors["action-bg"])
+                else:
+                    expect(button).to_have_css("background-color", colors["action-hover"])
+                self.page.mouse.move(1, 1)
+        secondary = panel.locator("button.button.secondary:visible").first
+        if secondary.count():
+            expect(secondary).to_have_css("background-color", colors["surface"])
+
+    def shot(self, name, key, scope="#cluster-nodes", *, primary=()):
         self.phase = name
         panel = self.page.locator(scope)
         icon = panel.locator(f"button.cluster-help-icon[data-help-key='{key}']").first
         icon.wait_for(state="visible")
+        if primary:
+            self.check_button_colors(panel, primary)
         # Polling may replace an info row. Retry the entire focus/read/screenshot operation
         # against the new row; never save a screenshot with the explanation closed.
         for _ in range(3):
@@ -187,6 +225,8 @@ class Screens:
             tip = self.page.locator(f'[role=tooltip][id="{tip_id}"]')
             if not tip.is_visible():
                 continue
+            if not tip.evaluate("el => getComputedStyle(el).fontFamily === getComputedStyle(document.body).fontFamily"):
+                raise HelpFailure("본문과 다른 도움말 글꼴 · " + key)
             check_scope(panel)
             self.seen.update(panel.locator("button.cluster-help-icon").evaluate_all("icons => icons.map(i => i.dataset.helpKey)"))
             pos = tip.bounding_box()
@@ -229,10 +269,14 @@ class Screens:
         tip = page.locator('[role=tooltip][id="' + icon.get_attribute("aria-describedby") + '"]')
         expect(field).to_have_attribute("aria-describedby", re.compile(re.escape(tip.get_attribute("id"))))
         card_text = page.locator("#cluster-nodes section").filter(has=page.locator("input[name=code]")).locator("p")
+        expect(card_text).to_have_text("로그인 파일의 주소를 붙여 넣으세요.")
         for location in (r"%LOCALAPPDATA%\OrbitStudio", r"state\cluster-keys\operator-login.txt",
                          "node.env", "ORBIT_STUDIO_CLUSTER_KEY_DIR"):
-            expect(card_text).to_contain_text(location)
             expect(tip).to_contain_text(location)
+        for theme in ("dark", "light"):
+            page.emulate_media(color_scheme=theme)
+            expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            self.check_button_colors(page.locator("#cluster-nodes"), ("login",), hover=True)
         # Tab traversal starts outside the card and must reach a real button in document order.
         page.locator('#cluster-nodes nav a').last.focus()
         for _ in range(12):
@@ -279,11 +323,12 @@ class Screens:
                 submit = panel.get_by_role("button", name=name, exact=True)
                 expect(submit).to_be_visible()
                 expect(submit).to_be_disabled()
+            self.check_button_colors(panel, ("create", "join"), hover=True)
         elif self.cfg["mode"] == "empty":
             self.interaction()
             self.shot("01-노드-운영자로그인", "login-code")
             self.login()
-            self.shot("02-만들기-광고주소", "advertise")
+            self.shot("02-만들기-광고주소", "advertise", primary=("create", "join"))
             self.shot("03-참가-CA지문", "join-ca")
             for route in ("catalog", "jobs", "transfers"):
                 self.go("cluster/" + route)
@@ -292,7 +337,7 @@ class Screens:
         else:
             self.login()
             page.get_by_role("button", name="가입 승인", exact=True).wait_for()
-            self.shot("04-노드-역할", "role")
+            self.shot("04-노드-역할", "role", primary=("issue",))
             with page.expect_response(lambda r: r.url == self.origin + "/api/cluster/invite"
                                       and r.request.method == "POST") as issued:
                 page.get_by_role("button", name="초대 발급", exact=True).click()
@@ -315,16 +360,24 @@ class Screens:
             self.shot("12-작업결과-요약", "summary")
             self.go("cluster/transfers")
             page.get_by_role("button", name="제거", exact=True).first.wait_for()
-            self.shot("13-전송-공급포트", "provider-port")
+            self.shot("13-전송-공급포트", "provider-port", primary=("receive", "save-cache", "save-provider"))
             self.shot("14-전송-캐시상한", "cache-max")
             self.go("workspace")
+            # The sensor selection dialog's Apply button was transparent at b0ba82f.
+            page.locator("#tab-truth").click()
+            page.locator("#manage-sensors").click()
+            apply = page.locator("#sensor-list-form button.button:not(.secondary)")
+            expect(apply).to_be_visible()
+            expect(apply).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+            page.locator("#sensor-list-cancel").click()
+            page.locator("#tab-orbit").click()
             target = page.locator("select[name=cluster_target]")
             target.select_option(self.cfg["target"])
             self.shot("15-생성-실행위치", "placement", ".cluster-placement")
             page.locator("label.radio-card").filter(has=page.locator("input[name=source][value=elements]")).click()
             page.locator("#duration-preset").select_option("600")
             page.locator("#run").click()
-            self.shot("16-제출확인-다운로드예상", "estimate", "dialog.cluster-confirm")
+            self.shot("16-제출확인-다운로드예상", "estimate", "dialog.cluster-confirm", primary=("confirm-submit",))
         if self.page_errors:
             raise HelpFailure("화면 스크립트 오류 · " + self.phase)
 

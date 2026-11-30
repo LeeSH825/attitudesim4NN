@@ -164,6 +164,24 @@ class SingleMode(ScratchTest):
         (folder / "coordinator.sqlite3").touch()
         self.assertTrue(membership.in_network(self.root))
 
+    def test_membership_fails_closed_with_journal_or_wal_without_shm(self):
+        def snapshot(folder):
+            return {p.name: (sha256(p.read_bytes()).digest(), p.stat().st_mtime_ns) for p in folder.iterdir()}
+
+        for role, state in (("agent", "active"), ("unconfigured", "unconfigured")):
+            for sidecar in ("agent.sqlite3-journal", "agent.sqlite3-wal"):
+                with self.subTest(role=role, state=state, sidecar=sidecar):
+                    root = self.root / role / sidecar
+                    folder = root / "cluster"
+                    folder.mkdir(parents=True)
+                    AgentStore(folder / "agent.sqlite3").update(role=role, state=state)
+                    (folder / sidecar).write_bytes(b"unfinished")
+                    before = snapshot(folder)
+                    self.assertEqual(set(before), {"agent.sqlite3", sidecar})
+                    joined = membership.in_network(root)
+                    self.assertEqual(snapshot(folder), before)
+                    self.assertIs(joined, True)
+
     def test_membership_reads_committed_live_wal(self):
         path = self.root / "cluster" / "agent.sqlite3"
         AgentStore(path)
