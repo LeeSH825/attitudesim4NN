@@ -147,7 +147,7 @@ def options(*, catalog_path=SPACECRAFT_CATALOG_PATH, ground_station_catalog_path
         profiles = []
         types, selection = [], {}
         choices["stage3_error"] = str(exc)
-    selected_names = list(dict.fromkeys(sensor["profile"] for sensor in selection.values()))
+    selected_names = list(dict.fromkeys(choice["profile"] for _, choice in sensor_choices(selection)))
     defaults["stage3"] = {**_stage3_defaults(selected_names), "sensors": selection,
                           "enabled": bool(selection), "include_in_zip": bool(selection) and stage3.WEB_DATASET_ENABLED}
     choices.update(stage3_profiles=profiles.copy(), stage3_sensor_types=types,
@@ -220,8 +220,35 @@ def _edited_sensor_model(submitted, original):
     return validate_profiles(deepcopy(_selected_sensor_model(submitted, original["profiles"])))
 
 
+def sensor_choices(selection):
+    """센서별 선택을 (센서 종류, 선택) 쌍으로 펼친다.
+
+    프로파일 하나는 {"profile", "use_temperature"} 객체로, 둘 이상은 그 객체의 목록으로 저장한다.
+    """
+    for kind, entry in selection.items():
+        for choice in entry if isinstance(entry, list) else (entry,):
+            yield kind, choice
+
+
+def _sensor_choice(value, sensor, path):
+    choice = _fields(value, {"profile", "use_temperature"}, path)
+    name = choice.get("profile")
+    if not isinstance(name, str) or name not in sensor["profiles"]:
+        raise ValueError(f"{path}.profile에는 이 센서에서 사용 가능한 프로파일을 선택하세요.")
+    thermal = choice.get("use_temperature", None if sensor["supports_temperature"] else False)
+    if type(thermal) is not bool:
+        raise ValueError(f"{path}.use_temperature에는 true 또는 false를 지정하세요.")
+    if thermal and not sensor["supports_temperature"]:
+        raise ValueError(f"{path}.use_temperature를 켤 수 있는 온도 항이 이 센서 모델에 없습니다.")
+    return {"profile": name, "use_temperature": thermal}
+
+
 def _sensor_selection(value, types):
-    """추가한 센서만 검사하고 각 센서의 프로파일과 온도 선택을 보존한다."""
+    """추가한 센서만 검사하고 각 센서의 프로파일과 온도 선택을 보존한다.
+
+    한 센서에 프로파일을 여러 개 고르면 같은 참값에서 프로파일마다 측정값을 만든다.
+    프로파일이 하나뿐인 목록은 기존 요청과 같은 객체 형식으로 저장한다.
+    """
     _fields(value, (sensor["id"] for sensor in types), "stage3.sensors")
     selection = {}
     for sensor in types:
@@ -229,16 +256,17 @@ def _sensor_selection(value, types):
         if kind not in value:
             continue
         path = f"stage3.sensors.{kind}"
-        choice = _fields(value[kind], {"profile", "use_temperature"}, path)
-        name = choice.get("profile")
-        if not isinstance(name, str) or name not in sensor["profiles"]:
-            raise ValueError(f"{path}.profile에는 이 센서에서 사용 가능한 프로파일을 선택하세요.")
-        thermal = choice.get("use_temperature", None if sensor["supports_temperature"] else False)
-        if type(thermal) is not bool:
-            raise ValueError(f"{path}.use_temperature에는 true 또는 false를 지정하세요.")
-        if thermal and not sensor["supports_temperature"]:
-            raise ValueError(f"{path}.use_temperature를 켤 수 있는 온도 항이 이 센서 모델에 없습니다.")
-        selection[kind] = {"profile": name, "use_temperature": thermal}
+        entry = value[kind]
+        if not isinstance(entry, list):
+            selection[kind] = _sensor_choice(entry, sensor, path)
+            continue
+        if not entry:
+            raise ValueError(f"{path}에 사용할 프로파일을 하나 이상 선택하세요.")
+        choices = [_sensor_choice(item, sensor, f"{path}[{index}]") for index, item in enumerate(entry)]
+        names = [choice["profile"] for choice in choices]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{path}에 같은 프로파일을 두 번 선택할 수 없습니다.")
+        selection[kind] = choices if len(choices) > 1 else choices[0]
     return selection
 
 
@@ -289,7 +317,7 @@ def _stage3_output(requested, cfg):
         selection = _sensor_selection(requested["sensors"], _sensor_types(model, available))
         if enabled and not selection:
             raise ValueError("센서 데이터셋에 사용할 센서를 하나 이상 추가하세요.")
-        selected_names = list(dict.fromkeys(sensor["profile"] for sensor in selection.values()))
+        selected_names = list(dict.fromkeys(choice["profile"] for _, choice in sensor_choices(selection)))
     else:
         # 종전 여러 장치 일괄 생성 요청은 장치별로 모든 센서를 생성한다.
         selected_names = available
@@ -307,7 +335,7 @@ def _stage3_output(requested, cfg):
     if selected.get("schema") == SENSOR_MODEL_SCHEMA:
         if selection is not None:
             selected = deepcopy(selected)
-            for kind, choice in selection.items():
+            for kind, choice in sensor_choices(selection):
                 if stage3.SENSOR_TYPES[kind]["supports_temperature"]:
                     selected["profiles"][choice["profile"]][kind]["use_temperature"] = choice["use_temperature"]
         if enabled:

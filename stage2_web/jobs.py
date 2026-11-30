@@ -181,11 +181,16 @@ def run_job(directory: Path, cfg: dict, external_states: tuple[np.ndarray, np.nd
 
         if make_sensors:
             from srcs.datasets import write_stage2_dataset
+            from .configuration import sensor_choices
 
             report("sensors", 76)
             selection = sensor_settings.get("sensors")
-            sensor_profiles = ({kind: [choice["profile"]] for kind, choice in selection.items()}
-                               if selection is not None else None)
+            sensor_profiles = None
+            if selection is not None:
+                # 같은 참값에서 센서마다 고른 프로파일을 모두 생성한다. 프로파일별 난수열은 서로 독립이다.
+                sensor_profiles = {}
+                for kind, choice in sensor_choices(selection):
+                    sensor_profiles.setdefault(kind, []).append(choice["profile"])
             dataset = write_stage2_dataset(
                 data, data / "stage3", window_s=sensor_settings["window_s"], seed=sensor_settings["seed"],
                 noise_scale=sensor_settings["noise_scale"], profiles=sensor_settings["sensor_model"],

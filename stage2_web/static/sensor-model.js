@@ -91,29 +91,70 @@ function readSensorRates() {
   return rates;
 }
 
-function sensorChannelEditor(type, selection) {
+// 한 센서에 프로파일을 여러 개 고르면 같은 참값에서 프로파일마다 측정값을 만든다.
+function sensorProfileRow(type, selection, index, count) {
   const kind = esc(type.id);
-  return `<fieldset class="sensor-channel" data-sensor-channel="${kind}"><legend>${esc(type.label)}</legend>
-    <label class="field"><span>센서 프로파일</span><select data-channel-profile required aria-label="${esc(type.label)} 프로파일">
-      ${type.profiles.map(name => opt(name, name, selection.profile)).join("")}
+  const name = count > 1 ? `${esc(type.label)} 프로파일 ${index + 1}` : `${esc(type.label)} 프로파일`;
+  return `<div class="sensor-profile-row" data-sensor-row>
+    <label class="field"><span>센서 프로파일</span><select data-channel-profile required aria-label="${name}">
+      ${type.profiles.map(profile => opt(profile, profile, selection.profile)).join("")}
     </select></label>
-    ${sensorRateField(type.id)}
     <div class="sensor-channel-actions"><button type="button" class="mini-button" data-edit-sensor="${kind}"
-      aria-label="${esc(type.label)} 계수 편집" aria-haspopup="dialog" aria-controls="sensor-profile-dialog">계수 편집</button>
+      aria-label="${name} 계수 편집" aria-haspopup="dialog" aria-controls="sensor-profile-dialog">계수 편집</button>
       ${type.supports_temperature ? `<label><input type="checkbox" data-channel-temperature${selection.use_temperature ? " checked" : ""}>
         온도 효과 적용</label>` : ""}
+      ${count > 1 ? `<button type="button" class="mini-button" data-remove-profile aria-label="${name} 빼기">빼기</button>` : ""}
+    </div></div>`;
+}
+
+function sensorChannelEditor(type, rows) {
+  const kind = esc(type.id);
+  const full = rows.length >= type.profiles.length;
+  return `<fieldset class="sensor-channel" data-sensor-channel="${kind}"><legend>${esc(type.label)}</legend>
+    ${rows.map((row, index) => sensorProfileRow(type, row, index, rows.length)).join("")}
+    ${sensorRateField(type.id)}
+    <div class="sensor-channel-actions"><button type="button" class="mini-button" data-add-profile="${kind}"${full ? " disabled" : ""}
+      aria-label="${esc(type.label)} 프로파일 추가">프로파일 추가</button>
       <button type="button" class="mini-button" data-remove-sensor="${kind}" aria-label="${esc(type.label)} 제거">제거</button>
     </div></fieldset>`;
 }
 
 function renderSensorChannels(kinds) {
   const types = state.options.choices.stage3_sensor_types;
-  get("stage3-profiles").innerHTML = types.filter(type => kinds.includes(type.id)).map(type => {
-    const profile = state.sensorChannelProfiles[type.id];
-    const thermal = type.supports_temperature && state.sensorProfiles[profile][type.id].use_temperature;
-    return sensorChannelEditor(type, { profile, use_temperature: thermal });
-  }).join("");
+  get("stage3-profiles").innerHTML = types.filter(type => kinds.includes(type.id)).map(type =>
+    sensorChannelEditor(type, state.sensorChannelProfiles[type.id].map(profile => ({
+      profile, use_temperature: type.supports_temperature && state.sensorProfiles[profile][type.id].use_temperature,
+    })))
+  ).join("");
   get("stage3-no-sensors").hidden = kinds.length > 0;
+}
+
+function rememberSensorRows(channel) {
+  state.sensorChannelProfiles[channel.dataset.sensorChannel] =
+    [...channel.querySelectorAll("[data-channel-profile]")].map(select => select.value);
+}
+
+function addSensorProfile(button) {
+  const kind = button.dataset.addProfile;
+  const channel = button.closest("[data-sensor-channel]");
+  rememberSensorRows(channel);
+  const type = state.options.choices.stage3_sensor_types.find(type => type.id === kind);
+  const used = state.sensorChannelProfiles[kind];
+  const next = type.profiles.find(profile => !used.includes(profile));
+  if (!next) return;
+  used.push(next);
+  renderSensorChannels(Object.keys(selectedSensorChannels()));
+  [...get("stage3-profiles").querySelectorAll(`[data-sensor-channel="${CSS.escape(kind)}"] [data-channel-profile]`)].at(-1)?.focus();
+}
+
+function removeSensorProfile(button) {
+  const channel = button.closest("[data-sensor-channel]");
+  const kind = channel.dataset.sensorChannel;
+  const index = [...channel.querySelectorAll("[data-sensor-row]")].indexOf(button.closest("[data-sensor-row]"));
+  rememberSensorRows(channel);
+  state.sensorChannelProfiles[kind].splice(index, 1);
+  renderSensorChannels(Object.keys(selectedSensorChannels()));
+  get("stage3-profiles").querySelector(`[data-add-profile="${CSS.escape(kind)}"]`)?.focus();
 }
 
 function openSensorList(button) {
@@ -139,19 +180,26 @@ function installSensorListDialog() {
   });
 }
 
+// 프로파일 하나는 기존 요청과 같은 객체로, 둘 이상은 목록으로 보낸다.
 function selectedSensorChannels() {
   const entries = [];
-  for (const row of document.querySelectorAll("#stage3-profiles [data-sensor-channel]")) {
-    entries.push([row.dataset.sensorChannel, {
+  for (const channel of document.querySelectorAll("#stage3-profiles [data-sensor-channel]")) {
+    const rows = [...channel.querySelectorAll("[data-sensor-row]")].map(row => ({
       profile: row.querySelector("[data-channel-profile]").value,
       use_temperature: row.querySelector("[data-channel-temperature]")?.checked ?? false,
-    }]);
+    }));
+    entries.push([channel.dataset.sensorChannel, rows.length === 1 ? rows[0] : rows]);
   }
   return Object.fromEntries(entries);
 }
 
+function sensorChannelChoices(channels) {
+  return Object.entries(channels).flatMap(([kind, entry]) =>
+    (Array.isArray(entry) ? entry : [entry]).map(choice => [kind, choice]));
+}
+
 function channelProfileNames(channels) {
-  return [...new Set(Object.values(channels).map(channel => channel.profile))];
+  return [...new Set(sensorChannelChoices(channels).map(([, choice]) => choice?.profile))];
 }
 
 function sensorModelEditor(model) {
@@ -172,12 +220,14 @@ function resetSensorModel() {
   if (!get("stage3-profiles")) return;
   const defaults = state.settings.stage3.sensors;
   state.sensorChannelProfiles = {};
-  // 제거한 종류를 다시 추가하면 마지막 프로파일과 편집한 계수를 사용한다.
+  // 제거한 종류를 다시 추가하면 마지막 프로파일 목록과 편집한 계수를 사용한다.
   for (const type of state.options.choices.stage3_sensor_types) {
-    const choice = defaults[type.id] ?? type.default_selection;
-    state.sensorChannelProfiles[type.id] = choice.profile;
+    const entry = defaults[type.id] ?? type.default_selection;
+    const choices = Array.isArray(entry) ? entry : [entry];
+    state.sensorChannelProfiles[type.id] = choices.map(choice => choice.profile);
     if (type.supports_temperature)
-      state.sensorProfiles[choice.profile][type.id].use_temperature = choice.use_temperature;
+      for (const choice of choices)
+        state.sensorProfiles[choice.profile][type.id].use_temperature = choice.use_temperature;
   }
   renderSensorChannels(Object.keys(defaults));
   for (const input of document.querySelectorAll("#sensor-model-editor [data-param]"))
@@ -186,18 +236,18 @@ function resetSensorModel() {
 
 function syncTemperatureControls() {
   // 선택을 바꿨다가 같은 모델로 돌아오면 그 센서에서 편집한 값을 다시 표시한다.
-  for (const row of document.querySelectorAll("#stage3-profiles [data-sensor-channel]")) {
+  for (const row of document.querySelectorAll("#stage3-profiles [data-sensor-row]")) {
     const input = row.querySelector("[data-channel-temperature]");
     if (!input) continue;
     const name = row.querySelector("[data-channel-profile]").value;
-    input.checked = state.sensorProfiles[name][row.dataset.sensorChannel].use_temperature;
+    input.checked = state.sensorProfiles[name][row.closest("[data-sensor-channel]").dataset.sensorChannel].use_temperature;
   }
 }
 
 function openSensorProfile(button) {
   const kind = button.dataset.editSensor;
   const type = state.options.choices.stage3_sensor_types.find(type => type.id === kind);
-  const name = button.closest("[data-sensor-channel]").querySelector("[data-channel-profile]").value;
+  const name = button.closest("[data-sensor-row]").querySelector("[data-channel-profile]").value;
   const profile = state.sensorProfiles[name];
   const fields = state.options.choices.stage3_sensor_model.schema === "bee1012-sensor-model-v1"
     ? sensorModelSection(kind, type.label + " 계수", profile[kind], true)

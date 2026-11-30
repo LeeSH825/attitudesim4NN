@@ -932,8 +932,15 @@ input[type="checkbox"] {
   text-overflow: ellipsis;
 }
 
-.sensor-channel .field + .field {
+.sensor-channel .field + .field,
+.sensor-profile-row + .field {
   margin-top: 8px;
+}
+
+.sensor-profile-row + .sensor-profile-row {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
 }
 
 .sensor-channel-actions {

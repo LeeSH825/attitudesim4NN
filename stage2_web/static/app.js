@@ -211,6 +211,7 @@ function sensorControls(settings) {
   }
   const rates = catalog.stage3_truth;
   const generationHint = hint(`선택한 센서의 측정값을 로컬에 저장합니다. 필터 분석에는 Gyro와 Mag가 모두 필요합니다. ` +
+    `한 센서에 프로파일을 여러 개 추가하면 같은 참값으로 프로파일마다 측정값을 만듭니다. ` +
     `센서 데이터셋을 생성할 때는 Gyro ${esc(rates.gyro_rate_hz)} Hz, Mag ${esc(rates.mag_rate_hz)} Hz가 필요합니다.`);
   const manage = '<button type="button" id="manage-sensors" class="mini-button" aria-haspopup="dialog" aria-controls="sensor-list-dialog">센서 추가·제거</button>';
   return section("센서 설정", "signal",
@@ -838,12 +839,18 @@ function validateStage3(cfg) {
     const types = state.options.choices.stage3_sensor_types;
     if (!plain(output.sensors) || (output.enabled && !Object.keys(output.sensors).length))
       invalid("manage-sensors", "센서 추가·제거에서 생성할 센서를 하나 이상 선택하세요.");
-    for (const [kind, selection] of Object.entries(output.sensors)) {
+    for (const [kind, entry] of Object.entries(output.sensors)) {
       const type = types.find(item => item.id === kind);
       if (!type) invalid("manage-sensors", "센서 데이터셋 출력에 사용할 센서 종류를 확인하세요.");
-      if (!type.profiles.includes(selection?.profile) || typeof selection.use_temperature !== "boolean" ||
-          (selection.use_temperature && !type.supports_temperature))
-        invalid("manage-sensors", type.label + " 프로파일과 온도 설정을 확인하세요.");
+      const choices = Array.isArray(entry) ? entry : [entry];
+      if (!choices.length) invalid("manage-sensors", type.label + "에 사용할 프로파일을 하나 이상 선택하세요.");
+      for (const selection of choices) {
+        if (!type.profiles.includes(selection?.profile) || typeof selection.use_temperature !== "boolean" ||
+            (selection.use_temperature && !type.supports_temperature))
+          invalid("manage-sensors", type.label + " 프로파일과 온도 설정을 확인하세요.");
+      }
+      if (new Set(choices.map(choice => choice.profile)).size !== choices.length)
+        invalid("manage-sensors", type.label + "에 같은 프로파일을 두 번 선택할 수 없습니다.");
     }
   } else if (!Array.isArray(output.profiles) || (output.enabled && !output.profiles.length)) {
     invalid("manage-sensors", "센서 데이터셋에 사용할 센서 프로파일을 하나 이상 선택하세요.");
@@ -1052,7 +1059,7 @@ function payload(batchTiming) {
     const names = cfg.stage3.sensors ? channelProfileNames(cfg.stage3.sensors) : cfg.stage3.profiles;
     cfg.stage3.profiles = names;
     const model = readSensorModel(state.options.choices.stage3_sensor_model, names);
-    for (const [kind, selection] of Object.entries(cfg.stage3.sensors ?? {})) {
+    for (const [kind, selection] of sensorChannelChoices(cfg.stage3.sensors ?? {})) {
       const channel = model.profiles[selection.profile][kind];
       if (channel && Object.hasOwn(channel, "use_temperature")) channel.use_temperature = selection.use_temperature;
     }
@@ -1701,6 +1708,12 @@ function installListeners() {
       field.focus();
     }
     if (button.hasAttribute("data-edit-sensor")) openSensorProfile(button);
+    if (button.hasAttribute("data-add-profile") || button.hasAttribute("data-remove-profile")) {
+      if (button.hasAttribute("data-add-profile")) addSensorProfile(button);
+      else removeSensorProfile(button);
+      setError("submit-error", "");
+      sync();
+    }
     if (button.id === "manage-sensors") openSensorList(button);
     if (button.hasAttribute("data-remove-sensor")) {
       const selected = Object.keys(selectedSensorChannels()).filter(kind => kind !== button.dataset.removeSensor);
@@ -1785,13 +1798,13 @@ function installListeners() {
   editor.addEventListener("change", (e) => {
     if (!state.settings) return;
     if (e.target.matches("[data-channel-profile]")) {
-      state.sensorChannelProfiles[e.target.closest("[data-sensor-channel]").dataset.sensorChannel] = e.target.value;
+      rememberSensorRows(e.target.closest("[data-sensor-channel]"));
       syncTemperatureControls();
     }
     if (e.target.matches("[data-channel-temperature]")) {
-      const row = e.target.closest("[data-sensor-channel]");
-      const name = row.querySelector("[data-channel-profile]").value;
-      state.sensorProfiles[name][row.dataset.sensorChannel].use_temperature = e.target.checked;
+      const name = e.target.closest("[data-sensor-row]").querySelector("[data-channel-profile]").value;
+      const kind = e.target.closest("[data-sensor-channel]").dataset.sensorChannel;
+      state.sensorProfiles[name][kind].use_temperature = e.target.checked;
     }
     if (e.target.id === "tle-history") updateTleRecords();
     if (e.target.id === "spacecraft-select") chooseSpacecraft();

@@ -13,7 +13,7 @@ from srcs.datasets.collection_split import SPLITS, assign_splits, fingerprint, s
 from srcs.datasets.metadata import sha256_file
 from srcs.datasets.split import as_utc
 
-from .configuration import build_config, host_memory_capacity
+from .configuration import build_config, host_memory_capacity, sensor_choices
 from .runs import _json_value, write_json
 
 
@@ -40,7 +40,8 @@ def _disk_estimate(cfg, windows):
     if sensors is None:
         n_gyro = n_mag = len(stage3["profiles"])
     else:
-        n_gyro, n_mag = int("gyro" in sensors), int("mag" in sensors)
+        kinds = [kind for kind, _ in sensor_choices(sensors)]
+        n_gyro, n_mag = kinds.count("gyro"), kinds.count("mag")
     attitude = 40 / cfg["attitude"]["knot_step_s"]
     if "actuator" in cfg:
         actuator = cfg["actuator"]
