@@ -58,7 +58,7 @@ def _restart_c2(net, aid, check):
     # Both PIDs come from the test's own launch/observation. Keep creation time
     # through psutil.Process so PID reuse does not impersonate this child.
     worker = psutil.Process(record["pid"])
-    server = psutil.Process(node.process.pid)
+    server = psutil.Process(node.server_pid())
     check.assertIn(worker, server.children(recursive=True))
     node.stop(force=True)
     wait_for("강제 종료 후 C2 종료", lambda: not worker.is_running(), 20)
@@ -85,7 +85,7 @@ def _cancel_c4(net, aid, check):
     jid = _group(net, aid, ["c4", "c5"])
     record = _worker(node, "c4")
     worker = psutil.Process(record["pid"])
-    check.assertIn(worker, psutil.Process(node.process.pid).children(recursive=True))
+    check.assertIn(worker, psutil.Process(node.server_pid()).children(recursive=True))
     resources = node.ok("status")["resources"]
     check.assertIn({"kind": "training", "local_id": record["local_id"]}, resources["holders"])
     check.assertGreaterEqual(resources["cpu_reserved"], BUDGET["threads"])

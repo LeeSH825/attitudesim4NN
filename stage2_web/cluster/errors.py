@@ -40,6 +40,7 @@ MESSAGES = {
     "reference_mismatch": "제출한 명세와 참조 자료의 해시가 다릅니다.",
     "config_mismatch": "대상에서 확인한 설정이 제출한 설정과 다릅니다.",
     "job_object_unavailable": "분산 실행 보호(Job Object)를 설정하지 못해 이 서버는 작업을 시작하지 않습니다. 분산 모드를 끄거나 오류를 해결한 뒤 다시 시작하세요.",
+    "service_unit_unavailable": "분산 실행 보호(systemd 사용자 서비스, KillMode=control-group)를 확인하지 못해 이 서버는 작업을 시작하지 않습니다. scripts/linux의 단위로 시작하거나 분산 모드를 끄세요.",
     "asset_in_use": "사용 중인 캐시 사본입니다. 읽기가 끝난 뒤 제거하세요.",
     "invalid_cache_dir": "캐시 경로를 확인하세요. 데이터·실행 기록·개인 키 폴더와 분리된 절대 경로가 필요합니다.",
     "provider_certificate_outdated": "공급을 시작하려면 노드 인증서를 갱신하세요.",

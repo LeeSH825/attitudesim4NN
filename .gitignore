@@ -1,6 +1,8 @@
 # Local environments, generated files and release builds
 /.venv/
 /.venv-browser/
+/orbit-build.json
+/.tmp/
 /.codex/
 /.agents/
 /.aws/

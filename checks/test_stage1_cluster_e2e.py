@@ -29,6 +29,10 @@ PREFIX = "/api/cluster/"
 CHILD_SETUP = """
 import _thread, os, pathlib, sys, threading, time
 try:
+    if sys.platform == "linux":
+        import signal
+        if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
     from checks.stage0_runtime import PROJECT, check_runtime_paths, safe_state
     root = safe_state(os.environ["ORBIT_TEST_NODE_ROOT"])
     state = safe_state(os.environ["ORBIT_STUDIO_STATE_DIR"])
@@ -38,6 +42,8 @@ try:
             or any(pathlib.Path(os.environ[k]).resolve() != temp for k in ("TMP", "TMPDIR"))):
         raise ValueError("시험 노드 경로 불일치")
     check_runtime_paths(state)
+    if sys.platform == "linux" and "stage2_web.server" in sys.orig_argv:
+        (root / "server-pid").write_text(str(os.getpid()), encoding="ascii")
     if keys.is_relative_to(PROJECT):
         # An installed app and its keys have disjoint roots. Simulate this
         # layout only in the isolated test process under a source tree's .tmp.
@@ -104,21 +110,30 @@ class Node:
         self.process = None
         self.port = None
         self.cookie = self.csrf = ""
+        self.units = None
+        if sys.platform == "linux":
+            from checks.stage7_test_units import TestUnits
+            self.units = TestUnits()
 
-    def start(self, mode="on", *, direct_python=False):
+    def start(self, mode="on", *, direct_python=False, outside_unit=False, kill_mode="control-group", wrapper=False):
         (self.root / "stop").unlink(missing_ok=True)
         self.cookie = self.csrf = ""
         self.port = None
-        env = {**os.environ, "ORBIT_TEST_NODE_ROOT": str(self.root),
+        settings = {"ORBIT_TEST_NODE_ROOT": str(self.root),
                "ORBIT_STUDIO_STATE_DIR": str(self.state), "ORBIT_STUDIO_CLUSTER_KEY_DIR": str(self.keys),
                "ORBIT_STUDIO_CLUSTER_MODE": mode, "ORBIT_STUDIO_CLUSTER_HEARTBEAT_S": "0.5",
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
                "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                "PYTHONPATH": os.pathsep.join(map(str, (self.temp, PROJECT))),
                **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(self.temp)), **self.extra_env}
+        env = {**os.environ, **settings}
         env.pop("ORBIT_STUDIO_INSTALL_ROOT", None)
         command = [sys.executable, "-B", "-m", "stage2_web.server", "--port", "0"]
-        if direct_python:
+        if self.units and mode == "on" and not outside_unit:
+            from checks.stage7_test_units import runner_settings
+            command = self.units.command(command, PROJECT, runner_settings(settings, os.environ),
+                                         kill_mode=kill_mode, wrapper=wrapper)
+        elif direct_python and os.name == "nt":
             command[0] = sys._base_executable
             env["__PYVENV_LAUNCHER__"] = sys.executable
         self.process = subprocess.Popen(command, cwd=PROJECT, env=env, stdin=subprocess.DEVNULL,
@@ -148,6 +163,9 @@ class Node:
                 return False
 
         wait_for(f"{self.number}번 시작", ready, 90)
+        if self.units and self.units.current and not wrapper:
+            if self.server_pid() != self.units.main_pid():
+                raise AssertionError("시험 서버 PID가 이 단위의 MainPID와 다릅니다.")
         if mode == "on":
             self.login()
             status = self.ok("status")
@@ -208,7 +226,31 @@ class Node:
         context.load_cert_chain(self.cluster / (name + ".crt"), self.keys / name)
         return context
 
+    def server_pid(self):
+        if self.units:
+            return int((self.root / "server-pid").read_text(encoding="ascii"))
+        return self.process.pid
+
     def stop(self, force=False):
+        if self.units and self.units.current:
+            try:
+                if self.process and self.process.poll() is None:
+                    if force:
+                        self.units.kill()
+                    else:
+                        (self.root / "stop").touch()
+                    self.process.wait(25)
+                    if not force and self.process.returncode:
+                        raise AssertionError(f"{self.number}번 정상 종료 실패 ({self.process.returncode})")
+            finally:
+                try:
+                    self.units.cleanup(after_force=force)
+                finally:
+                    if self.process:
+                        self.process.wait(10)
+                        self.reader.join(timeout=4)
+                        self.process = None
+            return
         if not self.process:
             return
         try:

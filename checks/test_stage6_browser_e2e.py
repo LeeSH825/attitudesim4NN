@@ -8,6 +8,7 @@ from queue import Empty, Queue
 import re
 import sqlite3
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -25,6 +26,7 @@ def query(path, sql, *args):
         return conn.execute(sql,args).fetchall()
 
 
+@unittest.skipIf(sys.platform == "linux", "Linux 브라우저 실행은 7단계 범위 밖입니다.")
 class BrowserAcceptance(unittest.TestCase):
     def test_off_forms_use_local_endpoints(self):
         from checks.stage0_runtime import live_server

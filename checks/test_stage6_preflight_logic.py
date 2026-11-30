@@ -1,6 +1,7 @@
 """Exercise real keys and SQLite backups without connecting a copied identity to its peers."""
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -46,7 +47,7 @@ class PreflightCases(unittest.TestCase):
             self.assertEqual(snapshot(source),invalid)
 
     def test_live_wal_commit_is_present_in_backup(self):
-        from stage2_web.cluster.preflight import database_copy
+        from stage2_web.cluster.preflight import database_copy, PreflightError
         with TemporaryDirectory(dir=check_paths()) as tmp:
             base = safe_state(tmp)
             live = base / "live"
@@ -58,6 +59,12 @@ class PreflightCases(unittest.TestCase):
                 active.execute("INSERT INTO evidence VALUES(17)")
                 active.commit()
                 before = snapshot(live)
+                if os.name != "nt":
+                    with self.assertRaisesRegex(PreflightError, "POSIX.*라이브 WAL"):
+                        database_copy(live/"wal.db",base/"copy.db",("CREATE TABLE evidence(id)",))
+                    self.assertEqual(snapshot(live),before)
+                    self.assertFalse((base/"copy.db").exists())
+                    return
                 database_copy(live/"wal.db",base/"copy.db",("CREATE TABLE evidence(id)",))
                 self.assertEqual(snapshot(live),before)
                 with closing(sqlite3.connect(base/"copy.db")) as copied:

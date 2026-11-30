@@ -20,7 +20,7 @@ from checks.stage0_runtime import PROJECT, generation_payload, safe_state
 from checks.test_stage1_cluster_e2e import LOCAL, Node, wait_for
 from checks.test_stage2_inventory_e2e import completed, instrument_node, isolate_caches, logged_tail, support_source
 from checks.test_stage4_ownership_logic import ensure_scratch, read_line, reap
-from stage2_web.cluster.keys import ensure_key_dir
+from stage2_web.cluster.keys import ensure_key_dir, read_secret, write_secret
 
 
 # The server and worker modules are selected by the interpreter. Popen auditing counts
@@ -70,7 +70,6 @@ def sizes(root):
             for p in root.rglob("*") if p.is_file()}
 
 
-@unittest.skipUnless(os.name == "nt", "Windows Job Object")
 class OwnershipProcessesTest(unittest.TestCase):
     def setUp(self):
         ensure_scratch()
@@ -134,6 +133,7 @@ class OwnershipProcessesTest(unittest.TestCase):
     def wait_open(node):
         return wait_for("작업 큐 시작", lambda: node.ok("execution")["state"] == "open", 45)
 
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object")
     def test_server_death_blocks_all_queues_and_recovery(self):
         node = self.node(1)
         node.start(direct_python=True)
@@ -303,7 +303,10 @@ class OwnershipProcessesTest(unittest.TestCase):
             ensure_key_dir(copy.keys)
             for path in source.keys.iterdir():
                 if path.is_file():
-                    shutil.copyfile(path, copy.keys / path.name)
+                    if os.name == "posix":
+                        write_secret(copy.keys / path.name, read_secret(path))
+                    else:
+                        shutil.copyfile(path, copy.keys / path.name)
         clone.start()
         status = clone.ok("execution")
         self.assertEqual(status["state"], "clone_suspected")

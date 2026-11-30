@@ -51,6 +51,10 @@ def _source_revision():
     # Blocked startup must not launch any child process, even to report a version.
     root = Path(__file__).resolve().parents[2]
     metadata = root / ".git"
+    if not metadata.exists():
+        from .archive_build import archive_commit
+        commit = archive_commit(root)
+        return "source-" + commit[:12] if commit else "source"
     try:
         if metadata.is_file():
             gitfile = metadata.read_text(encoding="utf8").strip()

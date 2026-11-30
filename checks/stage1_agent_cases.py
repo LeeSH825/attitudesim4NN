@@ -70,6 +70,9 @@ class AgentCases(unittest.TestCase):
         rt.close()
         host, port = transport.parse_endpoint(cfg["endpoint"])
         with closing(socket.socket()) as busy:
+            if os.name == "posix":
+                # Match the closed TLS listener's reuse policy while accepted sockets are in TIME_WAIT.
+                busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             busy.bind((host, port))
             busy.listen()
             restarting = self._runtime()

@@ -1,4 +1,4 @@
-"""Validate the Windows workflow, fetch its model inputs, or stage small failure logs."""
+"""Validate the test workflow, fetch its model inputs, or stage small failure logs."""
 
 import argparse
 import json
@@ -37,9 +37,10 @@ def check_workflow():
         "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage5_training_e2e",
                           "checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e"],
     }
-    assert set(workflow["jobs"]) == set(commands)
+    assert set(workflow["jobs"]) == set(commands) | {"linux"}
+    assert workflow["defaults"]["run"]["shell"] == "pwsh"
     for name, job in workflow["jobs"].items():
-        assert job["runs-on"] == "windows-latest", name
+        assert job["runs-on"] == ("ubuntu-latest" if name == "linux" else "windows-latest"), name
         steps = job["steps"]
         assert steps[0]["uses"] == "actions/checkout@v4"
         assert steps[0]["with"]["persist-credentials"] == "false"
@@ -47,12 +48,23 @@ def check_workflow():
         assert steps[1]["with"]["python-version"] == "3.13"
         assert "RUNNER_TEMP" in steps[2]["run"] and "ORBIT_STUDIO_STATE_DIR" in steps[2]["run"]
         deps = "-r requirements-dev.txt" if name == "browser" else "PyYAML==6.0.3"
-        expected = ["pip install -r requirements.txt " + deps, *commands[name]]
+        if name == "linux":
+            assert job["defaults"]["run"]["shell"] == "bash"
+            manager = steps[3]["run"]
+            for text in ('sudo loginctl enable-linger "$USER"', "/bus", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                         "systemctl --user show-environment", "GITHUB_ENV"):
+                assert text in manager, text
+            expected = [manager, "pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu",
+                        "pip install -r requirements.txt PyYAML==6.0.3", "checks.stage0_ci workflow",
+                        "checks.stage0_ci support-data", "checks.stage7_linux_lane --set ci --require-systemd --report",
+                        commands["fast"][-1]]
+        else:
+            expected = ["pip install -r requirements.txt " + deps, *commands[name]]
         for command, step in zip(expected, steps[3:-2], strict=True):
             assert command in step["run"], (name, command)
         assert steps[-2]["if"] == "failure()" and "collect-logs" in steps[-2]["run"]
         assert steps[-1]["if"] == "failure()" and steps[-1]["uses"] == "actions/upload-artifact@v4"
-    print("Validated 4 Windows jobs and their ordered steps.")
+    print("Validated 4 Windows jobs and 1 Linux job and their ordered steps.")
 
 
 def support_data():
@@ -108,7 +120,11 @@ def collect_logs():
     dest.mkdir()
     allowed = {"worker.log", "error.json", "summary.json", "web_result.json"}
     count = 0
-    for root in (state, temp):
+    roots = [state, temp]
+    if os.name == "posix" and (PROJECT / ".tmp").is_dir():
+        roots.extend((PROJECT / ".tmp" / "stage7-lane").glob("run-*"))
+    for root in roots:
+        safe_state(root)
         for file in root.rglob("*"):
             if file.name not in allowed or root not in file.resolve().parents or not file.is_file():
                 continue

@@ -381,6 +381,13 @@ def _run_fast_networks(scenarios, report):
 
 
 def build_identifier():
+    if not (PROJECT / ".git").exists():
+        from stage2_web.cluster.archive_build import archive_commit
+        commit = archive_commit(PROJECT)
+        if not commit:
+            raise ValueError("배치 사본의 빌드 식별자를 확인하지 못했습니다.")
+        return {"commit": commit, "source": "git-archive", "worktree_changes_sha256": None}
+
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=PROJECT, stderr=subprocess.PIPE)
     commit = git("rev-parse","HEAD").decode("ascii").strip()
@@ -462,7 +469,9 @@ def main(argv=None):
         report["basilisk"] = version("bsk")
         preparing = "Torch 버전 확인"
         report["torch"] = version("torch")
-        header.update({field: report[field] for field in ("build", "basilisk", "torch")})
+        from checks.stage7_platform import platform_info
+        report["platform"] = platform_info()
+        header.update({field: report[field] for field in ("build", "basilisk", "torch", "platform")})
         preparing = None
         if args.mode == "fast" and args.scenario == "all":
             _run_fast_networks(_scenarios("fast", None, args.seed, True), report)

@@ -15,6 +15,7 @@ from time import monotonic, sleep
 
 
 PROJECT = Path(__file__).resolve().parents[1]
+LANE_ROOT = PROJECT / ".tmp" / "stage7-lane"
 
 
 def _scratch():
@@ -27,19 +28,23 @@ def _scratch():
 def safe_state(path):
     """상태 및 임시 파일이 전용 시험 폴더를 벗어나면 앱을 열기 전에 중단한다."""
     scratch = _scratch()
+    roots = [scratch]
+    if scratch != PROJECT / ".tmp":
+        # Hosted lane subprocesses keep group state here on both operating systems.
+        roots.append(LANE_ROOT)
     base = "작업 트리의 .tmp" if scratch == PROJECT / ".tmp" else "RUNNER_TEMP"
-    if scratch.resolve() != scratch:
+    if any(root.resolve() != root for root in roots):
         raise ValueError("시험 임시 폴더의 실제 경로를 확인하세요.")
     keys = ("TEMP", "TMP", "TMPDIR") if os.environ.get("TMPDIR") else ("TEMP", "TMP")
     for key in keys:
         value = os.environ.get(key)
         location = Path(value).resolve() if value else None
-        if (location is None or not location.is_relative_to(scratch)
+        if (location is None or not any(location.is_relative_to(root) for root in roots)
                 or not location.is_dir() or not os.access(location, os.W_OK)):
             raise ValueError(f"{base} 아래에 쓰기 가능한 폴더를 만들고 {key}에 그 경로를 지정하세요.")
     for value in (os.environ.get("ORBIT_STUDIO_STATE_DIR"), path):
         state = Path(value).resolve() if value else None
-        if state is None or scratch not in state.parents:
+        if state is None or not any(root in state.parents for root in roots):
             raise ValueError(f"ORBIT_STUDIO_STATE_DIR와 시험 상태 경로를 {base} 아래의 새 폴더로 지정하세요.")
     return state
 
@@ -105,6 +110,9 @@ def sanitize_diagnostic(content):
     absolute_path = re.compile(r"""(?i)(?:[a-z]:[/\\]|\\\\[^\\/\s]+[\\/])[^"'\r\n]*""")
     content = absolute_path.sub("<path>", content)
     identities = [os.getenv("USERNAME"), os.getenv("COMPUTERNAME")]
+    if os.name == "posix":
+        content = re.sub(r"""(?<![\w/])/(?:home|root|tmp)(?:/[^"'\r\n]*)?(?=/|\b)""", "<path>", content)
+        identities.extend([os.getenv("USER"), os.getenv("HOSTNAME")])
     for value in identities:
         if value:
             content = re.sub(re.escape(value), "<local>", content, flags=re.IGNORECASE)
@@ -119,6 +127,8 @@ def live_server(state):
     env = {**os.environ, "ORBIT_STUDIO_STATE_DIR": str(state), "PYTHONDONTWRITEBYTECODE": "1",
            "BSK_SUPPORT_DATA_CACHE": str(_scratch() / "bsk-support"),
            "TORCH_HOME": str(_scratch() / "torch-cache"), "MPLCONFIGDIR": str(_scratch() / "mpl-cache")}
+    if sys.platform == "linux" and os.environ.get("BSK_SUPPORT_DATA_CACHE"):
+        env["BSK_SUPPORT_DATA_CACHE"] = str(safe_state(os.environ["BSK_SUPPORT_DATA_CACHE"]))
     with tempfile.TemporaryDirectory(dir=os.environ["TEMP"]) as control:
         port_file = Path(control) / "port"
         command = [sys.executable, "-B", "-m", "checks.stage0_runtime", str(port_file)]

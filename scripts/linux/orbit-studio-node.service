@@ -1,0 +1,19 @@
+[Unit]
+Description=Orbit Studio execution node
+
+[Service]
+Type=exec
+WorkingDirectory=%h/orbit_studio_node/current
+EnvironmentFile=%h/orbit_studio_node/node.env
+ExecStart=%h/orbit_studio_node/current/scripts/linux/orbit-studio-node.sh
+KillMode=control-group
+KillSignal=SIGINT
+SendSIGKILL=yes
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

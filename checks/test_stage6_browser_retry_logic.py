@@ -55,6 +55,7 @@ def run_driver(base, directory):
             browser.close()
 
 
+@unittest.skipIf(sys.platform == "linux", "Linux 브라우저 실행은 7단계 범위 밖입니다.")
 class BrowserRetry(unittest.TestCase):
     def test_native_and_json_retry_only_temporary_409(self):
         from stage2_web.cluster import web

@@ -112,7 +112,7 @@ class JobNode(AuditedNode):
         try:
             super().start(mode)
         finally:
-            if self.process and self.process.poll() is None and marker.exists():
+            if not self.units and self.process and self.process.poll() is None and marker.exists():
                 server = psutil.Process(int(marker.read_text("ascii")))
                 if server.pid != self.process.pid and self.process.pid not in {p.pid for p in server.parents()}:
                     raise AssertionError("시험이 띄운 서버의 부모 PID가 다릅니다.")

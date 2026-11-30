@@ -9,6 +9,7 @@ import re
 import socket
 import ssl
 import stat
+import sys
 import threading
 import time
 
@@ -155,7 +156,25 @@ def verified_origin(inventory, asset_id):
 @contextmanager
 def _pinned(path):
     if os.name != "nt":
-        with path.open("rb") as stream:
+        fd = None
+        try:
+            before = os.lstat(path)
+            # O_NONBLOCK keeps a replacement FIFO from stalling before fstat.
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+            opened, after = os.fstat(fd), os.lstat(path)
+            if (not all(stat.S_ISREG(s.st_mode) for s in (before, opened, after))
+                    or not os.path.samestat(before, opened) or not os.path.samestat(opened, after)):
+                raise ClusterError("asset_changed", 409)
+            if sys.platform == "linux" and os.readlink(f"/proc/self/fd/{fd}") != str(path):
+                raise ClusterError("asset_changed", 409)
+            stream = os.fdopen(fd, "rb")
+            fd = None  # stream owns the descriptor from here.
+        except (OSError, ValueError):
+            raise ClusterError("asset_changed", 409) from None
+        finally:
+            if fd is not None:
+                os.close(fd)
+        with stream:
             yield stream
         return
     import ctypes

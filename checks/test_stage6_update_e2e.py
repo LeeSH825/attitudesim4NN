@@ -135,6 +135,7 @@ class Installed(Node):
             super().start(expected,direct_python=True)
 
 
+@unittest.skipUnless(os.name == "nt", "Windows 설치기와 업데이트 실행기 E2E")
 class InstalledUpgrade(unittest.TestCase):
     def test_release_survives_good_and_failed_migration(self):
         from orbit_update import launcher

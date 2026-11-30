@@ -153,6 +153,7 @@ class StoreTests(unittest.TestCase):
                 if case == "valid":
                     self.assertEqual(entry["result"], result)
 
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object 편입 실패 주입")
     def test_failed_job_attachment_keeps_persisted_queues_closed(self):
         from stage2_web.cluster import ownership
         self.submit()

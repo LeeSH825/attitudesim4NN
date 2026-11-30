@@ -1,6 +1,7 @@
 """Exercise the actual form module without starting Chromium or importing the app."""
 import shutil
 import subprocess
+import sys
 import unittest
 
 from checks.stage0_runtime import PROJECT
@@ -12,6 +13,8 @@ class Placement(unittest.TestCase):
         check_paths()
         node = shutil.which("node") or shutil.which("nodejs")
         if not node:
+            if sys.platform == "linux":
+                self.skipTest("JavaScript 배치 시험에 필요한 Node.js가 PATH에 없습니다.")
             from checks.browser_env import browser_python
             browser = browser_python()
             command = [str(browser), "-B", "-c", (

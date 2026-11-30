@@ -46,6 +46,8 @@ def backup_source(source, scratch):
         with closing(db.read_only(source,backup=True)) as con:
             yield con
         return
+    if os.name != "nt":
+        raise PreflightError("POSIX에서 라이브 WAL의 설치 사전 검사를 지원하지 않습니다. 정상 종료 후 다시 시도하세요.")
     # A mode=ro connection can still write read marks into the real -shm. Open
     # read-only links with a private WAL index on the same installation volume.
     # The store lock excludes application writers. Check both files in case an

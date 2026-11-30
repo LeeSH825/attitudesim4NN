@@ -3,23 +3,36 @@
 from hashlib import sha256
 import os
 from pathlib import Path
+import re
+import sys
 from threading import Event, RLock, Thread
 import time
 
 from . import job_object
+from .errors import MESSAGES
 
 
-PROTECTION_ERROR = ("분산 실행 보호(Job Object)를 설정하지 못해 이 서버는 작업을 시작하지 않습니다. "
-                    "분산 모드를 끄거나 오류를 해결한 뒤 다시 시작하세요.")
+if sys.platform == "linux":
+    from . import service_unit as protection
+else:
+    protection = job_object
+
+PROTECTION_ERROR = {reason: MESSAGES[reason] for reason in ("job_object_unavailable", "service_unit_unavailable")}
 _MODULES = {"stage2_web.runs": "generate", "stage2_web.stage9_worker": "train",
             "stage2_web.experiment_worker": "experiment"}
 
 
 def installation_binding(folder):
-    import winreg
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
-                        access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
-        guid = winreg.QueryValueEx(key, "MachineGuid")[0]
+    if sys.platform == "linux":
+        machine = Path("/etc/machine-id").read_bytes().strip()
+        if not re.fullmatch(b"[a-f0-9]{32}", machine):
+            raise OSError("Invalid /etc/machine-id")
+        guid = machine.decode("ascii")
+    else:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                            access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            guid = winreg.QueryValueEx(key, "MachineGuid")[0]
     path = os.path.normcase(str(Path(folder).resolve()))
     return {"machine_guid_sha256": sha256(guid.strip().lower().encode()).hexdigest(),
             "state_root_sha256": sha256(path.encode()).hexdigest()}
@@ -28,7 +41,7 @@ def installation_binding(folder):
 def _worker(process, store, user):
     import psutil
     from ..runs import PROJECT
-    if process.pid == os.getpid() or process.name().lower() not in ("python", "python.exe", "pythonw.exe"):
+    if process.pid == os.getpid() or not re.fullmatch(r"python(?:w?\.exe|3(?:\.[0-9]+)?)?", process.name().lower()):
         return None
     if process.username().casefold() != user:
         return None
@@ -38,7 +51,7 @@ def _worker(process, store, user):
         if arguments[1:3] != ["-B", "-m"] or len(arguments) < 4 or arguments[3] not in _MODULES:
             return None
         kind = result["kind"] = _MODULES[arguments[3]]
-        if job_object.contains(process.pid):
+        if protection.contains(process.pid):
             return None
         if Path(process.cwd()).resolve() != PROJECT:
             return result
@@ -82,11 +95,12 @@ def previous_workers(store):
 
 class Startup:
     def __init__(self):
-        self.job = job_object.attach()
+        self.job = protection.attach()
         self.steps = {"job_object": time.time()}
         self.lock = RLock()
         self.workers = {}
-        self.reason = None if self.job["ok"] else "job_object_unavailable"
+        self.reason = None if self.job["ok"] else (
+            "job_object_unavailable" if protection is job_object else "service_unit_unavailable")
         self.state = "reconciling" if self.job["ok"] else "blocked"
         self.stop = Event()
         self.thread = None
@@ -127,7 +141,13 @@ class Startup:
             if self.stop.is_set():
                 return
             with self.lock:
-                self.store.open_queues(cluster_ids=runtime.registered_ids() if runtime else set())
+                cluster_ids = runtime.registered_ids() if runtime else set()
+                if protection is not job_object:
+                    self.job = protection.recheck(self.job)
+                    if not self.job["ok"]:
+                        self.state, self.reason = "blocked", self.job["reason"]
+                        return
+                self.store.open_queues(cluster_ids=cluster_ids)
                 self.mark("queues_open")
                 self.state = "open"
             if runtime:
@@ -161,8 +181,7 @@ class Startup:
 
     def status(self):
         with self.lock:
-            error = PROTECTION_ERROR if self.reason == "job_object_unavailable" else (
-                "작업 기록 대조에 실패했습니다." if self.reason else None)
+            error = PROTECTION_ERROR.get(self.reason, "작업 기록 대조에 실패했습니다." if self.reason else None)
             return {"state": self.state, "reason": self.reason, "error": error, "job_object": dict(self.job),
                     "steps": dict(self.steps), "previous_workers": [row.copy() for _, row in self.workers.values()]}
 
