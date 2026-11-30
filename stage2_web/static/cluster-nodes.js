@@ -2,7 +2,7 @@
   "use strict";
   const container = document.getElementById("cluster-nodes");
   const menuLink = document.getElementById("cluster-link");
-  const permissionNames = {read: "읽기", submit: "제출", execute: "실행", serve: "파일 제공", admin: "관리"};
+  const permissionNames = {"read": "읽기", "submit": "제출", "execute": "실행", "serve": "파일 제공", "admin": "관리"};
   const states = {pending: "승인 대기", online: "온라인", offline: "오프라인", revoked: "폐기",
     rejected: "가입 거절", approved: "승인", active: "등록됨", unconfigured: "미구성", initializing: "네트워크 구성 중"};
   const roles = {unconfigured: "미구성", coordinator: "조정자", agent: "에이전트"};
@@ -24,17 +24,19 @@
     card.append(el("h2", title));
     return card;
   }
-  function field(form, name, label, type = "text", value = "", required = true) {
+  function field(form, key, name, label, type = "text", value = "", required = true) {
     const wrap = el("label", undefined, "field");
     const input = el("input");
+    window.ClusterHelp.mark(input, key);
     Object.assign(input, {name, type, required, value});
     if (type === "password") input.autocomplete = "off";
     wrap.append(el("span", label), input);
     form.append(wrap);
     return input;
   }
-  function button(text, action, className = "button secondary") {
+  function button(key, text, action, className = "button secondary") {
     const control = el("button", text, className);
+    window.ClusterHelp.mark(control, key);
     control.type = "button";
     control.addEventListener("click", () => perform(control, action));
     return control;
@@ -57,8 +59,10 @@
       control.disabled = false;
     }
   }
-  function submit(form, title, run) {
+  function submit(form, key, title, run, disabled = false) {
     const control = el("button", title, "button");
+    window.ClusterHelp.mark(control, key);
+    control.disabled = disabled;
     control.type = "submit";
     form.append(control);
     form.addEventListener("submit", event => {
@@ -92,39 +96,44 @@
   }
   function loginCard() {
     const card = section("운영자 로그인");
-    card.append(el("p", "이 PC 키 폴더의 operator-login.txt에서 로그인 주소를 열거나 여기에 붙여 넣으세요."));
+    card.append(el("p", window.ClusterHelp.entries["login-code"].text));
     const form = el("form");
-    const input = field(form, "code", "일회용 로그인 주소 또는 코드", "password");
-    submit(form, "로그인", ({code}) => { input.value = ""; return login(code); });
+    const input = field(form, "login-code", "code", "일회용 로그인 주소 또는 코드", "password");
+    submit(form, "login", "로그인", ({code}) => { input.value = ""; return login(code); });
     card.append(form);
     return card;
   }
-  function setup(rejoining = false) {
-    const panels = el("div", undefined, "cluster-columns");
+  function createNetwork(disabled) {
     const create = section("네트워크 만들기");
     const form = el("form");
-    field(form, "name", "네트워크 이름");
-    field(form, "label", "이 PC의 표시명");
-    field(form, "advertise_host", "광고 주소 (IP 또는 DNS)");
-    field(form, "bind_host", "바인드 주소", "text", "127.0.0.1");
-    const port = field(form, "port", "제어 포트", "number", "8443");
+    field(form, "network-name", "name", "네트워크 이름");
+    field(form, "pc-label", "label", "이 PC의 표시명");
+    field(form, "advertise", "advertise_host", "광고 주소 (IP 또는 DNS)");
+    field(form, "bind", "bind_host", "바인드 주소", "text", "127.0.0.1");
+    const port = field(form, "control-port", "port", "제어 포트", "number", "8443");
     port.min = 0; port.max = 65535;
-    submit(form, "네트워크 만들기", data => request("network", {...data, port: Number(data.port)}));
+    submit(form, "create", "네트워크 만들기", data => request("network", {...data, port: Number(data.port)}), disabled);
     create.append(form);
+    return create;
+  }
+  function setup(status) {
+    const rejoining = !!status.node_id;
+    const disabled = !!status.protection_warning;
     const join = section(rejoining ? "네트워크에 다시 참가" : "네트워크에 참가");
     const joinForm = el("form");
-    field(joinForm, "label", "이 PC의 표시명");
-    field(joinForm, "endpoint", "조정자 주소 (호스트:포트)");
-    field(joinForm, "ca_fingerprint", "별도로 받은 CA SHA-256 지문");
-    const code = field(joinForm, "invite_code", "초대 코드", "password");
-    submit(joinForm, "참가 요청", async data => {
+    field(joinForm, "pc-label", "label", "이 PC의 표시명");
+    field(joinForm, "join-endpoint", "endpoint", "조정자 주소 (호스트:포트)");
+    field(joinForm, "join-ca", "ca_fingerprint", "별도로 받은 CA SHA-256 지문");
+    const code = field(joinForm, "join-code", "invite_code", "초대 코드", "password");
+    submit(joinForm, rejoining ? "rejoin" : "join", "참가 요청", async data => {
       if (rejoining && !confirm("별도로 확인한 새 CA와 초대로 이 노드를 다시 등록할까요?")) return;
       await request(rejoining ? "rejoin" : "join", data);
       code.value = "";
-    });
+    }, disabled);
     join.append(joinForm);
-    if (rejoining) return join;
-    panels.append(create, join);
+    if (status.network) return join;
+    const panels = el("div", undefined, "cluster-columns");
+    panels.append(createNetwork(disabled), join);
     return panels;
   }
   function date(value) {
@@ -134,16 +143,17 @@
   function invitation() {
     const card = section("일회용 초대");
     const form = el("form");
-    field(form, "memo", "표시용 메모", "text", "", false);
-    const ttl = field(form, "ttl_s", "유효 시간 (초)", "number", "86400");
+    field(form, "memo", "memo", "표시용 메모", "text", "", false);
+    const ttl = field(form, "ttl", "ttl_s", "유효 시간 (초)", "number", "86400");
     ttl.min = 1; ttl.max = 604800;
     const result = el("div");
-    submit(form, "초대 발급", async data => {
+    submit(form, "issue", "초대 발급", async data => {
       const invite = await request("invite", {memo: data.memo, ttl_s: Number(data.ttl_s)});
       const code = el("code", invite.invite_code);
       code.dataset.secret = "invite";
+      window.ClusterHelp.mark(code, "invited");
       result.replaceChildren(el("p", "이 화면에서만 확인할 수 있습니다. 만료 " + date(invite.expires_at)),
-        code, button("코드 복사", () => navigator.clipboard.writeText(code.textContent), "mini-button"));
+        code, button("copy-code", "코드 복사", () => navigator.clipboard.writeText(code.textContent), "mini-button"));
     });
     card.append(form, result);
     return card;
@@ -154,6 +164,7 @@
     for (const [name, label] of Object.entries(permissionNames)) {
       const item = el("label");
       const check = el("input");
+      window.ClusterHelp.mark(check, name);
       Object.assign(check, {type: "checkbox", value: name, checked: values.includes(name)});
       item.append(check, document.createTextNode(label));
       box.append(item);
@@ -166,22 +177,22 @@
   function pendingRow(record) {
     const row = el("article", undefined, "cluster-row");
     const permissions = permissionEditor([]);
-    row.append(el("h3", record.label), el("p", "공개 키 SHA-256 지문"), el("code", record.public_key_sha256), permissions,
-      button("가입 승인", () => request("approve", {enrollment_id: record.enrollment_id, permissions: selected(permissions)})),
-      button("가입 거절", () => request("reject", {enrollment_id: record.enrollment_id})));
+    row.append(el("h3", record.label), window.ClusterHelp.mark(el("p", "공개 키 SHA-256 지문"), "join-fingerprint"), el("code", record.public_key_sha256), permissions,
+      button("approve", "가입 승인", () => request("approve", {enrollment_id: record.enrollment_id, permissions: selected(permissions)})),
+      button("reject", "가입 거절", () => request("reject", {enrollment_id: record.enrollment_id})));
     if (record.previous_node_id) {
       const previous = typeof record.previous_permissions === "string" ? JSON.parse(record.previous_permissions) : record.previous_permissions;
-      row.append(el("p","이전 권한 · " + ((previous || []).map(p => permissionNames[p] || p).join(" · ") || "없음")),
-        button("기존 노드 " + (record.previous_label || "") + " · " + record.previous_node_id + " 재승인",
+      row.append(window.ClusterHelp.mark(el("p","이전 권한 · " + ((previous || []).map(p => permissionNames[p] || p).join(" · ") || "없음")), "prior-permissions"),
+        button("reuse", "기존 노드 " + (record.previous_label || "") + " · " + record.previous_node_id + " 재승인",
           () => request("approve",{enrollment_id:record.enrollment_id,permissions:selected(permissions),reuse_node_id:true})));
     }
     return row;
   }
   function details(rows) {
     const list = el("dl", undefined, "cluster-details");
-    for (const [label, value] of rows) {
+    for (const [key, label, value] of rows) {
       if (value === null || value === undefined || value === "") continue;
-      list.append(el("dt", label), el("dd", String(value)));
+      list.append(window.ClusterHelp.mark(el("dt", label), key), el("dd", String(value)));
     }
     return list;
   }
@@ -204,20 +215,20 @@
         " MiB" + (holders ? " · 점유 작업 " + holders : "");
     });
     return details([
-      ["고정 노드 ID", node.node_id], ["연결 상태", states[node.state] || node.state],
-      ["조정자 마지막 수신", date(node.last_seen)], ["권한", node.permissions.map(p => permissionNames[p]).join(" · ") || "없음"],
-      ["앱 · 프로토콜 버전", c.app_version ? c.app_version + " · v" + c.protocol_version : "미상"],
-      ["지원 작업", c.job_kinds?.map(k => jobNames[k] || k).join(" · ")],
-      ["생성 슬롯 (사용 / 전체)", slot("generate")], ["학습 슬롯 (사용 / 전체)", slot("train")],
-      ["평가 워커 (사용 / 예약)", c.evaluation ? c.evaluation.used + " / " + c.evaluation.reserved : "미상"],
-      ["CPU 예산 (예약 / 전체)", resources && resources.cpu_reserved + " / " + resources.cpu_total],
-      ["메모리 예산 (예약 / 전체)", resources && resources.memory_reserved_mib + " / " + resources.memory_total_mib + " MiB"],
-      ["학습 수령 대기", waits[node.train_wait_reason]], ["계산 자원 대기", waiting?.join(" · ")],
-      ["논리 CPU · 사용률", c.cpu_count ? c.cpu_count + "개 · " + c.cpu_percent + "%" : "미상"],
-      ["사용 가능 메모리", dataSize(c.memory_available)], ["디스크 여유", dataSize(c.disk_free)],
-      ["참조 데이터", ref ? [referenceStates[ref.state] || ref.state, ref.reason].filter(Boolean).join(" · ") : "미상"],
+      ["node-id", "고정 노드 ID", node.node_id], ["connection", "연결 상태", states[node.state] || node.state],
+      ["last-seen", "조정자 마지막 수신", date(node.last_seen)], ["permissions", "권한", node.permissions.map(p => permissionNames[p]).join(" · ") || "없음"],
+      ["versions", "앱 · 프로토콜 버전", c.app_version ? c.app_version + " · v" + c.protocol_version : "미상"],
+      ["job-kinds", "지원 작업", c.job_kinds?.map(k => jobNames[k] || k).join(" · ")],
+      ["generate-slots", "생성 슬롯 (사용 / 전체)", slot("generate")], ["train-slots", "학습 슬롯 (사용 / 전체)", slot("train")],
+      ["eval-workers", "평가 워커 (사용 / 예약)", c.evaluation ? c.evaluation.used + " / " + c.evaluation.reserved : "미상"],
+      ["cpu-budget", "CPU 예산 (예약 / 전체)", resources && resources.cpu_reserved + " / " + resources.cpu_total],
+      ["memory-budget", "메모리 예산 (예약 / 전체)", resources && resources.memory_reserved_mib + " / " + resources.memory_total_mib + " MiB"],
+      ["train-wait", "학습 수령 대기", waits[node.train_wait_reason]], ["resource-wait", "계산 자원 대기", waiting?.join(" · ")],
+      ["cpu", "논리 CPU · 사용률", c.cpu_count ? c.cpu_count + "개 · " + c.cpu_percent + "%" : "미상"],
+      ["ram", "사용 가능 메모리", dataSize(c.memory_available)], ["disk", "디스크 여유", dataSize(c.disk_free)],
+      ["references", "참조 데이터", ref ? [referenceStates[ref.state] || ref.state, ref.reason].filter(Boolean).join(" · ") : "미상"],
       ...window.ClusterOperations.nodeRows(node),
-      ["보고한 원장 순번", node.witness_seq], ["증인 경고", warnings[node.witness_warning] || node.witness_warning],
+      ["witness-seq", "보고한 원장 순번", node.witness_seq], ["witness-warning", "증인 경고", warnings[node.witness_warning] || node.witness_warning],
     ]);
   }
   function nodeRow(node, coordinator) {
@@ -227,19 +238,21 @@
     let controls;
     let lastPermissions;
     return {row, update(value) {
-      info.replaceChildren(describeNode(value));
-      if (value.duplicate_session) {
-        info.append(el("p", "중복 실행 세션 감지 · " + date(value.last_session_conflict_at), "alert"));
-        if (coordinator) info.append(button("경고 지우기", () => request("clear_session_warning", {node_id: node.node_id})));
+      if (!window.ClusterHelp.reading(info)) {
+        info.replaceChildren(describeNode(value));
+        if (value.duplicate_session) {
+          info.append(el("p", "중복 실행 세션 감지 · " + date(value.last_session_conflict_at), "alert"));
+          if (coordinator) info.append(button("clear-conflict", "경고 지우기", () => request("clear_session_warning", {node_id: node.node_id})));
+        }
       }
       const permissions = JSON.stringify([value.permissions,value.admin_drain]);
       if (coordinator && value.state !== "revoked" && lastPermissions !== permissions) {
         controls?.remove();
         controls = el("div");
         const editor = permissionEditor(value.permissions);
-        controls.append(button(value.admin_drain ? "관리자 접수 중지 해제" : "관리자 신규 접수 중지",
-          () => request("drain",{node_id:node.node_id,enabled:!value.admin_drain})),editor, button("권한 저장", () => request("permissions", {node_id: node.node_id, permissions: selected(editor)})),
-          button("노드 폐기", async () => {
+        controls.append(button(value.admin_drain ? "admin-resume" : "admin-stop", value.admin_drain ? "관리자 접수 중지 해제" : "관리자 신규 접수 중지",
+          () => request("drain",{node_id:node.node_id,enabled:!value.admin_drain})),editor, button("save-permissions", "권한 저장", () => request("permissions", {node_id: node.node_id, permissions: selected(editor)})),
+          button("revoke", "노드 폐기", async () => {
             if (window.confirm(node.label + " 노드의 모든 인증서를 폐기할까요?")) await request("revoke", {node_id: node.node_id});
           }));
         row.append(controls);
@@ -276,12 +289,16 @@
     const {content} = target;
     content.replaceChildren();
     if (mode === "off") { content.append(el("p", "분산 모드가 꺼져 있습니다.")); return; }
+    if (mode === "source") return;
     if (mode === "login") { content.append(loginCard()); return; }
     const local = section("이 PC");
     target.identity = el("div");
     local.append(target.identity);
-    if (status.node_id && status.state !== "revoked") local.append(button("인증서 갱신", () => request("renew", {})));
     content.append(local);
+    if (status.execution_state === "blocked") return;
+    if (status.node_id && !["revoked", "rejected"].includes(status.state)) {
+      local.append(button("renew", "인증서 갱신", () => request("renew", {})));
+    }
     if (status.execution_state === "clone_suspected" || status.binding_confirmation_pending) {
       window.ClusterJobs.cloneActions(local, request, button, status.binding_confirmation_pending);
       return;
@@ -291,11 +308,11 @@
       jobs.href = "#cluster/jobs";
       local.append(jobs);
     }
-    if (status.role === "unconfigured" || status.state === "rejected") {
-      content.append(setup());
+    if (!status.network || status.state === "rejected") {
+      content.append(setup(status));
       return;
     }
-    if (status.role === "agent" && status.node_id) content.append(setup(true));
+    if (status.role === "agent" && status.node_id) content.append(setup(status));
     if (status.role === "coordinator") {
       target.pending = listing("승인 대기", "승인 대기 중인 요청이 없습니다.");
       content.append(invitation(), target.pending.card);
@@ -322,23 +339,24 @@
           sessionError = error.message;
         }
       }
-      const mode = !status.enabled ? "off" : (!status.session || !csrf) ? "login" : "nodes";
-      const layout = [mode, status.role, status.execution_state, !!status.node_id, status.state === "revoked", status.state === "rejected"].join("/");
+      const mode = !status.enabled ? "off" : status.key_dir_notice ? "source" : (!status.session || !csrf) ? "login" : "nodes";
+      const layout = [mode, status.role, status.network, !!status.protection_warning, status.execution_state, !!status.node_id, status.state === "revoked", status.state === "rejected"].join("/");
       if (layout !== target.layout) {
         target.layout = layout;
         target.pending = target.nodes = target.identity = null;
         build(target, status, mode);
       }
-      message(target.warning, [sessionError, status.error, warnings[status.witness_warning] || status.witness_warning].filter(Boolean).join(" · "));
+      message(target.warning, [status.key_dir_notice, status.protection_warning, sessionError, status.error, warnings[status.witness_warning] || status.witness_warning].filter(Boolean).join(" · "));
       if (mode !== "nodes") return;
-      target.identity.replaceChildren(details([
-        ["역할", roles[status.role] || status.role], ["네트워크 이름", status.name],
-        ...(status.role === "coordinator" ? [["이 PC의 조정자 주소", status.endpoint]] : []),
-        ["CA SHA-256 지문", status.ca_fingerprint],
-        ["이 PC의 상태", states[status.state] || status.state], ["이 PC의 노드 ID", status.node_id],
-        ["가입 공개 키 SHA-256 지문", status.public_key_sha256],
-        ["클러스터 상태 경로", status.state_dir], ["개인 키 폴더", status.key_dir],
+      window.ClusterHelp.refreshContents(target.identity, details([
+        ["role", "역할", roles[status.role] || status.role], ["name", "네트워크 이름", status.name],
+        ...(status.role === "coordinator" ? [["coordinator", "이 PC의 조정자 주소", status.endpoint]] : []),
+        ["ca", "CA SHA-256 지문", status.ca_fingerprint],
+        ["local-state", "이 PC의 상태", states[status.state] || status.state], ["local-id", "이 PC의 노드 ID", status.node_id],
+        ["public-key", "가입 공개 키 SHA-256 지문", status.public_key_sha256],
+        ["state-path", "클러스터 상태 경로", status.state_dir], ["key-path", "개인 키 폴더", status.key_dir],
       ]));
+      if (!status.network || status.execution_state === "blocked") return;
       await window.ClusterOperations.refresh(target,status,{el,section,details,button,request},current);
       if (!current()) return;
       if (target.pending) {

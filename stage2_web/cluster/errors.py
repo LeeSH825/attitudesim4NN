@@ -1,5 +1,8 @@
 """클러스터 HTTP 오류. 요청 본문이나 비밀 값을 예외에 보관하지 않는다."""
 
+import sys
+
+
 MESSAGES = {
     "invite_unknown": "등록되지 않은 초대입니다.",
     "invite_expired": "초대가 만료되었습니다.",
@@ -39,8 +42,13 @@ MESSAGES = {
     "reference_data_missing": "필요한 참조 자료가 없습니다.",
     "reference_mismatch": "제출한 명세와 참조 자료의 해시가 다릅니다.",
     "config_mismatch": "대상에서 확인한 설정이 제출한 설정과 다릅니다.",
-    "job_object_unavailable": "분산 실행 보호(Job Object)를 설정하지 못해 이 서버는 작업을 시작하지 않습니다. 분산 모드를 끄거나 오류를 해결한 뒤 다시 시작하세요.",
-    "service_unit_unavailable": "분산 실행 보호(systemd 사용자 서비스, KillMode=control-group)를 확인하지 못해 이 서버는 작업을 시작하지 않습니다. scripts/linux의 단위로 시작하거나 분산 모드를 끄세요.",
+    "job_object_unavailable": "작업 보호(Job Object)를 설정하지 못했습니다. 이 PC는 노드 네트워크에 들어 있어 작업을 시작하지 않습니다. 오류를 해결한 뒤 다시 시작하세요.",
+    "service_unit_unavailable": "systemd 사용자 서비스에서 작업 보호를 확인하지 못했습니다. 이 PC는 노드 네트워크에 들어 있어 작업을 시작하지 않습니다. scripts/linux의 서비스로 시작하세요.",
+    "job_object_warning": "이 PC에서 작업 보호(Job Object)를 설정하지 못했습니다. 이 PC의 작업은 그대로 실행되지만, 노드 네트워크를 만들거나 참가할 수 없습니다.",
+    "service_unit_warning": "systemd 사용자 서비스로 실행되지 않아 작업 보호를 확인하지 못했습니다. 이 PC의 작업은 그대로 실행되지만, 노드 네트워크를 만들거나 참가하려면 scripts/linux의 서비스로 시작하세요.",
+    "protection_unavailable": "작업 보호를 확인하지 못해 노드 네트워크를 만들거나 참가할 수 없습니다. "
+                              + ("scripts/linux의 서비스로 시작하세요." if sys.platform == "linux" else "Job Object 오류를 해결한 뒤 다시 시작하세요."),
+    "network_required": "노드 네트워크를 만들거나 참가한 뒤에 쓸 수 있습니다.",
     "asset_in_use": "사용 중인 캐시 사본입니다. 읽기가 끝난 뒤 제거하세요.",
     "invalid_cache_dir": "캐시 경로를 확인하세요. 데이터·실행 기록·개인 키 폴더와 분리된 절대 경로가 필요합니다.",
     "provider_certificate_outdated": "공급을 시작하려면 노드 인증서를 갱신하세요.",

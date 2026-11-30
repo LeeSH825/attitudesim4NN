@@ -64,6 +64,7 @@ class LinuxOwnership(unittest.TestCase):
         node = self.node(1)
         node.start()
         self.wait_open(node)
+        node.ok("network", dict(name="소유권 시험", bind_host="127.0.0.1", advertise_host="127.0.0.1", port=0))
         protection = node.ok("execution")["job_object"]
         self.assertEqual((protection["mechanism"], protection["kill_mode"], protection["unit"]),
                          ("systemd_user_service", "control-group", node.units.current))
@@ -151,6 +152,10 @@ class LinuxOwnership(unittest.TestCase):
 
     def test_bad_kill_mode_and_wrapper_main_pid_close_queues(self):
         node = self.node(1)
+        node.start()
+        self.wait_open(node)
+        node.ok("network", dict(name="소유권 시험", bind_host="127.0.0.1", advertise_host="127.0.0.1", port=0))
+        node.stop()
         for options, check in (({"kill_mode": "process"}, "kill_mode"), ({"wrapper": True}, "main_pid")):
             with self.subTest(check=check):
                 node.start(**options)

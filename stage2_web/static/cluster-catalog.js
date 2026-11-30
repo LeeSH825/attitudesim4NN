@@ -29,8 +29,9 @@
     a.href = route;
     return a;
   }
-  function button(label, fn) {
+  function button(key, label, fn) {
     const b = el("button", label, "button secondary");
+    window.ClusterHelp.mark(b, key);
     b.type = "button";
     b.onclick = async () => {
       b.disabled = true;
@@ -96,12 +97,12 @@
   }
   function showAsset(v, value) {
     const row = el("article", null, "cluster-row");
-    row.append(el("h3", value.aliases.map(a => a.display_name).filter((n, i, all) => all.indexOf(n) === i).join(" · ")),
+    row.append(window.ClusterHelp.mark(el("h3", value.aliases.map(a => a.display_name).filter((n, i, all) => all.indexOf(n) === i).join(" · ")), "catalog-asset"),
       el("p", [kinds[value.kind], value.schema, value.bytes.toLocaleString("ko-KR") + " 바이트",
         value.file_count + "개 파일"].join(" · ")));
     const hash = el("code", value.asset_id.slice(0, 16));
     hash.title = value.asset_id;
-    row.append(hash, button("전체 ID 복사", () => navigator.clipboard.writeText(value.asset_id)));
+    row.append(hash, button("copy-id", "전체 ID 복사", () => navigator.clipboard.writeText(value.asset_id)));
     row.append(el("p", "학습 입력 가능 " + (value.usable_for_training ? "예" : "아니요") +
       " · 다운로드 가능 " + (value.downloadable ? "예" : "아니요")));
     if (value.restrictions.length) row.append(el("p", "새 묶음 구성 제한 · " + value.restrictions.map(x => reasons[x] || x).join(", ")));
@@ -117,7 +118,7 @@
   }
   function showRecord(v, a) {
     const row = el("article", null, "cluster-row");
-    row.append(el("h3", a.display_name), origin(v, a), el("p", [kinds[a.kind], states[a.status] || a.status,
+    row.append(window.ClusterHelp.mark(el("h3", a.display_name), "catalog-record"), origin(v, a), el("p", [kinds[a.kind], states[a.status] || a.status,
       reasons[a.reason] || a.reason, a.via === "collection" ? "묶음 멤버" : "", a.error].filter(Boolean).join(" · ")));
     if (a.kind === "training" && a.origin_node_id === v.self && a.scope === "training" && !a.children) {
       row.append(link("로컬 작업 기록", "/api/stage9/jobs/" + encodeURIComponent(a.local_id)));
@@ -158,10 +159,10 @@
       q.set("cursor", page.next_cursor);
     } while (view === v);
     if (!rows.childNodes.length) rows.append(el("p", "조건에 맞는 공유 항목이 없습니다."));
-    v.rows.replaceChildren(rows);
+    window.ClusterHelp.refreshContents(v.rows, rows);
   }
   function renderShares(v, data) {
-    if (v.dirty || v.shareSignature === JSON.stringify(data)) return;
+    if (window.ClusterHelp.reading(v.choices) || v.dirty || v.shareSignature === JSON.stringify(data)) return;
     v.shareSignature = JSON.stringify(data);
     v.choices.replaceChildren();
     v.selection = new Map(data.selected.map(x => [JSON.stringify([x.scope, x.local_id ?? null]), x.enabled !== false]));
@@ -173,6 +174,7 @@
       const effective = id => v.selection.get(key(id)) ?? v.selection.get(key(null)) ?? false;
       function add(id, text) {
         const cb = el("input");
+        window.ClusterHelp.mark(cb, id === null ? "share-all" : "share-one");
         cb.type = "checkbox";
         cb.checked = effective(id);
         const wrap = el("label");
@@ -206,6 +208,11 @@
   async function refresh(v) {
     const status = await request(v, "status");
     if (view !== v) return;
+    if (status.enabled && !status.network) {
+      v.main.hidden = true;
+      window.ClusterHelp.networkNotice(v.alert);
+      return;
+    }
     if (!status.enabled || !status.session) {
       v.main.hidden = true;
       v.alert.replaceChildren(el("span", status.enabled ? "공유 목록을 보려면 운영자 로그인이 필요합니다. " : "분산 모드가 꺼져 있습니다. "));
@@ -249,9 +256,10 @@
     v.main.hidden = true;
     const catalog = card("공유 목록");
     const filters = el("div", null, "cluster-columns");
-    for (const [key, label, choices] of [["kind", "종류", kinds], ["node", "보유 노드", {}], ["origin", "원본 노드", {}],
-      ["status", "상태", states], ["hash", "자산 ID 접두사"], ["since", "확인 시각 이후"]]) {
+    for (const [key, help, label, choices] of [["kind", "catalog-kind", "종류", kinds], ["node", "catalog-node", "보유 노드", {}], ["origin", "catalog-origin", "원본 노드", {}],
+      ["status", "catalog-state", "상태", states], ["hash", "catalog-hash", "자산 ID 접두사"], ["since", "catalog-time", "확인 시각 이후"]]) {
       const input = field(filters, label, el(choices ? "select" : "input"));
+      window.ClusterHelp.mark(input, help);
       if (choices) options(input, choices);
       if (key === "since") input.type = "datetime-local";
       v.fields[key] = input;
@@ -261,9 +269,9 @@
     catalog.append(filters, v.rows);
     const local = card("이 PC의 공유 범위");
     v.choices = el("div");
-    v.state = el("p");
+    v.state = window.ClusterHelp.mark(el("p"), "inventory-state");
     v.scopeState = el("div");
-    local.append(v.choices, button("선택 저장", async () => {
+    local.append(v.choices, button("share-save", "선택 저장", async () => {
       const edits = v.edits;
       const selected = [...v.selection].map(([key, enabled]) => {
         const [scope, local_id] = JSON.parse(key);
@@ -273,7 +281,7 @@
       if (v.edits === edits) v.dirty = false;
       v.shareSignature = null;
       await refresh(v);
-    }), button("다시 스캔", async () => { await request(v, "rescan", {}); await refresh(v); }), v.state, v.scopeState);
+    }), button("rescan", "다시 스캔", async () => { await request(v, "rescan", {}); await refresh(v); }), v.state, v.scopeState);
     v.main.append(catalog, local);
     container.replaceChildren(title, tabs, v.alert, v.main);
     async function poll() {

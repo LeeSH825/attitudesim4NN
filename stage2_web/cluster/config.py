@@ -7,6 +7,11 @@ from pathlib import Path
 
 from srcs.configs.paths import PROJECT_ROOT, RUNTIME_DIR, STATE_ROOT
 
+from .membership import in_network
+
+
+SOURCE_KEY_ERROR = "소스 실행에는 ORBIT_STUDIO_CLUSTER_KEY_DIR를 지정하세요."
+
 
 @dataclass(frozen=True)
 class ClusterSettings:
@@ -17,17 +22,22 @@ class ClusterSettings:
 
 def read_cluster_settings(data_dir=None) -> ClusterSettings:
     mode = os.environ.get("ORBIT_STUDIO_CLUSTER_MODE", "")
-    if mode in ("", "off"):
+    # 시험·CI 전용
+    if mode == "off":
         return ClusterSettings()
-    if mode != "on":
+    if mode not in ("", "on"):
         raise ValueError("ORBIT_STUDIO_CLUSTER_MODE에는 빈 값, off 또는 on을 지정하세요.")
     configured = os.environ.get("ORBIT_STUDIO_CLUSTER_KEY_DIR")
-    if not configured and (not os.environ.get("ORBIT_STUDIO_STATE_DIR") or STATE_ROOT == PROJECT_ROOT):
-        raise ValueError("소스 실행에는 ORBIT_STUDIO_CLUSTER_KEY_DIR를 지정하세요.")
-    path = Path(configured) if configured else STATE_ROOT / "cluster-keys"
-    resolved = path.resolve()
+    path = None
+    if configured:
+        path = Path(configured)
+    elif os.environ.get("ORBIT_STUDIO_STATE_DIR") and STATE_ROOT != PROJECT_ROOT:
+        path = STATE_ROOT / "cluster-keys"
+    elif in_network(data_dir if data_dir is not None else RUNTIME_DIR):
+        raise ValueError(SOURCE_KEY_ERROR)
+    resolved = path.resolve() if path is not None else None
     # A settings-only read is also used by the mode parser. The server supplies its actual RunStore.
-    if data_dir is not None:
+    if path is not None and data_dir is not None:
         protected = [PROJECT_ROOT, Path(data_dir), STATE_ROOT / "data", STATE_ROOT / "runs",
                      STATE_ROOT / "runtime", RUNTIME_DIR]
         if not path.is_absolute() or resolved != path or any(

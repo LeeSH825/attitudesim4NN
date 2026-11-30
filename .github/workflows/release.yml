@@ -51,8 +51,12 @@ jobs:
         run: |
           set -euo pipefail
           if ! gh release view "$TAG" --json isDraft >/dev/null; then
+            notes=(--notes 'Windows 설치: Python 3.13으로 Install-OrbitStudio.pyz를 실행하세요. 기존 설치에서는 앱에서 업데이트할 수 있습니다.')
+            if [[ -f "release-notes/$TAG.md" ]]; then
+              notes=(--notes-file "release-notes/$TAG.md")
+            fi
             gh release create "$TAG" --draft --verify-tag --title "Orbit Studio $TAG" \
-              --notes 'Windows 설치: Python 3.13으로 Install-OrbitStudio.pyz를 실행하세요. 기존 설치에서는 앱에서 업데이트할 수 있습니다.'
+              "${notes[@]}"
           fi
           draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
           baseline=$(gh release view v1.0.0 --json isDraft,assets)

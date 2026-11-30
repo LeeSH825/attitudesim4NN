@@ -1,6 +1,6 @@
 """Install and run Orbit Studio from a versioned per-user directory."""
 
-from argparse import ArgumentParser
+from argparse import ArgumentParser, SUPPRESS
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -102,12 +102,6 @@ def _app_env(root):
     env.pop("PYTHONPATH", None)
     env.update(ORBIT_STUDIO_INSTALL_ROOT=str(root), ORBIT_STUDIO_STATE_DIR=str(root / "state"),
                PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1")
-    settings = root / "settings.json"
-    if "ORBIT_STUDIO_CLUSTER_MODE" not in env and settings.is_file():
-        mode = _read(settings).get("cluster_mode")
-        if mode not in ("on","off"):
-            raise ValueError("저장한 분산 모드를 확인하세요.")
-        env["ORBIT_STUDIO_CLUSTER_MODE"] = mode
     return env
 
 
@@ -201,7 +195,7 @@ def _open_when_ready(proc, port, root, started_ns, env):
         return
 
     target = url
-    if env.get("ORBIT_STUDIO_CLUSTER_MODE") == "on":
+    if deployment.has_network_role(opener, url):
         deadline = time.monotonic() + 10
         while proc.poll() is None:
             link = deployment.login_url(root, port, started_ns, env)
@@ -221,12 +215,12 @@ def main(root):
     parser = ArgumentParser(description="Orbit Studio 시작")
     parser.add_argument("--port", type=int, default=8012)
     parser.add_argument("--no-browser", action="store_true")
-    parser.add_argument("--cluster-mode",choices=("on","off"))
+    parser.add_argument("--cluster-mode", choices=("on", "off"), help=SUPPRESS)
     args = parser.parse_args()
     try:
         with _session(root):
             if args.cluster_mode:
-                _save_json(root / "settings.json", {"cluster_mode":args.cluster_mode})
+                print("--cluster-mode는 v1.1.1부터 쓰지 않습니다. 노드 네트워크는 앱의 «노드 네트워크» 화면에서 만들거나 참가합니다.")
             tag = _apply_pending(root)
             app = _version_dir(root, tag)
             python = _environment(root, app)

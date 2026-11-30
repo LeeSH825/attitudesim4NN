@@ -309,6 +309,7 @@ class OperationsCases(unittest.TestCase):
             stack.enter_context(patch.object(launcher.time, "sleep", side_effect=advance))
             opener = stack.enter_context(patch.object(launcher, "build_opener")).return_value
             opener.open.return_value.__enter__.return_value.status = 200
+            opener.open.return_value.__enter__.return_value.read.return_value = b'{"enabled":true,"role":"agent"}'
             proc = unittest.mock.Mock()
             proc.poll.return_value = None
             opened = stack.enter_context(patch.object(launcher.webbrowser, "open"))
@@ -328,7 +329,8 @@ class OperationsCases(unittest.TestCase):
             stack.enter_context(patch.object(launcher,"_apply_pending",side_effect=RuntimeError("시험 종료")))
             self.assertEqual(launcher.main(root),1)
             env = launcher._app_env(root)
-            self.assertEqual(env["ORBIT_STUDIO_CLUSTER_MODE"],"on")
+            self.assertNotIn("ORBIT_STUDIO_CLUSTER_MODE",env)
+            self.assertFalse((root/"settings.json").exists())
             os.environ["ORBIT_STUDIO_CLUSTER_MODE"]="off"
             self.assertEqual(launcher._app_env(root)["ORBIT_STUDIO_CLUSTER_MODE"],"off")
             folder = root/"state/cluster-keys"
@@ -343,6 +345,7 @@ class OperationsCases(unittest.TestCase):
             self.assertIsNone(deployment.login_url(root,39010,stamp,launcher._app_env(root)))
             opener = stack.enter_context(patch.object(launcher,"build_opener")).return_value
             opener.open.return_value.__enter__.return_value.status = 200
+            opener.open.return_value.__enter__.return_value.read.return_value = b'{"enabled":true,"role":"agent"}'
             proc = unittest.mock.Mock()
             proc.poll.return_value = None
             stack.enter_context(patch.object(deployment,"login_url",side_effect=[None,url]))

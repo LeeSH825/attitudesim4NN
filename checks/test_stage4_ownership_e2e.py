@@ -140,6 +140,7 @@ class OwnershipProcessesTest(unittest.TestCase):
         server = psutil.Process(int((node.root / "server-pid").read_text()))
         self.assertEqual((server.pid, server.ppid()), (node.process.pid, os.getpid()))
         self.wait_open(node)
+        node.ok("network", dict(name="소유권 시험", bind_host="127.0.0.1", advertise_host="127.0.0.1", port=0))
         steps = node.ok("execution")["steps"]
         self.assertLessEqual(steps["job_object"], steps["storage_lock"])
         self.assertLessEqual(steps["storage_lock"], steps["run_store"])

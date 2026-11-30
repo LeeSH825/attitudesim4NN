@@ -18,10 +18,10 @@ class ClusterTest(unittest.TestCase):
     def test_cluster_mode_values(self):
         with patch.dict(os.environ):
             os.environ.pop("ORBIT_STUDIO_CLUSTER_MODE", None)
-            self.assertEqual(read_cluster_settings(), ClusterSettings(enabled=False))
+            self.assertTrue(read_cluster_settings().enabled)
             for value in ("", "off", "on"):
                 os.environ["ORBIT_STUDIO_CLUSTER_MODE"] = value
-                self.assertIs(read_cluster_settings().enabled, value == "on")
+                self.assertIs(read_cluster_settings().enabled, value != "off")
             for value in ("1", "ON", " off"):
                 os.environ["ORBIT_STUDIO_CLUSTER_MODE"] = value
                 with self.assertRaisesRegex(ValueError, "ORBIT_STUDIO_CLUSTER_MODE"):

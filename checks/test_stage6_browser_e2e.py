@@ -35,8 +35,9 @@ class BrowserAcceptance(unittest.TestCase):
             root = safe_state(Path(temp))
             with live_server(root / "state") as server:
                 config = dict(mode="off",base=f"http://127.0.0.1:{server.port}",shots=str(root / "downloads"))
+                env = browser_environment()
                 proc = subprocess.run([str(browser_python()),"-B",str(PROJECT / "checks/stage6_browser_driver.py")],
-                                      input=json.dumps(config)+"\n",cwd=PROJECT,env=browser_environment(),
+                                      input=json.dumps(config)+"\n",cwd=env["TEMP"],env=env,
                                       capture_output=True,text=True,encoding="utf-8",timeout=150)
                 report = json.loads(proc.stdout)
                 self.assertEqual(report.get("event"),"done",report.get("error"))
@@ -47,7 +48,7 @@ class BrowserAcceptance(unittest.TestCase):
         python = browser_python()
         env = browser_environment()
         subprocess.run([str(python),"-B","-c","from playwright.sync_api import sync_playwright\n"
-                        "with sync_playwright() as p: p.chromium.launch().close()"],env=env,cwd=PROJECT,check=True,timeout=60)
+                        "with sync_playwright() as p: p.chromium.launch().close()"],env=env,cwd=env["TEMP"],check=True,timeout=60)
         browser_hashes = {}
         original_inspect = TrainingNode.inspect
         node_start = TrainingNode.start
@@ -88,7 +89,7 @@ class BrowserAcceptance(unittest.TestCase):
                 cfg["paths"+str(i)] = [str(p) for p in (n.cluster,n.keys,n.cluster/"cache",n.cluster/"backups")]
             bus = Queue()
             proc = subprocess.Popen([str(python),"-B",str(PROJECT/"checks/stage6_browser_driver.py")],
-                                    cwd=PROJECT,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                    cwd=env["TEMP"],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                     text=True,encoding="utf-8",bufsize=1)
             def receive():
                 for line in proc.stdout:

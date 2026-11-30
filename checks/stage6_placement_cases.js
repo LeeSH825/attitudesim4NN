@@ -18,7 +18,15 @@ class Element {
 global.document = {createElement:tag => new Element(tag), body:new Element("body")};
 global.location = {hash:"#workspace"};
 global.Option = class { constructor(text,value) { Object.assign(this,{text,value}); } };
-global.window = {ClusterNodes:{}, addEventListener() {}, removeEventListener() {}};
+global.window = {
+  ClusterNodes: {},
+  ClusterHelp: {
+    mark(node, key) { node.dataset.helpKey = key; return node; },
+    reading: () => false,
+    refreshContents: (node, ...items) => node.replaceChildren(...items)
+  },
+  addEventListener() {}, removeEventListener() {}
+};
 global.crypto ||= require("node:crypto").webcrypto;
 /* Load the placement module here. */
 const moduleUnderTest = window.ClusterPlacement;
@@ -86,7 +94,7 @@ async function run(name) {
   }
   if (name === "queue" || name === "blocked" || name === "local-input") {
     const here = node("local"), remote = node("remote");
-    const status = {enabled:true,session:true,node_id:"local"};
+    const status = {enabled:true,network:true,session:true,node_id:"local"};
     window.ClusterNodes.initialStatus = Promise.resolve(status);
     const asset = {asset_id:"a".repeat(64),bytes:42,replicas:[]};
     const alias = {display_name:"A",origin_node_id:"remote"};
@@ -137,7 +145,7 @@ async function run(name) {
     return;
   }
   assert.equal(name,"default");
-  const status = {enabled:true,session:true,node_id:"local"};
+  const status = {enabled:true,network:true,session:true,node_id:"local"};
   window.ClusterNodes.initialStatus = Promise.resolve(status);
   const data = {status,nodes:{nodes:[node("local"),node("remote"),node("drained",true)]},"catalog?limit=100":{assets:[]}};
   global.fetch = path => Promise.resolve({ok:true,json:async () => data[path.slice("/api/cluster/".length)]});

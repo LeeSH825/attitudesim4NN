@@ -151,8 +151,8 @@ class TransferManager:
         with self.condition:
             for index in range(WORKERS):
                 thread = threading.Thread(target=self._worker, name=f"cluster-transfer-{index}", daemon=True)
-                self.workers.append(thread)
                 thread.start()
+                self.workers.append(thread)
 
     def wake(self):
         with self.condition:

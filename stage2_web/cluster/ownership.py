@@ -9,7 +9,8 @@ from threading import Event, RLock, Thread
 import time
 
 from . import job_object
-from .errors import MESSAGES
+from .errors import ClusterError, MESSAGES
+from .membership import in_network
 
 
 if sys.platform == "linux":
@@ -38,7 +39,7 @@ def installation_binding(folder):
             "state_root_sha256": sha256(path.encode()).hexdigest()}
 
 
-def _worker(process, store, user):
+def _worker(process, store, user, *, protected=True):
     import psutil
     from ..runs import PROJECT
     if process.pid == os.getpid() or not re.fullmatch(r"python(?:w?\.exe|3(?:\.[0-9]+)?)?", process.name().lower()):
@@ -51,7 +52,7 @@ def _worker(process, store, user):
         if arguments[1:3] != ["-B", "-m"] or len(arguments) < 4 or arguments[3] not in _MODULES:
             return None
         kind = result["kind"] = _MODULES[arguments[3]]
-        if protection.contains(process.pid):
+        if protected and protection.contains(process.pid):
             return None
         if Path(process.cwd()).resolve() != PROJECT:
             return result
@@ -79,13 +80,13 @@ def _worker(process, store, user):
         return result
 
 
-def previous_workers(store):
+def previous_workers(store, *, protected=True):
     import psutil
     user = psutil.Process().username().casefold()
     workers = {}
     for process in psutil.process_iter():
         try:
-            row = _worker(process, store, user)
+            row = _worker(process, store, user, protected=protected)
             if row is not None:
                 workers[process.pid] = (process, row)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -99,11 +100,34 @@ class Startup:
         self.steps = {"job_object": time.time()}
         self.lock = RLock()
         self.workers = {}
+        self.network_at_start = True  # Unknown storage must fail closed.
+        self.warning_reason = None
         self.reason = None if self.job["ok"] else (
             "job_object_unavailable" if protection is job_object else "service_unit_unavailable")
         self.state = "reconciling" if self.job["ok"] else "blocked"
         self.stop = Event()
         self.thread = None
+
+    def check_storage(self, data_dir, *, keys_available=True):
+        self.network_at_start = in_network(data_dir)
+        if self.network_at_start and not keys_available:
+            from .config import SOURCE_KEY_ERROR
+            raise ValueError(SOURCE_KEY_ERROR)
+        if not self.job["ok"]:
+            self._protection_failed(self.network_at_start)
+
+    def _protection_failed(self, member):
+        kind = "job_object" if protection is job_object else "service_unit"
+        if member:
+            self.reason, self.state = kind + "_unavailable", "blocked"
+        else:
+            self.reason, self.state = None, "reconciling"
+            self.warning_reason = kind + "_warning"
+            print(MESSAGES[self.warning_reason], flush=True)
+
+    def require_protection(self):
+        if not self.job["ok"]:
+            raise ClusterError("protection_unavailable", 409)
 
     def mark(self, key):
         with self.lock:
@@ -124,7 +148,7 @@ class Startup:
             self.mark("reconcile")
             self.mark("previous_workers")
             while not self.stop.is_set():
-                current = previous_workers(self.store)
+                current = previous_workers(self.store, protected=self.job["ok"])
                 with self.lock:
                     self.workers = current
                     waiting = any(row["ownership"] == "owned_previous" for _, row in current.values())
@@ -142,11 +166,13 @@ class Startup:
                 return
             with self.lock:
                 cluster_ids = runtime.registered_ids() if runtime else set()
-                if protection is not job_object:
+                if self.job["ok"] and protection is not job_object:
                     self.job = protection.recheck(self.job)
                     if not self.job["ok"]:
-                        self.state, self.reason = "blocked", self.job["reason"]
-                        return
+                        member = self.network_at_start or (runtime and runtime.in_network())
+                        self._protection_failed(member)
+                        if member:
+                            return
                 self.store.open_queues(cluster_ids=cluster_ids)
                 self.mark("queues_open")
                 self.state = "open"
@@ -171,7 +197,7 @@ class Startup:
             try:
                 if not p.is_running():
                     continue
-                row = _worker(p, self.store, user)
+                row = _worker(p, self.store, user, protected=self.job["ok"])
                 if row and row["ownership"] == "owned_previous":
                     p.terminate()  # psutil rechecks the process creation time against PID reuse.
                     ended.append(p.pid)
@@ -183,6 +209,7 @@ class Startup:
         with self.lock:
             error = PROTECTION_ERROR.get(self.reason, "작업 기록 대조에 실패했습니다." if self.reason else None)
             return {"state": self.state, "reason": self.reason, "error": error, "job_object": dict(self.job),
+                    "protection_warning": MESSAGES.get(self.warning_reason), "protection_warning_reason": self.warning_reason,
                     "steps": dict(self.steps), "previous_workers": [row.copy() for _, row in self.workers.values()]}
 
     def close(self):

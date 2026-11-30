@@ -114,13 +114,13 @@ def fixture_launcher(root, mode):
     launcher._preflight = measured
     os.environ.pop("ORBIT_STUDIO_CLUSTER_MODE",None)
     sys.argv = ["start.py","--port","0","--no-browser"]
-    if mode != "saved":
-        sys.argv.extend(["--cluster-mode",mode])
+    if mode == "off":
+        os.environ["ORBIT_STUDIO_CLUSTER_MODE"] = "off"
     raise SystemExit(launcher.main(root))
 
 
 class Installed(Node):
-    def start_installed(self,expected,choice="saved"):
+    def start_installed(self,expected,choice="default"):
         real_popen = subprocess.Popen
         def start(command,**kwargs):
             env = kwargs["env"]
@@ -165,7 +165,7 @@ class InstalledUpgrade(unittest.TestCase):
             (fixtures/"latest").write_text(TAGS[1],"ascii")
             try:
                 first.start(direct_python=True)
-                node.start_installed("on","on")
+                node.start_installed("on")
                 network = first.ok("network",dict(PROVIDER,name="설치 시험",label="조정자"))
                 entry = node.ok("join",dict(label="설치 노드",endpoint=network["endpoint"],
                         ca_fingerprint=network["ca_fingerprint"],invite_code=first.invite()["invite_code"]))
@@ -213,7 +213,7 @@ class InstalledUpgrade(unittest.TestCase):
                 (fixtures/"latest").write_text(TAGS[2],"ascii")
                 node.ok("/api/updates/request",{"tag":TAGS[2]})
                 node.stop()
-                node.start_installed("on","on")
+                node.start_installed("on")
                 self.assertEqual(json.loads((node.install/"current.json").read_bytes())["tag"],TAGS[1])
                 self.assertTrue((node.install/("preflight-"+TAGS[2]+".checked")).is_file())
                 self.assertEqual(node.agent()["node_id"],nid)

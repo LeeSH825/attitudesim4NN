@@ -1,6 +1,7 @@
 """로컬 웹이 소유하는 분산 노드의 생성·참가 및 TLS 리스너/heartbeat 생명주기."""
 
 from collections import deque
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 import re
 from uuid import uuid4
@@ -9,6 +10,7 @@ import time
 
 from . import capabilities, db, operations, pki, transport
 from .inventory import Inventory
+from .membership import in_network
 from .agent import Agent
 from .cache import VerifiedCache
 from .coordinator import Coordinator
@@ -23,7 +25,9 @@ class Runtime:
     def __init__(self, config, store, training, clock=time.time):
         self.config = config
         self.folder = Path(store.folder) / "cluster"
-        self.keys = Path(config.key_dir)
+        self.keys = Path(config.key_dir) if config.key_dir is not None else None
+        self._member = False
+        self._started = False
         self.collect = lambda: capabilities.collect(store, training)
         self.clock = clock
         self.store = store
@@ -44,6 +48,7 @@ class Runtime:
         self.lock = threading.RLock()
         self.identity_lock = threading.Lock()
         self.failure = None
+        self.service_error = None
         self.key_diagnostic = None
         self.reconnecting_listener = False
         self.execution = None
@@ -57,7 +62,20 @@ class Runtime:
             return "insecure_key_permissions"
         return err.reason if isinstance(err, ClusterError) else fallback
 
+    def in_network(self):
+        return self._member
+
+    def require_network(self):
+        if not self.in_network():
+            raise ClusterError("network_required", 409)
+
     def start(self):
+        if self._started:
+            return
+        self._started = True
+        self._member = in_network(self.store.folder)
+        if self.keys is None:
+            return
         try:
             agent_db = self.folder / "agent.sqlite3"
             coordinator_db = self.folder / "coordinator.sqlite3"
@@ -82,40 +100,70 @@ class Runtime:
             self.awaiting_session = bool(state.get("binding_confirmation_pending"))
             if self.training is not None:
                 self.execution = self.agent.execution = Execution(self)
-                if not self.awaiting_session:
-                    self._start_services()
-            if self.execution:
-                self.control_rounds.clear()
-                self.control_thread = threading.Thread(target=self._run_control, name="cluster-claims", daemon=True)
-                self.control_thread.start()
-            self.thread = threading.Thread(target=self._run, name="cluster-heartbeat", daemon=True)
-            self.thread.start()
+            if self.in_network():
+                self._start_background()
         except Exception as err:
             self.failure = self._reason(err, "cluster_unavailable")
 
+    def _start_background(self):
+        if not self._started or self.thread is not None:
+            return
+        try:
+            self._start_workers()
+        except Exception as err:
+            # Membership is durable. The heartbeat retries the same installation.
+            self.service_error = self._reason(err, "cluster_unavailable")
+        self.thread = threading.Thread(target=self._run, name="cluster-heartbeat", daemon=True)
+        self.thread.start()
+
+    def _start_workers(self):
+        if self.execution:
+            if not self.awaiting_session:
+                self._start_services()
+            if self.control_thread is None:
+                self.control_rounds.clear()
+                thread = threading.Thread(target=self._run_control, name="cluster-claims", daemon=True)
+                thread.start()
+                self.control_thread = thread
+        self.service_error = None
+
     def _start_services(self):
-        self.inventory = Inventory(self.agent, self.store, self.training, clock=self.clock)
-        self.inventory.start()
-        self.store.inventory_hook = self.inventory.enqueue
-        cache = VerifiedCache(self.store, self.agent, self.inventory, self.keys)
-        cache.start()
-        self.training.restore_inputs(cache, self.execution.rows(active_only=True))
-        self.cache = self.store.asset_resolver = cache
-        self.transfers = TransferManager(self.agent, self.cache, self.config.heartbeat_s)
-        self.transfers.start()
-        self.provider = Provider(self.agent, self.inventory, clock=self.clock)
-        self.provider.tick()
-        self.execution.start()
+        if self.inventory is not None:
+            return
+        # Register cleanup before each start so a later failure can be retried
+        # without retaining a partial scanner, resolver, listener or worker pool.
+        with ExitStack() as cleanup:
+            inventory = Inventory(self.agent, self.store, self.training, clock=self.clock)
+            cleanup.callback(inventory.close)
+            inventory.start()
+            self.store.inventory_hook = inventory.enqueue
+            cleanup.callback(setattr, self.store, "inventory_hook", None)
+            cache = VerifiedCache(self.store, self.agent, inventory, self.keys)
+            cleanup.callback(cache.close)
+            cache.start()
+            self.training.restore_inputs(cache, self.execution.rows(active_only=True))
+            self.store.asset_resolver = cache
+            cleanup.callback(setattr, self.store, "asset_resolver", None)
+            transfers = TransferManager(self.agent, cache, self.config.heartbeat_s)
+            cleanup.callback(transfers.close)
+            transfers.start()
+            provider = Provider(self.agent, inventory, clock=self.clock)
+            cleanup.callback(provider.close)
+            provider.tick()
+            # Execution reads these references as soon as its thread runs.
+            self.inventory, self.cache, self.transfers, self.provider = inventory, cache, transfers, provider
+            try:
+                self.execution.start()
+            except Exception:
+                self.inventory = self.cache = self.transfers = self.provider = None
+                raise
+            cleanup.pop_all()
 
     def _confirm_session(self, replies):
         if self.execution:
             self.execution.notices(replies)
             self.execution.verify_reservations()
-            try:
-                self._start_services()
-            except Exception as err:
-                self.failure = self._reason(err, "cluster_unavailable")
-                raise
+            self._start_services()
         self.agent.store.update(binding_confirmation_pending=False)
         self.awaiting_session = False
         if self.startup:
@@ -199,6 +247,9 @@ class Runtime:
                     self._resume_listener()
                 if self.failure:
                     raise ClusterError(self.failure, 503)
+                if self.service_error:
+                    with self.lock:
+                        self._start_workers()
                 if self.provider:
                     self.provider.tick()
                 if self.cache:
@@ -214,6 +265,10 @@ class Runtime:
                 backoff = self.config.heartbeat_s
                 delay = max(0, started + backoff - time.monotonic())
             except Exception as err:
+                if isinstance(err, ClusterError) and err.reason == "enrollment_rejected":
+                    # A fresh join can race this notification. Read the latest committed role.
+                    with self.lock:
+                        self._member = in_network(self.store.folder)
                 self._record_error(err)
                 backoff = max(self.config.heartbeat_s, min(60, backoff * 2))
                 delay = backoff
@@ -264,7 +319,9 @@ class Runtime:
         return self.execution.registered_ids()
 
     def classify(self):
-        if not self.clone and self.training is not None and self.execution is None:
+        if not self.clone and self.training is not None and self.execution is None and (
+            self.keys is not None or self.in_network()
+        ):
             raise ClusterError("cluster_state_incomplete", 503)
         if self.execution:
             return self.execution.classify()
@@ -288,9 +345,11 @@ class Runtime:
         if retiring_pending:
             # Join outside the listener lock. No old session may race the identity archive.
             self.close()
-            self.thread = self.execution = self.provider = self.transfers = self.cache = self.inventory = None
+            self.thread = self.control_thread = self.execution = None
+            self.provider = self.transfers = self.cache = self.inventory = None
             self.coordinator = None
-            self.failure = None
+            self.failure = self.service_error = None
+            self.reconnecting_listener = False
             self.awaiting_session = False
             self.stop.clear()
         with self.lock:
@@ -328,6 +387,7 @@ class Runtime:
                         _publish_output(key, destination)
                 _publish_output(self.folder, self.folder.with_name("cluster-retired-" + suffix))
             self.clone = False
+            self._started = False
             self.start()
             return self.status()
 
@@ -346,17 +406,18 @@ class Runtime:
         if state.get("role") != "coordinator":
             public.pop("endpoint", None)
         execution = self.startup.status() if self.startup else {}
-        reason = ("clone_suspected" if self.clone else None) or execution.get("reason") or self.failure or state.get("reason")
+        reason = ("clone_suspected" if self.clone else None) or execution.get("reason") or self.failure or self.service_error or state.get("reason")
         if not reason and self.reconnecting_listener:
             reason = "coordinator_reconnecting"
         return {"enabled": True, "role": "unconfigured", **public, "execution_state": self.execution_state(),
+                "network": self.in_network(), "protection_warning": execution.get("protection_warning"),
                 "binding_confirmation_pending": self.awaiting_session, "state_dir": str(self.folder),
                 "cache_dir": str(self.cache.root) if self.cache else None,
                 "deployment": operations.local_status(self, state),
                 **({"backups_dir": str(self.folder / "backups")} if self.coordinator else {}),
                 "resources": self.store.resources.status() if getattr(self.store, "resources", None) else None,
                 "provider": self.provider.status() if self.provider else None,
-                "key_dir": str(self.keys), "reason": reason,
+                "key_dir": str(self.keys) if self.keys is not None else None, "reason": reason,
                 "key_diagnostic": self.key_diagnostic if reason == "insecure_key_permissions" else None,
                 "error": str(ClusterError(reason)) if reason else None}
 
@@ -389,6 +450,7 @@ class Runtime:
                     name=name, label=label, advertise_host=advertised, bind_host=bind,
                     port=listener.server_port, endpoint=transport.endpoint_for(advertised, listener.server_port),
                     ca_key_name=created[0], server_key_name=created[1], key_name=created[2])
+                self._member = True
             except Exception:
                 for key_name in created:
                     self.agent.key_path(key_name).unlink(missing_ok=True)
@@ -397,9 +459,10 @@ class Runtime:
         except Exception as err:
             listener.close()
             self.failure = self._reason(err, "listener_unavailable")
+            if self.in_network():
+                self.reconnecting_listener = True
+                self._start_background()
             raise
-        self.wake.set()
-        return self.status()
 
     def _start_coordinator(self, state, listener=None):
         owned = listener is None
@@ -449,7 +512,9 @@ class Runtime:
             raise
 
     def action(self, name, body):
-        if self.agent is None:
+        if name not in {"network", "join", "rejoin", "execution", "previous-workers/terminate"}:
+            self.require_network()
+        if self.agent is None and name != "execution":
             raise ClusterError("cluster_unavailable", 503)
         if self.coordinator and name not in {"nodes", "enrollments", "revoke", "recovery", "recovery/resume",
                                            "recovery/reset", "backups"}:
@@ -483,13 +548,20 @@ class Runtime:
             from .recovery import local_action
             return local_action(self, name, body)
         if name in {"network", "join", "rejoin"}:
+            # Serialize first enrollment with the last protection check before queues open.
             with self.lock:
-                if name == "network":
-                    return self._network(body)
-                result = self.agent.join(body, rejoin=True) if name == "rejoin" else self.agent.join(body)
+                with self.startup.lock if self.startup else nullcontext():
+                    if self.startup:
+                        self.startup.require_protection()
+                    if name == "network":
+                        self._network(body)
+                    else:
+                        result = self.agent.join(body, rejoin=True) if name == "rejoin" else self.agent.join(body)
+                        self._member = True
                 self.failure = None
+                self._start_background()
                 self.wake.set()
-                return result
+                return self.status() if name == "network" else result
         if name == "renew":
             if body:
                 raise ClusterError("invalid_request")

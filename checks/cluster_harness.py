@@ -225,7 +225,14 @@ class Network:
                     fixture=self.fixture,schema=asset["schema"],origin=self.ids[5],origin_local_id=key,
                     files=oracles,member_assets=deps))
         for i in (1,2,3):
-            cache = safe_state(self.nodes[i].ok("status")["cache_dir"])
+            node = self.nodes[i]
+            actual_cache = node.ok("status")["cache_dir"]
+            if i in self.ids:
+                cache = safe_state(actual_cache)
+            else:
+                CHECK.assertIsNone(actual_cache)
+                cache = safe_state(node.extra_env["ORBIT_STUDIO_CLUSTER_CACHE_DIR"])
+                CHECK.assertFalse(cache.exists())
             for expected_id in oracles:
                 CHECK.assertFalse((cache / "objects" / expected_id).exists())
                 CHECK.assertFalse((cache / "partial" / expected_id).exists())

@@ -415,8 +415,9 @@ class Execution:
                     except (sqlite3.OperationalError, OSError):
                         # Another SQLite writer or a file reader can briefly hold the journal.
                         self.stop.wait(1)
-        self.thread = threading.Thread(target=observe, name="cluster-execution", daemon=True)
-        self.thread.start()
+        thread = threading.Thread(target=observe, name="cluster-execution", daemon=True)
+        thread.start()
+        self.thread = thread
 
     def close(self):
         self.stop.set()

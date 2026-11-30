@@ -247,7 +247,7 @@ class Driver:
         self.phase = "enrollment"
         with one.expect_response(lambda r: r.url == self.origins["1"] + "/api/cluster/invite"
                                  and r.request.method == "POST") as issued:
-            one.get_by_role("button", name="초대 발급").click()
+            one.get_by_role("button", name="초대 발급", exact=True).click()
         if not issued.value.ok:
             raise AssertionError("invitation_issue_failed")
         self.invitation = issued.value.json()["invite_code"]
@@ -264,7 +264,7 @@ class Driver:
         form.locator("[name=endpoint]").fill(self.cfg["endpoint"])
         form.locator("[name=ca_fingerprint]").fill(fingerprint)
         form.locator("[name=invite_code]").fill(code)
-        form.get_by_role("button", name="참가 요청").click()
+        form.get_by_role("button", name="참가 요청", exact=True).click()
         key = three.get_by_text("가입 공개 키 SHA-256 지문", exact=True).locator("xpath=following-sibling::dd[1]").inner_text()
         if not ASSET.fullmatch(key):
             raise AssertionError("invalid_public_key_fingerprint")
@@ -318,7 +318,7 @@ class Driver:
         self.phase = "generation-form"
         self.go(page,"1","workspace")
         submit = page.locator("#run")
-        target = page.get_by_label("실행 위치")
+        target = page.get_by_label("실행 위치", exact=True)
         expect(target.locator("option").first).to_have_text("이 PC")
         expect(target).to_have_value("")
         page.locator("label.radio-card").filter(has=page.locator("input[name=source][value=elements]")).click()
@@ -334,7 +334,7 @@ class Driver:
         self.go(page,"3","filter")
         page.locator("#fw-tab-training").click()
         form = page.locator("#fw-training form")
-        expect(form.get_by_label("실행 위치")).to_have_value("")
+        expect(form.get_by_label("실행 위치", exact=True)).to_have_value("")
         source = form.locator("[name=source]")
         source.select_option("dataset:asset:" + self.cfg["asset_id"])
         label = source.locator("option:checked").inner_text()
@@ -351,7 +351,7 @@ class Driver:
     def group(self, page):
         self.phase = "group-form"
         self.go(page,"3","filters")
-        expect(page.get_by_label("실행 위치")).to_have_value("")
+        expect(page.get_by_label("실행 위치", exact=True)).to_have_value("")
         page.locator("#ft-source").select_option("dataset:asset:" + self.cfg["asset_id"])
         expect(page.locator("#ft-source-note")).to_contain_text("선택 VALID")
         page.locator("#ft-none").click()
@@ -592,7 +592,7 @@ class Driver:
              result_retries=self.result_retries)
 
 
-def off_forms(browser, config):
+def off_forms(browser, config, *, observations=None):
     """Capture the actual local POSTs while supplying one small, fixed training source."""
     base = config["base"]
     if urlsplit(base).hostname != "127.0.0.1":
@@ -600,8 +600,11 @@ def off_forms(browser, config):
     source = {"id":"sample", "label":"로컬 시험 원천", "kind":"dataset", "profiles":["MTI2_COMMON_SPEC"],
               "pretrained":[], "train_windows":5, "validation_windows":2, "window_s":80}
     posts = []
-    for unavailable in (False,True):
+    for unavailable in ((False, True) if observations is None else (False,)):
         ctx = browser.new_context()
+        if observations is not None:
+            # The group form allocates a fresh 16-byte request ID on each independent PC.
+            ctx.add_init_script("crypto.getRandomValues = array => array.fill(42)")
         def dispatch(route):
             req = route.request
             url = urlsplit(req.url)
@@ -610,6 +613,8 @@ def off_forms(browser, config):
             elif url.path == "/api/cluster/status" and unavailable:
                 route.fulfill(status=503, json={})
             elif req.method == "POST":
+                if observations is not None:
+                    observations.append((url.path, req.post_data_buffer))
                 posts.append((url.path, req.post_data_json))
                 route.fulfill(status=400,json={"error":"로컬 제출 경로 확인 완료"})
             elif url.path == "/api/stage9":
@@ -627,6 +632,11 @@ def off_forms(browser, config):
         page.goto(base + "/#workspace")
         expect(page.locator("#duration-preset")).to_be_visible()
         expect(page.get_by_label("실행 위치")).to_have_count(0)
+        if observations is not None:
+            expect(page.locator("#cluster-link")).to_be_visible(visible=config["enabled"])
+            # Generation keeps its submit panel outside the editor form.
+            observations.append((page.locator("#editor").evaluate("form => form.outerHTML"),
+                                 page.locator("#run").evaluate("button => button.parentElement.outerHTML")))
         body = page.evaluate("payload()")
         page.locator("#run").click()
         expect(page.locator("#submit-error")).to_contain_text("로컬 제출")
@@ -638,6 +648,8 @@ def off_forms(browser, config):
         form.locator("[name=mode]").select_option("raw")
         form.locator("[name=rounds]").fill("1")
         expect(form.get_by_label("실행 위치")).to_have_count(0)
+        if observations is not None:
+            observations.append(form.evaluate("el => el.outerHTML"))
         form.get_by_role("button", name="학습 시작").click()
         expect(form.locator("[data-role=notice]")).to_contain_text("로컬 제출")
         fixed = dict(source_kind="dataset",source_id="sample",profile="MTI2_COMMON_SPEC",name="",
@@ -646,6 +658,9 @@ def off_forms(browser, config):
             raise AssertionError("single_training_post_changed")
         page.goto(base + "/#filters")
         expect(page.get_by_label("실행 위치")).to_have_count(0)
+        if observations is not None:
+            expect(page.locator("#ft-start")).to_be_enabled()
+            observations.append(page.locator("#ft-form").evaluate("el => el.outerHTML"))
         page.locator("#ft-start").click()
         expect(page.locator("#ft-create-error")).to_contain_text("로컬 제출")
         path, request = posts[-1]
@@ -654,9 +669,10 @@ def off_forms(browser, config):
         if request != dict(fixed,rounds=None,methods=["c3"]):
             raise AssertionError("group_training_post_changed")
         ctx.close()
-    if len(posts) != 6:
+    if len(posts) != (6 if observations is None else 3):
         raise AssertionError("extra_submissions")
-    emit(event="done")
+    if observations is None:
+        emit(event="done")
 
 
 def main():

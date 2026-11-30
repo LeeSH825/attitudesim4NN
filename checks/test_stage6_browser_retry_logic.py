@@ -96,11 +96,13 @@ class BrowserRetry(unittest.TestCase):
 
             def do_GET(self):
                 if self.path == "/":
-                    html = ('<html><meta charset="utf-8"><script src="/cluster-results.js"></script><body>'
-                            '<script>ClusterResults.open(document.body,"'+JID+'",new AbortController().signal)</script>')
+                    html = ('<html><meta charset="utf-8"><body><main id="cluster-nodes"></main>'
+                            '<script src="/cluster-results.js"></script><script src="/cluster-help.js"></script>'
+                            '<script>ClusterResults.open(document.querySelector("main"),"'+JID
+                            +'",new AbortController().signal)</script>')
                     self.send(200,"text/html",html.encode())
-                elif self.path == "/cluster-results.js":
-                    self.send(200,"application/javascript",(PROJECT/"stage2_web/static/cluster-results.js").read_bytes())
+                elif self.path in ("/cluster-results.js", "/cluster-help.js"):
+                    self.send(200,"application/javascript",(PROJECT/"stage2_web/static"/self.path[1:]).read_bytes())
                 elif self.path.startswith("/api/cluster/"):
                     web.dispatch(self,None,self.path[len("/api/cluster/"):])
                 else:
@@ -123,7 +125,7 @@ class BrowserRetry(unittest.TestCase):
             try:
                 run = subprocess.run([str(browser_python()),"-B","-m",__name__,
                                       f"http://127.0.0.1:{http.server_port}",str(path)],
-                                     cwd=PROJECT,env=env,capture_output=True,text=True,timeout=90)
+                                     cwd=env["TEMP"],env=env,capture_output=True,text=True,timeout=90)
                 self.assertEqual(run.returncode,0,run.stderr)
             finally:
                 http.shutdown()

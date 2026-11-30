@@ -178,8 +178,8 @@ class Inventory:
         self.agent.inventory = self
         for name, target in (("cluster-inventory", self._worker), ("cluster-inventory-sync", self._sender)):
             thread = threading.Thread(name=name, target=target, daemon=True)
-            self.threads.append(thread)
             thread.start()
+            self.threads.append(thread)
 
     def close(self):
         self.stop.set()

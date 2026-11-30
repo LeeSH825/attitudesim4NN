@@ -1,3 +1,21 @@
+.cluster-help-pair, .cluster-help-caption { display: inline-flex; align-items: center; gap: .3rem; }
+.cluster-help-pair { max-width: 100%; }
+.cluster-help-row { display: flex; align-items: baseline; gap: .3rem; }
+.cluster-help-row p { min-width: 0; overflow-wrap: anywhere; }
+.cluster-help-icon {
+  display: inline-grid; place-items: center; width: 16px; height: 16px; padding: 0; margin: 0 .18rem;
+  vertical-align: middle; flex: 0 0 auto; box-sizing: border-box; border: 1px solid currentColor; border-radius: 50%;
+  font: 600 11px/1 system-ui, sans-serif; color: var(--muted, CanvasText); background: transparent; cursor: help;
+}
+.cluster-help-icon::before { content: "?"; }
+.cluster-help-icon:focus-visible, .cluster-help-icon[aria-expanded="true"] { outline: 2px solid currentColor; outline-offset: 2px; }
+.cluster-help-text {
+  position: fixed; z-index: 10000; box-sizing: border-box; width: max-content; max-width: min(21rem, calc(100vw - 16px));
+  max-height: calc(100vh - 16px); overflow: auto; padding: .6rem .8rem; border-radius: .4rem;
+  background: CanvasText; color: Canvas; box-shadow: 0 2px 8px #0004; font: 400 .86rem/1.45 system-ui, sans-serif;
+  text-align: start; overflow-wrap: anywhere;
+}
+.cluster-help-text[hidden] { display: none; }
 #cluster-nodes { margin-block: 2rem 4rem; }
 .cluster-confirm { max-width: min(38rem, 90vw); max-height: 85vh; overflow: auto; color: var(--ink); background: var(--surface, Canvas); }
 .cluster-placement { margin-block: .75rem; }

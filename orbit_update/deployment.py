@@ -1,4 +1,6 @@
 """Installed mode, operator login and isolated release checks."""
+from http.client import HTTPException
+import json
 import os
 from pathlib import Path
 import re
@@ -50,8 +52,18 @@ def preflight(root,app,python,env):
             raise RuntimeError("새 버전 사전 검사 시간 초과") from None
 
 
+def has_network_role(opener, url):
+    try:
+        with opener.open(url + "api/cluster/status", timeout=1) as response:
+            status = json.load(response)
+        return (isinstance(status, dict) and status.get("enabled") is True
+                and status.get("role") in ("coordinator", "agent"))
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return False
+
+
 def login_url(root,port,started_ns,env):
-    if env.get("ORBIT_STUDIO_CLUSTER_MODE") != "on":
+    if env.get("ORBIT_STUDIO_CLUSTER_MODE") == "off":
         return None
     key_dir = Path(env.get("ORBIT_STUDIO_CLUSTER_KEY_DIR",root / "state" / "cluster-keys"))
     path = key_dir / "operator-login.txt"

@@ -43,8 +43,8 @@ class LocalSecurityCases(unittest.TestCase):
                 with self.subTest(path=forbidden.name), patch.dict(os.environ, ORBIT_STUDIO_CLUSTER_KEY_DIR=str(forbidden)):
                     with self.assertRaisesRegex(ValueError, "ORBIT_STUDIO_CLUSTER_KEY_DIR"):
                         config.read_cluster_settings(store)
-            with patch.object(config, "STATE_ROOT", project), self.assertRaises(ValueError):
-                config.read_cluster_settings(store)
+            with patch.object(config, "STATE_ROOT", project):
+                self.assertIsNone(config.read_cluster_settings(store).key_dir)
 
     def test_evaluation_reservations_include_sensor_replay(self):
         from stage2_web.cluster.capabilities import _evaluation

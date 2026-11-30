@@ -115,28 +115,37 @@ class Node:
             from checks.stage7_test_units import TestUnits
             self.units = TestUnits()
 
-    def start(self, mode="on", *, direct_python=False, outside_unit=False, kill_mode="control-group", wrapper=False):
+    def start(self, mode="on", *, port=0, direct_python=False, separate_console_group=False,
+              outside_unit=False, kill_mode="control-group", wrapper=False):
         (self.root / "stop").unlink(missing_ok=True)
         self.cookie = self.csrf = ""
         self.port = None
         settings = {"ORBIT_TEST_NODE_ROOT": str(self.root),
                "ORBIT_STUDIO_STATE_DIR": str(self.state), "ORBIT_STUDIO_CLUSTER_KEY_DIR": str(self.keys),
-               "ORBIT_STUDIO_CLUSTER_MODE": mode, "ORBIT_STUDIO_CLUSTER_HEARTBEAT_S": "0.5",
+               "ORBIT_STUDIO_CLUSTER_HEARTBEAT_S": "0.5",
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
                "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                "PYTHONPATH": os.pathsep.join(map(str, (self.temp, PROJECT))),
                **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(self.temp)), **self.extra_env}
+        if mode is not None:
+            settings["ORBIT_STUDIO_CLUSTER_MODE"] = mode
         env = {**os.environ, **settings}
+        if mode is None:
+            env.pop("ORBIT_STUDIO_CLUSTER_MODE", None)
         env.pop("ORBIT_STUDIO_INSTALL_ROOT", None)
-        command = [sys.executable, "-B", "-m", "stage2_web.server", "--port", "0"]
-        if self.units and mode == "on" and not outside_unit:
+        command = [sys.executable, "-B", "-m", "stage2_web.server", "--port", str(port)]
+        if self.units and mode != "off" and not outside_unit:
             from checks.stage7_test_units import runner_settings
+            if mode is None:
+                # A user service can inherit the user manager's environment independently of this shell.
+                command = ["/usr/bin/env", "-u", "ORBIT_STUDIO_CLUSTER_MODE", *command]
             command = self.units.command(command, PROJECT, runner_settings(settings, os.environ),
                                          kill_mode=kill_mode, wrapper=wrapper)
         elif direct_python and os.name == "nt":
             command[0] = sys._base_executable
             env["__PYVENV_LAUNCHER__"] = sys.executable
-        self.process = subprocess.Popen(command, cwd=PROJECT, env=env, stdin=subprocess.DEVNULL,
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" and separate_console_group else 0
+        self.process = subprocess.Popen(command, cwd=PROJECT, env=env, stdin=subprocess.DEVNULL, creationflags=flags,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         pipe = self.process.stdout
 
@@ -158,7 +167,7 @@ class Node:
                 return False
             try:
                 status, data = self.raw("status")
-                return status == 200 and data.get("enabled") == (mode == "on")
+                return status == 200 and data.get("enabled") == (mode != "off")
             except (OSError, ValueError):
                 return False
 
@@ -166,7 +175,7 @@ class Node:
         if self.units and self.units.current and not wrapper:
             if self.server_pid() != self.units.main_pid():
                 raise AssertionError("시험 서버 PID가 이 단위의 MainPID와 다릅니다.")
-        if mode == "on":
+        if mode != "off":
             self.login()
             status = self.ok("status")
             if (Path(status["state_dir"]).resolve() != self.cluster
@@ -248,7 +257,8 @@ class Node:
                 finally:
                     if self.process:
                         self.process.wait(10)
-                        self.reader.join(timeout=4)
+                        if getattr(self, "reader", None) and self.reader.ident is not None:
+                            self.reader.join(timeout=4)
                         self.process = None
             return
         if not self.process:
@@ -266,7 +276,8 @@ class Node:
             if self.process.poll() is None:
                 self.process.kill()
                 self.process.wait(5)
-            self.reader.join(timeout=4)
+            if getattr(self, "reader", None) and self.reader.ident is not None:
+                self.reader.join(timeout=4)
             self.process = None
 
 

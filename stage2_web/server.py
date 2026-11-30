@@ -588,6 +588,7 @@ def main():
         with own_storage(args.data_dir):
             if startup:
                 startup.mark("storage_lock")
+                startup.check_storage(args.data_dir, keys_available=settings.key_dir is not None)
                 store = RunStore(args.data_dir, start=False, resources=resources)
                 store.startup = startup
                 startup.mark("run_store")

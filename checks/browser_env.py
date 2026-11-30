@@ -24,8 +24,12 @@ def browser_python():
 
 
 def browser_environment():
+    from checks.stage0_runtime import safe_state
     path = browser_python().parent.parent / "ms-playwright"
     env = os.environ.copy()
+    scratch = safe_state(env["TEMP"])
+    env["CHROME_LOG_FILE"] = str(scratch / "chromium.log")
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
     if os.name == "nt":
         # Use the explicitly selected driver path without traversing restricted parent junctions.
         env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS","")+" --preserve-symlinks-main --preserve-symlinks").strip()

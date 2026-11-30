@@ -40,9 +40,10 @@
     section.append(el("h2", label));
     return section;
   }
-  function field(form, name, caption, value, number = false) {
+  function field(form, key, name, caption, value, number = false) {
     const label = el("label", null, "field");
     const input = el("input");
+    window.ClusterHelp.mark(input, key);
     input.name = name;
     input.type = number ? "number" : "text";
     input.value = value;
@@ -63,8 +64,9 @@
     if (!response.ok) throw new Error(result.error || "요청에 실패했습니다.");
     return result;
   }
-  function button(v, label, run, form) {
+  function button(v, key, label, run, form) {
     const control = el("button", label, form ? "button" : "mini-button");
+    window.ClusterHelp.mark(control, key);
     control.type = form ? "submit" : "button";
     (form || control).addEventListener(form ? "submit" : "click", async event => {
       event.preventDefault();
@@ -84,7 +86,7 @@
   function table(headers, rows) {
     const table = el("table");
     const head = table.createTHead().insertRow();
-    for (const value of headers) head.append(el("th", value));
+    for (const [key, value] of headers) head.append(window.ClusterHelp.mark(el("th", value), key));
     const body = table.createTBody();
     for (const row of rows) {
       const tr = body.insertRow();
@@ -98,6 +100,7 @@
       const bar = el("progress");
       bar.max = Math.max(1, t.total_bytes || 0);
       bar.value = t.received_bytes || 0;
+      window.ClusterHelp.mark(bar, "transfer");
       bar.setAttribute("aria-label", "받은 바이트");
       row.append(el("code", t.asset_id), el("p", [states[t.state] || t.state, reasons[t.reason] || t.reason,
         t.provider_node_id && "공급자 " + t.provider_node_id, t.member_id && "멤버 " + t.member_id].filter(Boolean).join(" · ")),
@@ -105,10 +108,10 @@
       if (t.reason === "insufficient_space") row.append(el("p", "필요 " + bytes(t.required_bytes) + " · 가용 " + bytes(t.available_bytes)));
       return row;
     });
-    v.progress.replaceChildren(...(rows.length ? rows : [el("p", "전송 중인 자산이 없습니다.")]));
+    window.ClusterHelp.refreshContents(v.progress, ...(rows.length ? rows : [el("p", "전송 중인 자산이 없습니다.")]));
     const meter = transfer.metric_totals.map(m => [m.peer_node_id, m.direction === "sent" ? "보냄" : "받음",
       m.kind === "payload" ? "파일" : m.kind === "view" ? "결과 열람" : "전송 명세", bytes(m.bytes)]);
-    v.metrics.replaceChildren(table(["상대 노드", "방향", "종류", "본문 바이트"], meter));
+    window.ClusterHelp.refreshContents(v.metrics, table([["peer", "상대 노드"], ["direction", "방향"], ["transfer-kind", "종류"], ["bytes", "본문 바이트"]], meter));
     v.cacheInfo.textContent = "가용 " + bytes(cache.available_bytes);
     v.evictions.replaceChildren(...(cache.evictions || []).map(r => el("p","자동 제거 · " + r.asset_id + " · " +
       (reasons[r.reason] || r.reason) + " · " + new Date(r.removed_at * 1000).toLocaleString("ko-KR"))));
@@ -116,10 +119,10 @@
       const row = el("article", null, "cluster-row");
       row.append(el("strong", item.origin?.display_name || item.kind), el("p", item.asset_id),
         el("p", [states[item.state] || item.state, bytes(item.bytes), reasons[item.restriction] || item.restriction].filter(Boolean).join(" · ")),
-        button(v, "제거", () => api(v, "cache/remove", {asset_id: item.asset_id})));
+        button(v, "remove-cache", "제거", () => api(v, "cache/remove", {asset_id: item.asset_id})));
       return row;
     });
-    v.items.replaceChildren(...items);
+    window.ClusterHelp.refreshContents(v.items, ...items);
     v.providerInfo.textContent = provider.listening ? "수신 중 · " + provider.endpoint :
       (reasons[provider.reason] || provider.reason || "수신 중지");
     if (!v.initialized) {
@@ -151,7 +154,7 @@
     view = null;
     root.replaceChildren();
   }
-  function open() {
+  async function open() {
     leave();
     const v = {abort: new AbortController(), seq: 0};
     view = v;
@@ -163,11 +166,17 @@
     tabs.append(link("노드", "#cluster"), link("공유 목록", "#cluster/catalog"), link("작업", "#cluster/jobs"), active);
     v.alert = el("p");
     v.alert.setAttribute("role", "status");
+    root.replaceChildren(title, tabs, v.alert);
+    try {
+      const status = await api(v, "status");
+      if (view !== v) return;
+      if (!status.network) { window.ClusterHelp.networkNotice(v.alert); return; }
+    } catch (error) { if (view === v) v.alert.textContent = error.message; return; }
     const request = card("자산 받기");
     const form = el("form");
-    const id = field(form, "asset_id", "자산 SHA-256", "");
+    const id = field(form, "asset-id", "asset_id", "자산 SHA-256", "");
     Object.assign(id, {required: true, pattern: "[0-9a-f]{64}", maxLength: 64});
-    button(v, "받기", () => api(v, "transfers", {asset_id: id.value}), form);
+    button(v, "receive", "받기", () => api(v, "transfers", {asset_id: id.value}), form);
     request.append(form);
     const progress = card("자산별 진행");
     progress.append(v.progress = el("div"));
@@ -175,21 +184,21 @@
     metrics.append(v.metrics = el("div"));
     const cache = card("검증 캐시");
     const settings = el("form");
-    v.limit = field(settings, "cache_max_bytes", "캐시 상한 (바이트, 빈 값은 제한 없음)", "", true);
-    v.auto = field(settings,"auto_cleanup","임대 없는 검증 사본 자동 정리","");
+    v.limit = field(settings, "cache-max", "cache_max_bytes", "캐시 상한 (바이트, 빈 값은 제한 없음)", "", true);
+    v.auto = field(settings, "auto-clean", "auto_cleanup","임대 없는 검증 사본 자동 정리","");
     v.auto.type = "checkbox";
-    button(v, "캐시 설정 저장", () => api(v, "cache/settings", {auto_cleanup:v.auto.checked,cache_max_bytes: v.limit.value === "" ? null : Number(v.limit.value)}), settings);
-    cache.append(v.cacheInfo = el("p"), settings, v.items = el("div"),v.evictions = el("div"));
+    button(v, "save-cache", "캐시 설정 저장", () => api(v, "cache/settings", {auto_cleanup:v.auto.checked,cache_max_bytes: v.limit.value === "" ? null : Number(v.limit.value)}), settings);
+    cache.append(v.cacheInfo = window.ClusterHelp.mark(el("p"), "cache-free"), settings, v.items = el("div"),v.evictions = el("div"));
     const provider = card("이 PC의 공급자");
     const config = el("form");
-    v.host = field(config, "advertise_host", "다른 노드에 알릴 주소", "");
-    v.bind = field(config, "bind_host", "수신 주소", "");
-    v.port = field(config, "port", "수신 포트", 8444, true);
+    v.host = field(config, "provider-host", "advertise_host", "다른 노드에 알릴 주소", "");
+    v.bind = field(config, "provider-bind", "bind_host", "수신 주소", "");
+    v.port = field(config, "provider-port", "port", "수신 포트", 8444, true);
     v.host.required = v.bind.required = v.port.required = true;
     v.port.max = "65535";
-    button(v, "공급자 설정 저장", () => api(v, "provider", {advertise_host: v.host.value,
+    button(v, "save-provider", "공급자 설정 저장", () => api(v, "provider", {advertise_host: v.host.value,
       bind_host: v.bind.value, port: Number(v.port.value)}), config);
-    provider.append(v.providerInfo = el("p"), config, button(v, "공급 중지", () => api(v, "provider", {enabled: false})));
+    provider.append(v.providerInfo = window.ClusterHelp.mark(el("p"), "provider-state"), config, button(v, "stop-provider", "공급 중지", () => api(v, "provider", {enabled: false})));
     const content = el("div", null, "cluster-content");
     content.append(request, progress, metrics, cache, provider);
     root.replaceChildren(title, tabs, v.alert, content);

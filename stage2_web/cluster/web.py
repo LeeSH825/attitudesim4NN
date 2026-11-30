@@ -7,7 +7,7 @@ import re
 import sys
 from threading import Condition
 
-from .errors import ClusterError
+from .errors import ClusterError, MESSAGES
 from .keys import PrivateAccessError
 from .operator import OperatorSessions
 
@@ -20,10 +20,14 @@ class LocalCluster:
         self.closing = False
         self.active = 0
         self.start_error = None
+        self.key_dir_notice = None
         try:
             from .runtime import Runtime
-            self.sessions = OperatorSessions(settings.key_dir, port)
-            print("운영자 로그인 파일을 키 폴더에 썼습니다.", flush=True)
+            if settings.key_dir is None:
+                self.key_dir_notice = "소스에서 실행할 때 노드 네트워크를 쓰려면 ORBIT_STUDIO_CLUSTER_KEY_DIR에 전용 키 폴더를 지정하세요."
+            else:
+                self.sessions = OperatorSessions(settings.key_dir, port)
+                print("운영자 로그인 파일을 키 폴더에 썼습니다.", flush=True)
             self.runtime = Runtime(settings, store, store.training)
             self.runtime.start()
         except Exception as exc:
@@ -33,18 +37,34 @@ class LocalCluster:
                 print("키 폴더의 소유자와 전용 접근 권한을 확인하세요.", file=sys.stderr, flush=True)
 
     def status(self, authenticated):
-        data = self.runtime.status() if self.runtime else {}
+        data = {}
+        if self.runtime:
+            try:
+                data = self.runtime.status()
+            except Exception:
+                # Damaged stored documents or activity tables can also prevent
+                # detailed status reads. Publish only a controlled diagnostic.
+                data = {"network": self.runtime.in_network(), "reason": "cluster_state_incomplete",
+                        "error": MESSAGES["cluster_state_incomplete"]}
         diagnostic = data.pop("key_diagnostic", None)
         if not authenticated:
-            data = {k: data[k] for k in ("role", "error", "reason", "execution_state") if k in data}
+            data = {k: data[k] for k in ("role", "error", "reason", "execution_state", "network", "protection_warning") if k in data}
+            if data.get("role") not in ("coordinator", "agent", "unconfigured"):
+                data.pop("role", None)
+            if data.get("reason") and data["reason"] not in MESSAGES:
+                data.update(reason="cluster_unavailable", error=MESSAGES["cluster_unavailable"])
         elif diagnostic:
             data["error"] = "키 폴더의 소유자와 전용 접근 권한을 확인하세요."
         if self.start_error:
             data["error"] = self.start_error
-        if self.startup and self.startup.state == "blocked":
+        if self.startup:
             issue = self.startup.status()
-            data.update(execution_state="blocked", reason=issue["reason"], error=issue["error"])
-        return {"role": "unconfigured", **data, "enabled": True, "session": authenticated}
+            data["protection_warning"] = issue["protection_warning"]
+            if issue["state"] == "blocked":
+                data.update(execution_state="blocked", reason=issue["reason"], error=issue["error"])
+        return {"role": "unconfigured", "network": self.startup.network_at_start if self.startup else False,
+                "protection_warning": None, "key_dir_notice": self.key_dir_notice,
+                **data, "enabled": True, "session": authenticated}
 
     @contextmanager
     def serving(self):
@@ -140,6 +160,7 @@ def _dispatch(handler, cluster, name):
     if method == "GET" and re.fullmatch(r"jobs/[0-9a-f]{32}/result(?:/(?:[0-9a-f]{32}/)?(?:settings|summary|download|model|config|curve))?", name):
         if not cluster.runtime or cluster.start_error:
             raise ClusterError("cluster_unavailable", 503)
+        cluster.runtime.require_network()
         from .result_views import handle
         return handle(handler, cluster.runtime, name.split("/"))
     if method == "GET" and name in ("catalog", "jobs"):

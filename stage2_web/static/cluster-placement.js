@@ -15,8 +15,9 @@ window.ClusterPlacement = (() => {
     if (text != null) node.textContent = text;
     return node;
   }
-  function action(label, callback) {
+  function action(key, label, callback) {
     const button = element("button", label);
+    window.ClusterHelp.mark(button, key);
     button.type = "button";
     button.className = "button secondary";
     button.onclick = callback;
@@ -95,7 +96,7 @@ window.ClusterPlacement = (() => {
     const status = await window.ClusterNodes.initialStatus;
     if (!status?.enabled || !submit.isConnected || mounted.get(submit) !== data) return;
     const current = await api("status");
-    if (!current.enabled || !submit.isConnected || mounted.get(submit) !== data) return;
+    if (!current.network || !current.enabled || !submit.isConnected || mounted.get(submit) !== data) return;
     data.self = current.node_id;
     data.session = current.session;
     const panel = element("div"), label = element("label"), select = element("select");
@@ -104,6 +105,7 @@ window.ClusterPlacement = (() => {
     panel.className = "cluster-placement";
     label.className = "field";
     label.append(element("span","실행 위치"),select);
+    window.ClusterHelp.mark(select, "placement");
     select.name = "cluster_target";
     select.append(new Option("이 PC",local,true,true));
     panel.append(label);
@@ -194,38 +196,39 @@ window.ClusterPlacement = (() => {
     const {params, target_node_id:target} = plan.body;
     dialog.className = "cluster-confirm cluster-card";
     dialog.setAttribute("aria-label", "분산 작업 제출 확인");
-    const targetLine = element("p","대상 노드 · " + nodeLabel(data.nodes.get(target)) + " · " + target.slice(0,8));
+    const info = (key, tag, value) => window.ClusterHelp.mark(element(tag, value), key);
+    const targetLine = info("confirm-target", "p","대상 노드 · " + nodeLabel(data.nodes.get(target)) + " · " + target.slice(0,8));
     targetLine.title = target;
     dialog.append(element("h2","분산 작업 제출 확인"),targetLine);
     if (waiting(reason)) dialog.append(element("p",waiting(reason)));
-    dialog.append(element("h3","입력 버전"));
+    dialog.append(info("confirm-input","h3","입력 버전"));
     if (!plan.refs.length) dialog.append(element("p","외부 입력 없음"));
     for (const {asset,alias} of plan.refs) {
       const id = element("code",asset.asset_id.slice(0,16));
       id.title = asset.asset_id;
       const line = element("p",alias.display_name + " · " + nodeLabel(data.nodes.get(alias.origin_node_id)) + " · ");
       line.dataset.originNodeId = alias.origin_node_id;
-      line.append(id,action("전체 ID 복사",() => navigator.clipboard.writeText(asset.asset_id)));
+      line.append(id,action("copy-id", "전체 ID 복사",() => navigator.clipboard.writeText(asset.asset_id)));
       dialog.append(line);
       const summary = alias.summary || {};
       for (const key of ["manifest_sha256", "split_sha256"]) {
         if (summary[key]) dialog.append(element("p",key + " · " + summary[key].slice(0,12)));
       }
     }
-    dialog.append(element("p","다운로드 예상 크기 · " + plan.bytes.toLocaleString("ko-KR") + " 바이트"));
+    dialog.append(info("estimate","p","다운로드 예상 크기 · " + plan.bytes.toLocaleString("ko-KR") + " 바이트"));
     if (data.kind === "generate") {
-      dialog.append(element("p","생성 설정 · " + params.document.orbit_source + " · " + params.document.duration_s + "초"));
+      dialog.append(info("confirm-generate","p","생성 설정 · " + params.document.orbit_source + " · " + params.document.duration_s + "초"));
     } else {
       const methods = params.methods?.map(m => m.toUpperCase());
       if (methods && !methods.includes("C2") && methods.some(m => !["C2","C3"].includes(m))) methods.push("의존 C2");
       const modeLabel = {joint:"연계 학습", frozen:"센서 고정", raw:"원시 센서", sensor:"센서 사전학습"};
-      dialog.append(element("p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
-        element("p","학습 예산 · " + Object.keys(budgets).filter(k => k in params).map(k => budgets[k] + " " + (params[k] ?? "자동")).join(" · ")));
+      dialog.append(info("confirm-method","p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
+        info("confirm-budget","p","학습 예산 · " + Object.keys(budgets).filter(k => k in params).map(k => budgets[k] + " " + (params[k] ?? "자동")).join(" · ")));
     }
     const feedback = element("p");
     feedback.setAttribute("role","alert");
-    const cancel = action("취소",() => dialog.close());
-    const send = action("제출",async () => {
+    const cancel = action("confirm-cancel", "취소",() => dialog.close());
+    const send = action("confirm-submit", "제출",async () => {
       send.disabled = cancel.disabled = true;
       try {
         const {csrf} = await api("session");

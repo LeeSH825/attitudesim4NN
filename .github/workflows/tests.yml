@@ -51,6 +51,7 @@ jobs:
       - run: python -B -m unittest checks.test_stage3_transfer_logic checks.test_stage3_transfer_e2e
       - run: python -B -m unittest checks.test_stage4_jobs_logic checks.test_stage4_jobs_e2e checks.test_stage4_ownership_e2e
       - run: python -B -m unittest checks.test_stage6_operations_logic checks.test_stage6_preflight_logic checks.test_stage6_restore_logic checks.test_stage6_results_logic
+      - run: python -B -m unittest checks.test_stage8_single_mode_logic
       - run: python -B -m unittest checks.test_stage5_training_logic
       - run: python -B -m checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41
       - name: Collect small diagnostic files
@@ -132,6 +133,7 @@ jobs:
       - name: Fetch Basilisk gravity, magnetic field and SPICE files
         run: python -B -m checks.stage0_ci support-data
       - run: python -B -m checks.stage0_baseline --compare
+      - run: python -B -m unittest checks.test_stage8_single_mode_e2e
       - run: python -B -m unittest checks.test_stage5_training_e2e
       - run: python -B -m unittest checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e
       - name: Collect small diagnostic files
@@ -174,6 +176,7 @@ jobs:
       - run: python -B -m playwright install chromium
       - name: Fetch Basilisk gravity, magnetic field and SPICE files
         run: python -B -m checks.stage0_ci support-data
+      - run: python -B -m unittest checks.test_stage8_browser_e2e
       - run: python -B -m unittest checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic
       - name: Collect small diagnostic files
         if: failure()
@@ -235,6 +238,7 @@ jobs:
       - run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
       - run: python -B -m checks.stage0_ci workflow
       - run: python -B -m checks.stage0_ci support-data
+      - run: python -B -m unittest checks.test_stage8_single_mode_logic
       - run: python -B -m checks.stage7_linux_lane --set ci --require-systemd --report .tmp/lane-linux.json
       - run: python -B -m checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41
       - name: Collect small diagnostic files

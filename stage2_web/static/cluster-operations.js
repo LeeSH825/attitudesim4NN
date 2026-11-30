@@ -10,17 +10,17 @@ window.ClusterOperations = (() => {
   }
   function certificates(record) {
     return [
-      ["노드 인증서 만료",expiry(record.node_expires_at,"노드의 인증서 갱신을 실행하세요.")],
-      ["조정자 TLS 인증서 만료",expiry(record.tls_expires_at,"조정자 관리자가 TLS 인증서를 갱신하세요.")],
-      ["CA 인증서 만료",expiry(record.ca_expires_at,"조정자 관리자와 새 CA로의 신뢰 재설정을 준비하세요.")]
+      ["node-expiry", "노드 인증서 만료",expiry(record.node_expires_at,"노드의 인증서 갱신을 실행하세요.")],
+      ["tls-expiry", "조정자 TLS 인증서 만료",expiry(record.tls_expires_at,"조정자 관리자가 TLS 인증서를 갱신하세요.")],
+      ["ca-expiry", "CA 인증서 만료",expiry(record.ca_expires_at,"조정자 관리자와 새 CA로의 신뢰 재설정을 준비하세요.")]
     ];
   }
   function counts(record) {
     return "실행 " + (record.active_attempts ?? "미상") + "건 · 전송 " + (record.active_transfers ?? "미상") + "건";
   }
   function nodeRows(record) {
-    return [["조정자 기준 호환", record.compatible == null ? "미상" : record.compatible ? "호환" : "비호환"],
-      ["신규 접수",record.draining ? "중지 (drain)" : "허용"],["남은 작업",counts(record)],...certificates(record)];
+    return [["compatibility", "조정자 기준 호환", record.compatible == null ? "미상" : record.compatible ? "호환" : "비호환"],
+      ["accepting", "신규 접수",record.draining ? "중지 (drain)" : "허용"],["remaining", "남은 작업",counts(record)],...certificates(record)];
   }
   const recoveryLabels = {witness_ahead:"증인 순번 앞섬",witness_conflict:"같은 순번의 체인 충돌",
     missing_witness:"증인 미보고", unreconciled:"미확정", conflict:"충돌", restored:"복구 완료", pending:"복구 예정",
@@ -33,35 +33,36 @@ window.ClusterOperations = (() => {
     discarded:"버림", resubmit_allowed:"재제출 허용", normal:"정상", recovering:"복구 중", resumed:"기존 신뢰로 재개", reset:"신뢰 재설정", valid:"정상"};
   function recoveryView(card, data, tools) {
     const {el,button,request} = tools;
+    const info = (key, value) => window.ClusterHelp.mark(el("p", value), key);
     card.replaceChildren(el("h2","복구"));
-    card.append(el("p","상태 · " + (recoveryLabels[data.state] || data.state)));
+    card.append(info("recovery-state","상태 · " + (recoveryLabels[data.state] || data.state)));
     if (data.state === "normal") return;
-    card.append(el("p","복원 원장 순번 · " + data.seq),el("code",data.chain_sha256),
-      el("p","체인 판정 · " + (recoveryLabels[data.reason] || data.reason || "정상")));
-    if (data.ca_fingerprint) card.append(el("p","CA SHA-256 지문"),el("code",data.ca_fingerprint));
+    card.append(info("restored-seq","복원 원장 순번 · " + data.seq),el("code",data.chain_sha256),
+      info("chain","체인 판정 · " + (recoveryLabels[data.reason] || data.reason || "정상")));
+    if (data.ca_fingerprint) card.append(info("ca","CA SHA-256 지문"),el("code",data.ca_fingerprint));
     for (const witness of data.witnesses || []) {
-      card.append(el("p",["증인",witness.node_id,witness.fingerprint,"순번 " + witness.seq,when(witness.received_at),
+      card.append(info("witness",["증인",witness.node_id,witness.fingerprint,"순번 " + witness.seq,when(witness.received_at),
         recoveryLabels[witness.reason] || witness.reason || "조정자와 일치"].join(" · ")));
     }
     for (const node of data.missing || []) {
-      card.append(el("p","미보고 · " + node.label + " · " + node.node_id),button("미보고 노드 폐기",() => {
+      card.append(info("missing","미보고 · " + node.label + " · " + node.node_id),button("revoke-missing", "미보고 노드 폐기",() => {
         if (confirm(node.label + " 노드의 모든 인증서를 폐기할까요?")) return request("revoke",{node_id:node.node_id});
       }));
     }
     for (const row of data.receipts || []) {
-      card.append(el("p",["영수증",row.job_id,recoveryLabels[row.state] || row.state,recoveryLabels[row.reason] || row.reason].filter(Boolean).join(" · ")));
+      card.append(info("receipt",["영수증",row.job_id,recoveryLabels[row.state] || row.state,recoveryLabels[row.reason] || row.reason].filter(Boolean).join(" · ")));
       if (row.state === "unreconciled") {
-        for (const [decision,label] of [["discard","버림"],["allow_resubmit","재제출 허용"]]) {
-          card.append(button(label,() => {
+        for (const [decision,key,label] of [["discard","discard","버림"],["allow_resubmit","allow-resubmit","재제출 허용"]]) {
+          card.append(button(key,label,() => {
             if (confirm(row.job_id + " · " + label + " 처리할까요?")) return request("recovery/resolve",{job_id:row.job_id,decision});
           }));
         }
       }
     }
     if (data.state === "recovering") {
-      const resume = button("기존 신뢰로 재개",() => request("recovery/resume",{}));
+      const resume = button("resume-trust", "기존 신뢰로 재개",() => request("recovery/resume",{}));
       resume.disabled = !data.can_resume;
-      card.append(resume,button("신뢰 재설정",() => {
+      card.append(resume,button("reset-trust", "신뢰 재설정",() => {
         if (confirm("새 CA를 만들고 모든 노드의 재가입을 요구할까요?")) return request("recovery/reset",{});
       }));
     }
@@ -69,19 +70,19 @@ window.ClusterOperations = (() => {
   async function refresh(target, status, tools, current) {
     const {el,section,details,button,request} = tools;
     const d = status.deployment;
-    if (d) {
-      target.identity.append(details([["앱 버전",d.app_version],["프로토콜",d.protocol_version],
-        ["지원 작업",d.job_kinds?.join(" · ")],["조정자 DB 스키마",d.coordinator_schema],["에이전트 DB 스키마",d.agent_schema],
-        ["캐시 폴더",status.cache_dir || d.cache_dir],["백업 폴더",status.backups_dir || d.backups_dir],
-        ["신규 접수",d.local_drain || d.admin_drain ? "중지 (drain)" : "허용"],["남은 작업",counts(d)],...certificates(d)]));
-      target.identity.append(button(d.local_drain ? "이 PC의 신규 접수 재개" : "이 PC의 신규 접수 중지",
-        () => request("drain",{enabled:!d.local_drain})),el("p","독립 모드로 돌아가기 · 신규 접수를 중지하고 실행·전송이 모두 0건인지 확인한 뒤 실행기에서 --cluster-mode off로 시작하세요."));
+    if (d && !window.ClusterHelp.reading(target.identity)) {
+      target.identity.append(details([["app-version", "앱 버전",d.app_version],["protocol", "프로토콜",d.protocol_version],
+        ["job-kinds", "지원 작업",d.job_kinds?.join(" · ")],["coord-schema", "조정자 DB 스키마",d.coordinator_schema],["agent-schema", "에이전트 DB 스키마",d.agent_schema],
+        ["cache-path", "캐시 폴더",status.cache_dir || d.cache_dir],["backup-path", "백업 폴더",status.backups_dir || d.backups_dir],
+        ["accepting", "신규 접수",d.local_drain || d.admin_drain ? "중지 (drain)" : "허용"],["remaining", "남은 작업",counts(d)],...certificates(d)]));
+      target.identity.append(button(d.local_drain ? "local-resume" : "local-stop", d.local_drain ? "이 PC의 신규 접수 재개" : "이 PC의 신규 접수 중지",
+        () => request("drain",{enabled:!d.local_drain})),el("p","업데이트나 재시작 전에 신규 접수를 중지하고 실행·전송이 모두 0건이 된 뒤 닫으세요."));
     }
     if (status.role !== "coordinator") return;
     if (!target.backup?.isConnected) {
       target.backup = section("조정자 백업");
       target.backup.append(el("p","CA 개인 키가 있는 키 폴더를 별도로 보호해 보관하세요."),
-        button("조정자 백업",() => request("backup",{})),button("조정자 TLS 인증서 갱신",() => request("renew-tls",{})));
+        button("backup", "조정자 백업",() => request("backup",{})),button("renew-tls", "조정자 TLS 인증서 갱신",() => request("renew-tls",{})));
       target.backups = el("div");
       target.backup.append(target.backups);
       target.recovery = section("복구");
@@ -91,7 +92,7 @@ window.ClusterOperations = (() => {
     if (!current()) return;
     target.backups.replaceChildren(...backups.backups.map(b => el("p",
       [b.name,when(b.created_at),"스키마 " + b.schema_version,"원장 순번 " + b.seq,b.sha256].join(" · "))));
-    recoveryView(target.recovery,recovery,tools);
+    if (!window.ClusterHelp.reading(target.recovery)) recoveryView(target.recovery,recovery,tools);
   }
   return {refresh,nodeRows};
 })();

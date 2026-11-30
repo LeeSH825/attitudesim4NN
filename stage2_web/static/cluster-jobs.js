@@ -31,7 +31,9 @@
     const c = el("section", null, "card cluster-card");
     c.append(el("h2", title)); return c;
   }
-  function line(parent, title, value) { parent.append(el("p", title + " · " + (value ?? "—"))); }
+  function line(parent, key, title, value) {
+    parent.append(window.ClusterHelp.mark(el("p", title + " · " + (value ?? "—")), key));
+  }
   async function api(v, path, body) {
     const options = {signal:v.abort.signal, credentials:"same-origin", cache:"no-store", redirect:"error"};
     if (body !== undefined) Object.assign(options, {method:"POST",
@@ -41,8 +43,9 @@
     if (!res.ok) throw new Error(data.error || "작업 정보를 읽을 수 없습니다.");
     return data;
   }
-  function button(title, fn) {
+  function button(key, title, fn) {
     const b = el("button", title, "mini-button"), v = view;
+    window.ClusterHelp.mark(b, key);
     b.type = "button";
     b.onclick = async () => {
       b.disabled = true;
@@ -55,40 +58,45 @@
   function cloneActions(parent, request, control, pending = false) {
     if (pending) {
       parent.append(el("p","조정자가 이 설치의 실행 세션을 확인하기를 기다리고 있습니다."),
-        control("새 노드로 재가입", () => {
+        control("new-identity", "새 노드로 재가입", () => {
           if (confirm("현재 신원을 보관하고 새 초대로 가입할까요?")) return request("clone/rejoin",{});
         }));
       return;
     }
     parent.append(el("p","이 노드 상태 폴더가 다른 PC 또는 다른 위치에서 복사되었습니다. 원래 PC를 확인한 뒤 이 PC는 새 노드로 등록하세요."),
-      control("새 노드로 재가입", () => {
+      control("new-identity", "새 노드로 재가입", () => {
         if (confirm("현재 신원을 보관하고 새 초대로 가입할까요?")) return request("clone/rejoin",{});
-      }), control("옮긴 원래 노드로 확인", () => {
+      }), control("original", "옮긴 원래 노드로 확인", () => {
         if (confirm("원래 노드를 옮긴 것이 맞습니까?")) return request("clone/confirm-original",{});
       }));
   }
   function local(v, data) {
     const section = card("이 노드의 실행 상태");
-    line(section,"큐",label(data.state));
+    line(section,"queue", "큐",label(data.state));
     if (data.error) section.append(el("p",data.error,"alert"));
     if (data.state === "clone_suspected" || data.binding_confirmation_pending) {
       cloneActions(section,(p,b) => api(v,p,b),button,data.binding_confirmation_pending);
     }
     for (const w of data.previous_workers || []) {
       const owned = w.ownership === "owned_previous";
-      line(section,owned ? "이전 워커" : "소유 미확인", [w.pid,w.kind,w.record_id].filter(Boolean).join(" · "));
-      if (owned) section.append(button("이전 워커 종료", () => {
+      line(section,owned ? "worker" : "unowned", owned ? "이전 워커" : "소유 미확인", [w.pid,w.kind,w.record_id].filter(Boolean).join(" · "));
+      if (owned) section.append(button("terminate", "이전 워커 종료", () => {
         if (confirm("이전 워커를 종료할까요?")) return api(v,"previous-workers/terminate",{pid:w.pid});
       }));
     }
-    for (const r of data.inbox) line(section,r.local_id,[r.state,r.phase,r.reason].filter(Boolean).map(label).join(" · "));
+    for (const r of data.inbox) line(section,"inbox",r.local_id,[r.state,r.phase,r.reason].filter(Boolean).map(label).join(" · "));
     v.local.replaceChildren(section);
   }
   function listing(jobs) {
     const section = card("분산 작업");
     if (!jobs.length) { section.append(el("p","접수한 작업이 없습니다.")); return section; }
     const t = el("table"), h = t.createTHead().insertRow(), body = t.createTBody();
-    for (const name of ["작업 ID","종류","제출 노드","대상 노드","상태","대기 원인","시도"]) h.append(el("th",name));
+    const columns = [
+      ["job-id", "작업 ID"], ["job-kind", "종류"], ["issuer", "제출 노드"],
+      ["target", "대상 노드"], ["job-state", "상태"], ["wait", "대기 원인"],
+      ["attempt", "시도"],
+    ];
+    for (const [key, name] of columns) h.append(window.ClusterHelp.mark(el("th", name), key));
     for (const j of jobs) {
       const tr = body.insertRow();
       tr.insertCell().append(link(j.job_id.slice(0,12),"#cluster/jobs/" + j.job_id));
@@ -113,8 +121,13 @@
       : (result.children || progress).map(r => ({...progress.find(p => p.local_id === r.local_id), ...r}));
     if (!rows.length) return;
     const table = el("table"), header = table.createTHead().insertRow(), body = table.createTBody();
-    for (const name of ["방법","의존 전용","부모","상태","스텝 / 라운드","VALID RMS (도)","선택 스텝 / 라운드",
-                        "체크포인트 SHA","결과 자산 ID","오류"]) header.append(el("th",name));
+    const columns = [
+      ["method", "방법"], ["dependency", "의존 전용"], ["parent", "부모"],
+      ["job-state", "상태"], ["steps", "스텝 / 라운드"], ["rms", "VALID RMS (도)"],
+      ["chosen", "선택 스텝 / 라운드"], ["weights", "체크포인트 SHA"], ["result-id", "결과 자산 ID"],
+      ["error", "오류"],
+    ];
+    for (const [key, name] of columns) header.append(window.ClusterHelp.mark(el("th", name), key));
     for (const r of rows) {
       const row = body.insertRow();
       for (const value of [methods[r.method || method], r.dependency_only ? "예" : "—",
@@ -128,41 +141,42 @@
   }
   function detail(v, j) {
     const part = card(j.spec.params.name || "작업 상세");
-    line(part,"작업 ID",j.job_id);
-    line(part,"요청 해시",j.request_sha256);
-    part.append(link("결과 열기","#cluster/jobs/" + j.job_id + "/result"));
-    if (j.wait_reason) line(part,"대기 원인",label(j.wait_reason));
-    if (j.kind === "generate") line(part,"궤도 · 기간",label(j.spec.params.document.orbit_source) + " · " + j.spec.params.document.duration_s + "초");
-    line(part,"상태",j.cancel_requested ? "취소 확인 중" : label(j.status));
+    line(part,"job-id", "작업 ID",j.job_id);
+    line(part,"request-hash", "요청 해시",j.request_sha256);
+    part.append(window.ClusterHelp.mark(link("결과 열기","#cluster/jobs/" + j.job_id + "/result"), "open-result"));
+    if (j.wait_reason) line(part,"wait", "대기 원인",label(j.wait_reason));
+    if (j.kind === "generate") line(part,"orbit", "궤도 · 기간",label(j.spec.params.document.orbit_source) + " · " + j.spec.params.document.duration_s + "초");
+    line(part,"job-state", "상태",j.cancel_requested ? "취소 확인 중" : label(j.status));
     for (const a of j.attempts) {
       const row = el("article",null,"cluster-row");
       row.append(el("h3","시도 " + a.number));
-      line(row,"시도 ID",a.attempt_id);
-      line(row,"노드 · fence",a.node_id + " · " + a.fence);
-      line(row,"상태 · 단계",[a.state,a.phase].filter(Boolean).map(label).join(" · "));
-      line(row,"임대 만료",new Date(a.lease_until * 1000).toLocaleString("ko-KR"));
-      line(row,"로컬 ID",a.local_id);
-      line(row,"진행률 · 이유",[a.progress == null ? "" : a.progress + "%",a.reason && label(a.reason)].filter(Boolean).join(" · "));
+      line(row,"attempt-id", "시도 ID",a.attempt_id);
+      line(row,"fence", "노드 · fence",a.node_id + " · " + a.fence);
+      line(row,"phase", "상태 · 단계",[a.state,a.phase].filter(Boolean).map(label).join(" · "));
+      line(row,"lease", "임대 만료",new Date(a.lease_until * 1000).toLocaleString("ko-KR"));
+      line(row,"run-id", "로컬 ID",a.local_id);
+      line(row,"progress", "진행률 · 이유",[a.progress == null ? "" : a.progress + "%",a.reason && label(a.reason)].filter(Boolean).join(" · "));
       if (a.result) {
-        line(row,"결과 위치",a.result.node_id + " · " + a.result.local_id);
+        line(row,"result-location", "결과 위치",a.result.node_id + " · " + a.result.local_id);
         const kinds = {generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적"};
-        for (const [kind,id] of Object.entries(a.result.assets || {})) line(row,kinds[kind] || kind,id);
-        if (a.result.assets_reason === "inventory_pending") line(row,"공유 목록","게시 확인 대기");
+        for (const [kind,id] of Object.entries(a.result.assets || {})) line(row,"attempt-asset",kinds[kind] || kind,id);
+        if (a.result.assets_reason === "inventory_pending") line(row,"published", "공유 목록","게시 확인 대기");
       }
       if (j.kind !== "generate") trainingRows(row,j,a);
       part.append(row);
     }
-    const stop = button("취소", () => api(v,"jobs/" + j.job_id + "/cancel",{}));
+    const stop = button("cancel-job", "취소", () => api(v,"jobs/" + j.job_id + "/cancel",{}));
     stop.disabled = !(["queued","preparing"].includes(j.status) || (j.kind !== "generate" && j.status === "running")) || j.cancel_requested;
     part.append(stop);
     if (j.kind === "generate" && ["running","publishing"].includes(j.status)) part.append(el("span"," 실행 중인 생성은 취소할 수 없습니다."));
     if (["failed","cancelled","unknown"].includes(j.status)) {
       const check = el("input");
       if (j.status === "unknown") {
+        window.ClusterHelp.mark(check, "confirm-ended");
         check.type = "checkbox";
         const wrap = el("label"); wrap.append(check,el("span","이전 실행이 끝났음을 확인했습니다")); part.append(wrap);
       }
-      const retry = button("재시도", () => {
+      const retry = button("retry", "재시도", () => {
         if (j.status === "unknown" && !check.checked) return;
         const key = "orbit-retry-" + j.job_id + "-" + j.current_attempt;
         const retryKey = sessionStorage.getItem(key) || crypto.randomUUID().replaceAll("-","");
@@ -173,7 +187,7 @@
       part.append(retry);
     }
     part.append(el("h3","최근 이벤트"));
-    for (const ev of j.events) line(part,ev.seq,[label(ev.state),ev.phase && label(ev.phase),ev.stage,ev.reason,
+    for (const ev of j.events) line(part,"event",ev.seq,[label(ev.state),ev.phase && label(ev.phase),ev.stage,ev.reason,
       ev.summary && JSON.stringify(ev.summary)].filter(Boolean).join(" · "));
     return part;
   }
@@ -183,7 +197,7 @@
     if (!current()) return;
     v.receipts = data.submissions;
     v.requests.replaceChildren(...v.receipts.map(r => el("option",r.request_id)));
-    local(v,data);
+    if (!window.ClusterHelp.reading(v.local)) local(v,data);
     if (data.state === "clone_suspected" || data.binding_confirmation_pending) return;
     const jobs = [];
     let cursor;
@@ -194,8 +208,8 @@
     } while (cursor);
     const job = v.id && await api(v,"jobs/" + v.id);
     if (!current()) return;
-    v.list.replaceChildren(listing(jobs));
-    if (job && JSON.stringify(job) !== v.lastJob) {
+    window.ClusterHelp.refreshContents(v.list, listing(jobs));
+    if (job && !window.ClusterHelp.reading(v.detail) && JSON.stringify(job) !== v.lastJob) {
       v.lastJob = JSON.stringify(job); v.detail.replaceChildren(detail(v,job));
     }
     v.warning.textContent = "";
@@ -211,6 +225,12 @@
     const tabs = el("nav",null,"generation-modes");
     tabs.append(link("노드","#cluster"),link("공유 목록","#cluster/catalog"),link("작업","#cluster/jobs"),link("전송","#cluster/transfers"));
     tabs.children[2].setAttribute("aria-current","page");
+    root.replaceChildren(el("h1","노드 네트워크"), tabs, v.warning);
+    try {
+      const status = await api(v, "status");
+      if (view !== v) return;
+      if (!status.network) { window.ClusterHelp.networkNotice(v.warning); return; }
+    } catch (error) { if (view === v) v.warning.textContent = error.message; return; }
     if (/^#cluster\/jobs\/[0-9a-f]{32}\/result$/.test(location.hash)) {
       root.replaceChildren(el("h1","노드 네트워크"),tabs,v.warning,v.detail);
       try { await window.ClusterResults.open(v.detail,id,v.abort.signal); }
@@ -219,13 +239,14 @@
     }
     const receipt = card("기존 요청 확인"), input = el("input"), result = el("p");
     v.requests = el("datalist"); v.requests.id = "cluster-request-ids";
+    window.ClusterHelp.mark(input, "request-id");
     input.placeholder = "요청 ID"; input.setAttribute("aria-label","요청 ID"); input.setAttribute("list",v.requests.id);
-    receipt.append(input,v.requests,button("확인", () => {
+    receipt.append(input,v.requests,button("check-request", "확인", () => {
       const r = v.receipts.find(row => row.request_id === input.value.trim());
       result.replaceChildren();
       if (!r) result.textContent = "이 노드에 해당 제출 영수증이 없습니다.";
       else if (r.job_id) result.append(link(r.job_id,"#cluster/jobs/" + r.job_id));
-      else result.append(el("span","접수 확인 대기 "),button("저장한 요청 재전송",async () => {
+      else result.append(el("span","접수 확인 대기 "),button("resend", "저장한 요청 재전송",async () => {
         const job = await api(v,"submissions/" + r.request_id + "/resend",{}); location.hash = "#cluster/jobs/" + job.job_id;
       }));
     }),result);

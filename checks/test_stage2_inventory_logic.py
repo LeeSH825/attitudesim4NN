@@ -63,6 +63,7 @@ class LocalHookCases(unittest.TestCase):
             rt.start()
             try:
                 self.assertIsNone(rt.failure)
+                rt.action("network", dict(name="재검사", bind_host="127.0.0.1", advertise_host="127.0.0.1", port=0))
                 _, _, version = self.mutate(store)
                 self.assertEqual([(args[1], args[2]) for args, _ in enqueue.call_args_list],
                                  [("generation", self.key), ("training", self.train), ("training", self.group),

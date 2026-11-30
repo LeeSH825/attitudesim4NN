@@ -30,10 +30,11 @@ GROUPS = [
     ("stage5", "test_stage5_training_logic", False),
     ("stage7", "test_stage7_linux_logic test_stage7_provider_posix test_stage7_linux_e2e "
                "test_stage7_tools test_stage7_unit_runner_logic test_stage7_two_machine test_stage7_compare", False),
+    ("stage8", "test_stage8_single_mode_logic test_stage8_single_mode_e2e", False),
     ("http", "test_experiment_routes test_web_stage3", False),
     ("baseline", "test_stage0_baseline_real", True),
     ("training", "test_stage5_training_e2e", True),
-    ("results", "test_stage6_results_e2e test_stage6_restore_e2e test_stage6_update_e2e test_stage6_browser_e2e", True),
+    ("results", "test_stage6_results_e2e test_stage6_restore_e2e test_stage6_update_e2e test_stage6_browser_e2e test_stage8_browser_e2e", True),
 ]
 
 _CASE = re.compile(r"^(?:\w+) \(([\w.]+)\)")
