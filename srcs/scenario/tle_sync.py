@@ -102,15 +102,18 @@ def _merge(history, incoming, source_url):
     return summary, pairs, document
 
 
-def sync_histories(*, catalog_path=None, live_dir=None, fetch=None):
+def sync_histories(*, catalog_path=None, live_dir=None, fetch=None, api_url=None):
     """Fetch all configured histories and atomically publish any additions as a single version."""
     catalog_path = catalog_path or TLE_CATALOG_PATH
     live_dir = Path(live_dir or TLE_LIVE_DIR)
     catalog = read_catalog_document(catalog_path)
-    api_url = catalog.get("sync_api_url", "")
+    if api_url is None:
+        api_url = catalog.get("sync_api_url")
+    if not isinstance(api_url, str) or not api_url.strip():
+        raise ValueError("TLE 서버 주소를 설정하세요.")
     url = urlsplit(api_url)
     if url.scheme not in ("http", "https") or not url.netloc or url.query or url.fragment:
-        raise ValueError("tle_histories.json의 sync_api_url에 TLE API 주소를 지정하세요.")
+        raise ValueError("TLE 서버 주소를 확인하세요.")
     incoming = {}
     for item in catalog["histories"]:
         remote_id = item.get("source_satellite")
@@ -163,4 +166,4 @@ def sync_histories(*, catalog_path=None, live_dir=None, fetch=None):
                     child.unlink()
                 staged.rmdir()
                 raise
-    return {"source_url": api_url, "histories": summaries, "updated": bool(updates)}
+    return {"histories": summaries, "updated": bool(updates)}

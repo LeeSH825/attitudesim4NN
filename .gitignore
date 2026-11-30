@@ -18,6 +18,7 @@ __pycache__/
 /reference_outputs/
 /env_check/basilisk_6000s/
 /runs/
+/settings/
 /stage2_web/runtime/
 
 # Only the runtime reference inputs belong in Git.

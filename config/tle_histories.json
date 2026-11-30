@@ -1,6 +1,5 @@
 {
   "default_history_id": "BEE1012",
-  "sync_api_url": "http://100.119.133.109:8765/api/orbit",
   "histories": [
     {
       "id": "BEE1012",

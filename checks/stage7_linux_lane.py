@@ -17,7 +17,7 @@ from checks.stage7_test_units import NO_USER_MANAGER
 
 # (name, unittest modules, full-only)
 GROUPS = [
-    ("web", "test_stage9_groups test_web_publish test_release_web test_dev_stage_labels", False),
+    ("web", "test_stage9_groups test_web_publish test_release_web test_dev_stage_labels test_tle_server_settings", False),
     ("release", "test_release_launcher test_update_client", False),
     ("stage0", "test_stage0_services test_stage0_cluster", False),
     ("stage1", "test_stage1_cluster_logic test_stage1_cluster_e2e", False),

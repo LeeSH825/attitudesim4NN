@@ -310,7 +310,7 @@ function renderForms() {
               '<p id="receipt-count" class="hint"></p>'
             )) +
             '<p id="tle-hint" class="hint"></p><button id="tle-use-start" type="button" class="mini-button" hidden></button>' +
-            '<p id="tle-sync-status" class="hint" hidden></p>'
+            '<tle-server-settings></tle-server-settings><p id="tle-sync-status" class="hint" hidden></p>'
         ) +
         sub(
           "source-elements",

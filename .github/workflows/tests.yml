@@ -42,6 +42,7 @@ jobs:
         run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
       - run: python -B -m checks.stage0_ci workflow
       - run: python -B -m unittest checks.test_dev_stage_labels
+      - run: python -B -m unittest checks.test_tle_server_settings
       # The existing web publication regression runs a two-second Basilisk scenario.
       - name: Fetch Basilisk gravity, magnetic field and SPICE files
         run: python -B -m checks.stage0_ci support-data
@@ -239,6 +240,7 @@ jobs:
       - run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
       - run: python -B -m checks.stage0_ci workflow
       - run: python -B -m unittest checks.test_dev_stage_labels
+      - run: python -B -m unittest checks.test_tle_server_settings
       - run: python -B -m checks.stage0_ci support-data
       - run: python -B -m unittest checks.test_stage8_single_mode_logic
       - run: python -B -m checks.stage7_linux_lane --set ci --require-systemd --report .tmp/lane-linux.json

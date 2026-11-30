@@ -44,6 +44,7 @@ from .stage9_jobs import GROUP_METHODS
 from .training_index import write_training_index
 from .stage9_sources import training_source, training_sources
 from .submissions import create_training_group, submit_generation, submit_training
+from .tle_server import get_tle_server, set_tle_server
 from .tle_sync import DailyTleSync
 from .uploads import MAX_UPLOAD_BYTES, store_csv
 
@@ -156,6 +157,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise ClientError(503, startup.status()["error"])
         if path == "/api/updates" or path.startswith("/api/updates/"):
             return self._update_request(path)
+        if path == "/api/tle-server":
+            if self.command in ("GET", "HEAD"):
+                return self._json(200, get_tle_server())
+            if self.command == "POST":
+                if self.headers.get("Origin", "").lower() != "http://" + self.headers["Host"].lower():
+                    raise ClientError(403, "TLE 서버 설정은 현재 열려 있는 Orbit Studio에서 변경하세요.")
+                body = self._json_object()
+                if body.keys() != {"server_url"}:
+                    raise ClientError(400, "TLE 서버 주소 설정 형식을 확인하세요.")
+                return self._json(200, set_tle_server(body["server_url"]))
         if path.startswith("/api/filter/"):
             self._filter_request(path, url.query)
             return
