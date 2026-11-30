@@ -165,7 +165,10 @@ def make_attitude(env, cfg=None):
         from .visibility import station_access
         station = options["ground_stations"][visibility["station_id"]]
         intervals, final_visible = station_access(env, station, visibility["min_elevation_deg"])
-    if intervals or (isinstance(model, str) and model in ("scheduled_pointing", "reaction_wheels")):
+    if model == "earth_pointing":
+        # Earth pointing is an Earth-only schedule on the same target-frame path as scheduled pointing.
+        options["schedule_s"] = {"initial_target": "earth"}
+    if intervals or (isinstance(model, str) and model in ("earth_pointing", "scheduled_pointing", "reaction_wheels")):
         result = _target_attitude(model, options, cfg, env, times, knots, vectors, visibility, intervals, final_visible)
     else:
         r, v, sun = _orbit_at_knots(times, knots, *vectors, env=env)

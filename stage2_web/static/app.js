@@ -14,12 +14,15 @@ const esc = (value) =>
       }[c])
   );
 const ico = (name) => `<i data-icon="${name}"></i>`;
+// 태양·지구 지향은 한 대상만 추적하므로 전환 일정과 반복을 쓰지 않는다.
+const singleTargetMode = (mode) => mode === "sun_pointing" || mode === "earth_pointing";
 const labels = {
   tle: "TLE 기록",
   elements: "궤도 요소",
   cartesian: "상태 벡터",
   external: "외부 CSV",
   sun_pointing: "태양 지향",
+  earth_pointing: "지구 지향",
   scheduled_pointing: "예약 지향",
   reaction_wheels: "반작용휠",
   j2: "지구 J2",
@@ -434,7 +437,7 @@ function renderForms() {
         select(
           "attitude-mode",
           "지향 모드",
-          choices("attitude_model", ["sun_pointing", "scheduled_pointing", "reaction_wheels"]),
+          choices("attitude_model", ["sun_pointing", "earth_pointing", "scheduled_pointing", "reaction_wheels"]),
           a.model
         ) + number("knot", "자세 노드 간격 (s)", a.knot_step_s, 0.00001)
       ) +
@@ -702,7 +705,7 @@ function sync() {
   show("drag-params", integrate && get("drag").checked);
   show("force-surfaces", integrate && (get("drag").checked || get("srp").checked));
   show("dipole-coefficients", get("magnetic").value === "centered_dipole");
-  show("timeline", mode !== "sun_pointing");
+  show("timeline", !singleTargetMode(mode));
   get("command-mode").disabled = mode !== "reaction_wheels";
   if (mode !== "reaction_wheels") get("command-mode").value = "schedule";
   const repeatMode = get("repeat-mode").value;
@@ -790,7 +793,7 @@ function parseField(id, parse, title) {
 function validateFields() {
   const form = get("editor");
   for (const el of form.querySelectorAll("input,select,textarea")) {
-    if (el.closest("#ground-station-fields") && get("attitude-mode").value === "sun_pointing" &&
+    if (el.closest("#ground-station-fields") && singleTargetMode(get("attitude-mode").value) &&
         !get("station-visibility-enabled").checked) continue;
     let skip = el.disabled;
     for (let parent = el; parent !== form; parent = parent.parentElement)
@@ -975,7 +978,7 @@ function payload(batchTiming) {
   }
   for (const key of ["sun_axis_B", "roll_axis_B"])
     cfg.attitude[key] = triplet(get("axis-" + key).value, "본체 지향축");
-  if (mode !== "sun_pointing" || get("station-visibility-enabled").checked) {
+  if (!singleTargetMode(mode) || get("station-visibility-enabled").checked) {
     const site = readStation();
     cfg.attitude.ground_stations = { [site.station_id]: stationGeometry(site) };
     if (get("ground-station-select").value) cfg.ground_station_profile = get("ground-station-select").value;
@@ -994,6 +997,8 @@ function payload(batchTiming) {
   if (mode !== "sun_pointing") {
     for (const key of ["earth_axis_B", "earth_roll_axis_B"])
       cfg.attitude[key] = triplet(get("axis-" + key).value, "본체 지향축");
+  }
+  if (!singleTargetMode(mode)) {
     const initial = get("initial-target").value;
     if (commandMode()) {
       cfg.attitude.initial_target = initial;

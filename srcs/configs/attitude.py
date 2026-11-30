@@ -13,7 +13,7 @@ else:
     from attitude.repetition import normalize_repeat
 
 ATTITUDE_CONFIG = {
-    "model": "sun_pointing",        # "sun_pointing", "scheduled_pointing", "reaction_wheels" 또는 함수
+    "model": "sun_pointing",        # "sun_pointing", "earth_pointing", "scheduled_pointing", "reaction_wheels" 또는 함수
     "knot_step_s": 1.0,
     # 사용자 정의 함수를 선택하면 그 함수에 필요한 키워드 인자를 여기에 추가한다.
 }
@@ -69,7 +69,7 @@ def resolve_attitude_config(cfg=None):
     if callable(model):
         options = ATTITUDE_CONFIG.copy() if model is ATTITUDE_CONFIG["model"] else {}
         options.update(overrides)
-    elif isinstance(model, str) and model in ("sun_pointing", "scheduled_pointing", "reaction_wheels"):
+    elif isinstance(model, str) and model in ("sun_pointing", "earth_pointing", "scheduled_pointing", "reaction_wheels"):
         # A supplied timetable also works with existing flat mission configurations.
         if model == "sun_pointing" and schedule is not None and len(schedule):
             model = "scheduled_pointing"
@@ -80,6 +80,10 @@ def resolve_attitude_config(cfg=None):
         options.update(overrides)
         if schedule is not None:
             options["schedule_s"] = schedule
+        if model == "earth_pointing":
+            # 지구 지향은 전환 없이 지구 중심만 추적한다. 지상국 고도각 조건은 그 위에 적용한다.
+            if len(options.pop("commands", None) or ()) or len(options.pop("schedule_s", None) or ()):
+                raise ValueError("지구 지향에는 전환 일정이나 목표 명령을 지정할 수 없습니다. 예약 지향 또는 반작용휠을 선택하세요.")
         commands = options.get("commands", ())
         timetable = options.get("schedule_s")
         has_timetable = timetable is not None and len(timetable) > 0
@@ -94,7 +98,7 @@ def resolve_attitude_config(cfg=None):
         repeat = normalize_repeat(options.get("repeat", {"mode": "once"}))
         if repeat["mode"] == "once":
             options.pop("repeat", None)
-        elif model == "sun_pointing":
+        elif model in ("sun_pointing", "earth_pointing"):
             raise ValueError("지향을 반복하려면 전환 일정 또는 반작용휠 명령을 선택하세요.")
         else:
             options["repeat"] = repeat
@@ -102,6 +106,8 @@ def resolve_attitude_config(cfg=None):
         if model == "sun_pointing" and not use_visibility:
             for key in ("commands", "schedule_s", "ground_stations"):
                 options.pop(key, None)
+        elif model == "earth_pointing" and not use_visibility:
+            options.pop("ground_stations", None)
         else:
             stations = resolve_ground_stations(options["ground_stations"])
             options["ground_stations"] = stations
@@ -114,7 +120,8 @@ def resolve_attitude_config(cfg=None):
                 options["station_visibility"] = normalize_station_visibility(
                     visibility, stations, timed_slew=not instant_commands)
     else:
-        raise ValueError("Unknown attitude.model. Choose sun_pointing, scheduled_pointing, reaction_wheels or a function")
+        raise ValueError("Unknown attitude.model. Choose sun_pointing, earth_pointing, scheduled_pointing, "
+                         "reaction_wheels or a function")
 
     options["model"] = model
     options["knot_step_s"] = overrides.get(

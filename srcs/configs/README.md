@@ -236,7 +236,7 @@ weight = schedule_weight([10, 25, 40], schedule, target=station_id)   # [0, 0.5,
 phase = phase_ids([0, 10, 40, 80, 110], schedule)                    # [0, 1, 2, 3, 4]
 ```
 
-`scheduled_pointing`은 일정에 따른 목표 자세를 반환합니다. `reaction_wheels`는 같은 목표를 추적하는 실제 자세를 반환하며, `att.reference(t)`에서 목표도 조회할 수 있습니다. 지상국 이름은 즉시 명령 `commands`에도 그대로 사용합니다. 한 실행에서는 `commands`와 `schedule_s` 중 하나로 목표를 지정합니다.
+`scheduled_pointing`은 일정에 따른 목표 자세를 반환합니다. `earth_pointing`은 전환 없이 지구 중심만 추적하며, `earth_axis_B`가 지구 중심을, `earth_roll_axis_B`가 궤도면 법선 쪽을 향합니다. 일정·명령·반복은 받지 않고 `station_visibility`만 함께 쓸 수 있습니다. `reaction_wheels`는 같은 목표를 추적하는 실제 자세를 반환하며, `att.reference(t)`에서 목표도 조회할 수 있습니다. 지상국 이름은 즉시 명령 `commands`에도 그대로 사용합니다. 한 실행에서는 `commands`와 `schedule_s` 중 하나로 목표를 지정합니다.
 
 가중치는 각 전환의 5차 곡선을 따릅니다. 구간 번호는 시간 순서로 부여하며 짝수는 유지, 홀수는 전환입니다. 경계 시각은 새 구간에 속합니다. `[a, b, c, d]`는 태양→지구→태양의 두 전환을 뜻하는 단축 형식이며, 이때 `schedule_weight(t, schedule)`는 지구 가중치입니다. 이름별 일정에서는 `target=`을 생략하면 첫 번째 전환의 도착 목표에 대한 가중치를 얻습니다. 빈 일정은 구간 번호와 기본 가중치를 모두 0으로 반환합니다.
 

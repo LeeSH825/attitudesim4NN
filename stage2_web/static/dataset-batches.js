@@ -161,7 +161,7 @@ window.DatasetBatches = (function datasetBatches() {
     keep("sensor-seed", get("stage3-seed")?.value);
     const spacecraft = get("summary-model").textContent;
     keep("name", spacecraft + " 학습 데이터");
-    el("cycle-note").hidden = get("attitude-mode").value === "sun_pointing" || get("repeat-mode").value === "once";
+    el("cycle-note").hidden = singleTargetMode(get("attitude-mode").value) || get("repeat-mode").value === "once";
     el("preview").disabled = creating;
   }
 

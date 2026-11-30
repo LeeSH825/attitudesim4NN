@@ -42,7 +42,7 @@ CHOICES = {
     "third_bodies": list(_BODY_BY_TARGET),
     "ephemeris_targets": ["earth", *_BODY_BY_TARGET],
     "magnetic_model": ["wmm2025", "centered_dipole"],
-    "attitude_model": ["sun_pointing", "scheduled_pointing", "reaction_wheels"],
+    "attitude_model": ["sun_pointing", "earth_pointing", "scheduled_pointing", "reaction_wheels"],
     "tle_selection": ["on_tle_arrival", "nearest_each_sample", "first", "index", "latest_before_start", "manual"],
 }
 
@@ -490,6 +490,14 @@ def _attitude(settings, duration, station_catalog):
         if settings.get("station_visibility") is None:
             return {key: settings[key] for key in (*ATTITUDE_CONFIG, *SUN_POINTING_CONFIG)}
     _body_basis(settings["earth_axis_B"], settings["earth_roll_axis_B"])
+    earth_keys = (*ATTITUDE_CONFIG, *SUN_POINTING_CONFIG, "earth_axis_B", "earth_roll_axis_B")
+    if model == "earth_pointing":
+        if repeating:
+            raise ValueError("반복할 지향 일정 또는 반작용휠 명령을 선택하세요.")
+        if settings["schedule_s"] or settings["commands"]:
+            raise ValueError("지구 지향에는 전환 일정이나 목표 명령을 지정할 수 없습니다. 예약 지향 또는 반작용휠을 선택하세요.")
+        if settings.get("station_visibility") is None:
+            return {key: settings[key] for key in earth_keys}
     stations = settings["ground_stations"]
     if not isinstance(stations, dict):
         raise ValueError("ground_stations에 지상국 이름과 좌표를 입력하세요.")
@@ -510,6 +518,8 @@ def _attitude(settings, duration, station_catalog):
         if model == "sun_pointing" and not settings["schedule_s"]:
             return {key: settings[key] for key in (*ATTITUDE_CONFIG, *SUN_POINTING_CONFIG,
                                                    "ground_stations", "station_visibility")}
+        if model == "earth_pointing":
+            return {key: settings[key] for key in (*earth_keys, "ground_stations", "station_visibility")}
     else:
         settings.pop("station_visibility", None)
     timeline = None
