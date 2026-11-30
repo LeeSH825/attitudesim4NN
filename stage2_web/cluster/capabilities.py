@@ -1,5 +1,6 @@
 """로컬 작업 소유자와 파일 존재 여부에서 heartbeat에 허용한 값만 읽는다."""
 
+from functools import lru_cache
 from importlib.util import find_spec
 import json
 import os
@@ -45,10 +46,41 @@ def _reference_data():
     return {"state": "missing", "reason": "Basilisk 지원 파일 누락: " + ", ".join(unavailable)}
 
 
+@lru_cache(maxsize=1)
+def _source_revision():
+    # Blocked startup must not launch any child process, even to report a version.
+    root = Path(__file__).resolve().parents[2]
+    metadata = root / ".git"
+    try:
+        if metadata.is_file():
+            gitfile = metadata.read_text(encoding="utf8").strip()
+            if not gitfile.startswith("gitdir: "):
+                return "source"
+            metadata = root / gitfile[8:]
+        head = (metadata / "HEAD").read_text(encoding="ascii").strip()
+        if head.startswith("ref: "):
+            ref = head[5:]
+            if not ref.startswith("refs/") or ".." in ref or "\\" in ref:
+                return "source"
+            common_file = metadata / "commondir"
+            common = metadata / common_file.read_text(encoding="utf8").strip() if common_file.is_file() else metadata
+            loose = common / ref
+            if loose.is_file():
+                head = loose.read_text(encoding="ascii").strip()
+            else:
+                with (common / "packed-refs").open(encoding="utf8") as refs:
+                    head = next((line.split()[0] for line in refs if line.rstrip().endswith(" " + ref)), "")
+        if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", head):
+            return "source-" + head[:12]
+    except (OSError, UnicodeError):
+        pass
+    return "source"
+
+
 def _version():
     root = os.environ.get("ORBIT_STUDIO_INSTALL_ROOT")
     if not root:
-        return "source"
+        return _source_revision()
     try:
         tag = json.loads((Path(root) / "current.json").read_bytes())["tag"]
         if isinstance(tag, str) and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):

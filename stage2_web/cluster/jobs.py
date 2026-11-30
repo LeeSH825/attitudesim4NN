@@ -14,7 +14,7 @@ FORMAT = "orbit-studio-job/1"
 MAX_SPEC = 1024 * 1024
 TERMINAL = ("succeeded", "failed", "cancelled")
 ACTIVE = ("preparing", "running", "publishing")
-STATES = ("queued", *ACTIVE, *TERMINAL, "unknown")
+STATES = ("queued", *ACTIVE, *TERMINAL, "unknown", "unreconciled")
 PHASES = ("delivered", "input_check", "input_transfer", "local_queue")
 MIGRATION = """
 ALTER TABLE nodes ADD COLUMN session_id TEXT;
@@ -169,6 +169,8 @@ def _busy(conn, target, slot="generate"):
 def _wait(conn, target, kind, now, interval):
     if target["revoked"] or "execute" not in json.loads(target["permissions"]):
         return "target_not_permitted"
+    if target["local_drain"] or target["admin_drain"]:
+        return "target_draining"
     if target["last_seen"] is None or now - target["last_seen"] > 3 * interval:
         return "target_offline"
     clash = target["last_session_conflict_at"]
@@ -236,6 +238,8 @@ def submit(conn, node, body, now, interval):
     spec = validate_spec({"format": FORMAT, **{k: body[k] for k in ("target_node_id", "kind", "inputs", "params")}})
     encoded = canonical_bytes(spec)
     digest = hashlib.sha256(encoded).hexdigest()
+    from .recovery import guard_submission
+    guard_submission(conn, node["node_id"], spec["target_node_id"], rid, digest)
     existing = conn.execute("SELECT * FROM jobs WHERE issuer_node_id=? AND request_id=?",
                             (node["node_id"], rid)).fetchone()
     if existing:
@@ -363,9 +367,13 @@ def renew_leases(conn, nid, entries, now, interval):
         row = conn.execute("""SELECT a.*,j.current_attempt,j.cancel_requested,j.status FROM attempts a
                            JOIN jobs j USING(job_id) WHERE a.attempt_id=? AND a.node_id=?""", (aid, nid)).fetchone()
         if row is None:
-            state = "unknown_attempt"
-        elif row["number"] != row["current_attempt"] or row["fence"] != entry["fence"] or row["status"] == "queued":
+            from .recovery import pending_attempt
+            state = "unreconciled" if pending_attempt(conn, nid, aid) else "unknown_attempt"
+        elif (row["number"] != row["current_attempt"] or row["fence"] != entry["fence"]
+              or row["status"] == "queued" or row["state"] == "abandoned"):
             state = "stale"
+        elif row["status"] == "unreconciled":
+            state = "unreconciled"
         elif row["state"] in ACTIVE:
             state = "cancel_requested" if row["cancel_requested"] else "ok"
             conn.execute("UPDATE attempts SET lease_until=? WHERE attempt_id=?", (now + 6 * interval, aid))
@@ -417,6 +425,7 @@ def claim(conn, node, body, now, interval):
     rows = conn.execute("""SELECT a.attempt_id,a.job_id,a.number,a.fence,a.delivery_seq,j.kind,j.spec,
                         j.request_sha256,j.cancel_requested,j.issuer_node_id FROM attempts a JOIN jobs j USING(job_id)
                         WHERE a.node_id=? AND a.number=j.current_attempt AND a.state IN (?,?,?)
+                        AND j.status IN ('preparing','running','publishing')
                         AND (a.acked_at IS NULL OR a.delivery_seq>?) ORDER BY a.delivery_seq""",
                         (nid, *ACTIVE, cursor)).fetchall()
     for row in rows:
@@ -479,11 +488,17 @@ def record_events(conn, node, aid, body, now, interval):
     _require(_id(lid) and _uint(fence) and fence > 0 and isinstance(batch, list) and batch)
     attempt = conn.execute("SELECT * FROM attempts WHERE attempt_id=? AND node_id=?", (aid, node["node_id"])).fetchone()
     if attempt is None:
+        from .recovery import pending_attempt
+        if pending_attempt(conn, node["node_id"], aid):
+            raise ClusterError("unreconciled", 409)
         raise ClusterError("unknown_attempt", 404)
     check_session(conn, node, body["session_id"], now, interval)
     job = _job(conn, attempt["job_id"])
     packets = [_event_payload(e, job["kind"]) for e in batch]
-    if job["current_attempt"] != attempt["number"] or fence != attempt["fence"] or job["status"] == "queued":
+    if job["status"] == "unreconciled":
+        raise ClusterError("unreconciled", 409)
+    if (job["current_attempt"] != attempt["number"] or fence != attempt["fence"]
+            or job["status"] == "queued" or attempt["state"] == "abandoned"):
         _audit(conn, aid, body, "stale_fence", now)
     if attempt["local_id"] and attempt["local_id"] != lid:
         raise ClusterError("local_id_mismatch", 409)
@@ -518,7 +533,11 @@ def record_events(conn, node, aid, body, now, interval):
     for seq, packet in new.items():
         event = json.loads(packet)
         state = "preparing" if event["state"] == "accepted" else event["state"]
-        result = canonical_bytes(event["result"]).decode() if event.get("result") is not None else None
+        outcome = event.get("result")
+        if outcome and job["kind"] != "generate":
+            from .result_views import attach_curve_ids
+            attach_curve_ids(conn, outcome)
+        result = canonical_bytes(outcome).decode() if outcome is not None else None
         phase = event.get("phase", "input_check" if event["state"] == "accepted" else None)
         conn.execute("INSERT INTO attempt_events VALUES(?,?,?,?,?,?)", (aid, seq, fence, event["state"], packet, now))
         conn.execute("""UPDATE attempts SET local_id=?,acked_at=COALESCE(acked_at,?),last_event_seq=?,state=?,

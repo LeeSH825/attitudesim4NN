@@ -9,7 +9,7 @@ _migration_lock = Lock()
 _scoped = ContextVar("cluster_db_connection", default=None)
 
 
-def read_only(path, *, backup=False):
+def read_only(path, *, backup=False, check_same_thread=True):
     """라이브 DB는 SQLite 잠금을 쓰고, 명시한 완결 백업만 WAL/SHM 생성 없이 읽는다."""
     path = Path(path).resolve()
     uri = path.as_uri() + "?mode=ro"
@@ -19,7 +19,7 @@ def read_only(path, *, backup=False):
         if any(path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-journal")):
             raise ValueError("원장 검증에는 SQLite backup으로 만든 완결 사본을 지정하세요.")
         uri += "&immutable=1"
-    return sqlite3.connect(uri, uri=True)
+    return sqlite3.connect(uri, uri=True, check_same_thread=check_same_thread)
 
 
 def migrate(path, migrations):

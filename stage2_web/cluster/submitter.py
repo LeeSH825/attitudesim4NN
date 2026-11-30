@@ -173,6 +173,9 @@ def resend(runtime, request_id):
     path = runtime.agent.store.path
     with db.transaction(path, write=False) as conn:
         saved = conn.execute("SELECT spec,request_sha256 FROM submissions WHERE request_id=?", (request_id,)).fetchone()
+        if conn.execute("SELECT 1 FROM agent_state,json_each(document,'$.retired_submissions') WHERE value=?",
+                        (request_id,)).fetchone():
+            raise ClusterError("unreconciled", 409)
     if saved is None:
         raise ClusterError("not_found", 404)
     spec = json.loads(saved["spec"])

@@ -107,9 +107,11 @@
     });
     v.progress.replaceChildren(...(rows.length ? rows : [el("p", "전송 중인 자산이 없습니다.")]));
     const meter = transfer.metric_totals.map(m => [m.peer_node_id, m.direction === "sent" ? "보냄" : "받음",
-      m.kind === "payload" ? "파일" : "전송 명세", bytes(m.bytes)]);
+      m.kind === "payload" ? "파일" : m.kind === "view" ? "결과 열람" : "전송 명세", bytes(m.bytes)]);
     v.metrics.replaceChildren(table(["상대 노드", "방향", "종류", "본문 바이트"], meter));
-    v.cacheInfo.textContent = cache.cache_dir + " · 가용 " + bytes(cache.available_bytes);
+    v.cacheInfo.textContent = "가용 " + bytes(cache.available_bytes);
+    v.evictions.replaceChildren(...(cache.evictions || []).map(r => el("p","자동 제거 · " + r.asset_id + " · " +
+      (reasons[r.reason] || r.reason) + " · " + new Date(r.removed_at * 1000).toLocaleString("ko-KR"))));
     const items = cache.items.map(item => {
       const row = el("article", null, "cluster-row");
       row.append(el("strong", item.origin?.display_name || item.kind), el("p", item.asset_id),
@@ -121,6 +123,7 @@
     v.providerInfo.textContent = provider.listening ? "수신 중 · " + provider.endpoint :
       (reasons[provider.reason] || provider.reason || "수신 중지");
     if (!v.initialized) {
+      v.auto.checked = cache.auto_cleanup !== false;
       v.limit.value = cache.cache_max_bytes ?? "";
       v.host.value = provider.advertise_host || "127.0.0.1";
       v.bind.value = provider.bind_host || "127.0.0.1";
@@ -157,7 +160,7 @@
     const tabs = el("nav", null, "generation-modes");
     const active = link("전송", "#cluster/transfers");
     active.setAttribute("aria-current", "page");
-    tabs.append(link("노드", "#cluster"), link("공유 목록", "#cluster/catalog"), active, link("작업", "#cluster/jobs"));
+    tabs.append(link("노드", "#cluster"), link("공유 목록", "#cluster/catalog"), link("작업", "#cluster/jobs"), active);
     v.alert = el("p");
     v.alert.setAttribute("role", "status");
     const request = card("자산 받기");
@@ -173,8 +176,10 @@
     const cache = card("검증 캐시");
     const settings = el("form");
     v.limit = field(settings, "cache_max_bytes", "캐시 상한 (바이트, 빈 값은 제한 없음)", "", true);
-    button(v, "상한 저장", () => api(v, "cache/settings", {cache_max_bytes: v.limit.value === "" ? null : Number(v.limit.value)}), settings);
-    cache.append(v.cacheInfo = el("p"), settings, v.items = el("div"));
+    v.auto = field(settings,"auto_cleanup","임대 없는 검증 사본 자동 정리","");
+    v.auto.type = "checkbox";
+    button(v, "캐시 설정 저장", () => api(v, "cache/settings", {auto_cleanup:v.auto.checked,cache_max_bytes: v.limit.value === "" ? null : Number(v.limit.value)}), settings);
+    cache.append(v.cacheInfo = el("p"), settings, v.items = el("div"),v.evictions = el("div"));
     const provider = card("이 PC의 공급자");
     const config = el("form");
     v.host = field(config, "advertise_host", "다른 노드에 알릴 주소", "");

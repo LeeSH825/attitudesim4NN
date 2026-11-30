@@ -54,6 +54,7 @@ window.Stage9Training = (() => {
       </div></details>`;
     const q = selector => host.querySelector(selector);
     const form = q("form"), box = q(".s9-box"), submit = q('[type="submit"]');
+    const placement = window.ClusterPlacement.mount(submit, "train_single");
     const input = key => q(`[name="${key}"]`);
     const role = key => q(`[data-role="${key}"]`);
     const button = key => q(`[data-action="${key}"]`);
@@ -113,7 +114,7 @@ window.Stage9Training = (() => {
       if (!src) { role("source").textContent = "학습할 데이터셋이나 저장된 묶음을 선택하세요."; return; }
       role("source").textContent = "분할과 센서 프로파일 확인 중…";
       try {
-        const row = await api("/api/stage9/source?" + new URLSearchParams({kind:src.kind, id:src.id}));
+        const row = src.asset_id ? src : await api("/api/stage9/source?" + new URLSearchParams({kind:src.kind, id:src.id}));
         if (seq !== generation || stopped) return;
         info = row;
         input("profile").replaceChildren(...row.profiles.map(p => new Option(p,p)));
@@ -158,7 +159,8 @@ window.Stage9Training = (() => {
         const data = await api("/api/stage9");
         if (seq !== reloadRequest || stopped) return;
         const old = input("source").value, job = input("job").value;
-        sources = data.sources; jobs = data.jobs;
+        sources = await window.ClusterPlacement.sources(placement, data.sources); jobs = data.jobs;
+        if (seq !== reloadRequest || stopped) return;
         input("source").replaceChildren(...sources.map(s => new Option(s.label, s.kind + ":" + s.id)));
         const preferredKey = follow || !old ? preferred() : old;
         const all = Array.from(input("source").options, o => o.value);
@@ -200,6 +202,8 @@ window.Stage9Training = (() => {
       }
       sending = true; state(); notice("");
       try {
+        const remote = window.ClusterPlacement.intercept(submit, payload, info);
+        if (remote) return await remote;
         const job = await post("/api/stage9/jobs", payload);
         if (stopped) return;
         input("job").prepend(new Option(job.name, job.id)); input("job").value = job.id;
@@ -208,7 +212,11 @@ window.Stage9Training = (() => {
       finally { sending = false; if (!stopped) state(); }
     };
     const wake = () => {
-      if (!active()) { clearTimeout(timer); return; }
+      if (!active()) {
+        clearTimeout(timer);
+        if (placement.target?.value) { placement.target.value = ""; placement.target.onchange?.(); }
+        return;
+      }
       if (!loaded) reload(true); else inspect(true);
     };
     box.ontoggle = wake;

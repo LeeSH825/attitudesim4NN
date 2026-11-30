@@ -73,14 +73,14 @@ window.FilterTrainingGroups = (() => {
         const [methods, {sources}] = await Promise.all([catalog(), api("/api/stage9/sources")]);
         if (v !== visit) return;
         notice("");
-        builder(v, methods, sources, mode, id);
+        await builder(v, methods, sources, mode, id);
       }
     } catch (error) {
       if (v === visit) notice(error.status === 404 ? "일괄 학습 API를 찾을 수 없습니다. 서버를 다시 시작한 후 새로고침하세요." : error.message, true);
     }
   }
 
-  function builder(v, methods, sources, mode, id) {
+  async function builder(v, methods, sources, mode, id) {
     el("content").innerHTML = `<form id="ft-form"><section class="card dc-card exp-section">
       <h2>공통 학습 설정</h2><div class="exp-fields">
         <label class="field"><span>학습 데이터 · 고정 분할</span><select id="ft-source" required></select></label>
@@ -129,7 +129,7 @@ window.FilterTrainingGroups = (() => {
       const ticket = ++sourceRequest;
       info = null;
       const source = sources.find(item => sourceKey(item) === el("source").value);
-      sourceLinks(source);
+      sourceLinks(source?.asset_id ? null : source);
       el("profile").replaceChildren();
       el("create-error").textContent = "";
       el("source-note").textContent = source ? "고정 분할을 확인하고 있습니다." : "TRAIN·VALID가 있는 데이터나 묶음을 선택하세요.";
@@ -137,7 +137,7 @@ window.FilterTrainingGroups = (() => {
       if (!source) return;
       try {
         const params = new URLSearchParams({kind:source.kind, id:source.id, include_pretrained:"false"});
-        const row = await api("/api/stage9/source?" + params);
+        const row = source.asset_id ? source : await api("/api/stage9/source?" + params);
         if (v !== visit || ticket !== sourceRequest) return;
         info = row;
         el("profile").replaceChildren(...row.profiles.map(p => new Option(p, p)));
@@ -146,6 +146,9 @@ window.FilterTrainingGroups = (() => {
         update();
       } catch (error) { if (v === visit && ticket === sourceRequest) el("source-note").textContent = error.message; }
     }
+    const placement = window.ClusterPlacement.mount(el("start"), "train_group");
+    sources = await window.ClusterPlacement.sources(placement, sources);
+    if (v !== visit) return;
     el("source").replaceChildren(...sources.map(item => new Option(item.label, sourceKey(item))));
     if (id && ["dataset","collection"].includes(mode)) {
       const key = mode + ":" + id;
@@ -175,6 +178,8 @@ window.FilterTrainingGroups = (() => {
       update();
       el("create-error").textContent = "";
       try {
+        const remote = window.ClusterPlacement.intercept(el("start"), payload, info);
+        if (remote) { await remote; sending = false; update(); return; }
         const group = await post(root, {...payload, request_id:lastSubmission.id});
         if (v === visit) location.hash = "#filters/group/" + encodeURIComponent(group.id);
       } catch (error) {

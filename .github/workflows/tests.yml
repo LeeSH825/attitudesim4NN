@@ -50,6 +50,7 @@ jobs:
       - run: python -B -m unittest checks.test_stage2_inventory_logic checks.test_stage2_inventory_e2e
       - run: python -B -m unittest checks.test_stage3_transfer_logic checks.test_stage3_transfer_e2e
       - run: python -B -m unittest checks.test_stage4_jobs_logic checks.test_stage4_jobs_e2e checks.test_stage4_ownership_e2e
+      - run: python -B -m unittest checks.test_stage6_operations_logic checks.test_stage6_preflight_logic checks.test_stage6_restore_logic checks.test_stage6_results_logic
       - run: python -B -m unittest checks.test_stage5_training_logic
       - run: python -B -m checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41
       - name: Collect small diagnostic files
@@ -132,6 +133,7 @@ jobs:
         run: python -B -m checks.stage0_ci support-data
       - run: python -B -m checks.stage0_baseline --compare
       - run: python -B -m unittest checks.test_stage5_training_e2e
+      - run: python -B -m unittest checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
@@ -140,5 +142,50 @@ jobs:
         with:
           name: diagnostics-${{ github.job }}
           path: ${{ runner.temp }}/orbit-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  browser:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Set temporary state and caches
+        run: |
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'orbit-tmp'
+          New-Item -ItemType Directory -Force $tmpDir | Out-Null
+          @(
+            "TEMP=$tmpDir"
+            "TMP=$tmpDir"
+            "TMPDIR=$tmpDir"
+            "ORBIT_STUDIO_STATE_DIR=$env:RUNNER_TEMP/orbit-stage0"
+            "BSK_SUPPORT_DATA_CACHE=$env:RUNNER_TEMP/bsk-support"
+            "ORBIT_STAGE6_SHOTS=$env:RUNNER_TEMP/orbit-browser-shots"
+            "MPLCONFIGDIR=$tmpDir/matplotlib"
+            "TORCH_HOME=$tmpDir/torch"
+          ) >> $env:GITHUB_ENV
+      - name: Install runtime and workflow test dependencies
+        run: python -B -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -B -m playwright install chromium
+      - name: Fetch Basilisk gravity, magnetic field and SPICE files
+        run: python -B -m checks.stage0_ci support-data
+      - run: python -B -m unittest checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic
+      - name: Collect small diagnostic files
+        if: failure()
+        run: python -B -m checks.stage0_ci collect-logs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: diagnostics-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/orbit-diagnostics/
+            ${{ runner.temp }}/orbit-browser-shots/*.png
+            ${{ runner.temp }}/orbit-browser-shots/*requests*.json
+            ${{ runner.temp }}/orbit-browser-shots/browser-result-retries.json
           if-no-files-found: ignore
           retention-days: 3

@@ -49,7 +49,7 @@ def _item(inventory, aid):
         for row in rows:
             item = json.loads(row[0])
             if item["availability"] == "confirmed" and (item.get("asset") or {}).get("asset_id") == aid:
-                if item["asset"]["kind"] not in grants.KINDS:
+                if item["asset"]["kind"] not in grants.KINDS + grants.VIEW_KINDS:
                     raise ClusterError("unsupported_kind", 403)
                 return item
     raise ClusterError("unknown_asset", 404)
@@ -59,12 +59,16 @@ def _source(inventory, item, aid, service=None):
     from .artifact_scanners import _dataset_path
     from .cache_validation import MAX_MANIFEST
     key = item["local_id"]
-    if item["kind"] in {"trajectory", "collection"} and not re.fullmatch("[0-9a-f]{32}", key):
+    if item["kind"] in {"trajectory", "collection", "generation", "training_curve"} and not re.fullmatch("[0-9a-f]{32}", key):
         raise ClusterError("unknown_asset", 404)
     root = (_dataset_path(inventory, key) if item["kind"] == "dataset" else
             inventory.store.folder / "collections" / key)
     if item["kind"] == "trajectory":
         root = inventory.store.uploads
+    elif item["kind"] == "generation":
+        root = inventory.store.jobs / key
+    elif item["kind"] == "training_curve":
+        root = inventory.exports / "training_curve" / key
     elif item["kind"] == "training":
         from .artifacts import model_run_id
         root = inventory.state_root / "runs" / model_run_id(item)
@@ -92,7 +96,7 @@ def _source(inventory, item, aid, service=None):
                 service.last_manifest = (signature, data, doc)
             else:
                 _, data, doc = service.last_manifest
-    expected_kind = "training_result" if item["kind"] == "training" else item["kind"]
+    expected_kind = {"training": "training_result", "generation": "generation_result"}.get(item["kind"], item["kind"])
     if doc["kind"] != expected_kind or doc["kind"] != item["asset"]["kind"]:
         raise ClusterError("unknown_asset", 404)
     return root, data, doc
@@ -143,7 +147,7 @@ def verified_origin(inventory, asset_id):
             from .cache_validation import model_origin
             item = {**item, "kind": doc["kind"], "origin": model_origin(doc, {
                 "run_id": model_run_id(item), "node_id": inventory.agent.store.read()["node_id"]})}
-        return root, {**item, "dependencies": doc["dependencies"]}
+        return root, {**item, "kind": doc["kind"], "dependencies": doc["dependencies"]}
     except (OSError, ClusterError, ValueError):
         return None
 
@@ -252,9 +256,10 @@ class _Handler(BaseHTTPRequestHandler):
         item = _item(inventory, aid)
         if grant["kind"] != item["asset"]["kind"]:
             raise ClusterError("grant_mismatch", 403)
+        self.metric_kind = "view" if grant["purpose"] == "view" else None
         local_id = item["local_id"]
         guard = nullcontext()
-        if item["kind"] == "dataset" and re.fullmatch("[a-f0-9]{32}", local_id):
+        if item["kind"] in ("dataset", "generation") and re.fullmatch("[a-f0-9]{32}", local_id):
             guard = inventory.store.read_record(local_id)
         try:
             with guard:
@@ -262,7 +267,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if index is not None and int(index) >= len(manifest["files"]):
                     raise ClusterError("unknown_asset", 404)
                 try:
-                    with agent.lock:
+                    with agent.verify_lock:
                         if self.server.stop.is_set():
                             raise ClusterError("provider_unavailable", 503)
                         result = agent.relay("/v1/transfers/verify", {
@@ -358,7 +363,7 @@ class _Handler(BaseHTTPRequestHandler):
                     hashed.update(chunk)
                 if pending >= 4 * 1024**2:
                     with handler.service.stats_lock:
-                        record_bytes(handler.service.inventory.path, "sent", kind, peer, aid, pending)
+                        record_bytes(handler.service.inventory.path, "sent", self.metric_kind or kind, peer, aid, pending)
                     pending = 0
             if hashed is not None and hashed.hexdigest() != digest:
                 print("cluster provider asset_changed", flush=True)
@@ -366,7 +371,7 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             if pending:
                 with handler.service.stats_lock:
-                    record_bytes(handler.service.inventory.path, "sent", kind, peer, aid, pending)
+                    record_bytes(handler.service.inventory.path, "sent", self.metric_kind or kind, peer, aid, pending)
 
 
 class _Listener(ThreadingHTTPServer):
@@ -378,6 +383,8 @@ class _Listener(ThreadingHTTPServer):
         self.service = service
         self.address_family = socket.AF_INET6 if ":" in config["bind_host"] else socket.AF_INET
         self.slots = threading.BoundedSemaphore(8)
+        self.connection_lock = threading.Lock()
+        self.active_connections = 0
         self.stop = threading.Event()
         self.rate_lock = threading.Lock()
         self.next_send = time.monotonic()
@@ -411,8 +418,12 @@ class _Listener(ThreadingHTTPServer):
             self.shutdown_request(request)
             return
         try:
+            with self.connection_lock:
+                self.active_connections += 1
             super().process_request(request, client_address)
         except BaseException:
+            with self.connection_lock:
+                self.active_connections -= 1
             self.slots.release()
             raise
 
@@ -425,6 +436,8 @@ class _Listener(ThreadingHTTPServer):
             pass
         finally:
             request.close()
+            with self.connection_lock:
+                self.active_connections -= 1
             self.slots.release()
 
     def close(self):
@@ -485,7 +498,7 @@ class Provider:
             state = self.agent.store.read()
             config = state.get("provider_config")
             identity = (config, state.get("key_name"))
-            if not config or state["state"] != "active":
+            if not config or state["state"] != "active" or state.get("reason") == "coordinator_untrusted":
                 self._close_listener()
                 self.reason = "provider_unavailable" if config else None
                 return
@@ -517,6 +530,13 @@ class Provider:
             except (OSError, ValueError, ClusterError):
                 self.reason = "provider_unavailable"
 
+    def connections(self):
+        listener = self.listener
+        if listener:
+            with listener.connection_lock:
+                return listener.active_connections
+        return 0
+
     def status(self):
         state = self.agent.store.read()
         config = state.get("provider_config")
@@ -528,5 +548,5 @@ class Provider:
             self.closed = True
             self._close_listener()
             self.agent.provider = None
-            with self.agent.lock:
+            with self.agent.verify_lock:
                 self.agent.verify_channel.close()

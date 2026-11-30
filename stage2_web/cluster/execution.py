@@ -1,5 +1,7 @@
 """실행 노드의 영구 수령 커서, 시도 예약 및 순서가 있는 보고 원장."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import sqlite3
 import threading
@@ -30,6 +32,29 @@ CREATE TABLE job_inputs(job_id TEXT NOT NULL,asset_id TEXT NOT NULL,kind TEXT NO
 """
 
 FINISHED = {"succeeded", "failed", "cancelled", "stale"}
+_control = ContextVar("cluster_execution_round", default=None)
+
+
+class ControlScopeChanged(Exception):
+    """An earlier heartbeat's execution round can no longer change this journal."""
+
+
+@contextmanager
+def control_round(agent, scope):
+    token = _control.set((agent, scope))
+    try:
+        yield
+    finally:
+        _control.reset(token)
+
+
+def check_control_scope(*, state=None, conn=None):
+    guard = _control.get()
+    if guard is not None:
+        agent, expected = guard
+        current = state if state is not None else agent.store._read(conn)
+        if agent.execution_scope(current) != expected:
+            raise ControlScopeChanged
 
 
 def _temporary_storage_error(error):
@@ -59,7 +84,8 @@ class Execution:
         with db.transaction(self.path, write=False) as conn:
             query = "SELECT * FROM execution_inbox"
             if active_only:
-                query += " WHERE state NOT IN ('succeeded','failed','cancelled','stale')"
+                query += """ WHERE state NOT IN ('succeeded','failed','cancelled','stale') AND attempt_id NOT IN
+                    (SELECT value FROM json_each((SELECT document FROM agent_state),'$.recovery_holds'))"""
             rows = [dict(row) for row in conn.execute(query + " ORDER BY created_at")]
         for row in rows:
             row["spec"] = json.loads(row["spec"])
@@ -68,7 +94,8 @@ class Execution:
     def registered_ids(self):
         with db.transaction(self.path, write=False) as conn:
             return {row[0] for row in conn.execute("SELECT local_id FROM execution_inbox WHERE state "
-                        "NOT IN ('succeeded','failed','cancelled','stale')")}
+                        "NOT IN ('succeeded','failed','cancelled','stale') AND attempt_id NOT IN "
+                        "(SELECT value FROM json_each((SELECT document FROM agent_state),'$.recovery_holds'))")}
 
     def active(self):
         with db.transaction(self.path, write=False) as conn:
@@ -118,9 +145,17 @@ class Execution:
         if state in FINISHED:
             self.storage_errors.pop(key, None)
 
+    @contextmanager
+    def _control_transaction(self):
+        # Generation adoption resets the outbox in this same SQLite database.
+        # Fence response/commit races in the transaction that applies the reply.
+        with db.transaction(self.path) as conn:
+            check_control_scope(conn=conn)
+            yield conn
+
     def reserve(self, response):
         """같은 트랜잭션에 시도별 로컬 ID, 첫 이벤트, 수령 커서를 기록한다."""
-        with db.transaction(self.path) as conn:
+        with self._control_transaction() as conn:
             for item in response["attempts"]:
                 key = item["attempt_id"]
                 existing = conn.execute("SELECT fence,request_sha256 FROM execution_inbox WHERE attempt_id=?",
@@ -153,9 +188,22 @@ class Execution:
 
     def notices(self, replies):
         if replies:
-            with self.lock, db.transaction(self.path) as conn:
+            resumed = set()
+            with self.lock, self._control_transaction() as conn:
+                held = {r[0] for r in conn.execute("SELECT value FROM json_each((SELECT document FROM agent_state),'$.recovery_holds')")}
+                pending = held.difference(r["attempt_id"] for r in replies)
+                pending.update(r["attempt_id"] for r in replies if r["state"] == "unreconciled")
+                if held != pending:
+                    validated = [r["attempt_id"] for r in replies
+                                 if r["attempt_id"] in held and r["state"] in ("ok", "cancel_requested")]
+                    resumed = {r[0] for r in conn.execute("SELECT local_id FROM execution_inbox WHERE attempt_id IN "
+                        "(SELECT value FROM json_each(?))", (json.dumps(validated),))}
+                    conn.execute("UPDATE agent_state SET document=json_set(document,'$.recovery_holds',json(?))",
+                                 (json.dumps(sorted(pending)),))
                 self._notices(conn, [r["attempt_id"] for r in replies if r["state"] == "cancel_requested"],
                               [r["attempt_id"] for r in replies if r["state"] in ("stale", "unknown_attempt")])
+            if resumed:
+                self.runtime.store.resume_cluster(resumed)
 
     def claim(self):
         with db.transaction(self.path, write=False) as conn:
@@ -167,10 +215,12 @@ class Execution:
         ledger = getattr(self.runtime.store, "resources", None)
         free_train = training is not None and ledger is not None and not training.training_busy() and ledger.available(
             1, TRAINING_OVERHEAD_MIB)
+        draining = self.runtime.agent.store.read().get("local_drain", False)
         response = self.runtime.agent.relay("/v1/claims", dict(protocol_version=1, session_id=self.session_id,
-            cursor=cursor, active=active, free={"generate": int(not busy), "train": int(free_train)}))
-        with self.lock:
-            self.reserve(response)
+            cursor=cursor, active=active, free={"generate": int(not busy and not draining), "train": int(free_train and not draining)}))
+        if response["attempts"] or response["stale"] or response["cancels"] or response["cursor"] > cursor:
+            with self.lock:
+                self.reserve(response)
 
     def _send(self, row, events):
         return self.runtime.agent.relay(f"/v1/attempts/{row['attempt_id']}/events", dict(protocol_version=1,
@@ -201,7 +251,8 @@ class Execution:
         """DB 접근을 끝낸 뒤 TLS로 보낸다. 로컬 워커의 진행은 연결에 의존하지 않는다."""
         with db.transaction(self.path, write=False) as conn:
             pending = conn.execute("""SELECT DISTINCT i.attempt_id,i.fence,i.local_id FROM
-                execution_inbox i JOIN execution_outbox o USING(attempt_id) WHERE i.state!='stale' AND o.sent=0""").fetchall()
+                execution_inbox i JOIN execution_outbox o USING(attempt_id) WHERE i.state!='stale' AND o.sent=0
+                AND i.attempt_id NOT IN (SELECT value FROM json_each((SELECT document FROM agent_state),'$.recovery_holds'))""").fetchall()
         for row in pending:
             key = row["attempt_id"]
             with db.transaction(self.path, write=False) as conn:
@@ -212,16 +263,18 @@ class Execution:
             try:
                 result = self._send(row, batch)
             except ClusterError as err:
+                if err.reason == "unreconciled":
+                    continue
                 if err.reason == "event_gap":
                     expected = err.details["expected_seq"]
-                    with db.transaction(self.path) as conn:
+                    with self._control_transaction() as conn:
                         conn.execute("UPDATE execution_outbox SET sent=(event_seq<?) WHERE attempt_id=?", (expected, key))
                 elif err.reason in ("stale_fence", "attempt_terminal"):
                     self.notices([{"attempt_id": key, "state": "stale"}])
                 else:
                     raise
                 continue
-            with db.transaction(self.path) as conn:
+            with self._control_transaction() as conn:
                 conn.execute("UPDATE execution_outbox SET sent=1 WHERE attempt_id=? AND event_seq<=?",
                              (key, min(result["last_seq"], batch[-1]["seq"])))
                 if result["cancel_requested"]:

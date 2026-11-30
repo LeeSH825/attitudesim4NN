@@ -1,0 +1,272 @@
+"use strict";
+
+window.ClusterPlacement = (() => {
+  const mounted = new WeakMap();
+  const local = "";
+  const reasons = {target_offline:"오프라인", target_incompatible:"버전 또는 작업 종류 비호환",
+    target_draining:"신규 접수 중지", target_busy:"작업 슬롯 사용 중", target_resources:"계산 자원 부족",
+    target_not_permitted:"실행 권한 없음", target_session_conflict:"세션 충돌"};
+  const blocked = new Set(["target_not_permitted","target_incompatible","target_draining","target_session_conflict"]);
+  const waiting = reason => reason && !blocked.has(reason) ? "지금은 대기합니다: " + (reasons[reason] || reason) : "";
+  const budgets = {rounds:"라운드", pretrain_updates:"사전학습 갱신", passes:"TRAIN 반복", batch:"배치",
+    threads:"CPU 스레드", cache_mib:"캐시(MiB)", warmup:"warmup", validate_every:"검증 간격"};
+  function element(tag, text) {
+    const node = document.createElement(tag);
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function action(label, callback) {
+    const button = element("button", label);
+    button.type = "button";
+    button.className = "button secondary";
+    button.onclick = callback;
+    return button;
+  }
+  async function api(path, options) {
+    const response = await fetch("/api/cluster/" + path, {credentials:"same-origin", cache:"no-store", redirect:"error", ...options});
+    const data = await response.json();
+    if (!response.ok) throw Object.assign(new Error(data.error || "분산 작업 정보를 확인하지 못했습니다."), {reason:data.reason});
+    return data;
+  }
+  async function catalog() {
+    const assets = new Map();
+    const query = new URLSearchParams({limit:"100"});
+    let cursor;
+    do {
+      if (cursor) query.set("cursor", cursor);
+      const page = await api("catalog?" + query);
+      for (const asset of page.assets) assets.set(asset.asset_id, asset);
+      cursor = page.next_cursor;
+    } while (cursor);
+    return assets;
+  }
+  function estimatedBytes(assets, roots, target, verified = new Set()) {
+    const seen = new Set();
+    function visit(id) {
+      if (seen.has(id)) return 0;
+      seen.add(id);
+      const asset = assets.get(id);
+      if (!asset) throw new Error("의존 자산의 크기를 확인할 수 없습니다.");
+      const has = verified.has(id) || asset.replicas.some(r => r.node_id === target && r.availability === "confirmed");
+      return Object.values(asset.dependencies || {}).reduce((sum, key) => sum + visit(key), has ? 0 : asset.bytes);
+    }
+    return roots.reduce((sum, id) => sum + visit(id), 0);
+  }
+  function waitReason(node, kind) {
+    if (!node?.permissions?.includes("execute")) return "target_not_permitted";
+    if (node.draining) return "target_draining";
+    const caps = node.capabilities;
+    if (node.duplicate_session) return "target_session_conflict";
+    // A newly approved offline node has not advertised a protocol or job kinds yet.
+    if (node.state !== "online" && caps?.protocol_version == null) return "target_offline";
+    if (node.compatible === false || (caps && (caps.protocol_version !== 1 || !caps.job_kinds?.includes(kind)))) return "target_incompatible";
+    if (node.state !== "online") return "target_offline";
+    if (!caps) return "target_incompatible";
+    const slots = caps.slots[kind === "generate" ? "generate" : "train"];
+    const wait = kind === "generate" ? node.generate_wait_reason : node.train_wait_reason;
+    if (wait && wait !== "waiting_claim") return wait;
+    return slots.used >= slots.total ? "target_busy" : null;
+  }
+  const nodeLabel = n => n ? n.label + " · " + n.display_no + "번" : "미등록";
+  function remoteSources(data, localSources) {
+    const choices = [];
+    for (const asset of data.assets.values()) {
+      if (!asset.usable_for_training || !["dataset","collection"].includes(asset.kind)) continue;
+      const alias = asset.aliases.find(a => a.usable_for_training && a.summary?.profiles && a.origin_node_id !== data.self);
+      if (!alias) continue;
+      choices.push({...alias.summary, kind:asset.kind, id:"asset:" + asset.asset_id, asset_id:asset.asset_id,
+        alias, pretrained:[], label:[alias.display_name, nodeLabel(data.nodes.get(alias.origin_node_id)),
+          asset.asset_id.slice(0,12), asset.bytes.toLocaleString("ko-KR") + " 바이트"].join(" · ")});
+    }
+    return localSources.concat(choices);
+  }
+  function mount(submit, kind) {
+    const prior = mounted.get(submit);
+    prior?.panel?.remove();
+    prior?.dialog?.remove();
+    if (prior?.loginHidden) submit.hidden = false;
+    const data = {submit, kind, nodes:new Map(), assets:new Map(), target:null, panel:null, loginHidden:false};
+    mounted.set(submit, data);
+    data.ready = initialize(data).catch(() => {});
+    return data;
+  }
+  async function initialize(data) {
+    const {submit, kind} = data;
+    const status = await window.ClusterNodes.initialStatus;
+    if (!status?.enabled || !submit.isConnected || mounted.get(submit) !== data) return;
+    const current = await api("status");
+    if (!current.enabled || !submit.isConnected || mounted.get(submit) !== data) return;
+    data.self = current.node_id;
+    data.session = current.session;
+    const panel = element("div"), label = element("label"), select = element("select");
+    data.panel = panel;
+    data.target = select;
+    panel.className = "cluster-placement";
+    label.className = "field";
+    label.append(element("span","실행 위치"),select);
+    select.name = "cluster_target";
+    select.append(new Option("이 PC",local,true,true));
+    panel.append(label);
+    submit.before(panel);
+    if (!current.session) {
+      select.append(new Option("원격 노드 선택", "login"));
+      const hint = element("p"), login = element("a","노드 네트워크에서 로그인하세요");
+      login.href = "#cluster";
+      hint.append(login); panel.append(hint); hint.hidden = true;
+      select.onchange = () => {
+        data.loginHidden = select.value !== local;
+        submit.hidden = data.loginHidden;
+        hint.hidden = !data.loginHidden;
+      };
+      return;
+    }
+    try {
+      const [{nodes}, assets] = await Promise.all([api("nodes"), catalog()]);
+      data.nodes = new Map(nodes.map(n => [n.node_id,n]));
+      data.assets = assets;
+      for (const node of nodes) {
+        const reason = waitReason(node, kind);
+        if (node.node_id === current.node_id) {
+          if (waiting(reason)) select.firstElementChild.text = "이 PC · " + waiting(reason);
+          continue;
+        }
+        if (!node.permissions.includes("execute")) continue;
+        const option = new Option([nodeLabel(node), node.state === "online" ? "온라인" : "오프라인",
+          node.capabilities?.protocol_version == null ? "호환 미확인" :
+            node.compatible === false || !node.capabilities.job_kinds?.includes(kind) ? "비호환" : "호환",
+          node.draining ? "drain 켬" : "drain 끔", waiting(reason) || reasons[reason]].filter(Boolean).join(" · "),node.node_id);
+        option.disabled = blocked.has(reason);
+        select.append(option);
+      }
+    } catch (e) { panel.append(element("p",e.message)); }
+  }
+  async function sources(data, localSources) {
+    await data.ready;
+    return remoteSources(data, localSources);
+  }
+  function findAlias(data, kind, id) {
+    for (const asset of data.assets.values()) {
+      if (asset.kind !== kind) continue;
+      const alias = asset.aliases.find(a => a.origin_node_id === data.self && a.local_id === id);
+      if (alias) return {asset, alias};
+    }
+    throw new Error("원격 실행에 쓸 입력을 공유 목록에 게시한 뒤 다시 선택하세요.");
+  }
+  async function prepare(data, request, info, target) {
+    const {kind} = data;
+    const refs = [];
+    let params;
+    if (kind === "generate") {
+      params = {document:request, name:request.name || ""};
+      if (request.orbit_source === "external") {
+        const item = await api("placement/trajectory/" + encodeURIComponent(request.upload_id));
+        const asset = data.assets.get(item.asset_id) || {...item, dependencies:{}, replicas:[{node_id:data.self,availability:"confirmed"}]};
+        data.assets.set(asset.asset_id, asset);
+        refs.push({asset, alias:asset.aliases?.[0] || {display_name:"업로드 궤적",origin_node_id:data.self}});
+      }
+    } else {
+      const {source_kind, source_id, pretrained_sha256, ...settings} = request;
+      const ref = info.asset_id ? {asset:data.assets.get(info.asset_id), alias:info.alias} : findAlias(data, source_kind, source_id);
+      if (!ref.asset) throw new Error("공유 목록에서 입력 버전을 다시 확인하세요.");
+      refs.push(ref);
+      params = {...settings, source:{kind:source_kind, asset_id:ref.asset.asset_id}};
+      if (settings.pretrained) {
+        let model;
+        for (const asset of data.assets.values()) {
+          const alias = asset.kind === "training_result" && asset.aliases.find(a => a.summary?.sha256 === pretrained_sha256);
+          if (alias) { model = {asset,alias}; break; }
+        }
+        if (!model) throw new Error("선택한 센서 가중치를 공유 목록에 게시하세요.");
+        refs.push(model);
+        params.pretrained = {asset_id:model.asset.asset_id, sha256:pretrained_sha256};
+      }
+    }
+    const verified = new Set();
+    if (refs.length && target === data.self) {
+      const cache = await api("cache");
+      for (const item of cache.items) if (item.state === "verified") verified.add(item.asset_id);
+    }
+    return {body:{kind, target_node_id:target, params}, refs, bytes:estimatedBytes(data.assets, refs.map(r => r.asset.asset_id), target, verified)};
+  }
+  function confirmation(data, plan, reason) {
+    const dialog = element("dialog");
+    data.dialog?.remove(); data.dialog = dialog;
+    const {params, target_node_id:target} = plan.body;
+    dialog.className = "cluster-confirm cluster-card";
+    dialog.setAttribute("aria-label", "분산 작업 제출 확인");
+    const targetLine = element("p","대상 노드 · " + nodeLabel(data.nodes.get(target)) + " · " + target.slice(0,8));
+    targetLine.title = target;
+    dialog.append(element("h2","분산 작업 제출 확인"),targetLine);
+    if (waiting(reason)) dialog.append(element("p",waiting(reason)));
+    dialog.append(element("h3","입력 버전"));
+    if (!plan.refs.length) dialog.append(element("p","외부 입력 없음"));
+    for (const {asset,alias} of plan.refs) {
+      const id = element("code",asset.asset_id.slice(0,16));
+      id.title = asset.asset_id;
+      const line = element("p",alias.display_name + " · " + nodeLabel(data.nodes.get(alias.origin_node_id)) + " · ");
+      line.dataset.originNodeId = alias.origin_node_id;
+      line.append(id,action("전체 ID 복사",() => navigator.clipboard.writeText(asset.asset_id)));
+      dialog.append(line);
+      const summary = alias.summary || {};
+      for (const key of ["manifest_sha256", "split_sha256"]) {
+        if (summary[key]) dialog.append(element("p",key + " · " + summary[key].slice(0,12)));
+      }
+    }
+    dialog.append(element("p","다운로드 예상 크기 · " + plan.bytes.toLocaleString("ko-KR") + " 바이트"));
+    if (data.kind === "generate") {
+      dialog.append(element("p","생성 설정 · " + params.document.orbit_source + " · " + params.document.duration_s + "초"));
+    } else {
+      const methods = params.methods?.map(m => m.toUpperCase());
+      if (methods && !methods.includes("C2") && methods.some(m => !["C2","C3"].includes(m))) methods.push("의존 C2");
+      const modeLabel = {joint:"연계 학습", frozen:"센서 고정", raw:"원시 센서", sensor:"센서 사전학습"};
+      dialog.append(element("p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
+        element("p","학습 예산 · " + Object.keys(budgets).filter(k => k in params).map(k => budgets[k] + " " + (params[k] ?? "자동")).join(" · ")));
+    }
+    const feedback = element("p");
+    feedback.setAttribute("role","alert");
+    const cancel = action("취소",() => dialog.close());
+    const send = action("제출",async () => {
+      send.disabled = cancel.disabled = true;
+      try {
+        const {csrf} = await api("session");
+        plan.body.request_id ||= crypto.randomUUID().replaceAll("-","");
+        const job = await api("jobs",{method:"POST",headers:{"Content-Type":"application/json","X-Orbit-CSRF":csrf},body:JSON.stringify(plan.body)});
+        dialog.close();
+        location.hash = "#cluster/jobs/" + job.job_id;
+      } catch (error) {
+        feedback.textContent = error.message;
+        if (error.reason === "submission_unconfirmed" || error.reason === "operator_session_required") {
+          const link = element("a",error.reason === "submission_unconfirmed" ? "기존 요청 확인 · " + plan.body.request_id : "노드 네트워크에서 로그인하세요");
+          link.href = error.reason === "submission_unconfirmed" ? "#cluster/jobs" : "#cluster";
+          feedback.append(" ", link);
+          link.onclick = () => dialog.close();
+        }
+      } finally {send.disabled = cancel.disabled = false;}
+    });
+    dialog.append(feedback,cancel,send);
+    const leave = () => { if (dialog.open) dialog.close(); };
+    window.addEventListener("hashchange",leave,{once:true});
+    dialog.onclose = () => { window.removeEventListener("hashchange",leave); dialog.remove(); };
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+  function intercept(submit, request, info) {
+    const data = mounted.get(submit);
+    if (!data?.target || (!data.target.value && !info?.asset_id)) return null;
+    if (data.preparing) return data.preparing;
+    const route = location.hash;
+    data.preparing = (async () => {
+      if (!data.session) throw new Error("노드 네트워크에서 로그인하세요.");
+      const target = data.target.value || data.self;
+      const [{nodes}, assets] = await Promise.all([api("nodes"),catalog()]);
+      data.assets = assets;
+      data.nodes = new Map(nodes.map(n => [n.node_id,n]));
+      const reason = waitReason(data.nodes.get(target), data.kind);
+      if (blocked.has(reason)) throw new Error(reasons[reason]);
+      const plan = await prepare(data, request, info, target);
+      if (mounted.get(submit) === data && submit.isConnected && location.hash === route) confirmation(data, plan, reason);
+    })().finally(() => { data.preparing = null; });
+    return data.preparing;
+  }
+  return {mount, sources, intercept, estimatedBytes, waitReason};
+})();

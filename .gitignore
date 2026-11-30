@@ -1,5 +1,6 @@
 # Local environments, generated files and release builds
 /.venv/
+/.venv-browser/
 /.codex/
 /.agents/
 /.aws/

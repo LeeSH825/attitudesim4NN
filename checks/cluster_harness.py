@@ -27,7 +27,6 @@ from checks.test_stage4_jobs_e2e import FAULTS, JobNode, cleanup_tree
 
 BUDGET = dict(batch=1, threads=1, cache_mib=16, pretrain_updates=1, passes=1, rounds=1, validate_every=1)
 PROFILE = "MTI2_COMMON_SPEC"
-DEFERRED = "6단계로 넘김 · 1·3번에서 2번 생성 결과 설정·그래프·ZIP 열람 및 한 방향 차단"
 CHECK = unittest.TestCase()
 
 
@@ -205,7 +204,7 @@ class Network:
         fifth.ok("shares", {"selected":self.shares})
         fifth.ok("rescan", {})
         def listed():
-            return next((a for a in self.catalog(self.nodes[3], kind) if any(
+            return next((a for a in self.catalog(self.nodes[3 if 3 in self.ids else 1], kind) if any(
                 alias["origin_node_id"] == self.ids[5] and alias["local_id"] == key for alias in a["aliases"])), None)
         asset = wait_for("고정 입력 공유", listed, 120)
         oracles, deps = {}, {}
@@ -226,7 +225,7 @@ class Network:
                     fixture=self.fixture,schema=asset["schema"],origin=self.ids[5],origin_local_id=key,
                     files=oracles,member_assets=deps))
         for i in (1,2,3):
-            cache = safe_state(self.nodes[i].ok("cache")["cache_dir"])
+            cache = safe_state(self.nodes[i].ok("status")["cache_dir"])
             for expected_id in oracles:
                 CHECK.assertFalse((cache / "objects" / expected_id).exists())
                 CHECK.assertFalse((cache / "partial" / expected_id).exists())
@@ -240,7 +239,7 @@ class Network:
 
 
 @contextmanager
-def network(mode, fixture, seed, report):
+def network(mode, fixture, seed, report, *, pending_node=None):
     parent = Path(tempfile.mkdtemp(dir=preflight(), prefix="peer-train-"))
     net = Network(mode, fixture, seed, report)
     nodes = []
@@ -267,25 +266,26 @@ def network(mode, fixture, seed, report):
         first = nodes[0]
         network_info = first.ok("network", dict(PROVIDER,name="학습 시험",label="1번"))
         net.ids[1] = first.ok("status")["node_id"]
-        for node in nodes[1:]:
+        enrolled = [n for n in nodes if n.number != pending_node]
+        for node in enrolled[1:]:
             entry = node.ok("join",dict(label=str(node.number),endpoint=network_info["endpoint"],
                         invite_code=first.invite()["invite_code"],ca_fingerprint=network_info["ca_fingerprint"]))
             perms = ["read","serve"] if node.number == 5 else ["read","submit","execute","serve"]
             first.ok("approve",dict(enrollment_id=entry["enrollment_id"], permissions=perms))
             net.ids[node.number] = wait_for("노드 등록",lambda: node.ok("status").get("node_id"),45)
         providers = {}
-        for node in nodes:
+        for node in enrolled:
             provider = node.ok("provider", PROVIDER)
             CHECK.assertTrue(provider["listening"])
             providers[node.number] = provider.get("endpoint")
         roster = wait_for("4개 노드 heartbeat", lambda: (ns if len(ns := [n for n in first.ok("nodes")["nodes"]
-                          if n["state"] == "online"]) == 4 else None), 45)
+                          if n["state"] == "online"]) == len(enrolled) else None), 45)
         roster = {node["node_id"]:node for node in roster}
         from checks.stage5_privacy import assert_observed
-        assert_observed(nodes)
+        assert_observed(enrolled)
         report.setdefault("networks",[]).append([dict(number=n.number,url=f"http://{LOCAL}:{n.port}",id=net.ids[n.number],
                coordinator=network_info["endpoint"],provider=providers[n.number],roles=roster[net.ids[n.number]]["permissions"],
-               resources=roster[net.ids[n.number]]["capabilities"].get("resources")) for n in nodes])
+               resources=roster[net.ids[n.number]]["capabilities"].get("resources")) for n in enrolled])
         yield net
         inspect_live_jobs(nodes)
     except BaseException as exc:
@@ -449,7 +449,7 @@ def main(argv=None):
                   python=sys.version.split()[0],
                   settings=dict(mode=args.mode,fixture=args.fixture,scenario=args.scenario,profile=PROFILE,budget=BUDGET),
                   generator="고정 합성 참값·잡음 데이터셋" if args.mode=="fast" else "Basilisk",
-                  seed=args.seed,deferred=[DEFERRED],reproduce=reproduce)
+                  seed=args.seed,deferred=[],reproduce=reproduce)
     report = dict(header)
     start = time.monotonic()
     report["passed"] = False

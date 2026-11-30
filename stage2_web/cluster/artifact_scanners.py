@@ -558,8 +558,19 @@ def _training_job(ctx, job):
     if status == "running":
         item["history"]["last_record"] = _last_log(ctx.training.output / key)
     if status == "done":
-        _model(ctx, f"web_stage9/{key}", ctx.training.output / key, item)
-    return item
+        directory = ctx.training.output / key
+        _model(ctx, f"web_stage9/{key}", directory, item)
+        from .training_curve import curve_bytes
+        curve = _item("training_curve", key, item["display_name"], status)
+        path = ctx.exports / "training_curve" / key / "curve.json"
+        data = curve_bytes(directory, item["history"], _exists)
+        _export(path, data)
+        _track(ctx, "training_curve", key)
+        curve["asset"] = _asset(ctx, "training_curve", "orbit-studio-training-curve/1",
+                                [_file(ctx, "curve.json", path)])
+        item["history"]["curve_asset_id"] = curve["asset"]["asset_id"]
+        return [item, curve]
+    return [item]
 
 
 def _training(ctx, key):
@@ -578,7 +589,7 @@ def _training(ctx, key):
         items = [item]
         for child in children:
             try:
-                items.append(_training_job(ctx, ctx.training.get(child["id"])))
+                items.extend(_training_job(ctx, ctx.training.get(child["id"])))
             except (OSError, ValueError, KeyError, TypeError):
                 items.append(dict(_item("training", child["id"], child.get("name", child["id"]), child["status"]),
                                   availability="read_failed", error="read_failed"))
@@ -592,7 +603,7 @@ def _training(ctx, key):
     anchor = (ctx.training.group_folder / (job["group_id"] + ".json") if job.get("group_id")
               else ctx.training.folder / key / "job.json")
     _json(anchor)
-    return [_training_job(ctx, job)]
+    return _training_job(ctx, job)
 
 
 def _scan_item(ctx, scope, local_id):

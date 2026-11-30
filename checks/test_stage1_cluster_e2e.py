@@ -27,7 +27,7 @@ PREFIX = "/api/cluster/"
 # sitecustomize runs inside the actual '-m stage2_web.server' interpreter. Failing
 # preflight must stop Python, since Python normally ignores a sitecustomize exception.
 CHILD_SETUP = """
-import _thread, os, pathlib, threading, time
+import _thread, os, pathlib, sys, threading, time
 try:
     from checks.stage0_runtime import PROJECT, check_runtime_paths, safe_state
     root = safe_state(os.environ["ORBIT_TEST_NODE_ROOT"])
@@ -43,6 +43,9 @@ try:
         # layout only in the isolated test process under a source tree's .tmp.
         from stage2_web.cluster import config
         config.PROJECT_ROOT = root / "app"
+    if os.environ.get("ORBIT_STAGE6_HEARTBEATS") and "stage2_web.server" in sys.orig_argv:
+        from checks.stage6_heartbeat_probe import install
+        install(os.environ["ORBIT_STAGE6_HEARTBEATS"], int(root.name))
     def interrupt():
         while not (root / "stop").exists():
             time.sleep(.1)

@@ -42,10 +42,10 @@ CREATE TABLE inventory_pages(
     FOREIGN KEY(node_id,snapshot_id) REFERENCES inventory_snapshots ON DELETE CASCADE);
 """
 SCOPES = {"job_input", "generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model"}
-ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory"}
+ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory", "training_curve"}
 HISTORY_KEYS = set("""local_run_id group_id method mode features sensor_nn joint status input split profile
     selected_round selected_step metrics error result_asset_id created_at last_record pretrained children
-    methods stage3_published include_in_zip""".split())
+    methods stage3_published include_in_zip curve_asset_id""".split())
 ITEM_REQUIRED = set("""kind local_id display_name status asset revision scope availability verified_at
     last_success_at error usable_for_training""".split())
 ITEM_OPTIONAL = set("""reason history restrictions source_verification legacy_format unverified_files files via
@@ -170,8 +170,9 @@ def _history(record, kind, local_id):
             _require(isinstance(record[key], list))
             for ident in record[key]:
                 _text(ident)
-    if record.get("result_asset_id") is not None:
-        _hash(record["result_asset_id"])
+    for key in ("result_asset_id", "curve_asset_id"):
+        if record.get(key) is not None:
+            _hash(record[key])
     for key in ("metrics", "last_record"):
         if record.get(key) is not None:
             _numbers(record[key])
@@ -324,6 +325,9 @@ def _modify(conn, node, kind, local_id, value, now, touched):
                    "status": value["status"], "result_asset_id": asset_id}
         conn.execute("""INSERT INTO histories VALUES(?,?,?,?) ON CONFLICT(origin_node_id,kind,local_run_id)
                         DO UPDATE SET record=excluded.record""", (*key, _json(history)))
+        if kind == "training" and history.get("curve_asset_id") and asset_id:
+            from .result_views import attach_late_curves
+            attach_late_curves(conn, history)
 
 
 def _replicas(conn, node, touched):
@@ -468,7 +472,7 @@ def receive(conn, node, body, now):
     return {"cursor": current}
 
 
-def transfer_assets(conn, root):
+def transfer_assets(conn, root, *, include_members=True):
     """Postorder traversal also bounds and detects malformed catalog dependency graphs."""
     stack = [(root, False)]
     opened = {}
@@ -490,7 +494,7 @@ def transfer_assets(conn, root):
                          files=row["file_count"], dependencies=json.loads(row["dependencies"]))
         opened[aid] = asset
         stack.append((aid, True))
-        if asset["kind"] == "collection":
+        if include_members and asset["kind"] == "collection":
             children = set(asset["dependencies"].values())
             if len(children) >= 4096:
                 raise ClusterError("invalid_request")

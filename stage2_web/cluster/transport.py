@@ -22,15 +22,23 @@ ROUTES = {
     ("POST", "/v1/enroll/certificate"), ("POST", "/v1/renew"),
     ("GET", "/v1/nodes"), ("POST", "/v1/jobs"), ("POST", "/v1/heartbeat"),
     ("GET", "/v1/catalog"), ("POST", "/v1/inventory"),
+    ("POST", "/v1/recovery/report"),
     ("POST", "/v1/transfers"), ("POST", "/v1/transfers/verify"),
-    ("GET", "/v1/jobs"), ("GET", "/v1/jobs/{id}"), ("POST", "/v1/claims"),
+    ("GET", "/v1/jobs/{id}/result"), ("GET", "/v1/jobs"), ("GET", "/v1/jobs/{id}"), ("POST", "/v1/claims"),
     ("POST", "/v1/jobs/{id}/cancel"), ("POST", "/v1/jobs/{id}/retry"),
     ("POST", "/v1/attempts/{id}/events"),
 }
 MAX_BODY = 65536
 MAX_INVENTORY_BODY = 1024 * 1024
-LARGE_REQUESTS = {"/v1/inventory", "/v1/transfers", "/v1/jobs", "/v1/attempts/{id}/events"}
+LARGE_REQUESTS = {"/v1/inventory", "/v1/transfers", "/v1/jobs", "/v1/attempts/{id}/events", "/v1/recovery/report"}
 TIMEOUT = 5
+
+
+def _body_limit(route):
+    # A maximum-size v1 job spec also fits inside a single receipt envelope.
+    if route == "/v1/recovery/report":
+        return 2 * MAX_INVENTORY_BODY
+    return MAX_INVENTORY_BODY if route in LARGE_REQUESTS else MAX_BODY
 
 
 def route_template(method, path):
@@ -119,8 +127,18 @@ class VerifyConnection:
         self.identity = self.connection = None
 
 
+def client_connection(endpoint, *, ca_certificate=None, certificate=None, key=None, verify_channel=None,
+                      certificate_pem=None):
+    """Load the credential now. The socket connects when the caller sends the request."""
+    host, port = parse_endpoint(endpoint)
+    if verify_channel is not None:
+        return verify_channel.acquire(host, port, ca_certificate, certificate, key, certificate_pem)
+    return http.client.HTTPSConnection(host, port, context=_client_context(ca_certificate, certificate, key),
+                                       timeout=TIMEOUT)
+
+
 def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None, key=None, verify_channel=None,
-            certificate_pem=None):
+            certificate_pem=None, connection=None):
     """Use only the enrolled CA. Unauthenticated TLS is limited to fetching its public PEM."""
     method = "GET" if body is None else "POST"
     route, separator, _ = path.partition("?")
@@ -128,27 +146,24 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
     if (route is None or separator and (method != "GET" or route not in ("/v1/jobs", "/v1/catalog"))
             or ca_certificate is None and path != "/v1/ca"):
         raise ClusterError("invalid_request")
-    host, port = parse_endpoint(endpoint)
-    if verify_channel is not None:
-        if path != "/v1/transfers/verify":
-            raise ClusterError("invalid_request")
-        connection = verify_channel.acquire(host, port, ca_certificate, certificate, key, certificate_pem)
-    else:
-        connection = http.client.HTTPSConnection(host, port, context=_client_context(ca_certificate, certificate, key),
-                                                 timeout=TIMEOUT)
+    if verify_channel is not None and path != "/v1/transfers/verify":
+        raise ClusterError("invalid_request")
+    if connection is None:
+        connection = client_connection(endpoint, ca_certificate=ca_certificate, certificate=certificate,
+                                       key=key, verify_channel=verify_channel, certificate_pem=certificate_pem)
     keep = False
     try:
         if body is not None and route in LARGE_REQUESTS:
             wire = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         else:
             wire = None if body is None else json.dumps(body, allow_nan=False).encode()
-        if wire and len(wire) > (MAX_INVENTORY_BODY if route in LARGE_REQUESTS else MAX_BODY):
+        if wire and len(wire) > _body_limit(route):
             raise ClusterError("invalid_request", 413)
         connection.request(method, path, wire, {"Content-Type": "application/json"})
         response = connection.getresponse()
         if response.headers.get_content_type() != "application/json":
             raise ClusterError("invalid_response", 502)
-        response_limit = (16 if route in ("/v1/transfers", "/v1/jobs/{id}", "/v1/claims") else 4) * 1024 * 1024
+        response_limit = (16 if route in ("/v1/transfers", "/v1/jobs/{id}", "/v1/jobs/{id}/result", "/v1/claims") else 4) * 1024 * 1024
         wire = response.read(response_limit + 1)
         if len(wire) > response_limit:
             raise ClusterError("invalid_response", 502)
@@ -233,8 +248,9 @@ class _Handler(BaseHTTPRequestHandler):
                 length = self.headers["Content-Length"]
                 if not length.isascii() or not length.isdigit() or len(length) > 8:
                     raise ClusterError("invalid_request")
-                large = route_template(self.command, self.path) in LARGE_REQUESTS
-                limit = MAX_INVENTORY_BODY if large else MAX_BODY
+                route = route_template(self.command, self.path)
+                large = route in LARGE_REQUESTS
+                limit = _body_limit(route)
                 if not 0 < int(length) <= limit:
                     raise ClusterError("invalid_request", 413)
                 try:
@@ -290,8 +306,9 @@ class Listener(ThreadingHTTPServer):
         self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         super().__init__((host, port), _Handler)
         self.thread = None
+        self.wal_reader = None
 
-    def start(self, coordinator, certificate, key, ca_certificate):
+    def set_identity(self, certificate, key, ca_certificate):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         read_secret(key)
@@ -299,7 +316,16 @@ class Listener(ThreadingHTTPServer):
         context.load_verify_locations(cadata=ca_certificate)
         context.verify_mode = ssl.CERT_OPTIONAL
         self.context = context
+
+    def start(self, coordinator, certificate, key, ca_certificate):
+        self.set_identity(certificate, key, ca_certificate)
         self.coordinator = coordinator
+        if getattr(coordinator, "path", None) is not None:
+            from . import db
+            # Keep the WAL open between short requests. No read transaction remains
+            # open, so writers and checkpoints can advance while the listener runs.
+            self.wal_reader = db.read_only(coordinator.path, check_same_thread=False)
+            self.wal_reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
         self.thread = threading.Thread(target=self.serve_forever, args=(0.1,),
                                        name="cluster-coordinator", daemon=True)
         self.thread.start()
@@ -318,4 +344,9 @@ class Listener(ThreadingHTTPServer):
         if self.thread is not None:
             self.shutdown()
             self.thread.join()
-        self.server_close()
+        try:
+            self.server_close()
+        finally:
+            if self.wal_reader is not None:
+                self.wal_reader.close()
+                self.wal_reader = None

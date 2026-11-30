@@ -17,7 +17,7 @@ from urllib.request import ProxyHandler, build_opener
 import venv
 import webbrowser
 
-from . import client
+from . import client, deployment
 
 
 def configure_output():
@@ -37,7 +37,7 @@ def _save(path, text):
         finally:
             stream.close()
     try:
-        os.replace(temp, path)
+        deployment.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -84,9 +84,15 @@ def _environment(root, app):
     ready = folder / ".ready"
     if not (ready.is_file() and python.is_file()):
         print("Orbit Studio 실행 환경을 설치합니다. 최초 설치에는 몇 분이 걸릴 수 있습니다.", flush=True)
-        venv.EnvBuilder(with_pip=True).create(folder)
-        subprocess.run([str(python), "-I", "-m", "pip", "install", "-r", str(requirements)], check=True)
-        subprocess.run([str(python), "-I", "-m", "pip", "check"], check=True)
+        started = time.monotonic()
+        try:
+            venv.EnvBuilder(with_pip=True).create(folder)
+            for args in (["install", "-r", str(requirements)], ["check"]):
+                subprocess.run([str(python), "-I", "-m", "pip", *args], check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"패키지 설치 또는 검증 실패 (종료 코드 {exc.returncode})") from None
+        finally:
+            print(f"환경 설치 {time.monotonic()-started:.1f}초 · 패키지 색인 {deployment.pip_hosts()}", flush=True)
         _save(ready, key)
     return python
 
@@ -96,15 +102,18 @@ def _app_env(root):
     env.pop("PYTHONPATH", None)
     env.update(ORBIT_STUDIO_INSTALL_ROOT=str(root), ORBIT_STUDIO_STATE_DIR=str(root / "state"),
                PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+    settings = root / "settings.json"
+    if "ORBIT_STUDIO_CLUSTER_MODE" not in env and settings.is_file():
+        mode = _read(settings).get("cluster_mode")
+        if mode not in ("on","off"):
+            raise ValueError("저장한 분산 모드를 확인하세요.")
+        env["ORBIT_STUDIO_CLUSTER_MODE"] = mode
     return env
 
 
 def _preflight(root, app):
     python = _environment(root, app)
-    # Exercise startup imports and the bundled TLE/catalogs before committing the active version.
-    subprocess.run([str(python), "-B", "-c",
-                    "from stage2_web.server import main; from stage2_web.configuration import options; options()"],
-                   cwd=app, env=_app_env(root), check=True)
+    deployment.preflight(root, app, python, _app_env(root))
     return python
 
 
@@ -175,7 +184,7 @@ def _apply_pending(root):
     return current
 
 
-def _open_when_ready(proc, port):
+def _open_when_ready(proc, port, root, started_ns, env):
     url = f"http://127.0.0.1:{port}/"
     opener = build_opener(ProxyHandler({}))
     for _ in range(120):
@@ -184,11 +193,27 @@ def _open_when_ready(proc, port):
         try:
             with opener.open(url, timeout=0.5) as response:
                 if response.status == 200 and proc.poll() is None:
-                    webbrowser.open(url)
-                    return
+                    break
         except (OSError, URLError):
             pass
         time.sleep(0.5)
+    else:
+        return
+
+    target = url
+    if env.get("ORBIT_STUDIO_CLUSTER_MODE") == "on":
+        deadline = time.monotonic() + 10
+        while proc.poll() is None:
+            link = deployment.login_url(root, port, started_ns, env)
+            if link:
+                target = link
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
+    if proc.poll() is None:
+        webbrowser.open(target)
 
 
 def main(root):
@@ -196,16 +221,21 @@ def main(root):
     parser = ArgumentParser(description="Orbit Studio 시작")
     parser.add_argument("--port", type=int, default=8012)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--cluster-mode",choices=("on","off"))
     args = parser.parse_args()
     try:
         with _session(root):
+            if args.cluster_mode:
+                _save_json(root / "settings.json", {"cluster_mode":args.cluster_mode})
             tag = _apply_pending(root)
             app = _version_dir(root, tag)
             python = _environment(root, app)
+            env = _app_env(root)
+            started_ns = time.time_ns()
             with subprocess.Popen([str(python), "-B", "-m", "stage2_web", "--port", str(args.port)],
-                                  cwd=app, env=_app_env(root)) as proc:
+                                  cwd=app, env=env) as proc:
                 if not args.no_browser and args.port:
-                    threading.Thread(target=_open_when_ready, args=(proc, args.port), daemon=True).start()
+                    threading.Thread(target=_open_when_ready, args=(proc, args.port, root, started_ns, env), daemon=True).start()
                 try:
                     return proc.wait()
                 except KeyboardInterrupt:

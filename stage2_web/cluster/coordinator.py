@@ -13,6 +13,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
 from . import catalog, db, grants, jobs, ledger, pki, transport
+from . import operations, recovery
 from .errors import ClusterError
 
 PERMISSIONS = ("read", "submit", "execute", "serve", "admin")
@@ -47,13 +48,24 @@ CREATE TABLE transfer_grants(
     issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, generation INTEGER NOT NULL);
 """, jobs.MIGRATION, """
 ALTER TABLE nodes ADD COLUMN confirmed_session_conflict_at REAL;
-""", "ALTER TABLE nodes ADD COLUMN free_train INTEGER;")
+""", "ALTER TABLE nodes ADD COLUMN free_train INTEGER;",
+    operations.COORDINATOR_SCHEMA + recovery.COORDINATOR_SCHEMA)
 
 
 @contextmanager
-def _request_transaction(path, write):
+def _request_transaction(path, *, write, peer_der=None):
+    if not write:
+        with db.transaction(path, write=False) as conn:
+            # A first use of a renewed certificate also records its activation. In that
+            # rare case reopen for writing and authenticate again in the new snapshot.
+            if not peer_der or not conn.execute(
+                "SELECT 1 FROM certificates WHERE fingerprint=? AND state='next'",
+                (hashlib.sha256(peer_der).hexdigest(),),
+            ).fetchone():
+                yield conn
+                return
     rejection = None
-    with db.transaction(path, write=write) as conn:
+    with db.transaction(path) as conn:
         try:
             yield conn
         except jobs.RecordedRejection as err:
@@ -162,6 +174,7 @@ class Coordinator:
     def __init__(self, db_path, ca_key, clock=time.time, interval=10):
         self.path = db_path
         self.ca_key = ca_key
+        self.retired = False
         self.clock = clock
         self.interval = interval
         ttl = os.environ.get("ORBIT_STUDIO_CLUSTER_TRANSFER_TTL_S", "300")
@@ -206,12 +219,23 @@ class Coordinator:
         return fp
 
     def _issue_node(self, conn, cfg, key, node_id, state, **more):
-        cert = pki.issue(pki.load_cert(cfg["ca_certificate"]), self.ca_key, key, node_id, "node", self.clock())
+        cert = self.issue_unique(conn, pki.load_cert(cfg["ca_certificate"]), self.ca_key, key, node_id, "node")
         fp = self._issued(conn, cfg, cert, node_id, "node", **more)
         pem = pki.as_pem(cert)
         conn.execute("INSERT INTO certificates VALUES(?,?,?,?,?,?,NULL)", (
             fp, format(cert.serial_number, "x"), node_id, pem, pki.public_key_fingerprint(key), state))
         return fp, pem
+
+    def issue_unique(self, conn, ca, ca_key, key, subject, purpose):
+        for _ in range(16):
+            cert = pki.issue(ca, ca_key, key, subject, purpose, self.clock())
+            serial = format(cert.serial_number, "x")
+            if not conn.execute("""SELECT 1 FROM certificates WHERE serial=?
+                UNION ALL SELECT 1 FROM recovery_reports WHERE serial=?
+                UNION ALL SELECT 1 FROM security_ledger WHERE json_extract(CAST(entry_json AS TEXT),'$.data.serial')=?
+                LIMIT 1""", (serial, serial, serial)).fetchone():
+                return cert
+        raise ClusterError("serial_conflict", 503)
 
     def _register(self, conn, cfg, label, key, permissions, *, invite_id=None, node_id=None):
         node_id = node_id or str(uuid4())
@@ -261,7 +285,12 @@ class Coordinator:
             raise ClusterError("invite_expired", 410)
 
     def _enroll(self, conn, body):
-        _schema(body, ("protocol_version", "app_version", "invite_code", "csr", "label"))
+        _schema(body, ("protocol_version", "app_version", "invite_code", "csr", "label"), ("previous_node_id",))
+        previous = body.get("previous_node_id")
+        if previous is not None:
+            marker = recovery.marker(conn)
+            if not grants.node_id(previous) or not marker or marker["state"] != "reset":
+                raise ClusterError("invalid_request")
         _protocol(body)
         version = _text(body, "app_version", 120)
         code = _text(body, "invite_code")
@@ -271,8 +300,8 @@ class Coordinator:
         csr = _text(body, "csr", 8192)
         fp = pki.public_key_fingerprint(pki.read_csr(csr))
         eid = secrets.token_urlsafe(32)
-        conn.execute("""INSERT INTO enrollments(enrollment_id,invite_id,label,csr,public_key_sha256,app_version,state)
-                        VALUES(?,?,?,?,?,?,'pending')""", (eid,invite["invite_id"],label,csr,fp,version))
+        conn.execute("""INSERT INTO enrollments(enrollment_id,invite_id,label,csr,public_key_sha256,app_version,state,previous_node_id)
+                        VALUES(?,?,?,?,?,?,'pending',?)""", (eid,invite["invite_id"],label,csr,fp,version,previous))
         return {"enrollment_id": eid, "state": "pending", "public_key_sha256": fp}
 
     @staticmethod
@@ -284,7 +313,7 @@ class Coordinator:
         return row
 
     def _approve(self, conn, cfg, body):
-        _schema(body, ("enrollment_id","permissions"))
+        _schema(body, ("enrollment_id","permissions"), ("reuse_node_id",))
         row = self._enrollment(conn, body)
         if row["state"] == "rejected":
             raise ClusterError(row["reason"], 409)
@@ -296,7 +325,25 @@ class Coordinator:
             self._check_invite(conn.execute("SELECT * FROM invites WHERE invite_id=?", (invite_id,)).fetchone())
             raise ClusterError("invite_consumed", 409)
         self._record(conn, cfg, "invite_consumed", invite_id, {})
-        identity = self._register(conn, cfg, row["label"], pki.read_csr(row["csr"]), perms, invite_id=invite_id)
+        if type(body.get("reuse_node_id", False)) is not bool:
+            raise ClusterError("invalid_request")
+        previous = row["previous_node_id"] if body.get("reuse_node_id") else None
+        if body.get("reuse_node_id") and not previous:
+            raise ClusterError("invalid_request")
+        key = pki.read_csr(row["csr"])
+        existing = conn.execute("SELECT * FROM nodes WHERE node_id=?", (previous,)).fetchone()
+        if existing:
+            retired = conn.execute("SELECT 1 FROM retired_trust WHERE node_id=?", (previous,)).fetchone()
+            if not retired or not existing["revoked"]:
+                raise ClusterError("already_configured", 409)
+            conn.execute("UPDATE nodes SET revoked=0,label=?,permissions=?,witness_seq=0,witness=NULL,witness_warning=NULL WHERE node_id=?",
+                         (row["label"], json.dumps(perms), previous))
+            self._record(conn, cfg, "permissions_changed", previous, {"previous": [], "new": perms})
+            fp, pem = self._issue_node(conn, cfg, key, previous, "active", invite_id=invite_id)
+            identity = {"node_id": previous, "certificate": pem, "certificate_fingerprint": fp}
+            conn.execute("DELETE FROM retired_trust WHERE node_id=?", (previous,))
+        else:
+            identity = self._register(conn, cfg, row["label"], key, perms, invite_id=invite_id, node_id=previous)
         conn.execute("""UPDATE enrollments SET state='approved',node_id=?,certificate_fingerprint=?
                         WHERE enrollment_id=?""",
                      (identity["node_id"],identity["certificate_fingerprint"],row["enrollment_id"]))
@@ -333,6 +380,9 @@ class Coordinator:
 
     def _nodes(self, conn):
         now = self.clock()
+        cfg = self._config(conn)
+        expiry = dict(ca_expires_at=operations.expires(cfg["ca_certificate"]),
+                      tls_expires_at=operations.expires(cfg["server_certificate"]))
         rows = conn.execute("SELECT * FROM nodes ORDER BY display_no")
         nodes = []
         for row in rows:
@@ -342,9 +392,9 @@ class Coordinator:
                 state = "offline" if now - seen > 3 * self.interval else "online"
             fields = ("node_id","display_no","label","last_seen","witness_seq","witness_warning")
             caps = json.loads(row["capabilities"]) if row["capabilities"] else None
-            nodes.append({**{k: row[k] for k in fields}, "state": state,
-                          **({"train_wait_reason": jobs._wait(conn, row, "train_single", now, self.interval)}
-                             if caps and "resources" in caps else {}),
+            nodes.append({**operations.node_status(conn, row, caps, expiry), **{k: row[k] for k in fields}, "state": state,
+                          "generate_wait_reason": jobs._wait(conn, row, "generate", now, self.interval),
+                          "train_wait_reason": jobs._wait(conn, row, "train_single", now, self.interval),
                           "duplicate_session": row["confirmed_session_conflict_at"] is not None,
                           "last_session_conflict_at": (row["last_session_conflict_at"] if row["last_session_conflict_at"] is not None
                                                        else row["confirmed_session_conflict_at"]),
@@ -359,8 +409,32 @@ class Coordinator:
                      {"reason": reason, "certificate_sha256": cert["fingerprint"], "serial": cert["serial"]})
 
     def admin(self, action, body):
-        with db.transaction(self.path, write=action not in ("pending","nodes")) as conn:
+        reading = action in ("pending", "nodes", "recovery")
+        with db.transaction(self.path, write=not reading) as conn:
+            if self.retired and not reading:
+                raise ClusterError("coordinator_recovering", 503)
             cfg = self._config(conn)
+            if action == "recovery":
+                return recovery.inspect(conn, cfg)
+            if action == "recovery/resume" and not body:
+                return recovery.resume(self, conn, cfg)
+            if recovery.is_recovering(conn) and action not in ("pending","nodes","revoke"):
+                raise ClusterError("coordinator_recovering", 503)
+            if action == "recovery/resolve":
+                return recovery.resolve(conn, body)
+            if action == "drain":
+                if not conn.execute("UPDATE nodes SET admin_drain=? WHERE node_id=? AND revoked=0",
+                                    (body["enabled"],body["node_id"])).rowcount:
+                    raise ClusterError("unknown_node",404)
+                return {"admin_drain": body["enabled"]}
+            if action == "renew-tls":
+                cert = self.issue_unique(conn, pki.load_cert(cfg["ca_certificate"]), self.ca_key, body["public_key"],
+                                         cfg["advertise_host"], "server")
+                nid = conn.execute("SELECT node_id FROM nodes WHERE display_no=1").fetchone()[0]
+                self._issued(conn, cfg, cert, nid, "server")
+                pem = pki.as_pem(cert)
+                conn.execute("UPDATE network SET server_certificate=?", (pem,))
+                return {"certificate": pem}
             if action == "invite":
                 return self._invite(conn, cfg, body)
             if action == "approve":
@@ -368,8 +442,10 @@ class Coordinator:
             if action == "nodes":
                 return self._nodes(conn)
             if action == "pending":
-                rows = conn.execute("""SELECT enrollment_id,label,public_key_sha256,app_version FROM enrollments
-                                       WHERE state='pending' ORDER BY rowid""")
+                rows = conn.execute("""SELECT e.enrollment_id,e.label,e.public_key_sha256,e.app_version,
+                    e.previous_node_id,r.label AS previous_label,r.permissions AS previous_permissions
+                    FROM enrollments e LEFT JOIN retired_trust r ON r.node_id=e.previous_node_id
+                    WHERE e.state='pending' ORDER BY e.rowid""")
                 return {"enrollments": [dict(r) for r in rows]}
             if action == "reject":
                 _schema(body, ("enrollment_id",))
@@ -452,7 +528,7 @@ class Coordinator:
         return {"node_id": nid, "certificate": pem}
 
     def _heartbeat(self, conn, cfg, node, cert, body):
-        _schema(body, ("protocol_version","app_version","capabilities","witness"), ("provider","session_id","attempts"))
+        _schema(body, ("protocol_version","app_version","capabilities","witness"), ("provider","session_id","attempts","operations"))
         provider = body.get("provider")
         endpoint = None
         if provider is not None:
@@ -463,6 +539,8 @@ class Coordinator:
         caps = _capabilities(body)
         report = body["witness"]
         nid = node["node_id"]
+        released = operations.observe(conn, nid, body["operations"]) if "operations" in body else []
+        needed = operations.needed_again(conn,nid,body["operations"]["pins"]) if "operations" in body else []
         leases = {}
         if "session_id" in body:
             jobs.check_session(conn, node, body["session_id"], self.clock(), self.interval)
@@ -490,14 +568,16 @@ class Coordinator:
         conn.execute("UPDATE nodes SET last_seen=?,capabilities=?,provider_endpoint=?,free_generate=? WHERE node_id=?",
                      (self.clock(),json.dumps(caps),endpoint,max(0, slot["total"] - slot["used"]),nid))
         revoked = conn.execute("SELECT node_id,fingerprint,reason FROM certificates WHERE state='revoked'")
-        return {"state": "online", "permissions": json.loads(node["permissions"]),
+        return {"operations_version": 1, "admin_drain": bool(node["admin_drain"]), "release_inputs": released, "repin_inputs": needed,
+                "coordinator_schema": conn.execute("PRAGMA user_version").fetchone()[0],
+                "tls_expires_at": operations.expires(cfg["server_certificate"]), "state": "online", "permissions": json.loads(node["permissions"]),
                 "inventory_cursor": catalog.cursor(conn, nid), **leases,
                 "witness": self._head(conn, cfg), "revocations": [dict(r) for r in revoked]}
 
     def _plan(self, conn, cfg, node, body):
         _schema(body, ("protocol_version", "asset_id", "purpose", "local", "exclude"))
         _protocol(body)
-        if (body["purpose"] != "input" or not grants.is_digest(body["asset_id"])
+        if (body["purpose"] not in ("input", "view") or not grants.is_digest(body["asset_id"])
                 or not isinstance(body["local"], list) or not isinstance(body["exclude"], list)
                 or not all(grants.is_digest(aid) for aid in body["local"])):
             raise ClusterError("invalid_request")
@@ -513,12 +593,12 @@ class Coordinator:
         now = self.clock()
         recipient = node["node_id"]
         plan = []
-        for asset in catalog.transfer_assets(conn, body["asset_id"]):
+        for asset in catalog.transfer_assets(conn, body["asset_id"], include_members=body["purpose"] == "input"):
             aid = asset["asset_id"]
             asset.update(state="waiting", reason=None)
             if asset["kind"] is None:
                 asset["reason"] = "unknown_asset"
-            elif asset["kind"] not in grants.KINDS:
+            elif asset["kind"] not in grants.PURPOSE_KINDS[body["purpose"]]:
                 asset["reason"] = "unsupported_kind"
             elif aid in local:
                 asset["state"] = "local"
@@ -526,13 +606,24 @@ class Coordinator:
                 provider = catalog.transfer_provider(conn, aid, recipient, exclude, now - 3 * self.interval)
                 if provider is None:
                     asset["reason"] = "no_provider"
+                    if body["purpose"] == "view":
+                        from .result_views import replica_status
+                        status = replica_status(conn, aid, now, self.interval)
+                        asset.update(reason=status["reason"] or "provider_unreachable",
+                                     last_confirmed_at=status["last_confirmed_at"])
+                        if asset["reason"] == "provider_offline" and any(
+                            r["serve"] and r["availability"] == "confirmed" and r["node_id"] != recipient
+                            and r["last_seen"] is not None and r["last_seen"] >= now - 10 * self.interval
+                            for r in status["replicas"]
+                        ):
+                            asset["retry_after"] = self.interval
                 else:
                     nid = provider["node_id"]
                     asset["origin"] = catalog.transfer_origin(conn, aid, nid)
                     grant, sig, digest = grants.sign_grant(self.ca_key, cfg, asset, nid, recipient,
-                                                           now, self.transfer_ttl)
+                                                           now, self.transfer_ttl, body["purpose"])
                     conn.execute("INSERT INTO transfer_grants VALUES(?,?,?,?,?,?,?,?,?)",
-                                 (grant["grant_id"], digest, nid, recipient, aid, "input",
+                                 (grant["grant_id"], digest, nid, recipient, aid, body["purpose"],
                                   grant["issued_at"], grant["expires_at"], cfg["generation"]))
                     asset.update(state="granted", grant=grant, signature=sig, provider=provider)
             plan.append(asset)
@@ -554,6 +645,9 @@ class Coordinator:
             raise ClusterError("grant_mismatch", 403)
         if self.clock() >= row["expires_at"]:
             raise ClusterError("grant_expired", 403)
+        asset = conn.execute("SELECT kind FROM assets WHERE asset_id=?", (row["asset_id"],)).fetchone()
+        if not asset or asset["kind"] not in grants.PURPOSE_KINDS.get(row["purpose"], ()):
+            raise ClusterError("unsupported_kind", 403)
         cert = conn.execute("""SELECT c.state,n.permissions,n.revoked FROM certificates c
                                JOIN nodes n USING(node_id) WHERE c.fingerprint=? AND c.node_id=?""",
                             (body["recipient_certificate_sha256"], row["recipient_node_id"])).fetchone()
@@ -572,17 +666,48 @@ class Coordinator:
         path, separator, query = path.partition("?")
         if separator and (method != "GET" or path not in ("/v1/jobs", "/v1/catalog")):
             raise ClusterError("invalid_request")
-        with _request_transaction(self.path, write=path != "/v1/ca") as conn:
+        verifying = (method, path) == ("POST", "/v1/transfers/verify")
+        with _request_transaction(self.path, write=method != "GET" and not verifying,
+                                  peer_der=peer_der if path != "/v1/ca" else None) as conn:
+            if self.retired:
+                raise ClusterError("coordinator_recovering", 503)
             cfg = self._config(conn)
+            recovering = recovery.is_recovering(conn)
+            if recovering:
+                if (method,path) == ("POST","/v1/heartbeat"):
+                    recovery.receive_witness(conn, cfg, peer_der, body.get("witness"), self.clock())
+                    return {"state": "recovering", "report_required": recovery.report_needed(conn, peer_der, cfg)}
+                if (method,path) == ("POST","/v1/recovery/report"):
+                    return recovery.receive_packet(conn, cfg, peer_der, body)
+                raise ClusterError("coordinator_recovering", 503)
             if method == "GET" and path == "/v1/ca":
                 return {"ca_certificate": cfg["ca_certificate"]}
             if method == "POST" and path == "/v1/enroll":
                 return self._enroll(conn, body)
             if method == "POST" and path in ("/v1/enroll/status","/v1/enroll/certificate"):
                 return self._pickup(conn, cfg, path, body)
-            verifying = (method, path) == ("POST", "/v1/transfers/verify")
             cert, node = self._peer(conn, cfg, peer_der, revoked_reason=(
                 "provider_not_authorized" if verifying else "certificate_revoked"))
+            if (method,path) == ("POST","/v1/recovery/report"):
+                marker = recovery.marker(conn)
+                if not marker or marker["state"] not in ("resumed", "reset"):
+                    raise ClusterError("invalid_request")
+                result = recovery.receive_packet(conn, cfg, peer_der, body)
+                if body["phase"] == "end":
+                    recovery.reconcile(conn, self.clock())
+                return result
+            if method == "POST" and (path in ("/v1/heartbeat", "/v1/claims") or path.endswith("/events")):
+                body = dict(body)
+                generation = body.pop("generation", 1)
+                if generation != cfg["generation"]:
+                    if path != "/v1/heartbeat":
+                        raise ClusterError("generation_mismatch", 409)
+                    return {"state": "generation_changed", "witness": self._head(conn, cfg)}
+                marker = recovery.marker(conn)
+                if marker and recovery.report_needed(conn, peer_der, cfg):
+                    if path == "/v1/heartbeat":
+                        return {"state": "reconciling", "report_required": True}
+                    raise ClusterError("unreconciled", 409)
             if method == "POST" and path in ("/v1/transfers", "/v1/transfers/verify"):
                 planning = path == "/v1/transfers"
                 if ("read" if planning else "serve") not in json.loads(node["permissions"]):
@@ -604,7 +729,7 @@ class Coordinator:
                 return self._renew(conn, cfg, cert, body)
             route = transport.route_template(method, path)
             if route in ("/v1/jobs", "/v1/jobs/{id}", "/v1/jobs/{id}/cancel", "/v1/jobs/{id}/retry",
-                         "/v1/claims", "/v1/attempts/{id}/events", "/v1/nodes"):
+                         "/v1/claims", "/v1/attempts/{id}/events", "/v1/nodes", "/v1/jobs/{id}/result"):
                 if method == "GET":
                     permission = "read"
                 elif route in ("/v1/claims", "/v1/attempts/{id}/events"):
@@ -619,6 +744,9 @@ class Coordinator:
                         result = jobs.submit(conn, node, body, now, self.interval)
                     else:
                         result = jobs.list_jobs(conn, query, now, self.interval)
+                elif route == "/v1/jobs/{id}/result":
+                    from .result_views import coordinator_summary
+                    result = coordinator_summary(conn, path.split("/")[3], now, self.interval)
                 elif route == "/v1/jobs/{id}":
                     result = jobs.detail(conn, path.split("/")[3], now, self.interval)
                 elif route == "/v1/jobs/{id}/cancel":

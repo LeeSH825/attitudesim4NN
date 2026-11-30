@@ -29,10 +29,13 @@ def check_workflow():
                  "checks.test_stage2_inventory_logic checks.test_stage2_inventory_e2e",
                  "checks.test_stage3_transfer_logic checks.test_stage3_transfer_e2e",
                  "checks.test_stage4_jobs_logic checks.test_stage4_jobs_e2e checks.test_stage4_ownership_e2e",
+                 "checks.test_stage6_operations_logic checks.test_stage6_preflight_logic checks.test_stage6_restore_logic checks.test_stage6_results_logic",
                  "checks.test_stage5_training_logic", "checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41"],
         "http-regression": ["checks.stage0_ci support-data", "checks.prepare_http_sample",
                             "checks.test_experiment_routes checks.test_web_stage3"],
-        "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage5_training_e2e"],
+        "browser": ["playwright install chromium","checks.stage0_ci support-data","checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic"],
+        "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage5_training_e2e",
+                          "checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e"],
     }
     assert set(workflow["jobs"]) == set(commands)
     for name, job in workflow["jobs"].items():
@@ -43,12 +46,13 @@ def check_workflow():
         assert steps[1]["uses"] == "actions/setup-python@v5"
         assert steps[1]["with"]["python-version"] == "3.13"
         assert "RUNNER_TEMP" in steps[2]["run"] and "ORBIT_STUDIO_STATE_DIR" in steps[2]["run"]
-        expected = ["pip install -r requirements.txt PyYAML==6.0.3", *commands[name]]
+        deps = "-r requirements-dev.txt" if name == "browser" else "PyYAML==6.0.3"
+        expected = ["pip install -r requirements.txt " + deps, *commands[name]]
         for command, step in zip(expected, steps[3:-2], strict=True):
             assert command in step["run"], (name, command)
         assert steps[-2]["if"] == "failure()" and "collect-logs" in steps[-2]["run"]
         assert steps[-1]["if"] == "failure()" and steps[-1]["uses"] == "actions/upload-artifact@v4"
-    print("Validated 3 Windows jobs and their ordered steps.")
+    print("Validated 4 Windows jobs and their ordered steps.")
 
 
 def support_data():

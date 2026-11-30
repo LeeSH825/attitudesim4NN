@@ -7,7 +7,7 @@
     waiting_claim:"대상 노드의 수령 대기", target_offline:"대상 오프라인", target_busy:"대상 작업 슬롯 사용 중", target_resources:"대상 계산 자원 부족",
     train_single:"단일 필터 학습", train_group:"여러 필터 학습", training_queue:"앞선 로컬 학습 대기",
     resource_wait:"계산 자원 대기", resource_exceeds_budget:"노드 자원 예산 초과", done:"완료",
-    target_not_permitted:"대상에 실행 권한 없음", target_incompatible:"대상 버전 또는 작업 종류 비호환",
+    target_draining:"대상이 신규 작업 접수를 중지했습니다", target_not_permitted:"대상에 실행 권한 없음", target_incompatible:"대상 버전 또는 작업 종류 비호환",
     target_session_conflict:"대상 실행 세션 충돌", delivered:"수령 확인 대기", input_check:"입력 확인",
     input_transfer:"입력 전송", local_queue:"로컬 큐 대기", blocked:"차단", open:"열림", reconciling:"기록 대조 중",
     waiting_previous_workers:"이전 워커 종료 대기", clone_suspected:"상태 폴더 복제 의심", no_provider:"공급 노드 대기",
@@ -130,12 +130,14 @@
     const part = card(j.spec.params.name || "작업 상세");
     line(part,"작업 ID",j.job_id);
     line(part,"요청 해시",j.request_sha256);
+    part.append(link("결과 열기","#cluster/jobs/" + j.job_id + "/result"));
     if (j.wait_reason) line(part,"대기 원인",label(j.wait_reason));
     if (j.kind === "generate") line(part,"궤도 · 기간",label(j.spec.params.document.orbit_source) + " · " + j.spec.params.document.duration_s + "초");
     line(part,"상태",j.cancel_requested ? "취소 확인 중" : label(j.status));
     for (const a of j.attempts) {
       const row = el("article",null,"cluster-row");
       row.append(el("h3","시도 " + a.number));
+      line(row,"시도 ID",a.attempt_id);
       line(row,"노드 · fence",a.node_id + " · " + a.fence);
       line(row,"상태 · 단계",[a.state,a.phase].filter(Boolean).map(label).join(" · "));
       line(row,"임대 만료",new Date(a.lease_until * 1000).toLocaleString("ko-KR"));
@@ -207,8 +209,14 @@
     const v = view = {abort:new AbortController(), id, receipts:[], version:0, warning:el("p","","alert"),
       list:el("div"),local:el("div"),detail:el("div")};
     const tabs = el("nav",null,"generation-modes");
-    tabs.append(link("노드","#cluster"),link("공유 목록","#cluster/catalog"),link("전송","#cluster/transfers"),link("작업","#cluster/jobs"));
-    tabs.lastChild.setAttribute("aria-current","page");
+    tabs.append(link("노드","#cluster"),link("공유 목록","#cluster/catalog"),link("작업","#cluster/jobs"),link("전송","#cluster/transfers"));
+    tabs.children[2].setAttribute("aria-current","page");
+    if (/^#cluster\/jobs\/[0-9a-f]{32}\/result$/.test(location.hash)) {
+      root.replaceChildren(el("h1","노드 네트워크"),tabs,v.warning,v.detail);
+      try { await window.ClusterResults.open(v.detail,id,v.abort.signal); }
+      catch (error) { if (view === v) v.warning.textContent = error.message; }
+      return;
+    }
     const receipt = card("기존 요청 확인"), input = el("input"), result = el("p");
     v.requests = el("datalist"); v.requests.id = "cluster-request-ids";
     input.placeholder = "요청 ID"; input.setAttribute("aria-label","요청 ID"); input.setAttribute("list",v.requests.id);

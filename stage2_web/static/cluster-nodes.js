@@ -99,7 +99,7 @@
     card.append(form);
     return card;
   }
-  function setup() {
+  function setup(rejoining = false) {
     const panels = el("div", undefined, "cluster-columns");
     const create = section("네트워크 만들기");
     const form = el("form");
@@ -111,17 +111,19 @@
     port.min = 0; port.max = 65535;
     submit(form, "네트워크 만들기", data => request("network", {...data, port: Number(data.port)}));
     create.append(form);
-    const join = section("네트워크에 참가");
+    const join = section(rejoining ? "네트워크에 다시 참가" : "네트워크에 참가");
     const joinForm = el("form");
     field(joinForm, "label", "이 PC의 표시명");
     field(joinForm, "endpoint", "조정자 주소 (호스트:포트)");
     field(joinForm, "ca_fingerprint", "별도로 받은 CA SHA-256 지문");
     const code = field(joinForm, "invite_code", "초대 코드", "password");
     submit(joinForm, "참가 요청", async data => {
-      await request("join", data);
+      if (rejoining && !confirm("별도로 확인한 새 CA와 초대로 이 노드를 다시 등록할까요?")) return;
+      await request(rejoining ? "rejoin" : "join", data);
       code.value = "";
     });
     join.append(joinForm);
+    if (rejoining) return join;
     panels.append(create, join);
     return panels;
   }
@@ -139,6 +141,7 @@
     submit(form, "초대 발급", async data => {
       const invite = await request("invite", {memo: data.memo, ttl_s: Number(data.ttl_s)});
       const code = el("code", invite.invite_code);
+      code.dataset.secret = "invite";
       result.replaceChildren(el("p", "이 화면에서만 확인할 수 있습니다. 만료 " + date(invite.expires_at)),
         code, button("코드 복사", () => navigator.clipboard.writeText(code.textContent), "mini-button"));
     });
@@ -166,6 +169,12 @@
     row.append(el("h3", record.label), el("p", "공개 키 SHA-256 지문"), el("code", record.public_key_sha256), permissions,
       button("가입 승인", () => request("approve", {enrollment_id: record.enrollment_id, permissions: selected(permissions)})),
       button("가입 거절", () => request("reject", {enrollment_id: record.enrollment_id})));
+    if (record.previous_node_id) {
+      const previous = typeof record.previous_permissions === "string" ? JSON.parse(record.previous_permissions) : record.previous_permissions;
+      row.append(el("p","이전 권한 · " + ((previous || []).map(p => permissionNames[p] || p).join(" · ") || "없음")),
+        button("기존 노드 " + (record.previous_label || "") + " · " + record.previous_node_id + " 재승인",
+          () => request("approve",{enrollment_id:record.enrollment_id,permissions:selected(permissions),reuse_node_id:true})));
+    }
     return row;
   }
   function details(rows) {
@@ -207,6 +216,7 @@
       ["논리 CPU · 사용률", c.cpu_count ? c.cpu_count + "개 · " + c.cpu_percent + "%" : "미상"],
       ["사용 가능 메모리", dataSize(c.memory_available)], ["디스크 여유", dataSize(c.disk_free)],
       ["참조 데이터", ref ? [referenceStates[ref.state] || ref.state, ref.reason].filter(Boolean).join(" · ") : "미상"],
+      ...window.ClusterOperations.nodeRows(node),
       ["보고한 원장 순번", node.witness_seq], ["증인 경고", warnings[node.witness_warning] || node.witness_warning],
     ]);
   }
@@ -222,19 +232,20 @@
         info.append(el("p", "중복 실행 세션 감지 · " + date(value.last_session_conflict_at), "alert"));
         if (coordinator) info.append(button("경고 지우기", () => request("clear_session_warning", {node_id: node.node_id})));
       }
-      const permissions = JSON.stringify(value.permissions);
+      const permissions = JSON.stringify([value.permissions,value.admin_drain]);
       if (coordinator && value.state !== "revoked" && lastPermissions !== permissions) {
         controls?.remove();
         controls = el("div");
         const editor = permissionEditor(value.permissions);
-        controls.append(editor, button("권한 저장", () => request("permissions", {node_id: node.node_id, permissions: selected(editor)})),
+        controls.append(button(value.admin_drain ? "관리자 접수 중지 해제" : "관리자 신규 접수 중지",
+          () => request("drain",{node_id:node.node_id,enabled:!value.admin_drain})),editor, button("권한 저장", () => request("permissions", {node_id: node.node_id, permissions: selected(editor)})),
           button("노드 폐기", async () => {
             if (window.confirm(node.label + " 노드의 모든 인증서를 폐기할까요?")) await request("revoke", {node_id: node.node_id});
           }));
         row.append(controls);
         lastPermissions = permissions;
       }
-      if (value.state === "revoked") controls?.remove();
+      if (value.state === "revoked") { controls?.remove(); lastPermissions = null; }
     }};
   }
   function syncRows(block, records, key, make) {
@@ -284,6 +295,7 @@
       content.append(setup());
       return;
     }
+    if (status.role === "agent" && status.node_id) content.append(setup(true));
     if (status.role === "coordinator") {
       target.pending = listing("승인 대기", "승인 대기 중인 요청이 없습니다.");
       content.append(invitation(), target.pending.card);
@@ -321,11 +333,14 @@
       if (mode !== "nodes") return;
       target.identity.replaceChildren(details([
         ["역할", roles[status.role] || status.role], ["네트워크 이름", status.name],
-        ["조정자 주소", status.endpoint], ["CA SHA-256 지문", status.ca_fingerprint],
+        ...(status.role === "coordinator" ? [["이 PC의 조정자 주소", status.endpoint]] : []),
+        ["CA SHA-256 지문", status.ca_fingerprint],
         ["이 PC의 상태", states[status.state] || status.state], ["이 PC의 노드 ID", status.node_id],
         ["가입 공개 키 SHA-256 지문", status.public_key_sha256],
         ["클러스터 상태 경로", status.state_dir], ["개인 키 폴더", status.key_dir],
       ]));
+      await window.ClusterOperations.refresh(target,status,{el,section,details,button,request},current);
+      if (!current()) return;
       if (target.pending) {
         const {enrollments} = await request("enrollments");
         if (!current()) return;
@@ -365,7 +380,7 @@
     transfers.href = "#cluster/transfers";
     const jobs = el("a", "작업");
     jobs.href = "#cluster/jobs";
-    tabs.append(tab, catalog, transfers, jobs);
+    tabs.append(tab, catalog, jobs, transfers);
     const warning = el("p", "", "alert");
     const feedback = el("p", "", "alert");
     for (const item of [warning, feedback]) { item.hidden = true; item.setAttribute("role", "alert"); }
@@ -383,6 +398,6 @@
     }
     await poll();
   }
-  window.ClusterNodes = {open, leave};
-  request("status").then(status => { menuLink.hidden = !status.enabled; }).catch(() => {});
+  const initialStatus = request("status").then(status => { menuLink.hidden = !status.enabled; return status; }).catch(() => null);
+  window.ClusterNodes = {open, leave, initialStatus};
 })();

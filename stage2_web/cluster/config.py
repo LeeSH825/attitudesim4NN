@@ -33,10 +33,13 @@ def read_cluster_settings(data_dir=None) -> ClusterSettings:
         if not path.is_absolute() or resolved != path or any(
             resolved.is_relative_to(p.resolve()) or p.resolve().is_relative_to(resolved) for p in protected
         ):
-            raise ValueError(f"ORBIT_STUDIO_CLUSTER_KEY_DIR는 프로젝트·상태 데이터와 분리된 전용 폴더여야 합니다 ({path}).")
+            raise ValueError("ORBIT_STUDIO_CLUSTER_KEY_DIR는 프로젝트·상태 데이터와 분리된 전용 폴더여야 합니다.")
         if path.exists():
-            from .keys import check_private
-            check_private(path, directory=True)
+            from .keys import PrivateAccessError, check_private
+            try:
+                check_private(path, directory=True)
+            except PrivateAccessError:
+                raise ValueError("ORBIT_STUDIO_CLUSTER_KEY_DIR의 소유자와 전용 접근 권한을 확인하세요.") from None
     try:
         interval = float(os.environ.get("ORBIT_STUDIO_CLUSTER_HEARTBEAT_S", "10"))
     except ValueError:

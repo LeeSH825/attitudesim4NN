@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
@@ -215,6 +216,19 @@ def _is_published(folder, tag, asset):
     return True
 
 
+def _rename_payload(payload, target):
+    # A Windows scanner can briefly hold a file inside the extracted directory.
+    for delay in (0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 4.0):
+        try:
+            payload.rename(target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33) or target.exists():
+                raise
+            sleep(delay)
+    payload.rename(target)
+
+
 def _publish(root, repo, release):
     tag = release["tag_name"]
     asset = _asset(release, APP_ASSET)
@@ -232,7 +246,7 @@ def _publish(root, repo, release):
             _validate_app(payload, tag)
             (payload / ".github-asset.json").write_text(json.dumps({"digest": asset["digest"]}), encoding="utf-8")
             try:
-                payload.rename(target)
+                _rename_payload(payload, target)
             except OSError:
                 # A concurrent stage may have published the exact same release.
                 if not _is_published(target, tag, asset):

@@ -565,7 +565,11 @@ def main():
     parser = argparse.ArgumentParser(description="BEE-1012 시나리오 데이터 생성 웹앱")
     parser.add_argument("--port", type=int, default=8012)
     parser.add_argument("--data-dir", type=Path, default=RUNTIME_DIR)
+    parser.add_argument("--preflight", action="store_true", help="사전 검사 서버의 로컬 상태 응답을 확인하고 종료")
     args = parser.parse_args()
+    if args.preflight:
+        from .cluster.preflight import serve
+        return serve(args.data_dir)
     try:
         settings = read_cluster_settings(args.data_dir)
         if settings.enabled:

@@ -320,8 +320,8 @@ class Stage3TransferE2E(unittest.TestCase):
                 self.assertEqual(count, total)
             self.assertEqual(meter(self.first, "received") + meter(self.first, "sent") + http_bytes(self.first), 0)
             self.assertGreater(meter(self.third, "received", "manifest"), 0)
-            cache = safe_state(self.third.ok("cache")["cache_dir"])
-            self.assertEqual(str(cache), self.third.ok("status")["cache_dir"])
+            cache = safe_state(self.third.ok("status")["cache_dir"])
+            self.assertNotIn("cache_dir", self.third.ok("cache"))
             for aid, entries in oracles.items():
                 root = cache / "objects" / aid
                 self.assertEqual({p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()},

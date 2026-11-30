@@ -1,18 +1,19 @@
 """로컬 웹이 소유하는 분산 노드의 생성·참가 및 TLS 리스너/heartbeat 생명주기."""
 
+from collections import deque
 from pathlib import Path
 import re
 from uuid import uuid4
 import threading
 import time
 
-from . import capabilities, pki, transport
+from . import capabilities, db, operations, pki, transport
 from .inventory import Inventory
 from .agent import Agent
 from .cache import VerifiedCache
 from .coordinator import Coordinator
 from .errors import ClusterError
-from .execution import Execution
+from .execution import ControlScopeChanged, Execution, control_round
 from .keys import PrivateAccessError
 from .provider import Provider
 from .transfer import TransferManager
@@ -35,12 +36,16 @@ class Runtime:
         self.listener = None
         self.agent = None
         self.thread = None
+        self.control_thread = None
+        self.control_ready = threading.Condition()
+        self.control_rounds = deque()
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.lock = threading.RLock()
         self.identity_lock = threading.Lock()
         self.failure = None
         self.key_diagnostic = None
+        self.reconnecting_listener = False
         self.execution = None
         self.clone = False
         self.awaiting_session = False
@@ -79,6 +84,10 @@ class Runtime:
                 self.execution = self.agent.execution = Execution(self)
                 if not self.awaiting_session:
                     self._start_services()
+            if self.execution:
+                self.control_rounds.clear()
+                self.control_thread = threading.Thread(target=self._run_control, name="cluster-claims", daemon=True)
+                self.control_thread.start()
             self.thread = threading.Thread(target=self._run, name="cluster-heartbeat", daemon=True)
             self.thread.start()
         except Exception as err:
@@ -124,13 +133,66 @@ class Runtime:
                 try:
                     self._start_coordinator(state)
                 except Exception as err:
+                    self.reconnecting_listener = True
                     self.failure = self._reason(err, "listener_unavailable")
                     # A busy saved port may become available after the local server starts.
                     # Never substitute a different port or an empty coordinator database.
 
+    def _schedule_control(self, replies):
+        scope = self.agent.confirmed_execution
+        if scope is None:
+            return
+        with self.control_ready:
+            cycle = (scope, replies or [])
+            # Consecutive identical notices require a single poll. Keep changed
+            # cancellation, stale and reconciliation notices in their original order.
+            if not self.control_rounds or self.control_rounds[-1] != cycle:
+                self.control_rounds.append(cycle)
+            self.control_ready.notify()
+
+    def _run_control(self):
+        while not self.stop.is_set():
+            with self.control_ready:
+                self.control_ready.wait_for(lambda: self.control_rounds or self.stop.is_set())
+                if self.stop.is_set():
+                    return
+                batch = list(self.control_rounds)
+                self.control_rounds.clear()
+            try:
+                current = self.agent.execution_scope(self.agent.store.read())
+                if self.execution_state() != "open" or current is None:
+                    continue
+                with control_round(self.agent, current):
+                    for scope, replies in batch:
+                        if scope == current:
+                            self.execution.notices(replies)
+                    if batch[-1][0] == current and not self.stop.is_set():
+                        self.execution.flush()
+                        self.execution.claim()
+                        self.execution.flush()
+            except ControlScopeChanged:
+                continue
+            except Exception as err:
+                self._record_error(err)
+
+    def _record_error(self, err):
+        reason = self._reason(err, "cluster_unavailable")
+        try:
+            if self.agent.store.read().get("reason") != reason:
+                self.agent.store.update(reason=reason)
+        except Exception:
+            self.failure = "cluster_unavailable"
+
     def _run(self):
+        # Keep the WAL open across heartbeats; every individual transaction
+        # still commits before any network operation.
+        with db.connection_scope(self.agent.store.path):
+            self._heartbeat_loop()
+
+    def _heartbeat_loop(self):
         backoff = self.config.heartbeat_s
         while not self.stop.is_set():
+            started = time.monotonic()
             self.wake.clear()
             try:
                 if self.listener is None:
@@ -139,35 +201,34 @@ class Runtime:
                     raise ClusterError(self.failure, 503)
                 if self.provider:
                     self.provider.tick()
+                if self.cache:
+                    self.cache.trim()
                 replies = self.agent.tick()
+                self.reconnecting_listener = False
                 if self.awaiting_session:
                     with self.lock:
                         if not self.stop.is_set() and self.agent.store.read()["state"] == "active":
                             self._confirm_session(replies)
                 if self.execution and self.execution_state() == "open":
-                    state = self.agent.store.read()
-                    if state["state"] == "active" and "execute" in state["permissions"]:
-                        self.execution.notices(replies)
-                        self.execution.flush()
-                        self.execution.claim()
-                        self.execution.flush()
+                    self._schedule_control(replies)
                 backoff = self.config.heartbeat_s
+                delay = max(0, started + backoff - time.monotonic())
             except Exception as err:
-                reason = self._reason(err, "cluster_unavailable")
-                try:
-                    if self.agent.store.read().get("reason") != reason:
-                        self.agent.store.update(reason=reason)
-                except Exception:
-                    self.failure = "cluster_unavailable"
+                self._record_error(err)
                 backoff = max(self.config.heartbeat_s, min(60, backoff * 2))
+                delay = backoff
             if not self.stop.is_set():
-                self.wake.wait(min(backoff, threading.TIMEOUT_MAX))
+                self.wake.wait(min(delay, threading.TIMEOUT_MAX))
 
     def close(self):
         self.stop.set()
         self.wake.set()
+        with self.control_ready:
+            self.control_ready.notify_all()
         if self.thread is not None:
             self.thread.join()
+        if self.control_thread is not None:
+            self.control_thread.join()
         if self.execution:
             self.execution.close()
         if self.provider:
@@ -282,11 +343,17 @@ class Runtime:
             "network_id", "generation", "ca_fingerprint", "public_key_sha256",
             "enrollment_id", "witness_warning",
         ) if key in state}
+        if state.get("role") != "coordinator":
+            public.pop("endpoint", None)
         execution = self.startup.status() if self.startup else {}
         reason = ("clone_suspected" if self.clone else None) or execution.get("reason") or self.failure or state.get("reason")
+        if not reason and self.reconnecting_listener:
+            reason = "coordinator_reconnecting"
         return {"enabled": True, "role": "unconfigured", **public, "execution_state": self.execution_state(),
                 "binding_confirmation_pending": self.awaiting_session, "state_dir": str(self.folder),
                 "cache_dir": str(self.cache.root) if self.cache else None,
+                "deployment": operations.local_status(self, state),
+                **({"backups_dir": str(self.folder / "backups")} if self.coordinator else {}),
                 "resources": self.store.resources.status() if getattr(self.store, "resources", None) else None,
                 "provider": self.provider.status() if self.provider else None,
                 "key_dir": str(self.keys), "reason": reason,
@@ -340,6 +407,8 @@ class Runtime:
             listener = transport.Listener(state["bind_host"], state["port"])
         try:
             path = self.folder / "coordinator.sqlite3"
+            from .recovery import sync_identity
+            state = sync_identity(self.agent, path, state)
             if state["state"] != "initializing" and not path.is_file():
                 raise ClusterError("cluster_state_incomplete", 503)
             coordinator = Coordinator(path, self.agent.load_key(state["ca_key_name"]),
@@ -363,8 +432,8 @@ class Runtime:
                 state = self.agent.store.update(state="active", reason=None, **identity,
                     **self.agent.binding_fields(), network_id=network["network_id"], generation=network["generation"],
                     ca_certificate=network["ca_certificate"], ca_fingerprint=network["ca_fingerprint"])
-            if (state["network_id"], state["generation"], state["ca_fingerprint"]) != (
-                network["network_id"], network["generation"], network["ca_fingerprint"]
+            if (state["network_id"], state["ca_fingerprint"]) != (
+                network["network_id"], network["ca_fingerprint"]
             ):
                 raise ClusterError("cluster_state_incomplete", 503)
             cert = self.agent.cert_path(state["server_key_name"], network["server_certificate"])
@@ -382,6 +451,12 @@ class Runtime:
     def action(self, name, body):
         if self.agent is None:
             raise ClusterError("cluster_unavailable", 503)
+        if self.coordinator and name not in {"nodes", "enrollments", "revoke", "recovery", "recovery/resume",
+                                           "recovery/reset", "backups"}:
+            from . import db, recovery
+            with db.transaction(self.coordinator.path, write=False) as conn:
+                if recovery.is_recovering(conn):
+                    raise ClusterError("coordinator_recovering", 503)
         if name == "execution":
             return self.execution_status()
         if name in {"clone/rejoin", "clone/confirm-original"} and not body:
@@ -393,11 +468,25 @@ class Runtime:
             raise ClusterError("clone_suspected", 409)
         if self.awaiting_session:
             raise ClusterError("session_conflict", 409)
-        if name in {"network", "join"}:
+        if name == "drain":
+            return operations.drain(self, body)
+        if name == "renew-tls":
+            return operations.renew_tls(self, body)
+        if re.fullmatch(r"placement/trajectory/[0-9a-f]{32}", name) and self.inventory:
+            from .artifact_scanners import trajectory_item
+            try:
+                asset = trajectory_item(self.inventory, name.rsplit("/", 1)[1])["asset"]
+            except (ValueError, OSError):
+                raise ClusterError("unknown_asset",404) from None
+            return {k: asset[k] for k in ("asset_id","bytes","kind","dependencies")}
+        if name in {"recovery", "backups", "backup", "recovery/resume", "recovery/reset", "recovery/resolve"}:
+            from .recovery import local_action
+            return local_action(self, name, body)
+        if name in {"network", "join", "rejoin"}:
             with self.lock:
                 if name == "network":
                     return self._network(body)
-                result = self.agent.join(body)
+                result = self.agent.join(body, rejoin=True) if name == "rejoin" else self.agent.join(body)
                 self.failure = None
                 self.wake.set()
                 return result
@@ -416,6 +505,12 @@ class Runtime:
         if name in {"cache", "cache/settings", "cache/remove"} and self.cache:
             if name == "cache":
                 return {**self.cache.status(), "available_bytes": self.transfers.available()}
+            if name == "cache/settings" and set(body) in ({"auto_cleanup"}, {"auto_cleanup","cache_max_bytes"}):
+                if type(body["auto_cleanup"]) is not bool:
+                    raise ClusterError("invalid_request")
+                result = self.cache.settings(body.get("cache_max_bytes", self.agent.store.read().get("cache_max_bytes")), body["auto_cleanup"])
+                self.transfers.wake()
+                return result
             key = "asset_id" if name == "cache/remove" else "cache_max_bytes"
             if set(body) != {key}:
                 raise ClusterError("invalid_request")
@@ -441,6 +536,13 @@ class Runtime:
             query = body["query"]
             return self.agent.relay("/v1/jobs" + ("?" + query if query else ""))
         if re.fullmatch(r"jobs/[0-9a-f]{32}(/cancel|/retry)?", name):
+            if name.endswith("/cancel"):
+                from .recovery import cancel
+                return cancel(self, name.split("/")[1], body)
+            if name.endswith("/retry"):
+                with self.agent.lock:
+                    operations.repin_for_retry(self.agent, [name.split("/")[1]])
+                    return self.agent.relay("/v1/" + name, {"protocol_version": 1, **body})
             return self.agent.relay("/v1/" + name, {"protocol_version": 1, **body} if name.count("/") == 2 else None)
         if re.fullmatch(r"submissions/[0-9a-f]{32}/resend", name) and not body:
             from . import submitter

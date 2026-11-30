@@ -2,7 +2,7 @@
   "use strict";
   const container = document.getElementById("cluster-nodes");
   const kinds = {dataset: "데이터셋", collection: "묶음 버전", training_result: "학습 결과",
-    generation_result: "생성 결과", trajectory: "궤적", training: "학습 이력", generation: "생성 이력"};
+    training_curve: "학습 곡선", generation_result: "생성 결과", trajectory: "궤적", training: "학습 이력", generation: "생성 이력"};
   const scopes = {generation: "웹 생성", project_dataset: "프로젝트 데이터", sample_dataset: "예제 데이터",
     collection: "묶음 버전", training: "웹 학습", stage9_model: "기존 모델"};
   const states = {queued: "대기", running: "진행 중", done: "완료", failed: "실패", cancelled: "취소",
@@ -242,7 +242,7 @@
     const tabs = el("nav", null, "generation-modes");
     const tab = link("공유 목록", "#cluster/catalog");
     tab.setAttribute("aria-current", "page");
-    tabs.append(link("노드", "#cluster"), tab, link("전송", "#cluster/transfers"), link("작업", "#cluster/jobs"));
+    tabs.append(link("노드", "#cluster"), tab, link("작업", "#cluster/jobs"), link("전송", "#cluster/transfers"));
     v.alert = el("p");
     v.alert.setAttribute("role", "status");
     v.main = el("div", null, "cluster-content");

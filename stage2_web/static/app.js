@@ -1084,6 +1084,8 @@ async function submitJob() {
   setError("submit-error", "");
   try {
     const request = payload();
+    const remote = window.ClusterPlacement?.intercept(get("run"), request);
+    if (remote) return await remote;
     state.posting = true;
     sync();
     get("run").querySelector("span").textContent = "작업 등록 중…";
@@ -1576,6 +1578,7 @@ function route() {
   const batch = page === "#workspace" && mode === "batch";
   get("workspace").hidden = !workspace;
   get("single-generation").hidden = !workspace || batch;
+  if (workspace && !batch) window.ClusterPlacement?.mount(get("run"), "generate");
   get("batch-generation").hidden = !batch;
   get("history").hidden = !history;
   get("dataset-collections").hidden = !collections;

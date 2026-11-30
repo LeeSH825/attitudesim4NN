@@ -1,0 +1,8 @@
+# Test-only dependencies for the browser end-to-end tests (stage 6).
+# Install them into a separate virtual environment, never into the app .venv:
+#   python -m venv .venv-browser
+#   <venv python> -m pip install -r requirements-dev.txt
+#   <venv python> -m playwright install chromium
+# The CI tests workflow installs the same file.
+greenlet==3.5.6
+playwright==1.65.2

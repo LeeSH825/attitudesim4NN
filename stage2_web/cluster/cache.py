@@ -28,6 +28,16 @@ CREATE TABLE cache_leases (
     PRIMARY KEY(asset_id,lease_id));
 """
 
+PROTECTED_INPUTS = """
+WITH RECURSIVE protected(id) AS (
+                    SELECT asset_id FROM cache_leases UNION SELECT asset_id FROM job_inputs
+                    UNION SELECT m.asset_id FROM transfer_members m JOIN transfer_requests r USING(request_id) WHERE r.state='preparing'
+                    UNION SELECT input.value FROM execution_inbox i, json_each(i.spec,'$.inputs') input
+                    WHERE i.state NOT IN ('succeeded','failed','cancelled','stale')
+                    UNION SELECT child.value FROM protected p JOIN cache_entries e ON e.asset_id=p.id,
+                    json_each(e.dependencies) child)
+"""
+
 
 def _rename(source, target):
     for delay in (*LOCK_DELAYS, None):
@@ -259,7 +269,7 @@ class VerifiedCache:
             with self.lock:
                 result = self._acquire(asset_id, kind, stack)
                 root, info, dependencies = result
-                if dependencies:
+                if dependencies and info.get("kind") != "generation_result":
                     if info.get("kind") != "collection":
                         raise FileNotFoundError
                     for dep in set(dependencies.values()):
@@ -289,6 +299,7 @@ class VerifiedCache:
                 token = uuid.uuid4().hex
                 with db.transaction(self.db_path) as conn:
                     conn.execute("INSERT INTO cache_leases VALUES (?,?)", (token, key))
+                    conn.execute("INSERT OR REPLACE INTO cache_usage VALUES(?,?)", (key,time.time()))
                 stack.callback(self._release, token)
                 origin = json.loads(row["origin"])
                 info = dict(id="asset:" + key, asset_id=key, label=origin.get("display_name") or key,
@@ -307,7 +318,7 @@ class VerifiedCache:
                     asset_id=key, kind=item["kind"])
         if item["kind"] == "training_result":
             info["origin"] = item["origin"]
-        if item["kind"] == "dataset" and root.is_relative_to(self.store.jobs):
+        if item["kind"] in ("dataset", "generation_result") and root.is_relative_to(self.store.jobs):
             try:
                 stack.enter_context(self.store.read_record(item["local_id"]))
             except KeyError:
@@ -337,13 +348,15 @@ class VerifiedCache:
     def local_ids(self):
         return [key for key in self.candidate_ids() if self.is_local(key)]
 
-    def remove(self, asset_id):
+    def remove(self, asset_id, *, reason=None):
         if not is_digest(asset_id):
             raise ClusterError("invalid_request")
         with self.lock, db.transaction(self.db_path) as conn:
             row = conn.execute("SELECT state FROM cache_entries WHERE asset_id=?", (asset_id,)).fetchone()
             if not row or row[0] == "publishing":
                 raise ClusterError("unknown_asset", 404)
+            if reason and conn.execute(PROTECTED_INPUTS + "SELECT 1 FROM protected WHERE id=?", (asset_id,)).fetchone():
+                return
             if conn.execute("SELECT 1 FROM cache_leases WHERE asset_id=?", (asset_id,)).fetchone():
                 raise ClusterError("asset_in_use", 409)
             root = self._folder(f"objects/{asset_id}")
@@ -355,28 +368,56 @@ class VerifiedCache:
             for retired in self._folder("quarantine").glob(asset_id + "-*"):
                 _clean(retired)
             conn.execute("DELETE FROM cache_entries WHERE asset_id=?", (asset_id,))
+            if reason:
+                conn.execute("INSERT INTO cache_evictions VALUES(?,?,?)", (asset_id,reason,time.time()))
+                conn.execute("DELETE FROM cache_evictions WHERE rowid <= (SELECT MAX(rowid)-200 FROM cache_evictions)")
         return {"asset_id": asset_id, "state": "removed"}
 
-    def settings(self, cache_max_bytes):
+    def settings(self, cache_max_bytes, auto_cleanup=None):
         if cache_max_bytes is not None and (type(cache_max_bytes) is not int or not 0 <= cache_max_bytes < 2**63):
             raise ClusterError("invalid_request")
-        self.agent.store.update(cache_max_bytes=cache_max_bytes)
-        return {"cache_max_bytes": cache_max_bytes}
+        if auto_cleanup is not None and type(auto_cleanup) is not bool:
+            raise ClusterError("invalid_request")
+        self.agent.store.update(cache_max_bytes=cache_max_bytes, **({} if auto_cleanup is None else {"auto_cleanup":auto_cleanup}))
+        self.trim()
+        return {"cache_max_bytes":cache_max_bytes, "auto_cleanup":self.agent.store.read().get("auto_cleanup",True)}
 
-    def available(self):
+    def _available(self):
         available = shutil.disk_usage(self.root).free - DISK_RESERVE
         limit = self.agent.store.read().get("cache_max_bytes")
         if limit is not None:
             with db.transaction(self.db_path, write=False) as conn:
                 used, = conn.execute("SELECT COALESCE(SUM(bytes),0) FROM cache_entries WHERE state='verified'").fetchone()
             available = min(available, limit - used)
-        return max(0, available)
+        return available
+
+    def available(self):
+        return max(0, self._available())
+
+    def trim(self, required=0):
+        settings = self.agent.store.read()
+        if not settings.get("auto_cleanup", True) or (not required and settings.get("cache_max_bytes") is None):
+            return
+        with self.lock:
+            if self._available() >= required:
+                return
+            with db.transaction(self.db_path, write=False) as conn:
+                candidates = [r[0] for r in conn.execute(PROTECTED_INPUTS + """SELECT e.asset_id FROM cache_entries e LEFT JOIN cache_usage u USING(asset_id)
+                    WHERE state='verified' AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id=e.asset_id)
+                    ORDER BY COALESCE(u.last_used,e.verified_at),e.asset_id""")]
+            reason = "transfer_space" if required else "cache_limit"
+            for key in candidates:
+                self.remove(key, reason=reason)
+                if self._available() >= required:
+                    break
 
     def status(self):
         with db.transaction(self.db_path, write=False) as conn:
+            evictions = [dict(r) for r in conn.execute("SELECT * FROM cache_evictions ORDER BY rowid DESC")]
             rows = conn.execute("""SELECT e.*, (SELECT count(*) FROM cache_leases l WHERE l.asset_id=e.asset_id)
                 AS leases FROM cache_entries e WHERE e.state != 'publishing' ORDER BY e.verified_at DESC""").fetchall()
         items = [dict(dict(r), origin=json.loads(r["origin"] or "{}"), dependencies=json.loads(r["dependencies"] or "{}"))
                  for r in rows]
-        return dict(cache_dir=str(self.root), available_bytes=self.available(), items=items,
+        return dict(available_bytes=self.available(), items=items, evictions=evictions,
+                    auto_cleanup=self.agent.store.read().get("auto_cleanup",True),
                     cache_max_bytes=self.agent.store.read().get("cache_max_bytes"))

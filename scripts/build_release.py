@@ -43,7 +43,7 @@ def reference_inputs():
 def app_files():
     files = reference_inputs()
     for pattern in ("*.md", "*.cmd", "*.ps1", "requirements.txt", "config/*.json",
-                    "stage2_web/*.py", "stage2_web/*.md", "stage2_web/static/**/*",
+                    "stage2_web/*.py", "stage2_web/cluster/*.py", "stage2_web/*.md", "stage2_web/static/**/*",
                     "env_check/*.py", "checks/*.py", "scripts/*.py", "scripts/*.ps1", "scripts/*.md",
                     "scripts/*.cmd", "orbit_update/**/*.py", "srcs/**/*.py",
                     "srcs/**/*.md", "srcs/**/*.jsonc", "srcs/**/*.json"):
@@ -68,7 +68,7 @@ def build_app(output, release):
 
 def build_installer(output, repo, tag):
     files = {"__main__.py": ROOT / "scripts/install_orbit.py"}
-    for module in ("__init__.py", "client.py", "launcher.py"):
+    for module in ("__init__.py", "client.py", "launcher.py", "deployment.py"):
         files["orbit_update/" + module] = ROOT / "orbit_update" / module
     with ZipFile(output / "Install-OrbitStudio.pyz", "w") as archive:
         for name, path in sorted(files.items()):

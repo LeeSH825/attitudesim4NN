@@ -124,6 +124,9 @@ def remote_generation(net):
         CHECK.assertEqual(node.ok("jobs/"+job)["result"],done["result"])
         history = wait_for("생성 이력 게시", lambda:view_history(net,node,"generation",{local}),60)
         CHECK.assertEqual(history[0][-1],done["result"]["assets"]["generation_result"])
+    from checks.stage6_results import verify_generation
+    verify_generation(net, done)
+    return done
 
 
 def snapshot(net, node, run_id):
@@ -239,7 +242,7 @@ def check_copy(net, aid):
     total = sum(r["bytes"] for entries in files.values() for r in entries)
     sent, received = meter(fifth,"sent"),meter(third,"received")
     CHECK.assertEqual((sent,received,meter(first,"sent"),meter(first,"received")),(total,total,0,0))
-    cache = Path(third.ok("cache")["cache_dir"]) / "objects"
+    cache = Path(third.ok("status")["cache_dir"]) / "objects"
     oracle_reads = Counter()
     for asset,entries in files.items():
         for row in entries:
@@ -279,7 +282,7 @@ def peer_train(mode, fixture, seed, report):
         try:
             wait_for("입력 전송 대기",lambda:any(e.get("phase")=="input_transfer" for e in third.ok("jobs/"+jid)["events"]),120)
             CHECK.assertEqual(training_starts(third),[])
-            CHECK.assertFalse((Path(third.ok("cache")["cache_dir"])/"objects"/aid).exists())
+            CHECK.assertFalse((Path(third.ok("status")["cache_dir"])/"objects"/aid).exists())
         finally:
             gate.unlink(missing_ok=True)
         detail = net.finish(third,jid)
@@ -302,6 +305,8 @@ def peer_train(mode, fixture, seed, report):
                 CHECK.assertEqual((r["depends_on"],cfg["pretrained_sha256"]),(rows["c2"]["local_id"],rows["c2"]["checkpoint_sha256"]))
                 CHECK.assertEqual((cfg["joint"],cfg["features"],cfg["sensor_nn"]),(False,tag=="c5",True))
         CHECK.assertTrue(rows["c2"]["dependency_only"])
+        from checks.stage6_results import verify_group
+        verify_group(net, detail)
         groups = [g["id"] for g in third.ok("/api/stage9/groups")["groups"]]
         CHECK.assertEqual(groups,[group["local_id"]])
         CHECK.assertEqual(len(detail["attempts"]),1)
@@ -361,7 +366,7 @@ def peer_train(mode, fixture, seed, report):
         CHECK.assertEqual((observation.get("kind"),observation.get("cache_file"),observation.get("checkpoint_sha256")),
                           ("split", True, model["checkpoint_sha256"]))
         report.setdefault("model_inspections",[]).append(observation)
-        cache = Path(first.ok("cache")["cache_dir"])/"objects"/model["result_asset_id"]
+        cache = Path(first.ok("status")["cache_dir"])/"objects"/model["result_asset_id"]
         CHECK.assertEqual({p.name for p in cache.iterdir()}, {"config.json","best.pt","web_result.json"})
         CHECK.assertFalse(list((first.state/"runtime/stage9").glob("*/job.json")))
         CHECK.assertFalse(list((first.state/"runs/web_stage9").glob("*/config.json")))
@@ -394,7 +399,7 @@ def peer_train(mode, fixture, seed, report):
         frozen = first.ok("jobs",net.body("train_single",aid,target=2,mode="frozen",pretrained=model_ref))["job_id"]
         final = net.finish(first,frozen)["result"]
         worker = read(second.state/"runtime/stage9"/final["local_id"]/"worker.json")
-        expected_file = Path(second.ok("cache")["cache_dir"])/"objects"/model_ref["asset_id"]/"pretrain_selected.pt"
+        expected_file = Path(second.ok("status")["cache_dir"])/"objects"/model_ref["asset_id"]/"pretrain_selected.pt"
         CHECK.assertEqual(Path(worker["pretrained_path"]),expected_file)
         CHECK.assertEqual(digest(expected_file),model_ref["sha256"])
         sensor_copy = model_copy(sensor,2,expected_file.parent)

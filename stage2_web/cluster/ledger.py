@@ -21,7 +21,7 @@ GENESIS = "00" * 32
 HASH = re.compile("[a-f0-9]{64}")
 KINDS = frozenset(("network_created", "invite_created", "invite_consumed", "invite_revoked",
                    "certificate_issued", "certificate_revoked", "node_registered",
-                   "permissions_changed", "node_revoked"))
+                   "permissions_changed", "node_revoked", "recovery_resumed", "trust_reset"))
 SCHEMA = """CREATE TABLE security_ledger(
     seq INTEGER PRIMARY KEY, entry_json BLOB NOT NULL,
     entry_sha256 TEXT NOT NULL, chain_sha256 TEXT NOT NULL);"""
@@ -124,7 +124,11 @@ def verify_chain(entries):
                 return fail("invalid_entry")
             entry_domain = (entry["network_id"], entry["generation"])
             if domain and entry_domain != domain:
-                return fail("network_or_generation")
+                if (entry["kind"] not in ("recovery_resumed", "trust_reset")
+                        or entry_domain[0] != domain[0] or entry_domain[1] <= domain[1]
+                        or (entry["kind"] == "recovery_resumed" and entry_domain[1] != domain[1] + 1)
+                        or entry["data"].get("previous_generation") != domain[1]):
+                    return fail("network_or_generation")
             domain = entry_domain
             previous = _chain(previous, digest)
             if previous != row["chain_sha256"]:

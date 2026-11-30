@@ -41,6 +41,7 @@ with (state / 'launches.txt').open('a', encoding='utf-8') as log:
         "requirements.txt": "# test environment",
         "stage2_web/__init__.py": "",
         "stage2_web/__main__.py": main,
+        "stage2_web/cluster/preflight.py": "from stage2_web.configuration import options\noptions()\n",
         "stage2_web/server.py": "def main(): pass\n",
         "stage2_web/configuration.py": "def options(): return {}\n",
         "release.json": json.dumps({"tag": tag, "repository": REPO, "models_tag": BASELINE,
@@ -202,6 +203,10 @@ class EnvironmentCacheTests(unittest.TestCase):
                 requirements.write_text("numpy==2.3.2")
                 self.assertNotEqual(launcher._environment(root, app), first)
                 self.assertEqual(run.call_count, 4)
+                for call in run.call_args_list:
+                    self.assertIsNone(call.kwargs.get("stdout"))
+                    self.assertIsNone(call.kwargs.get("stderr"))
+                    self.assertFalse(call.kwargs.get("capture_output"))
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ import uuid
 from . import artifacts, db, transport
 from .cache_validation import TransferInterrupted, cancel_on_stop, check_running, file_digest as _hash_file
 from .errors import ClusterError
-from .grants import grant_headers, sign_grant, verify_grant
+from .grants import KINDS, grant_headers, sign_grant, verify_grant
 
 
 WORKERS = 2
@@ -196,7 +196,9 @@ class TransferManager:
 
     def _request(self, asset_id):
         try:
-            with self.cache.lease(asset_id) as (_, _, dependencies):
+            with self.cache.lease(asset_id) as (_, info, dependencies):
+                if info.get("kind") not in KINDS:
+                    raise ClusterError("unsupported_kind", 403)
                 # The coordinator rechecks current read permission. The local lease also pins
                 # each member, so this plan needs no member grants or provider connections.
                 local = sorted({asset_id, *dependencies.values()})
@@ -317,9 +319,9 @@ class TransferManager:
             conn.execute("UPDATE transfer_assets SET " + ",".join(key + "=?" for key in fields)
                          + " WHERE asset_id=?", (*fields.values(), asset))
 
-    def _plan(self, root, local, exclude):
+    def _plan(self, root, local, exclude, purpose="input"):
         reply = self.agent.relay("/v1/transfers", dict(protocol_version=1, asset_id=root,
-                               purpose="input", local=local, exclude=exclude))
+                               purpose=purpose, local=local, exclude=exclude))
         self.agent.store.accept_witness(reply.get("witness"))
         plan = reply.get("plan")
         if not isinstance(plan, list) or not 1 <= len(plan) <= MAX_PLAN_ASSETS:
@@ -330,7 +332,7 @@ class TransferManager:
                     or item["asset_id"] in seen or item.get("state") not in ("local", "granted", "waiting")
                     or not isinstance(item.get("dependencies"), dict)):
                 raise ClusterError("invalid_response", 502)
-            if item.get("kind") == "collection" and any(
+            if purpose == "input" and item.get("kind") == "collection" and any(
                     not artifacts.is_digest(dep) or dep not in seen for dep in item["dependencies"].values()):
                 raise ClusterError("invalid_response", 502)
             seen.add(item["asset_id"])
@@ -570,7 +572,8 @@ class TransferManager:
                 raise ClusterError("protocol_error", 502)
             response.length = None  # Connection: close lets us detect bytes beyond the declared length.
             wire = self._read(response, size + 1)
-            record_bytes(self.path, "received", "manifest", item["provider"]["node_id"], asset, len(wire))
+            metric = "view" if item.get("grant", {}).get("purpose") == "view" else "manifest"
+            record_bytes(self.path, "received", metric, item["provider"]["node_id"], asset, len(wire))
             try:
                 if len(wire) != size:
                     raise ValueError
@@ -586,6 +589,8 @@ class TransferManager:
 
     def _reserve(self, asset, required):
         with self.condition:
+            if required > self.available():
+                self.cache.trim(required + sum(self.reservations.values()))
             available = self.available()
             if required > available:
                 raise ClusterError("insufficient_space", 409, required_bytes=required, available_bytes=available)

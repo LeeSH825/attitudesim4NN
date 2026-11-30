@@ -169,6 +169,7 @@ class Inventory:
         self.remote = None
         self.can_serve = False
         self.network_version = 0
+        self.ack_version = 0
         self.reset_for = None
         self.sync_error = None
         self.threads = []
@@ -201,10 +202,15 @@ class Inventory:
             self.cond.notify_all()
         return {"scheduled": True}
 
-    def observe_cursor(self, cursor, permissions):
+    def cursor_version(self):
+        with self.cond:
+            return self.ack_version
+
+    def observe_cursor(self, cursor, permissions, version=None):
         with self.cond:
             self.can_serve = "serve" in permissions
-            self.remote = cursor
+            if version is None or version == self.ack_version:
+                self.remote = cursor
             self.network_version += 1
             self.cond.notify_all()
 
@@ -867,11 +873,10 @@ class Inventory:
                     self.cond.wait_for(lambda: self.stop.is_set() or self.network_version != seen, 1)
 
     def _send_body(self, body):
-        # Serialize the acknowledged cursor with heartbeat observations. A heartbeat
-        # between snapshot pages can still report the preceding (or empty) epoch.
-        with self.agent.lock:
-            reply = self.agent.relay("/v1/inventory", body)
-            if body["mode"] != "snapshot" and reply.get("cursor") is not None:
-                with self.cond:
-                    self.remote = reply["cursor"]
-            return reply
+        reply = self.agent.relay("/v1/inventory", body)
+        if body["mode"] != "snapshot" and reply.get("cursor") is not None:
+            with self.cond:
+                # A heartbeat already on the wire can still report the previous cursor.
+                self.ack_version += 1
+                self.remote = reply["cursor"]
+        return reply
