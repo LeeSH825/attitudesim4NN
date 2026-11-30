@@ -2,7 +2,7 @@
   "use strict";
 
   const entries = {
-    "login-code": {"screen": "노드 · 로그인과 참가", "item": "일회용 로그인 주소 또는 코드", "text": "Windows 설치본의 로그인 파일은 설치 폴더(기본 %LOCALAPPDATA%\\OrbitStudio)의 state\\cluster-keys\\operator-login.txt이고, 소스 실행과 Linux 노드에서는 각각 실행 환경과 node.env의 ORBIT_STUDIO_CLUSTER_KEY_DIR로 지정한 폴더에 있습니다. 파일의 주소를 브라우저 주소창이나 아래 입력란에 붙여 넣으세요. 서버가 시작될 때마다 파일을 새로 쓰고, 로그인하면 파일의 주소가 바뀝니다."},
+    "login-code": {"screen": "노드 · 로그인과 참가", "item": "일회용 로그인 주소 또는 코드", "text": "Windows 설치본은 실행기로 앱을 열면 자동으로 로그인합니다. 로그인이 풀렸으면 실행 중인 앱을 실행기로 다시 여세요. Windows 설치본의 로그인 파일은 설치 폴더(기본 %LOCALAPPDATA%\\OrbitStudio)의 state\\cluster-keys\\operator-login.txt이고, 소스 실행과 Linux 노드에서는 각각 실행 환경과 node.env의 ORBIT_STUDIO_CLUSTER_KEY_DIR로 지정한 폴더에 있습니다. 파일의 주소를 브라우저 주소창이나 아래 입력란에 붙여 넣으세요. 서버가 시작될 때마다 파일을 새로 쓰고, 로그인하면 파일의 주소가 바뀝니다."},
     "login": {"screen": "노드 · 로그인과 참가", "item": "로그인", "text": "입력한 일회용 코드로 이 브라우저에서 노드 네트워크를 관리합니다."},
     "network-name": {"screen": "노드 · 로그인과 참가", "item": "네트워크 이름", "text": "참가한 PC에 표시할 네트워크 이름을 입력하세요. 예를 들어 연구실 이름을 쓸 수 있습니다."},
     "pc-label": {"screen": "노드 · 로그인과 참가", "item": "이 PC의 표시명", "text": "다른 사람이 목록에서 이 PC를 알아볼 수 있는 이름을 입력하세요."},

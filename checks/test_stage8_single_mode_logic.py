@@ -98,10 +98,15 @@ class SingleMode(ScratchTest):
 
     def test_browser_targets_current_network_roles(self):
         root_url = "http://127.0.0.1:49123/"
+        code = "A" * 43
+        node_link = root_url + "#cluster/login/" + code
+        # Members land on the node page. Other PCs log in and stay on the start page.
+        targets = {"agent": node_link, "coordinator": node_link, "unconfigured": root_url + "#login/" + code}
         for status, ready_link, expected_delay in (
-            ({"enabled": True, "role": "unconfigured"}, False, 0), (OSError(), False, 0),
-            (b"{", False, 0), ({"enabled": False}, False, 0), ({"enabled": True, "role": "agent"}, True, .5),
-            ({"enabled": True, "role": "coordinator"}, True, .5),
+            ({"enabled": True, "role": "unconfigured"}, True, .5), ({"enabled": True, "role": "unconfigured"}, False, 10),
+            ({"enabled": True, "role": "unconfigured", "key_dir_notice": "키 폴더 없음"}, False, 0),
+            (OSError(), False, 0), (b"{", False, 0), ({"enabled": False}, False, 0),
+            ({"enabled": True, "role": "agent"}, True, .5), ({"enabled": True, "role": "coordinator"}, True, .5),
             ({"enabled": True, "role": "coordinator"}, False, 10),
         ):
             with self.subTest(status=type(status).__name__, delay=expected_delay), ExitStack() as stack:
@@ -123,14 +128,14 @@ class SingleMode(ScratchTest):
                 stack.enter_context(patch.object(launcher.time, "monotonic", side_effect=lambda: now[0]))
                 link = stack.enter_context(patch.object(deployment, "login_url", return_value=None))
                 if ready_link:
-                    link.side_effect = [None, "current-link"]
+                    link.side_effect = [None, node_link]
                 opened = stack.enter_context(patch.object(launcher.webbrowser, "open"))
                 launcher._open_when_ready(proc, 49123, self.root, 1, {})
                 self.assertEqual([c.args[0] for c in opener.open.call_args_list], [root_url, root_url + "api/cluster/status"])
                 self.assertEqual(now[0], expected_delay)
                 if expected_delay == 0:
                     link.assert_not_called()
-                opened.assert_called_once_with("current-link" if ready_link else root_url)
+                opened.assert_called_once_with(targets[status["role"]] if ready_link else root_url)
 
     def test_membership_read_only_and_damaged_states(self):
         folder = self.root / "cluster"

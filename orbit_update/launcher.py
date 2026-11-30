@@ -50,6 +50,10 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+class AlreadyRunning(RuntimeError):
+    pass
+
+
 @contextmanager
 def _session(root):
     root.mkdir(parents=True, exist_ok=True)
@@ -63,7 +67,7 @@ def _session(root):
                 import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise RuntimeError("이미 Orbit Studio가 실행 중이거나 설치 중입니다.") from exc
+            raise AlreadyRunning("이미 Orbit Studio가 실행 중이거나 설치 중입니다.") from exc
         yield
 
 
@@ -194,20 +198,46 @@ def _open_when_ready(proc, port, root, started_ns, env):
     else:
         return
 
-    target = url
-    if deployment.has_network_role(opener, url):
-        deadline = time.monotonic() + 10
-        while proc.poll() is None:
-            link = deployment.login_url(root, port, started_ns, env)
-            if link:
-                target = link
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.5, remaining))
+    target = _login_target(opener, url, port, root, env, started_ns, proc)
     if proc.poll() is None:
         webbrowser.open(target)
+
+
+def _login_target(opener, url, port, root, env, started_ns, proc=None):
+    """Open the app with the one-time operator login. Network members land on the node page.
+
+    A new server writes its login file shortly after it answers, so a fresh start waits up to
+    10 s for it. Opening an app that is already running uses the current file once.
+    """
+    status = deployment.network_status(opener, url)
+    if not status or status.get("enabled") is not True or status.get("key_dir_notice"):
+        return url
+    member = status.get("role") in ("coordinator", "agent")
+    deadline = time.monotonic() + 10
+    while proc is None or proc.poll() is None:
+        link = deployment.login_url(root, port, started_ns, env)
+        if link:
+            return link if member else deployment.home_login(link)
+        remaining = deadline - time.monotonic()
+        if proc is None or remaining <= 0:
+            break
+        time.sleep(min(0.5, remaining))
+    return url
+
+
+def _open_running(root, port):
+    """Open the app that this installation is already serving, logged in when the file allows."""
+    url = f"http://127.0.0.1:{port}/"
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=1) as response:
+            if response.status != 200:
+                return False
+    except (OSError, URLError):
+        return False
+    webbrowser.open(_login_target(opener, url, port, root, _app_env(root), None))
+    print("이미 실행 중인 Orbit Studio를 엽니다.", flush=True)
+    return True
 
 
 def main(root):
@@ -244,6 +274,12 @@ def main(root):
                 except KeyboardInterrupt:
                     # The foreground server receives the same console Ctrl+C and closes its store.
                     return proc.wait()
+    except AlreadyRunning as exc:
+        # Starting again while the app runs opens it in the browser, for example after the session expired.
+        if not args.no_browser and args.port and _open_running(root, args.port):
+            return 0
+        print(exc, file=sys.stderr)
+        return 1
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         print(exc, file=sys.stderr)
         return 1

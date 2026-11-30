@@ -52,17 +52,28 @@ def preflight(root,app,python,env):
             raise RuntimeError("새 버전 사전 검사 시간 초과") from None
 
 
-def has_network_role(opener, url):
+def network_status(opener, url):
+    """Return the loopback node-network status, or None when it cannot be read."""
     try:
         with opener.open(url + "api/cluster/status", timeout=1) as response:
             status = json.load(response)
-        return (isinstance(status, dict) and status.get("enabled") is True
-                and status.get("role") in ("coordinator", "agent"))
+        return status if isinstance(status, dict) else None
     except (OSError, HTTPException, ValueError, RecursionError):
-        return False
+        return None
+
+
+def has_network_role(opener, url):
+    status = network_status(opener, url)
+    return bool(status) and status.get("enabled") is True and status.get("role") in ("coordinator", "agent")
+
+
+def home_login(link):
+    """Log in with the one-time code and stay on the start page instead of the node page."""
+    return link.replace("/#cluster/login/", "/#login/", 1)
 
 
 def login_url(root,port,started_ns,env):
+    """Return the current one-time login link; with started_ns, only one written by this start."""
     if env.get("ORBIT_STUDIO_CLUSTER_MODE") == "off":
         return None
     key_dir = Path(env.get("ORBIT_STUDIO_CLUSTER_KEY_DIR",root / "state" / "cluster-keys"))
@@ -70,7 +81,7 @@ def login_url(root,port,started_ns,env):
     prefix = f"http://127.0.0.1:{port}/#cluster/login/"
     try:
         with path.open("rb") as stream:
-            if os.fstat(stream.fileno()).st_mtime_ns < started_ns:
+            if started_ns is not None and os.fstat(stream.fileno()).st_mtime_ns < started_ns:
                 return None
             value = stream.read(512).decode("ascii").strip()
         if re.fullmatch(re.escape(prefix)+r"[A-Za-z0-9_-]{43}",value):

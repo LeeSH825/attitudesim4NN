@@ -1875,10 +1875,26 @@ function installListeners() {
   observer.observe(document.querySelector(".hero"));
   observer.observe(get("result-card"));
 }
+// 실행기가 연 #login/<일회용 코드>는 주소창에서 바로 지우고 운영자 세션으로 바꾼 뒤 시작 화면에 머문다.
+async function launcherLogin() {
+  const match = /^#login\/([A-Za-z0-9_-]{43})$/.exec(location.hash);
+  if (!match) return;
+  window.history.replaceState(window.history.state, "", location.pathname + location.search);
+  try {
+    await fetch("/api/cluster/session", {
+      method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: match[1] }),
+    });
+  } catch {
+    // 로그인하지 못해도 앱은 그대로 쓴다. 노드 네트워크 화면에서 다시 로그인할 수 있다.
+  }
+}
 async function init() {
+  const login = launcherLogin();
   paintIcons();
   installListeners();
   route();
+  await login;
   try {
     [state.options, state.spacecraftCatalog, state.stationCatalog] = await Promise.all([
       api("/api/options"), api("/api/spacecraft"), api("/api/ground-stations"),
