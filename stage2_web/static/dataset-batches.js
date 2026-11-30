@@ -190,6 +190,11 @@ window.DatasetBatches = (function datasetBatches() {
 
   function utc(iso) { return String(iso || "").replace("T", " ").replace(/(?:\.0+)?(?:Z|\+00:00)$/, " UTC"); }
 
+  function visibilityLabel(rule) {
+    const slew = rule.slew_s != null ? ` · 진입·복귀 각 ${fmt(rule.slew_s)}초` : "";
+    return `${rule.station_id} · ${fmt(rule.min_elevation_deg)}° 이상${slew}`;
+  }
+
   function renderPlan(plan) {
     const facts = [[`${fmt(plan.total_runs)}개`, "생성할 실행"], [`${fmt(plan.total_windows)}개`, "학습 시간창"], [`${fmt(plan.estimated_groups)}개`, "예상 독립 그룹"]];
     const counts = plan.estimated_split_groups;
@@ -200,6 +205,7 @@ window.DatasetBatches = (function datasetBatches() {
         <p class="hint">배정 순서 · ${esc(orderLabel(plan))}</p>` : ""}
       ${plan.estimated_bytes != null ? `<p class="hint">예상 저장 용량 ${esc(sizeText(plan.estimated_bytes))}${plan.free_bytes != null ? ` · 사용 가능 ${esc(sizeText(plan.free_bytes))}` : ""}</p>` : ""}
       ${repeat?.period_s ? `<p class="hint">첫 시나리오의 지향 반복 주기 ${fmt(repeat.period_s)}초</p>` : ""}
+      ${plan.station_visibility ? `<p class="hint">지상국 지향 조건　${esc(visibilityLabel(plan.station_visibility))}</p>` : ""}
       ${plan.warnings?.length ? `<ul class="dc-warnings">${plan.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}`;
     el("plan").hidden = false;
     el("create").textContent = `${fmt(plan.total_runs)}개 실행 생성`;
@@ -319,6 +325,7 @@ window.DatasetBatches = (function datasetBatches() {
           ["길이·간격", `실행 ${fmt(plan.duration_s)}초 · 시작 간격 ${fmt(plan.spacing_s)}초 · 창 ${fmt(plan.window_s)}초`],
           ["센서 시드", `${fmt(plan.sensor_seed)} ~ ${fmt(plan.last_sensor_seed)}`],
           ["분할 방식", orderLabel(plan)],
+          ...(plan.station_visibility ? [["지상국 지향 조건", visibilityLabel(plan.station_visibility)]] : []),
           ["분할 비율", splits.map(s => `${s} ${fmt(plan.ratios[s])}%`).join(" · ")],
           ...(plan.attitude_repeat?.period_s ? [["첫 반복 주기", `${fmt(plan.attitude_repeat.period_s)}초`]] : [])
         ].map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl></details>` : ""}

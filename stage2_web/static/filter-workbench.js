@@ -180,8 +180,11 @@ window.FilterWorkbench = (() => {
             <label class="field"><span>시계열</span><select id="fw-chart"></select></label>
             <label class="field" id="fw-component-field" hidden><span>쿼터니언 성분</span>
               <select id="fw-component">${["w", "x", "y", "z"].map((k, i) => opt(i, k, 0)).join("")}</select></label>
+            <label class="field" id="fw-angle-field" hidden><span>자세 성분</span>
+              <select id="fw-angle">${["Roll", "Pitch", "Yaw"].map((k, i) => opt(i, k, 0)).join("")}</select></label>
             <label class="field" id="fw-axis-field" hidden><span>센서 축</span>
               <select id="fw-axis">${["X", "Y", "Z"].map((k, i) => opt(i, k, 0)).join("")}</select></label>
+            <label id="fw-truth-field" hidden><input type="checkbox" id="fw-truth" checked> 참값 겹쳐 보기</label>
           </div>
           <p class="hint" id="fw-chart-note"></p>
           <canvas id="fw-canvas" role="img" aria-label="필터 시계열"></canvas>
@@ -265,7 +268,9 @@ window.FilterWorkbench = (() => {
     el("stop").addEventListener("click", () => { stopBatch = true; el("stop").disabled = true; });
     el("chart").addEventListener("change", selectChart);
     el("component").addEventListener("change", () => { setQuaternionComponent(); drawChart(); });
+    el("angle").addEventListener("change", selectChart);
     el("axis").addEventListener("change", () => { setSensorAxis(); drawChart(); });
+    el("truth").addEventListener("change", drawChart);
     el("sample").addEventListener("input", drawChart);
     new ResizeObserver(drawChart).observe(el("canvas"));
     window.addEventListener("themechange", drawChart);
@@ -977,11 +982,17 @@ window.FilterWorkbench = (() => {
           data: { t_s: v.tracking_time_s, angle: v.attitude_error_deg.slice(-trackCount) } };
       }
     }
+    const estimateLine = { key: "estimate", label: "추정 자세", color: "--plot-green" };
+    const truthLine = { key: "truth", label: "참값 (Truth)", color: "--plot-orange", truth: true, dashed: true };
+    const truthPoseLine = { ...truthLine, key: "reference", label: "참자세 (Truth)" };
+    charts.rpy = { title: "자세 Roll·Pitch·Yaw (추정·참값, °)", unit: "°",
+      note: "매초 같은 시각에 기록한 추정 자세와 참자세를 ZYX 오일러각으로 환산합니다.",
+      data: { t_s: v.time_s }, truth: v.q_true_wxyz.map(attitudeAngles), estimate: v.q_est_wxyz.map(attitudeAngles),
+      lines: [estimateLine, truthPoseLine] };
     charts.quaternion = { title: "자세 쿼터니언 (추정·참값)", unit: "",
       note: "무차원 성분입니다. 같은 자세를 나타내는 두 부호 중 참값은 직전 표본에, 추정값은 같은 시각의 참값에 가까운 부호로 표시합니다.",
       data: { t_s: v.time_s }, truth: v.q_true_wxyz, estimate: v.q_est_wxyz,
-      lines: [{ key: "reference", label: "참값", color: "--plot-orange" },
-        { key: "estimate", label: "추정", color: "--plot-green" }] };
+      lines: [estimateLine, truthPoseLine] };
     if (trackCount) {
       charts.innovation = { title: "자기장 잔차 (µT)", unit: "µT",
         note: "필터에 입력된 자력계 측정값과 갱신 직전 예측 자기장의 차이를 벡터 크기로 표시합니다.",
@@ -1009,19 +1020,20 @@ window.FilterWorkbench = (() => {
         if (s.config[key].model === "none") {
           charts[key] = { title: `${label} 원시 입력 (${unit})`, unit, sensor: samples, data: { t_s: samples.time_s },
             note: "선택한 축의 원시 측정값과 시뮬레이션 참값입니다.",
-            lines: [{ key: "raw", label: "원시", color: "--plot-blue" }, { key: "truth", label: "참값", color: "--plot-orange" }] };
+            lines: [{ key: "raw", label: "원시", color: "--plot-blue" }, truthLine] };
           continue;
         }
         charts[key] = {
           title: `${label} 보정 전후 (${unit})`, unit, sensor: samples, data: { t_s: samples.time_s },
           note: "선택한 축의 원시 측정값, 필터에 입력한 보정값, 시뮬레이션 참값입니다." + (raw ? " 처음 60초는 원시값을 사용합니다." : ""),
           lines: [{ key: "raw", label: "원시", color: "--plot-blue" }, { key: "corrected", label: "보정", color: "--plot-green" },
-            { key: "truth", label: "참값", color: "--plot-orange" }],
+            truthLine],
         };
         charts[key + "Delta"] = {
           title: `${label} 보정량 (${unit})`, unit, sensor: samples, data: { t_s: samples.time_s }, delta: true,
-          note: "선택한 축의 보정량은 보정값에서 원시 측정값을 뺀 값입니다." + (raw ? " 처음 60초의 보정량은 0입니다." : ""),
-          lines: [{ key: "delta", label: "보정량", color: "--plot-green" }],
+          note: "적용한 보정량은 보정값 − 원시값이고, 같은 시각에 참값에 도달하는 데 필요한 보정량은 참값 − 원시값입니다." + (raw ? " 처음 60초의 적용 보정량은 0입니다." : ""),
+          lines: [{ key: "delta", label: "적용한 보정량", color: "--plot-green" },
+            { ...truthLine, key: "ideal", label: "이상적 보정량 (참값 − 원시값)" }],
         };
         rmsRows.push(`<tr><th scope="row">${label} (${unit})</th><td>${number(samples.raw_rmse)}</td><td>${number(samples.corrected_rmse)}</td></tr>`);
       }
@@ -1034,6 +1046,18 @@ window.FilterWorkbench = (() => {
     }
     el("results").hidden = false;
     selectChart();
+  }
+
+  function attitudeAngles([w, x, y, z]) {
+    // Body-to-J2000, intrinsic ZYX. Match attitude_rpy_deg's zero roll at gimbal lock.
+    const r11 = w * w + x * x - y * y - z * z;
+    const r21 = 2 * (x * y + w * z);
+    const cosPitch = Math.hypot(r11, r21);
+    const pitch = Math.atan2(2 * (w * y - x * z), cosPitch);
+    const singular = cosPitch <= 1e-7 * (w * w + x * x + y * y + z * z);
+    const roll = singular ? 0 : Math.atan2(2 * (w * x + y * z), w * w - x * x - y * y + z * z);
+    const yaw = singular ? Math.atan2(2 * (w * z - x * y), w * w - x * x + y * y - z * z) : Math.atan2(r21, r11);
+    return [roll, pitch, yaw].map(rad => rad * 180 / Math.PI);
   }
 
   function setQuaternionComponent() {
@@ -1057,6 +1081,7 @@ window.FilterWorkbench = (() => {
     const axis = Number(el("axis").value);
     if (c.delta) {
       c.data.delta = c.sensor.corrected.map((row, i) => row[axis] - c.sensor.raw[i][axis]);
+      c.data.ideal = c.sensor.truth.map((row, i) => row[axis] - c.sensor.raw[i][axis]);
     } else {
       for (const { key } of c.lines) c.data[key] = c.sensor[key].map((row) => row[axis]);
     }
@@ -1070,7 +1095,16 @@ window.FilterWorkbench = (() => {
     chartTimes = c.data.t_s;
     el("canvas").setAttribute("aria-label", c.title + " 시계열 그래프");
     el("component-field").hidden = c !== charts.quaternion;
+    el("angle-field").hidden = c !== charts.rpy;
     el("axis-field").hidden = !c.sensor;
+    el("truth-field").hidden = !c.lines.some(l => l.truth);
+    if (c === charts.rpy) {
+      const axis = Number(el("angle").value);
+      c.data.reference = c.truth.map(row => row[axis]);
+      c.data.estimate = c.estimate.map(row => row[axis]);
+      c.lines = c.lines.map(l => ({ ...l, wrap: axis !== 1 }));
+      el("canvas").setAttribute("aria-label", selectedText("angle") + " 자세 (°)");
+    }
     if (c === charts.quaternion) setQuaternionComponent();
     if (c.sensor) setSensorAxis();
     el("chart-note").textContent = c.note;
@@ -1081,13 +1115,14 @@ window.FilterWorkbench = (() => {
     const c = charts[el("chart").value];
     if (!c || get("filter-workbench").hidden) return;
     const i = el("sample").valueAsNumber;
-    drawTrace(el("canvas"), c.data, c.lines, { sampleIndex: i });
+    const lines = el("truth").checked ? c.lines : c.lines.filter(l => !l.truth);
+    drawTrace(el("canvas"), c.data, lines, { sampleIndex: i });
     const time = "창 시작 후 " + number(c.data.t_s[i]) + " s";
     el("time").value = time;
-    const values = c.lines.filter(({ key }) => Number.isFinite(c.data[key][i]));
+    const values = lines.filter(({ key }) => Number.isFinite(c.data[key][i]));
     const reading = (key) => number(c.data[key][i]) + (c.unit ? " " + c.unit : "");
-    el("values").innerHTML = c.lines.map(({ key, label, color }) =>
-      `<div style="--series-color:var(${color})"><dt>${esc(label)}</dt><dd>${Number.isFinite(c.data[key][i]) ? esc(reading(key)) : "—"}</dd></div>`).join("");
+    el("values").innerHTML = lines.map(({ key, label, color, dashed }) =>
+      `<div style="--series-color:var(${color})"><dt${dashed ? ' class="fw-truth-line"' : ""}>${esc(label)}</dt><dd>${Number.isFinite(c.data[key][i]) ? esc(reading(key)) : "—"}</dd></div>`).join("");
     el("sample").setAttribute("aria-valuetext", [time, ...values.map((l) => l.label + " " + reading(l.key))].join(" · "));
   }
 

@@ -1,16 +1,19 @@
 {
   "default_history_id": "BEE1012",
+  "sync_api_url": "http://100.119.133.109:8765/api/orbit",
   "histories": [
     {
       "id": "BEE1012",
       "label": "BEE-1012",
       "norad_cat_id": 100960,
+      "source_satellite": "bee1012",
       "path": "data/tle/bee1012_tle_history_20261124.tle"
     },
     {
       "id": "UEL-Y-Sys",
       "label": "UEL-Y-Sys",
       "norad_cat_id": 100959,
+      "source_satellite": "uelysys",
       "path": "data/tle/uelysys_tle_history_20261125.tle"
     }
   ]

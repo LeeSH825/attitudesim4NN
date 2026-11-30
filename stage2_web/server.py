@@ -44,6 +44,7 @@ from .stage9_jobs import GROUP_METHODS
 from .training_index import write_training_index
 from .stage9_sources import training_source, training_sources
 from .submissions import create_training_group, submit_generation, submit_training
+from .tle_sync import DailyTleSync
 from .uploads import MAX_UPLOAD_BYTES, store_csv
 
 
@@ -59,12 +60,14 @@ class ClientError(Exception):
 
 class Handler(BaseHTTPRequestHandler):
     def __init__(self, *args, store, catalog_path=SPACECRAFT_CATALOG_PATH,
-                 ground_station_catalog_path=GROUND_STATION_CATALOG_PATH, updates=None, cluster=None, **kwargs):
+                 ground_station_catalog_path=GROUND_STATION_CATALOG_PATH, updates=None, cluster=None,
+                 tle_sync=None, **kwargs):
         self.store = store
         self.catalog_path = catalog_path
         self.ground_station_catalog_path = ground_station_catalog_path
         self.updates = updates
         self.cluster = cluster
+        self.tle_sync = tle_sync
         super().__init__(*args, **kwargs)
 
     def _json(self, status, data, *, cookie=None):
@@ -203,8 +206,14 @@ class Handler(BaseHTTPRequestHandler):
                 result = store_csv(self.rfile, self._length(MAX_UPLOAD_BYTES), self.store.uploads)
                 self._json(201, result)
                 return
+        elif path == "/api/tle-sync":
+            self._json(200, self.tle_sync.status() if self.tle_sync else {})
+            return
         elif path == "/api/options":
+            sync_status = self.tle_sync.status() if self.tle_sync else None
             presets = options(catalog_path=self.catalog_path, ground_station_catalog_path=self.ground_station_catalog_path)
+            if sync_status is not None:
+                presets["tle_sync"] = sync_status
             self._json(200, presets)
             return
         elif path == "/api/ground-stations":
@@ -600,18 +609,24 @@ def main():
                 from .cluster.web import LocalCluster
                 cluster = LocalCluster(settings, store, server.server_port)
                 startup.start(store, cluster.runtime)
-            server.RequestHandlerClass = partial(Handler, store=store, updates=updates, cluster=cluster)
+            tle_sync = DailyTleSync()
+            server.RequestHandlerClass = partial(Handler, store=store, updates=updates, cluster=cluster,
+                                                 tle_sync=tle_sync)
             print(f"Stage 2 workspace: http://127.0.0.1:{server.server_port}/", flush=True)
             try:
+                tle_sync.start()
                 server.serve_forever()
             except KeyboardInterrupt:
                 pass
             finally:
                 try:
-                    if startup:
-                        startup.close()
-                    if cluster:
-                        cluster.close()
+                    try:
+                        tle_sync.close()
+                    finally:
+                        if startup:
+                            startup.close()
+                        if cluster:
+                            cluster.close()
                 finally:
                     store.close()
 

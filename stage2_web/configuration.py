@@ -13,10 +13,13 @@ from srcs.attitude.schedule import PointingSchedule
 from srcs.attitude.targets import _command_intervals
 from srcs.configs import stage3
 from srcs.configs.actuator import ACTUATOR_CONFIG
-from srcs.configs.attitude import ATTITUDE_CONFIG, GROUND_STATION_CONFIG, SLEW_CONFIG, SUN_POINTING_CONFIG
+from srcs.configs.attitude import (
+    ATTITUDE_CONFIG, GROUND_STATION_CONFIG, SLEW_CONFIG, SUN_POINTING_CONFIG, normalize_station_visibility,
+)
 from srcs.configs.environment import DYNAMICS_CONFIG, EPHEMERIS_CONFIG, MAGNETIC_FIELD_CONFIG, SAMPLING_CONFIG
 from srcs.configs.ground_stations import (
-    GROUND_STATION_CATALOG_PATH, ground_station_settings, load_ground_station_catalog, select_ground_station_profile,
+    GROUND_STATION_CATALOG_PATH, ground_station_settings, load_ground_station_catalog, resolve_ground_stations,
+    select_ground_station_profile,
 )
 from srcs.configs.orbit import SCENARIO_CONFIG, TLE_CONFIG
 from srcs.configs.reaction_wheels import load_reaction_wheel_catalog
@@ -456,24 +459,31 @@ def _attitude(settings, duration, station_catalog):
             raise ValueError("반복할 지향 일정 또는 반작용휠 명령을 선택하세요.")
         if settings["commands"]:
             raise ValueError("목표 전환 명령은 반작용휠 모델에서 설정하세요.")
-        # Sun guidance accepts only the two Sun-pointing axes and the knot interval.
-        return {key: settings[key] for key in (*ATTITUDE_CONFIG, *SUN_POINTING_CONFIG)}
+        if settings.get("station_visibility") is None:
+            return {key: settings[key] for key in (*ATTITUDE_CONFIG, *SUN_POINTING_CONFIG)}
     _body_basis(settings["earth_axis_B"], settings["earth_roll_axis_B"])
     stations = settings["ground_stations"]
     if not isinstance(stations, dict):
         raise ValueError("ground_stations에 지상국 이름과 좌표를 입력하세요.")
-    saved = {profile["station_id"]: profile for profile in station_catalog["ground_stations"]}
+    stations = resolve_ground_stations(stations, catalog=station_catalog)
+    settings["ground_stations"] = stations
     names = {"earth", "sun"}
     for name, site in stations.items():
         if not name.strip() or name in names:
             raise ValueError("지상국 이름은 비어 있거나 기본 지향 대상과 중복될 수 없습니다.")
         _fields(site, (*GROUND_STATION_CONFIG, "latitude_deg", "longitude_deg"), name)
-        baseline = ground_station_settings(saved[name]) if name in saved else GROUND_STATION_CONFIG
-        site = {**baseline, **site}
         geodetic_position(site.get("latitude_deg"), site.get("longitude_deg"), site["height_m"])
         _body_basis(site["axis_B"], site["roll_axis_B"])
-        stations[name] = site
         names.add(name)
+    timed_slew = model != "reaction_wheels" or bool(settings["schedule_s"])
+    visibility = normalize_station_visibility(settings.get("station_visibility"), stations, timed_slew=timed_slew)
+    if visibility is not None:
+        settings["station_visibility"] = visibility
+        if model == "sun_pointing" and not settings["schedule_s"]:
+            return {key: settings[key] for key in (*ATTITUDE_CONFIG, *SUN_POINTING_CONFIG,
+                                                   "ground_stations", "station_visibility")}
+    else:
+        settings.pop("station_visibility", None)
     timeline = None
     if settings["schedule_s"]:
         timeline = PointingSchedule(settings["schedule_s"])

@@ -11,17 +11,17 @@ from datetime import datetime
 from .nearest_tle import nearest_tle_plan
 from .received_tle import received_tle_plan
 from .tle import select_tle
-from .tle_catalog import get_tle_history
+from .tle_catalog import get_tle_history, load_tle_histories
 
 if "." in __package__:
     from ..configs.actuator import resolve_actuator_config
     from ..configs.attitude import resolve_attitude_config
-    from ..configs.orbit import SCENARIO_CONFIG, TLE_CONFIG
+    from ..configs.orbit import BEE1012_TLE_PATH, SCENARIO_CONFIG, TLE_CONFIG
     from ..configs.truth import resolve_truth_config
 else:
     from configs.actuator import resolve_actuator_config
     from configs.attitude import resolve_attitude_config
-    from configs.orbit import SCENARIO_CONFIG, TLE_CONFIG
+    from configs.orbit import BEE1012_TLE_PATH, SCENARIO_CONFIG, TLE_CONFIG
     from configs.truth import resolve_truth_config
 
 
@@ -101,6 +101,10 @@ def scenario_config(
             if tle and "path" in tle:
                 raise ValueError("TLE 이력 식별자와 파일 경로 중 하나를 지정하세요.")
             history = get_tle_history(options.pop("history_id"))
+        elif not (tle and "path" in tle) and options["path"] == BEE1012_TLE_PATH:
+            default_id, histories = load_tle_histories()
+            history = histories[default_id]
+        if history is not None:
             options["path"] = history.path
             records = history.read_pairs()
         if tle and "index" in tle and "selection" not in tle:

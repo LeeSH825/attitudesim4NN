@@ -42,14 +42,15 @@ function renameStationTarget(next) {
     const previous = state.siteName;
     state.siteName = next;
     const initial = get("initial-target").value;
-    let changedTarget = initial === previous;
+    const visibility = get("visibility-station").value;
+    let changedTarget = initial === previous || (get("station-visibility-enabled").checked && visibility === previous);
     for (const row of [...state.transitions, ...state.commandRows]) {
       if (row.target === previous) {
         row.target = next;
         changedTarget = true;
       }
     }
-    renderTransitions(initial === previous ? next : initial);
+    renderTransitions(initial === previous ? next : initial, visibility === previous ? next : visibility);
     if (changedTarget) get("ground-station-status").textContent =
       `지향 설정의 대상도 변경했습니다. ${previous} → ${next}`;
   } else {
@@ -108,7 +109,8 @@ function includeTargetStations(attitude) {
   const schedule = attitude.schedule_s;
   const rows = [...(Array.isArray(schedule?.transitions) ? schedule.transitions : []),
     ...(Array.isArray(attitude.commands) ? attitude.commands : [])];
-  const names = new Set([attitude.initial_target, schedule?.initial_target, ...rows.map((row) => row?.target)]);
+  const names = new Set([attitude.initial_target, schedule?.initial_target, attitude.station_visibility?.station_id,
+    ...rows.map((row) => row?.target)]);
   for (const id of names) {
     if (typeof id !== "string" || id === "sun" || id === "earth") continue;
     const stored = state.stationCatalog.ground_stations.find((item) => item.station_id === id);

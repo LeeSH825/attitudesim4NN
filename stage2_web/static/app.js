@@ -175,6 +175,7 @@ function updateTleRecords() {
   ).join("");
   index.dataset.historyId = history.id;
   receipts.value = draft?.receipts ?? "";
+  if (state.options.tle_sync) renderTleSyncStatus(state.options.tle_sync);
   get("receipt-count").textContent =
     `기록 번호순으로 시간대를 포함한 ISO 8601 시각을 한 줄씩 입력하세요. ${history.label} 이력은 ${fmt(history.records.length)}개입니다.`;
 }
@@ -308,7 +309,8 @@ function renderForms() {
               textArea("tle-receipts", "기록 번호순 수신 시각 (UTC)", "2026-10-09T02:03:38Z", 5) +
               '<p id="receipt-count" class="hint"></p>'
             )) +
-            '<p id="tle-hint" class="hint"></p><button id="tle-use-start" type="button" class="mini-button" hidden></button>'
+            '<p id="tle-hint" class="hint"></p><button id="tle-use-start" type="button" class="mini-button" hidden></button>' +
+            '<p id="tle-sync-status" class="hint" hidden></p>'
         ) +
         sub(
           "source-elements",
@@ -458,6 +460,18 @@ function renderForms() {
         )
     ) +
     section(
+      "지상국 고도각 조건",
+      "radio",
+      '<div class="check-row">' + check("station-visibility-enabled", "위성이 최소 고도각 이상일 때 지상국 지향", !!a.station_visibility) + '</div>' +
+      (Object.hasOwn(a, "station_visibility") ? "" : hint("업데이트된 로컬 서버를 시작한 뒤 페이지를 새로고침하면 이 옵션을 사용할 수 있습니다.")) +
+      sub("station-visibility-fields",
+        grid(select("visibility-station", "조건을 적용할 지상국", []) +
+          field("visibility-min", "최소 고도각 (°)", a.station_visibility?.min_elevation_deg ?? 10, "number", 'min="0" max="90" step="any" required')) +
+        sub("visibility-slew-field", number("visibility-slew", "진입·복귀 각각의 기동 시간 (초)", a.station_visibility?.slew_s ?? 10, 0)) +
+        '<p class="hint" id="visibility-help"></p>'
+      )
+    ) +
+    section(
       "반작용휠 구동기",
       "sliders",
       '<div id="wheel-hint" class="tip">' +
@@ -479,6 +493,7 @@ function renderForms() {
         )}${hint("배열의 각 항목에 본체 기준 회전축(axis_B)을 지정하세요. 개별 휠에 입력한 제원은 위의 공통값보다 우선합니다.")}</div></div>`
     ) +
     '<button type="button" id="open-ground-station" class="mini-button">지상국 설정 열기</button>';
+  get("station-visibility-enabled").disabled = !Object.hasOwn(a, "station_visibility");
   get("wheel-list").value = JSON.stringify(v.wheels, null, 2);
   state.sensorRates = Object.fromEntries(Object.entries(truth)
     .filter(([key]) => key.endsWith("_rate_hz"))
@@ -523,7 +538,7 @@ function renderForms() {
   state.overridesEdited = false;
   state.tleDrafts = new Map();
   updateTleRecords();
-  renderTransitions(a.initial_target ?? "sun");
+  renderTransitions(a.initial_target ?? "sun", a.station_visibility?.station_id ?? stationName);
   sync();
   paintIcons(get("editor"));
 }
@@ -576,9 +591,12 @@ function commandMode() {
 function rows() {
   return commandMode() ? state.commandRows : state.transitions;
 }
-function renderTransitions(selected = get("initial-target").value) {
+function renderTransitions(selected = get("initial-target").value, visibilityStation = get("visibility-station").value) {
   const initial = get("initial-target"),
     options = targets();
+  const stations = options.filter(([key]) => key !== "sun" && key !== "earth");
+  const stationId = stations.some(([key]) => key === visibilityStation) ? visibilityStation : state.siteName;
+  get("visibility-station").innerHTML = stations.map(([key, title]) => opt(key, title, stationId)).join("");
   initial.innerHTML = options
     .map(([key, title]) => opt(key, title, selected))
     .join("");
@@ -700,6 +718,13 @@ function sync() {
   }
   show("wheel-hint", mode !== "reaction_wheels");
   show("wheel-fields", mode === "reaction_wheels");
+  const visibility = get("station-visibility-enabled").checked;
+  show("station-visibility-fields", visibility);
+  show("visibility-slew-field", !commandMode());
+  get("visibility-help").textContent = commandMode()
+    ? "선택한 지상국에서 본 위성의 고도각이 기준 이상이면 지상국 추적 명령을 보냅니다. 기준 아래로 내려가면 그 시각의 기존 목표를 추적하며, 실제 자세는 휠의 토크와 속도 한계에 따라 변합니다."
+    : "선택한 지상국에서 본 위성의 고도각이 기준 이상인 구간 안에서 지상국으로 전환한 뒤 원래 지향으로 복귀합니다. 짧은 통과에서는 두 기동 시간이 줄어듭니다." +
+      (mode === "reaction_wheels" ? " 실제 자세는 휠의 토크와 속도 한계에 따라 변합니다." : "");
   const sensorNames = [...document.querySelectorAll("#stage3-profiles legend")].map(legend => legend.textContent);
   for (const step of document.querySelectorAll(".pipeline-stage3")) step.hidden = sensorNames.length === 0;
   const duration = simDuration(),
@@ -723,6 +748,7 @@ function sync() {
     summary.push(["결과 ZIP에 센서 데이터", get("stage3-enabled").checked ? "포함" : "제외"]);
   }
   if (get("overrides").value.trim()) summary.push(["고급 설정", "재정의 적용"]);
+  if (visibility) summary.push(["지상국 지향 조건", `${get("visibility-station").selectedOptions[0]?.text ?? "—"} · ${get("visibility-min").value || "—"}° 이상`]);
   get("summary-list").innerHTML = `<dl>${summary
     .map(
       ([key, value]) => `<div class="summary-line"><dt>${esc(key)}</dt><dd>${esc(value)}</dd></div>`
@@ -763,7 +789,8 @@ function parseField(id, parse, title) {
 function validateFields() {
   const form = get("editor");
   for (const el of form.querySelectorAll("input,select,textarea")) {
-    if (el.closest("#ground-station-fields") && get("attitude-mode").value === "sun_pointing") continue;
+    if (el.closest("#ground-station-fields") && get("attitude-mode").value === "sun_pointing" &&
+        !get("station-visibility-enabled").checked) continue;
     let skip = el.disabled;
     for (let parent = el; parent !== form; parent = parent.parentElement)
       if (parent.hidden && !parent.classList.contains("panel")) skip = true;
@@ -941,12 +968,25 @@ function payload(batchTiming) {
   }
   for (const key of ["sun_axis_B", "roll_axis_B"])
     cfg.attitude[key] = triplet(get("axis-" + key).value, "본체 지향축");
-  if (mode !== "sun_pointing") {
-    for (const key of ["earth_axis_B", "earth_roll_axis_B"])
-      cfg.attitude[key] = triplet(get("axis-" + key).value, "본체 지향축");
+  if (mode !== "sun_pointing" || get("station-visibility-enabled").checked) {
     const site = readStation();
     cfg.attitude.ground_stations = { [site.station_id]: stationGeometry(site) };
     if (get("ground-station-select").value) cfg.ground_station_profile = get("ground-station-select").value;
+  }
+  if (get("station-visibility-enabled").checked) {
+    const rule = {station_id: get("visibility-station").value, min_elevation_deg: n("visibility-min")};
+    if (!commandMode()) {
+      rule.slew_s = n("visibility-slew");
+      if (!(rule.slew_s > 0)) {
+        revealField(get("visibility-slew"));
+        throw new Error("지상국 진입·복귀 기동 시간은 0초보다 커야 합니다.");
+      }
+    }
+    cfg.attitude.station_visibility = rule;
+  }
+  if (mode !== "sun_pointing") {
+    for (const key of ["earth_axis_B", "earth_roll_axis_B"])
+      cfg.attitude[key] = triplet(get("axis-" + key).value, "본체 지향축");
     const initial = get("initial-target").value;
     if (commandMode()) {
       cfg.attitude.initial_target = initial;
@@ -1325,6 +1365,9 @@ function result(job) {
   addTleProvenance(card, job.tle_record);
   const settings = previousSettings?.dataset.job === job.id ? previousSettings : runSettingsDisclosure(job.id);
   card.append(settings);
+  if (Array.isArray(summary?.station_visibility?.intervals_s)) {
+    card.append(stationVisibilityDisclosure(summary.station_visibility, job.epoch_utc_iso));
+  }
   if (focusedSetting && settings.contains(focusedSetting)) focusedSetting.focus({ preventScroll: true });
   if (failed) {
     const el = document.createElement("div");
@@ -1824,6 +1867,7 @@ async function init() {
     ]);
     state.settings = state.options.defaults;
     renderForms();
+    if (state.options.tle_sync) watchTleSync(state.options.tle_sync);
     selectTab(state.tab);
     connection(true);
     artForSettings();

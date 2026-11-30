@@ -3,8 +3,9 @@
 window.ExperimentCharts = (() => {
   const el = name => document.getElementById("ec-" + name);
   const option = (label,value) => new Option(label,value);
+  const angles = ["Roll","Pitch","Yaw"];
   const components = [
-    ["Roll", "rpy", 0], ["Pitch", "rpy", 1], ["Yaw", "rpy", 2],
+    ...angles.map((angle,i) => [angle,"rpy",i]),
     ["w", "q", 0], ["x", "q", 1], ["y", "q", 2], ["z", "q", 3],
     ...["rate","bias"].flatMap(kind => [
       ...["X","Y","Z"].map((axis,i) => [axis,kind,i,"xyz"]),
@@ -57,11 +58,18 @@ window.ExperimentCharts = (() => {
       <div class="dc-actions"><button class="button" type="button" id="ec-load">선택한 창의 그래프 보기</button>
         <button class="button secondary" type="button" id="ec-add">이 창을 Truth 비교에 추가</button></div>
       <p class="history-notice" id="ec-notice" role="status"></p><div id="ec-plots" hidden>
+        <fieldset class="fw-model-group"><legend>Truth 겹쳐 보기</legend><div class="exp-trace-options">
+          <label class="exp-choice"><input type="checkbox" id="ec-show-truth" checked><span id="ec-matching-label">표시 성분의 참값</span></label>
+          <label class="field"><span>함께 볼 참자세</span><select id="ec-attitude-overlay">
+            <option value="none">추가 안 함</option>${angles.map(a => `<option value="${a.toLowerCase()}">${a} (°)</option>`).join("")}
+          </select></label>
+        </div></fieldset>
         <details class="exp-settings"><summary>그래프 축 범위</summary>
           <form id="ec-scale-form">
             <div class="ec-scale-fields">
               ${rangeFields("x", "공통 시간축 (초)", "시작", "종료")}
               ${rangeFields("y", "자세 세로축", "최솟값", "최댓값")}
+              ${rangeFields("right", "참자세 오른쪽 축 (°)", "최솟값", "최댓값")}
               ${rangeFields("error", "오차 세로축 (°)", "최솟값", "최댓값")}
             </div>
             <div class="dc-actions"><button type="submit" class="button secondary">범위 적용</button>
@@ -92,6 +100,8 @@ window.ExperimentCharts = (() => {
     el("member").replaceChildren(...members.map(m => option(`${m.label} · ${m.epoch_utc || m.id}`,m.id)));
     el("truth-component").replaceChildren(...components.filter(c => !sensorType(c[1])).map((c,i) => option(componentTitle(c),String(i))));
     el("truth-component").onchange = draw;
+    el("show-truth").onchange = draw;
+    el("attitude-overlay").onchange = draw;
     let attitudeChoice = "0", axisChoice = 0;
     const frames = {gyro:"xyz",mag:"xyz"};
     function componentOptions() {
@@ -148,7 +158,7 @@ window.ExperimentCharts = (() => {
     };
     for (const name of ["attitude","error"]) {
       el(name).onclick = event => {
-        const bounds = focusData?.layout;
+        const bounds = focusData?.layouts?.[name];
         if (!bounds) return;
         const px = event.clientX - event.currentTarget.getBoundingClientRect().left - event.currentTarget.clientLeft;
         const ratio = Math.min(1,Math.max(0,(px - bounds.left) / (bounds.right - bounds.left)));
@@ -179,11 +189,11 @@ window.ExperimentCharts = (() => {
   function resetScale() {
     const [start,end] = focusData.windowRange;
     focusData.xRange = [start,end];
-    focusData.yRange = focusData.errorRange = null;
+    focusData.yRange = focusData.rightRange = focusData.errorRange = null;
     for (const side of ["min","max"]) {
       el("x-" + side).min = start;
       el("x-" + side).max = end;
-      el("y-" + side).value = el("error-" + side).value = "";
+      for (const key of ["y","right","error"]) el(key + "-" + side).value = "";
     }
     el("x-min").value = start;
     el("x-max").value = end;
@@ -193,8 +203,9 @@ window.ExperimentCharts = (() => {
     event.preventDefault();
     if (!focusData) return;
     const ranges = {};
-    for (const [key,title] of [["x","시간축"],["y","값 세로축"],["error","오차 세로축"]]) {
+    for (const [key,title] of [["x","시간축"],["y","값 세로축"],["right","참자세 오른쪽 축"],["error","오차 세로축"]]) {
       const low = el(key + "-min"), high = el(key + "-max");
+      if (low.closest("fieldset").disabled) continue;
       const auto = key !== "x" && low.value === "" && high.value === "";
       if (!auto && !(low.valueAsNumber < high.valueAsNumber)) {
         el("scale-notice").textContent = title + " 범위의 시작값과 끝값을 작은 값부터 입력하세요.";
@@ -204,7 +215,8 @@ window.ExperimentCharts = (() => {
     }
     focusData.xRange = ranges.x;
     focusData.yRange = ranges.y;
-    focusData.errorRange = ranges.error;
+    if ("right" in ranges) focusData.rightRange = ranges.right;
+    if ("error" in ranges) focusData.errorRange = ranges.error;
     el("scale-notice").textContent = "";
     selectTime(focusData.sampleTime);
   }
@@ -288,7 +300,12 @@ window.ExperimentCharts = (() => {
         sourceNote = "원본을 열 수 없어 평가 당시 저장한 1초 이후 참값";
       }
       if (token !== loadTicket) return;
-      focusData = {reference,traces,windowRange:[0,w.end_s-w.start_s],windowLabel:`${m.label} · 창 ${w.id}`,sourceNote};
+      const attitudeTruth = angles.map((label,idx) => {
+        const values = attitudeValues(reference,"rpy",idx);
+        return values.some(Number.isFinite) ? line(`참자세 ${label}`,"--plot-violet",reference.time_s,values,
+          {dashed:true,wrap:label !== "Pitch"}) : null;
+      });
+      focusData = {reference,attitudeTruth,traces,windowRange:[0,w.end_s-w.start_s],windowLabel:`${m.label} · 창 ${w.id}`,sourceNote};
       resetScale();
       focusData.sampleTime = traces[0]?.data.time_s[0] ?? reference.time_s[0];
       focusData.sampled = [reference,...traces.map(t => t.data)].some(d => d.source_samples > d.time_s.length);
@@ -364,7 +381,7 @@ window.ExperimentCharts = (() => {
     const styles = lines.map((s,i) => {
       const key = "series" + i;
       series[key] = s.values;
-      return {key,color:s.color,times:s.times,wrap:s.wrap,dashed:s.dashed};
+      return {key,color:s.color,times:s.times,wrap:s.wrap,dashed:s.dashed,axis:s.axis};
     });
     return drawTrace(canvas,series,styles,clock);
   }
@@ -373,32 +390,37 @@ window.ExperimentCharts = (() => {
     return removable ? `<button type="button" data-remove="${i}" title="비교에서 제거">${swatch}${esc(s.label)} ×</button>` :
       `<span>${swatch}${esc(s.label)}</span>`;
   }
-  function showValues(lines,title,errorTitle) {
+  function showValues(lines,component,errorTitle,overlay) {
     const time = focusData.sampleTime;
     const format = n => Number.isFinite(n) ? valueFormat.format(n) : "—";
+    const kind = component[1];
+    const unit = kind === "q" ? "" : kind === "rpy" ? "°" : gyroKind(kind) ? "°/s" : "µT";
     const rows = lines.map(s => {
       const i = closestIndex(s.times,time);
       const index = Math.abs(s.times[i]-time) < 1e-8 ? i : -1;
       const error = errorTitle ? `<td>${format(s.errors?.[index])}</td>` : "";
-      return `<tr><th scope="row">${esc(s.label)}</th><td>${format(s.values[index])}</td>${error}</tr>`;
+      const suffix = overlay && Number.isFinite(s.values[index]) ? (s === overlay ? "°" : unit) : "";
+      return `<tr><th scope="row">${esc(s.label)}</th><td>${format(s.values[index])}${suffix ? " " + suffix : ""}</td>${error}</tr>`;
     });
     el("sample-time").min = focusData.xRange[0];
     el("sample-time").max = focusData.xRange[1];
     el("sample-time").value = time;
     el("sample-label").textContent = format(time) + "초";
-    el("value-label").textContent = title;
+    el("value-label").textContent = overlay ? "선택 시각의 값" : componentTitle(component);
     el("value-error").hidden = !errorTitle;
     el("value-error").textContent = errorTitle;
     el("values").innerHTML = rows.join("");
   }
   function attitudeValues(data,kind,idx,estimate = false) {
     const rows = kind === "rpy" ? (estimate ? data.estimate_rpy_deg : data.truth_rpy_deg) : (estimate ? data.q_est_wxyz : data.q_true_wxyz);
-    return rows.map(row => row[idx]);
+    return rows?.map(row => row?.[idx] ?? null) ?? [];
   }
   function attitudeLines([label,kind,idx]) {
     const wrap = label === "Roll" || label === "Yaw";
     const {reference,traces} = focusData;
-    const truthLine = line("참자세 (Truth)","--ink",reference.time_s,attitudeValues(reference,kind,idx),{dashed:true,wrap});
+    const values = kind === "rpy" ? focusData.attitudeTruth[idx]?.values : attitudeValues(reference,kind,idx);
+    const truthLine = values?.some(Number.isFinite)
+      ? line(`참자세 ${kind === "q" ? "Quaternion " : ""}${label} (Truth)`,"--ink",reference.time_s,values,{dashed:true,wrap}) : null;
     const lines = traces.map(({id,data}) => {
       const index = record.conditions.findIndex(c => c.id === id);
       return line(record.conditions[index].label,color(index),data.time_s,attitudeValues(data,kind,idx,true),
@@ -423,8 +445,9 @@ window.ExperimentCharts = (() => {
     const degrees = rows => rows.map(row => Number.isFinite(row?.[idx]) ? row[idx] * (180/Math.PI) : null);
     const truth = rate ? source?.gyro_true_rad_s : source?.bias_true_rad_s;
     const truthLabel = rate ? (euler ? "참 " + label + " 변화율 (Truth)" : "참각속도 (Truth)") : "센서 물리 바이어스 (Truth)";
-    const truthLine = truth?.length ? line(truthLabel,
-      "--ink",grid,degrees(truth),{dashed:true}) : null;
+    const truthValues = truth && degrees(truth);
+    const truthLine = truthValues?.some(Number.isFinite) ? line(truthLabel,
+      "--ink",grid,truthValues,{dashed:true}) : null;
     if (rate && source?.gyro_raw_rad_s?.length) {
       lines.push(line(euler ? "원시 자이로 환산" : "원시 자이로","--muted",grid,degrees(source.gyro_raw_rad_s)));
     }
@@ -453,12 +476,21 @@ window.ExperimentCharts = (() => {
     if (mag.chart?.kind === kind && mag.chart.idx === idx && mag.chart.frame === frame) return mag.chart;
     const field = kind === "magField", physical = kind === "magBias";
     const atFrame = data => frame === "inertial" ? data?.inertial : data;
-    const axis = rows => rows.map(row => row[idx]);
+    const axis = rows => rows.map(row => row?.[idx] ?? null);
     const source = atFrame(mag.source);
     const times = source?.mag_time_s;
-    const truthRows = field ? source?.mag_true_uT : physical ? source?.bias_true_uT : null;
-    const truthLine = truthRows?.length ? line(field ? "참자기장 (Truth)" : "자력계 물리 바이어스 (Truth)",
-      "--ink",times,axis(truthRows),{dashed:true}) : null;
+    const truthRows = physical ? source?.bias_true_uT : source?.mag_true_uT;
+    let truthValues = truthRows && axis(truthRows);
+    let truthLabel = physical ? "자력계 물리 바이어스 (Truth)" : "참자기장 (Truth)";
+    if (kind === "magCorrection") {
+      truthLabel = "이상적 보정량 (원시 − 참자기장)";
+      truthValues = truthValues?.map((value,i) => {
+        const raw = source.mag_raw_uT?.[i]?.[idx];
+        return Number.isFinite(value) && Number.isFinite(raw) ? raw - value : null;
+      });
+    }
+    const truthLine = truthValues?.some(Number.isFinite)
+      ? line(truthLabel,"--ink",times,truthValues,{dashed:true}) : null;
     const lines = [], unavailable = [];
     if (field && source?.mag_raw_uT?.length) lines.push(line("원시 자력계","--muted",times,axis(source.mag_raw_uT)));
     if (!physical) {
@@ -475,8 +507,24 @@ window.ExperimentCharts = (() => {
       if (truthLine) for (const s of lines) s.errors = axisErrors(s,truthLine);
     }
     mag.chart = {kind,idx,frame,lines,truthLine,unavailable,grid:lines[0]?.times ?? times,
-      errorTitle:field && truthLine ? "축별 자기장 오차 (측정·필터 입력 − 참값, µT)" : ""};
+      errorTitle:!truthLine || physical ? "" : field ? "축별 자기장 오차 (측정·필터 입력 − 참값, µT)" : "보정량 오차 (NN − 이상적 보정량, µT)"};
     return mag.chart;
+  }
+  function truthOverlays([,kind,idx],truthLine,pending) {
+    const toggle = el("show-truth"), picker = el("attitude-overlay");
+    toggle.disabled = !truthLine;
+    el("matching-label").textContent = truthLine?.label ?? (pending ? "성분 참값 확인 중…" : "이 성분의 참값 없음");
+    for (const [i,truth] of focusData.attitudeTruth.entries()) {
+      const opt = picker.options[i + 1];
+      opt.disabled = !truth || (kind === "rpy" && idx === i);
+      if (opt.disabled && opt.selected) picker.value = "none";
+    }
+    picker.disabled = !Array.from(picker.options).slice(1).some(o => !o.disabled);
+    const selectedTruth = focusData.attitudeTruth[picker.selectedIndex - 1];
+    const rightAxis = kind !== "rpy";
+    const overlay = selectedTruth && {...selectedTruth,axis:rightAxis ? "right" : "left",axisLabel:angles[picker.selectedIndex - 1] + " (°)",
+      label:`${selectedTruth.label} (°${rightAxis ? ", 오른쪽 축" : ""})`};
+    return {matching:toggle.checked ? truthLine : null,overlay};
   }
   function drawFocus(component) {
     const [,kind,,frame] = component, type = sensorType(kind), gyro = type === "gyro", euler = frame === "rpy";
@@ -485,23 +533,31 @@ window.ExperimentCharts = (() => {
     const chart = type === "mag" ? magLines(component) : gyro ? gyroLines(component) : attitudeLines(component);
     const {lines,truthLine,grid,errorTitle,unavailable,missingFrame} = chart;
     const title = componentTitle(component);
-    const display = truthLine ? [truthLine,...lines] : lines;
+    const {matching,overlay} = truthOverlays(component,truthLine,focusData[type]?.pending);
+    const rightAxis = overlay?.axis === "right";
+    const display = [matching,...lines,overlay].filter(Boolean);
+    const plotted = [...lines,matching,overlay].filter(Boolean);
     const errors = lines.filter(s => s.errors).map(s => line(s.label,s.color,s.times,s.errors));
     el("legend").innerHTML = display.map((s,i) => legend(s,i)).join("");
     el("attitude-label").textContent = title;
-    el("y-label").textContent = title + " 세로축";
+    el("y-label").textContent = title + (rightAxis ? " 왼쪽 축" : " 세로축");
+    const rightScale = el("right-label").parentElement;
+    rightScale.disabled = rightScale.hidden = !rightAxis;
     el("error-label").textContent = type === "mag" ? "축별 오차 세로축 (µT)" : gyro ? "축별 오차 세로축 (°/s)" : "오차 세로축 (°)";
-    el("error-label").parentElement.hidden = !errorTitle;
+    el("error-label").parentElement.disabled = el("error-label").parentElement.hidden = !errorTitle;
     el("error-block").hidden = !errorTitle;
     el("error-heading").textContent = errorTitle;
     el("attitude").hidden = !display.length;
-    focusData.cursorGrid = grid;
-    focusData.truthGrid = truthLine?.times;
+    focusData.cursorGrid = grid?.length ? grid : overlay?.times;
+    focusData.truthGrid = matching?.times ?? overlay?.times;
     const clock = {shadeUntil:record.common_start_s,xRange:focusData.xRange,cursorTime:focusData.sampleTime};
-    focusData.layout = plot(el("attitude"),truthLine ? [...lines,truthLine] : lines,{...clock,yRange:focusData.yRange});
-    if (errorTitle) plot(el("error"),errors,{...clock,yRange:focusData.errorRange});
+    focusData.layouts = {
+      attitude: plot(el("attitude"),plotted,{...clock,yRange:focusData.yRange,
+        rightYRange:focusData.rightRange,rightAxisLabel:overlay?.axisLabel}),
+      error: errorTitle ? plot(el("error"),errors,{...clock,yRange:focusData.errorRange}) : null
+    };
     el("sample-time").step = (gyro && !euler) || !Number.isInteger(focusData.xRange[0]) ? "any" : "1";
-    showValues(display,title,errorTitle);
+    showValues(display,component,errorTitle,overlay);
     const notes = [];
     const {reference,windowLabel,sourceNote} = focusData;
     let origin = `${sourceNote} · ${reference.source_samples ?? reference.time_s.length}개 표본`;
@@ -515,11 +571,11 @@ window.ExperimentCharts = (() => {
         if (source && !truthLine) notes.push("이 창의 물리 바이어스 참값을 확인할 수 없습니다.");
       }
       if (kind === "magCorrection") {
-        notes.push("Mag NN이 적용된 구간에서 원시 측정값에서 보정 후 필터 입력을 뺀 값입니다.");
+        notes.push("Mag NN 보정량은 보정이 적용된 시각의 원시 측정값 − 필터 입력입니다. 이상적 보정량은 같은 시각의 원시 측정값 − 참자기장입니다.");
         if (!focusData.traces.length) notes.push("Mag NN을 사용한 기법을 선택하세요.");
       }
       if (frame === "inertial") notes.push(kind === "magBias" ? "바이어스 참값을 같은 시각의 참자세로 관성계에 회전했습니다."
-        : kind === "magCorrection" ? "각 기법의 보정량을 같은 시각의 추정 자세로 관성계에 회전했습니다."
+        : kind === "magCorrection" ? "이상적 보정량은 참자세로, 각 기법의 보정량은 해당 기법의 추정 자세로 관성계에 회전했습니다."
         : "원시 측정값과 참값은 참자세로, 각 필터 입력은 해당 기법의 추정 자세로 관성계에 회전했습니다.");
       if (data.pending) notes.push("자력계 시계열을 불러오는 중…");
       if (unavailable.length) notes.push(unavailable.join(", ") + (kind === "magCorrection" ? " · Mag NN 적용 표본 없음" : " · 자기장 입력 표본 없음"));
@@ -541,6 +597,7 @@ window.ExperimentCharts = (() => {
       if (missingFrame.length) notes.push(missingFrame.join(", ") + " · RPY 변환 표본 없음");
       notes.push(...data.failures);
     }
+    if (!display.length && !focusData[type]?.pending) notes.push("표시할 시계열이 없습니다.");
     el("notice").textContent = windowLabel + " · " + origin;
     el("sample-hint").textContent = !type && focusData.sampled
       ? "이 긴 시간창은 일부 표본을 표시합니다. 선택한 초의 표본이 없는 시계열은 —로 표시합니다."

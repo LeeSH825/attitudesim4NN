@@ -116,6 +116,7 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
     digest = sha256()
     estimated_bytes = 0
     repeat = None
+    station_visibility = None
     for index in range(count):
         epoch = _iso(start + timedelta(seconds=index * spacing))
         try:
@@ -129,6 +130,7 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
         estimated_bytes += replicas * _disk_estimate(cfg, window_count)
         if index == 0:
             repeat = cfg["attitude"].get("repeat")
+            station_visibility = cfg["attitude"].get("station_visibility")
         if directory is not None:
             write_json(directory / f"scenario-{index}.json", cfg)
     free = shutil.disk_usage(store.folder).free
@@ -159,6 +161,8 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
               "estimated_split_groups": {k: split_counts[k] for k in SPLITS},
               "estimated_bytes": estimated_bytes, "attitude_repeat": repeat,
               "external_sha256": external_hash, "upload_id": upload_id}
+    if station_visibility is not None:
+        result["station_visibility"] = station_visibility
     token = fingerprint([result, digest.hexdigest(), base])
     if upload_id is not None:
         base["upload_id"] = upload_id

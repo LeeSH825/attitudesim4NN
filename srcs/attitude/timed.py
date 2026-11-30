@@ -53,9 +53,15 @@ def refine_knots(knots, timeline):
             extras.extend(before[before > previous_end])
             extras.extend(after[after < next_start])
 
-    # Keep the exact simulation endpoints and the declared command times. Discard
-    # neighbouring regular knots that differ by roundoff in the recorder clock.
+    return merge_knots(knots, extras)
+
+
+def merge_knots(knots, extras):
+    """Keep exact endpoints and extra times, coalescing roundoff in the recorder clock."""
+    first, last = knots[0], knots[-1]
     extras = np.unique(extras)
+    if not len(extras):
+        return knots
     extras = extras[np.r_[True, np.diff(extras) > _tolerance(extras[1:])]]
     extras = extras[(extras - first > np.maximum(_tolerance(first), _tolerance(extras)))
                     & (last - extras > np.maximum(_tolerance(last), _tolerance(extras)))]
@@ -90,7 +96,7 @@ def _blended_quats(source, destination, progress):
 class SlewReference:
     """Time-tagged ideal orientation, angular velocity and angular acceleration."""
 
-    def __init__(self, knots, geometry, timeline):
+    def __init__(self, knots, geometry, timeline, station_override=None):
         unknown = set(timeline.targets) - geometry.names
         if unknown:
             raise ValueError(f"Unknown scheduled pointing targets {sorted(unknown)}")
@@ -110,6 +116,9 @@ class SlewReference:
                 progress = transition_progress(knots[rows], timeline.starts[i], timeline.ends[i])
                 dest = Rotation.from_matrix(geometry.frames(timeline.targets[i + 1], rows))
                 quats[rows] = _blended_quats(source, dest, progress)
+        if station_override is not None:
+            from .visibility_guidance import apply_station_frames
+            apply_station_frames(quats, geometry, *station_override)
         self.spline = RotationSpline(knots, Rotation.from_quat(quats))
         self._geometry = geometry
 

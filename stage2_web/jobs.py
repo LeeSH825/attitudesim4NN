@@ -158,6 +158,10 @@ def run_job(directory: Path, cfg: dict, external_states: tuple[np.ndarray, np.nd
         }
         if hasattr(attitude, "attitude_repeat"):
             summary["attitude_repeat"] = manifest["attitude"]["repeat"] = attitude.attitude_repeat
+        if hasattr(attitude, "station_access_intervals_s"):
+            visibility = dict(cfg["attitude"]["station_visibility"])
+            visibility["intervals_s"] = [[float(start), float(stop)] for start, stop in attitude.station_access_intervals_s]
+            summary["station_visibility"] = manifest["attitude"]["station_visibility"] = visibility
         if external_states is not None:
             manifest["prescribed_states"] = {"file": "environment/environment.npz", "arrays": ["r_I_m", "v_I_m_s"]}
         if telemetry is not None:

@@ -1,8 +1,12 @@
 """BEE-1012의 2b 자세 유도 설정. 축 벡터는 위성 본체 좌표계 성분이다."""
 
 from collections.abc import Mapping
+from math import isfinite
+from numbers import Real
 
-from .ground_stations import GROUND_STATION_CONFIG, get_ground_station_profile, ground_station_settings
+from .ground_stations import (
+    GROUND_STATION_CONFIG, get_ground_station_profile, ground_station_settings, resolve_ground_stations,
+)
 if "." in __package__:
     from ..attitude.repetition import normalize_repeat
 else:
@@ -28,7 +32,32 @@ SLEW_CONFIG = {
     "schedule_s": (),  # 전환 시작·종료 시각과 목표. 형식은 README.md 참조
     "repeat": {"mode": "once"},  # "orbit" 또는 {"mode": "period", "period_s": 초}
     "ground_stations": {_default_station["station_id"]: ground_station_settings(_default_station)},
+    "station_visibility": None,  # 선택한 지상국의 고도각으로 지향 대상을 자동 전환
 }
+
+
+def normalize_station_visibility(value, stations, *, timed_slew=True):
+    """Validate and freeze an optional ground-station elevation override."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) - {"station_id", "min_elevation_deg", "slew_s"}:
+        raise ValueError("지상국 고도각 지향 설정에는 station_id, min_elevation_deg와 선택 항목 slew_s를 지정하세요.")
+    station = value.get("station_id")
+    if not isinstance(station, str) or not isinstance(stations, Mapping) or station not in stations:
+        raise ValueError("고도각 기준을 적용할 지상국을 등록된 목록에서 선택하세요.")
+    if "." in __package__:
+        from ..attitude.visibility import validate_min_elevation
+    else:
+        from attitude.visibility import validate_min_elevation
+    elevation = validate_min_elevation(value.get("min_elevation_deg"))
+    normalized = {"station_id": station, "min_elevation_deg": elevation}
+    if not timed_slew:
+        return normalized
+    slew = value.get("slew_s", 10.0)
+    if isinstance(slew, bool) or not isinstance(slew, Real) or not isfinite(slew) or slew <= 0:
+        raise ValueError("고도각 지향 전환 시간은 유한한 양수(초)여야 합니다.")
+    normalized["slew_s"] = float(slew)
+    return normalized
 
 
 def resolve_attitude_config(cfg=None):
@@ -45,7 +74,8 @@ def resolve_attitude_config(cfg=None):
         if model == "sun_pointing" and schedule is not None and len(schedule):
             model = "scheduled_pointing"
         options = SUN_POINTING_CONFIG.copy()
-        if model != "sun_pointing":
+        use_visibility = overrides.get("station_visibility") is not None
+        if model != "sun_pointing" or use_visibility:
             options.update(SLEW_CONFIG)
         options.update(overrides)
         if schedule is not None:
@@ -68,20 +98,21 @@ def resolve_attitude_config(cfg=None):
             raise ValueError("지향을 반복하려면 전환 일정 또는 반작용휠 명령을 선택하세요.")
         else:
             options["repeat"] = repeat
-        if model == "sun_pointing":
+        visibility = options.pop("station_visibility", None)
+        if model == "sun_pointing" and not use_visibility:
             for key in ("commands", "schedule_s", "ground_stations"):
                 options.pop(key, None)
         else:
-            stations = options["ground_stations"]
-            if not isinstance(stations, Mapping) or not all(isinstance(site, Mapping) for site in stations.values()):
-                raise ValueError("ground_stations must map each station name to its settings")
+            stations = resolve_ground_stations(options["ground_stations"])
+            options["ground_stations"] = stations
             if instant_commands:
                 options.pop("schedule_s", None)
                 target = options["initial_target"]
                 if not isinstance(target, str) or (target not in ("sun", "earth") and target not in stations):
                     raise ValueError("초기 지향 대상은 태양(sun), 지구(earth) 또는 등록한 지상국 이름이어야 합니다.")
-            # Persist the actual antenna axes and site height for run.json replay.
-            options["ground_stations"] = {name: {**GROUND_STATION_CONFIG, **site} for name, site in stations.items()}
+            if visibility is not None:
+                options["station_visibility"] = normalize_station_visibility(
+                    visibility, stations, timed_slew=not instant_commands)
     else:
         raise ValueError("Unknown attitude.model. Choose sun_pointing, scheduled_pointing, reaction_wheels or a function")
 

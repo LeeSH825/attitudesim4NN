@@ -24,6 +24,8 @@ const savedSettingLabels = {
   earth_axis_B: "지구 지향축 (본체 XYZ)", earth_roll_axis_B: "지구 지향 롤축 (본체 XYZ)",
   schedule_s: "지향 전환 일정", commands: "지향 명령", initial_target: "초기 지향 대상", target: "지향 대상",
   repeat: "지향 일정 반복", mode: "방식", period_s: "반복 주기 (초)",
+  station_visibility: "지상국 고도각 조건", station_id: "지상국 식별자",
+  min_elevation_deg: "최소 고도각 (°)", slew_s: "진입·복귀 각각의 기동 시간 (초)",
   start_s: "시작 (s)", end_s: "종료 (s)", time_s: "명령 시각 (s)",
   ground_station_profile: "선택한 지상국 식별자", ground_stations: "실행에 설정된 지상국",
   latitude_deg: "위도 (°)", longitude_deg: "경도 (°)",
@@ -42,6 +44,48 @@ const savedSettingLabels = {
   noise_scale: "백색 잡음 배율", profiles: "센서 프로파일", sensors: "센서별 설정",
   gyro: "Gyro · 자이로", mag: "Mag · 자력계", profile: "프로파일", use_temperature: "온도 효과 적용",
 };
+
+function stationVisibilityDisclosure(rule, epochUtc) {
+  const intervals = rule.intervals_s;
+  const title = `지상국 고도각 · ${rule.station_id} · ${fmt(rule.min_elevation_deg)}° 이상`;
+  if (!intervals.length) {
+    const note = document.createElement("p");
+    note.className = "history-msg";
+    note.textContent = title + " · 해당 구간 없음 (0개)";
+    return note;
+  }
+  const details = document.createElement("details");
+  details.className = "tle-provenance";
+  const pageSize = 25;
+  const pageCount = Math.ceil(intervals.length / pageSize);
+  const epochMs = Date.parse(epochUtc);
+  function timeCell(seconds) {
+    const utc = formatMissionTime(epochMs, seconds);
+    return `<td>${fmt(seconds)}초${utc ? `<small>${esc(utc)} UTC</small>` : ""}</td>`;
+  }
+  details.innerHTML = `<summary>${esc(title)} · ${fmt(intervals.length)}개 구간</summary>
+    <div class="tle-segments"><table><caption>최소 고도각 조건을 만족한 구간 (실행 시작 기준)</caption>
+    <thead><tr><th scope="col">구간</th><th scope="col">시작</th><th scope="col">종료</th></tr></thead>
+    <tbody></tbody></table></div>${pageCount > 1 ? '<div class="dc-actions"><button type="button" class="mini-button" data-step="-1">이전</button><span role="status"></span><button type="button" class="mini-button" data-step="1">다음</button></div>' : ""}`;
+  let page = 0;
+  function renderPage() {
+    const first = page * pageSize;
+    details.querySelector("tbody").innerHTML = intervals.slice(first, first + pageSize).map(([start, end], i) =>
+      `<tr><td>${fmt(first + i + 1)}</td>${timeCell(start)}${timeCell(end)}</tr>`).join("");
+    if (pageCount > 1) {
+      details.querySelector('[data-step="-1"]').disabled = page === 0;
+      details.querySelector('[data-step="1"]').disabled = page + 1 === pageCount;
+      details.querySelector('[role="status"]').textContent = `${fmt(page + 1)} / ${fmt(pageCount)}`;
+    }
+  }
+  details.addEventListener("toggle", () => {
+    if (details.open && !details.querySelector("tbody").children.length) renderPage();
+  });
+  for (const button of details.querySelectorAll("[data-step]")) {
+    button.addEventListener("click", () => { page += Number(button.dataset.step); renderPage(); });
+  }
+  return details;
+}
 
 const savedChoiceKeys = new Set(["orbit_source", "selection", "earth_gravity", "model", "target", "initial_target",
   "third_bodies", "targets", "record_positions"]);

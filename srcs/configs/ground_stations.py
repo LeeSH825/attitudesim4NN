@@ -1,5 +1,6 @@
 """Ground-station catalog for WGS 84 locations and spacecraft pointing axes."""
 
+from collections.abc import Mapping
 from copy import deepcopy
 
 from .catalog_io import catalog_name, edit_catalog, finite_number, read_catalog_document, vector3, writable_catalog
@@ -100,6 +101,25 @@ def get_ground_station_profile(station_id=None, *, path=GROUND_STATION_CATALOG_P
 def ground_station_settings(profile):
     """Return just the fields accepted by the attitude solver, as a fresh mapping."""
     return {key: deepcopy(profile[key]) for key in _STATION_FIELDS}
+
+
+def resolve_ground_stations(stations, *, catalog=None):
+    """Fill partial station settings from their registered profile or the catalog defaults."""
+    if not isinstance(stations, Mapping) or not all(isinstance(site, Mapping) for site in stations.values()):
+        raise ValueError("ground_stations must map each station name to its settings")
+    resolved = {name: deepcopy(dict(site)) for name, site in stations.items()}
+    required = set(_STATION_FIELDS)
+    partial = [name for name, site in resolved.items() if not required.issubset(site)]
+    if partial:
+        # Complete geometry is a saved run snapshot and needs no live catalog.
+        if catalog is None:
+            catalog = load_ground_station_catalog()
+        profiles = {entry["station_id"]: entry for entry in catalog["ground_stations"]}
+        defaults = _pointing_defaults(catalog.get("station_defaults", GROUND_STATION_CONFIG))
+        for name in partial:
+            baseline = ground_station_settings(profiles[name]) if name in profiles else deepcopy(defaults)
+            resolved[name] = {**baseline, **resolved[name]}
+    return resolved
 
 
 def add_ground_station_profile(profile, *, path=GROUND_STATION_CATALOG_PATH):

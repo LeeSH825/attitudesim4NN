@@ -36,18 +36,21 @@ def _knot_times(times, step):
     return knots
 
 
-def _orbit_at_knots(times, knots, r, v, sun, env):
+def _orbit_at_knots(times, knots, r, v, sun, env, sampler=None):
     # At coincident knots the interpolants reproduce r, v, and sun. Reuse the
     # source samples to avoid building full-span orbit and Sun splines.
     tolerance = 4 * np.spacing(np.maximum(1.0, np.abs(knots)))
-    if knots.shape == times.shape and np.all(np.abs(times - knots) <= tolerance):
-        return r, v, sun
-    rows = np.searchsorted(times, knots - tolerance)
-    if np.all(np.abs(times[rows] - knots) <= tolerance):
-        return r[rows], v[rows], sun[rows]
+    if sampler is None:
+        if knots.shape == times.shape and np.all(np.abs(times - knots) <= tolerance):
+            return r, v, sun
+        rows = np.searchsorted(times, knots - tolerance)
+        if np.all(np.abs(times[rows] - knots) <= tolerance):
+            return r[rows], v[rows], sun[rows]
 
-    if len(env.get("tle_reset_t_s", ())):
-        r_knots, v_knots = ResetArcSampler(env).orbit_at(knots)
+    if sampler is None and len(env.get("tle_reset_t_s", ())):
+        sampler = ResetArcSampler(env)
+    if sampler is not None:
+        r_knots, v_knots = sampler.orbit_at(knots)
     else:
         orbit = CubicHermiteSpline(times, r, v)
         r_knots = orbit(knots)
@@ -78,7 +81,7 @@ def _custom_rotations(model, options, knots, r, v, sun):
     return Rotation.from_matrix(matrices)
 
 
-def _target_attitude(model, settings, cfg, env, times, knots, vectors):
+def _target_attitude(model, settings, cfg, env, times, knots, vectors, visibility, intervals, final_visible):
     from .repetition import period_from_state
     timetable = settings.pop("schedule_s", ())
     repeat = settings.pop("repeat", None)
@@ -86,9 +89,21 @@ def _target_attitude(model, settings, cfg, env, times, knots, vectors):
     if repeat is not None:
         period = (period_from_state(vectors[0][0], vectors[1][0]) if repeat["mode"] == "orbit"
                   else repeat["period_s"])
-    if model == "reaction_wheels" and (timetable is None or len(timetable) == 0):
+    command_wheels = model == "reaction_wheels" and (timetable is None or len(timetable) == 0)
+    sampler = None
+    resets = ()
+    if intervals:
+        from .visibility import orbit_reset_sampler
+        from .visibility_guidance import access_knots
+        sampler = orbit_reset_sampler(env, times, vectors[0], vectors[1])
+        if command_wheels and sampler is not None:
+            resets = sampler.resets
+        knots = access_knots(knots, intervals, times, resets)
+    if command_wheels:
         from .actuated import make_actuated_attitude
-        r, v, sun = _orbit_at_knots(times, knots, *vectors, env=env)
+        if intervals:
+            settings["station_override"] = (visibility["station_id"], intervals, resets, final_visible)
+        r, v, sun = _orbit_at_knots(times, knots, *vectors, env=env, sampler=sampler)
         result = make_actuated_attitude(knots, r, v, sun, settings, cfg, env=env, period_s=period)
         if repeat is not None:
             result.attitude_repeat = {"mode": repeat["mode"], "period_s": period}
@@ -102,11 +117,17 @@ def _target_attitude(model, settings, cfg, env, times, knots, vectors):
     if period is not None:
         schedule = schedule.repeated_over(times[0], times[-1], period)
     knots = refine_knots(knots, schedule)
-    r, v, sun = _orbit_at_knots(times, knots, *vectors, env=env)
+    station_override = None
+    if intervals:
+        from .visibility_guidance import access_schedule
+        gate = access_schedule(intervals, times[0], times[-1], visibility["slew_s"], final_visible)
+        knots = refine_knots(knots, gate)
+        station_override = (visibility["station_id"], gate)
+    r, v, sun = _orbit_at_knots(times, knots, *vectors, env=env, sampler=sampler)
     settings.pop("commands", None)
     geometry = TargetFrames(knots, r, v, sun, env=env, **settings)
-    reference = SlewReference(knots, geometry, schedule)
-    if model == "scheduled_pointing":
+    reference = SlewReference(knots, geometry, schedule, station_override)
+    if model != "reaction_wheels":
         result = reference.spline
     else:
         from .actuated import follow_reference
@@ -137,11 +158,24 @@ def make_attitude(env, cfg=None):
     options = resolve_attitude_config(cfg)
     model = options.pop("model")
     knots = _knot_times(times, options.pop("knot_step_s"))
-    if isinstance(model, str) and model in ("scheduled_pointing", "reaction_wheels"):
-        return _target_attitude(model, options, cfg, env, times, knots, vectors)
-    r, v, sun = _orbit_at_knots(times, knots, *vectors, env=env)
-    if callable(model):
-        rotations = _custom_rotations(model, options, knots, r, v, sun)
+    visibility = options.pop("station_visibility", None) if isinstance(model, str) else None
+    intervals = []
+    final_visible = False
+    if visibility is not None:
+        from .visibility import station_access
+        station = options["ground_stations"][visibility["station_id"]]
+        intervals, final_visible = station_access(env, station, visibility["min_elevation_deg"])
+    if intervals or (isinstance(model, str) and model in ("scheduled_pointing", "reaction_wheels")):
+        result = _target_attitude(model, options, cfg, env, times, knots, vectors, visibility, intervals, final_visible)
     else:
-        rotations = Rotation.from_matrix(pointing_frames(r, v, sun, **options))
-    return RotationSpline(knots, rotations)
+        r, v, sun = _orbit_at_knots(times, knots, *vectors, env=env)
+        if callable(model):
+            rotations = _custom_rotations(model, options, knots, r, v, sun)
+        else:
+            if visibility is not None:
+                options = {key: options[key] for key in ("sun_axis_B", "roll_axis_B")}
+            rotations = Rotation.from_matrix(pointing_frames(r, v, sun, **options))
+        result = RotationSpline(knots, rotations)
+    if visibility is not None:
+        result.station_access_intervals_s = intervals
+    return result

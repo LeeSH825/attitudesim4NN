@@ -216,8 +216,17 @@ def main(root):
     parser.add_argument("--port", type=int, default=8012)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--cluster-mode", choices=("on", "off"), help=SUPPRESS)
+    parser.add_argument("--sync-tle", action="store_true", help="오늘 예정된 TLE 갱신을 확인하고 종료합니다.")
     args = parser.parse_args()
     try:
+        if args.sync_tle:
+            # The web process may already hold the launcher lock. The daily
+            # TLE operation has its own lock shared with that web process.
+            tag = _read(root / "current.json")["tag"]
+            app = _version_dir(root, tag)
+            python = _environment(root, app)
+            return subprocess.run([str(python), "-B", "-m", "stage2_web.tle_sync"],
+                                  cwd=app, env=_app_env(root)).returncode
         with _session(root):
             if args.cluster_mode:
                 print("--cluster-mode는 v1.1.1부터 쓰지 않습니다. 노드 네트워크는 앱의 «노드 네트워크» 화면에서 만들거나 참가합니다.")

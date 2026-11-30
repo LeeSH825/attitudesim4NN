@@ -9,12 +9,15 @@ from .received_tle import _availability
 from .tle import PROJECT_ROOT, _element_epoch, _tle_pairs, _utc_text
 
 if "." in __package__:
-    from ..configs.catalog_io import catalog_name, read_catalog_document
+    from ..configs.catalog_io import catalog_name, read_catalog_document, writable_catalog
+    from ..configs.paths import STATE_ROOT
 else:
-    from configs.catalog_io import catalog_name, read_catalog_document
+    from configs.catalog_io import catalog_name, read_catalog_document, writable_catalog
+    from configs.paths import STATE_ROOT
 
 
-TLE_CATALOG_PATH = PROJECT_ROOT / "config" / "tle_histories.json"
+TLE_CATALOG_PATH = writable_catalog("tle_histories.json")
+TLE_LIVE_DIR = STATE_ROOT / "data" / "tle" / "live"
 
 
 @dataclass(frozen=True)
@@ -50,11 +53,27 @@ class TLEHistory:
                 "first_available_utc": earliest, "records": records}
 
 
-def load_tle_histories():
-    catalog = read_catalog_document(TLE_CATALOG_PATH)
+def current_history_paths(live_dir):
+    pointer = Path(live_dir) / "current.json"
+    if not pointer.is_file():
+        return {}
+    paths = {}
+    for key, name in read_catalog_document(pointer)["paths"].items():
+        relative = Path(name)
+        target = (pointer.parent / relative).resolve()
+        if (relative.is_absolute() or not target.is_relative_to(pointer.parent.resolve())
+                or target.suffix != ".tle" or not target.is_file() or not target.with_suffix(".json").is_file()):
+            raise ValueError(f"{key}의 동기화된 TLE 이력 경로가 잘못되었습니다.")
+        paths[key] = target
+    return paths
+
+
+def load_tle_histories(*, catalog_path=None, live_dir=None):
+    catalog = read_catalog_document(catalog_path or TLE_CATALOG_PATH)
     if not isinstance(catalog, dict) or not isinstance(catalog.get("histories"), list):
         raise ValueError("TLE 목록 설정에 histories 배열이 필요합니다.")
     histories = {}
+    current = current_history_paths(TLE_LIVE_DIR if live_dir is None else live_dir)
     for item in catalog["histories"]:
         if not isinstance(item, dict):
             raise ValueError("TLE 이력 항목은 JSON 객체여야 합니다.")
@@ -66,7 +85,7 @@ def load_tle_histories():
         norad = item.get("norad_cat_id")
         if norad is not None and (type(norad) is not int or not 0 < norad <= 339999):
             raise ValueError(f"{key}의 NORAD 번호를 확인하세요.")
-        histories[key] = TLEHistory(key, label, (PROJECT_ROOT / path).resolve(), norad)
+        histories[key] = TLEHistory(key, label, current.get(key, (PROJECT_ROOT / path).resolve()), norad)
     default = catalog.get("default_history_id")
     if not isinstance(default, str) or default not in histories:
         raise ValueError("등록된 이력 중 하나를 default_history_id로 지정하세요.")

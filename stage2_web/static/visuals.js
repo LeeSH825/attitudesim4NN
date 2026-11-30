@@ -284,14 +284,15 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
     range.every(Number.isFinite) && range[0] < range[1];
   const zoomed = validRange(clock.xRange);
   const [minT, maxT] = zoomed ? clock.xRange : [x[0], x.at(-1)];
-  const fixedY = validRange(clock.yRange);
-  let lo = Infinity, hi = -Infinity;
-  function include(value) {
-    if (value < lo) lo = value;
-    if (value > hi) hi = value;
-  }
-  if (!fixedY) {
-    for (const { key, times, wrap } of series) {
+  function visibleYRange(linesOnAxis, fixedRange) {
+    if (!linesOnAxis.length) return null;
+    if (validRange(fixedRange)) return fixedRange;
+    let lo = Infinity, hi = -Infinity;
+    function include(value) {
+      if (value < lo) lo = value;
+      if (value > hi) hi = value;
+    }
+    for (const { key, times, wrap } of linesOnAxis) {
       const values = preview[key] || [];
       for (let i = 0; i < values.length; i++) {
         const value = values[i], time = times[i];
@@ -305,42 +306,53 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
         if (time > maxT) include(prev + (value - prev) * ((maxT - prevTime) / (time - prevTime)));
       }
     }
-    if (lo === Infinity) return;
+    if (lo === Infinity) return null;
+    const pad = (hi - lo) * 0.1 || Math.max(Math.abs(lo) * 0.000005, 0.00001);
+    return [lo - pad, hi + pad];
   }
+  const leftRange = visibleYRange(series.filter(line => line.axis !== "right"), clock.yRange);
+  const rightRange = visibleYRange(series.filter(line => line.axis === "right"), clock.rightYRange);
+  if (!leftRange && !rightRange) return;
   const bounds = {
-      l: 60,
-      r: w - 13,
-      t: 15,
-      b: h - (formatMissionTime(clock.epochMs, minT, clock.mode) ? 39 : 26),
-    },
-    pad = fixedY ? 0 : (hi - lo) * 0.1 || Math.max(Math.abs(lo) * 0.000005, 0.00001),
-    [lower, upper] = fixedY ? clock.yRange : [lo - pad, hi + pad];
+    l: 60,
+    r: w - (rightRange ? 60 : 13),
+    t: rightRange && clock.rightAxisLabel ? 24 : 15,
+    b: h - (formatMissionTime(clock.epochMs, minT, clock.mode) ? 39 : 26),
+  };
   if (bounds.r <= bounds.l || bounds.b <= bounds.t) return;
   const xx = (t) => bounds.l + (bounds.r - bounds.l) * ((t - minT) / (maxT - minT || 1)),
-    yy = (v) => bounds.b - (bounds.b - bounds.t) * ((v - lower) / (upper - lower));
+    yy = (v, range) => bounds.b - (bounds.b - bounds.t) * ((v - range[0]) / (range[1] - range[0]));
   if (clock.shadeUntil > minT) {
     ctx.fillStyle = style.getPropertyValue("--plot-shade");
     ctx.fillRect(bounds.l, bounds.t, xx(Math.min(clock.shadeUntil, maxT)) - bounds.l, bounds.b - bounds.t);
   }
   ctx.font = "10px Consolas, monospace";
   ctx.fillStyle = style.getPropertyValue("--plot-axis");
-  ctx.textAlign = "right";
+  if (rightRange && clock.rightAxisLabel) {
+    ctx.textAlign = "right";
+    ctx.fillText(clock.rightAxisLabel, w - 4, bounds.t - 11);
+  }
+  function tickLabel(range, fraction) {
+    const span = range[1] - range[0], value = range[0] + span * fraction;
+    const digits = Math.max(span < 0.01 ? 5 : span < 1 ? 3 : 1, Math.ceil(-Math.log10(span / 3)));
+    return digits <= 12 ? value.toFixed(digits) : String(value);
+  }
   for (let i = 0; i < 4; i++) {
-    const v = lower + ((upper - lower) * i) / 3,
-      py = yy(v);
+    const fraction = i / 3, py = bounds.b - (bounds.b - bounds.t) * fraction;
     ctx.strokeStyle = style.getPropertyValue("--plot-grid");
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(bounds.l, py);
     ctx.lineTo(bounds.r, py);
     ctx.stroke();
-    const span = upper - lower;
-    const digits = Math.max(span < 0.01 ? 5 : span < 1 ? 3 : 1, Math.ceil(-Math.log10(span / 3)));
-    ctx.fillText(
-      digits <= 12 ? v.toFixed(digits) : String(v),
-      bounds.l - 5,
-      py + 3
-    );
+    if (leftRange) {
+      ctx.textAlign = "right";
+      ctx.fillText(tickLabel(leftRange, fraction), bounds.l - 5, py + 3);
+    }
+    if (rightRange) {
+      ctx.textAlign = "left";
+      ctx.fillText(tickLabel(rightRange, fraction), bounds.r + 5, py + 3, w - bounds.r - 7);
+    }
   }
   const ticks = zoomed ? [minT, minT + (maxT - minT) / 2, maxT] : x;
   drawTimeTicks(ctx, ticks, xx, w, bounds.b, clock, style);
@@ -348,18 +360,19 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
   ctx.beginPath();
   ctx.rect(bounds.l, bounds.t, bounds.r - bounds.l, bounds.b - bounds.t);
   ctx.clip();
-  for (const { key, color, times, wrap, dashed = false } of series) {
+  for (const { key, color, times, wrap, axis, dashed = false } of series) {
     const values = preview[key];
-    if (!values) continue;
+    const range = axis === "right" ? rightRange : leftRange;
+    if (!values || !range) continue;
     if (dashed) ctx.setLineDash([6, 4]);
     ctx.beginPath();
     values.forEach((value, index) => {
       if (!Number.isFinite(value)) return;
       const previous = values[index - 1];
       if (!Number.isFinite(previous) || (wrap && Math.abs(value - previous) > 180)) {
-        ctx.moveTo(xx(times[index]), yy(value));
+        ctx.moveTo(xx(times[index]), yy(value, range));
       } else {
-        ctx.lineTo(xx(times[index]), yy(value));
+        ctx.lineTo(xx(times[index]), yy(value, range));
       }
     });
     ctx.strokeStyle = color;
@@ -379,12 +392,13 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
     ctx.lineTo(px, bounds.b);
     ctx.stroke();
     ctx.setLineDash([]);
-    for (const { key, color, times } of series) {
+    for (const { key, color, times, axis } of series) {
       const index = times === x && x[i] === cursor ? i : times.indexOf(cursor);
       const value = preview[key]?.[index];
-      if (!Number.isFinite(value)) continue;
+      const range = axis === "right" ? rightRange : leftRange;
+      if (!Number.isFinite(value) || !range) continue;
       ctx.beginPath();
-      ctx.arc(px, yy(value), 4, 0, 2 * Math.PI);
+      ctx.arc(px, yy(value, range), 4, 0, 2 * Math.PI);
       ctx.fillStyle = color;
       ctx.fill();
       ctx.strokeStyle = style.getPropertyValue("--plot-marker-edge");

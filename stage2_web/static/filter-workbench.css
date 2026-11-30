@@ -255,6 +255,12 @@
   height: 220px;
 }
 
+#fw-values .fw-truth-line::before {
+  height: 0;
+  border-top: 2px dashed var(--series-color);
+  background: none;
+}
+
 .fw-slider {
   display: flex;
   flex-wrap: wrap;

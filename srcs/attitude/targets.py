@@ -129,7 +129,7 @@ class _ScheduledReference:
 
 
 def build_reference(knots, r, v, sun, commands, *, sun_axis_B, roll_axis_B, earth_axis_B, earth_roll_axis_B,
-                    env=None, ground_stations=None, initial_target="sun", period_s=None):
+                    env=None, ground_stations=None, initial_target="sun", period_s=None, station_override=None):
     """Build independent target splines and switch between them at the commanded mission times.
 
     r, v and sun are sampled at knots in geocentric J2000 [m, m/s, m].
@@ -148,12 +148,29 @@ def build_reference(knots, r, v, sun, commands, *, sun_axis_B, roll_axis_B, eart
         validate_cycle(None, commands, period_s)
         commands = repeat_commands(commands, initial_target, knots[0], knots[-1], period_s)
     starts, targets = _command_intervals(commands, knots[0], knots[-1], catalog.names, initial_target)
+    access_windows = set()
+    reset_times = set()
+    if station_override is not None:
+        from .visibility_guidance import station_command_intervals
+        station, intervals, resets, final_visible = station_override
+        starts, targets = station_command_intervals(starts, targets, station, intervals, knots[-1], final_visible)
+        access_windows = {(station, rise, setting) for rise, setting in intervals}
+        reset_times = set(resets)
 
     def target_spline(target, start, stop):
         # Include neighbouring knots so a switch between samples is evaluated
         # inside the orbit interpolation, with rates from the same target on both sides.
         first = max(0, np.searchsorted(knots, start, side="right") - 3)
         last = min(len(knots), np.searchsorted(knots, stop, side="left") + 3)
+        if (target, start, stop) in access_windows:
+            # The access boundaries and interior were sampled explicitly, so
+            # the station spline only needs frames from inside the contact.
+            tolerance = 4 * np.spacing(np.maximum(1.0, np.abs([start, stop])))
+            first, last = np.searchsorted(knots, [start - tolerance[0], stop + tolerance[1]])
+            if stop in reset_times and (stop < knots[-1] - tolerance[1] or not final_visible):
+                # At a TLE reset the state at stop belongs to the new orbit.
+                # Extend the old station reference to its left limit instead.
+                last = np.searchsorted(knots, stop - tolerance[1])
         rows = slice(first, last)
         return RotationSpline(knots[rows], Rotation.from_matrix(catalog.frames(target, rows)))
 
