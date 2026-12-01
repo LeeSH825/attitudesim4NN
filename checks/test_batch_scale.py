@@ -197,6 +197,50 @@ class BatchScaleCases(unittest.TestCase):
         self.assertEqual(sum(v for k, v in first["counts"].items() if k != "total"), 45)
 
 
+NODE = "11111111-1111-4111-8111-111111111111"
+
+
+class RemoteBatchSpecCases(unittest.TestCase):
+    def spec(self, **params):
+        base = {"orbit_source": "elements", "duration_s": 80}
+        return {"format": "orbit-studio-job/1", "target_node_id": NODE, "kind": "generate_batch", "inputs": {},
+                "params": {"name": "묶음", "request": {"base_config": base, "count": 2}, "plan_token": "a" * 64,
+                           "total_runs": 2, "references": {"sensor.jsonc": "b" * 64}, **params}}
+
+    def test_batch_spec_and_events(self):
+        from stage2_web.cluster import jobs
+        from stage2_web.cluster.errors import ClusterError
+        jobs.validate_spec(self.spec())
+        for bad in ({"plan_token": "x"}, {"total_runs": 0}, {"request": {"count": 2}}):
+            with self.subTest(bad=bad), self.assertRaises(ClusterError):
+                jobs.validate_spec(self.spec(**bad))
+        external = self.spec()
+        external["params"]["request"]["base_config"]["orbit_source"] = "external"
+        with self.assertRaises(ClusterError):
+            jobs.validate_spec(external)
+        counts = {"total": 4, "done": 1, "failed": 0}
+        jobs._event_payload({"seq": 3, "state": "running", "progress": 25, "summary": {"batch": counts}}, "generate_batch")
+        with self.assertRaises(ClusterError):
+            jobs._event_payload({"seq": 3, "state": "running", "summary": {"batch": {**counts, "done": 5}}},
+                                "generate_batch")
+        result = {"node_id": NODE, "local_id": "2" * 32, "assets": {"collection": "c" * 64}}
+        jobs._event_payload({"seq": 6, "state": "succeeded", "result": result}, "generate_batch")
+        with self.assertRaises(ClusterError):
+            jobs._event_payload({"seq": 6, "state": "succeeded",
+                                 "result": {**result, "assets": {"generation_result": "c" * 64}}}, "generate_batch")
+
+    def test_heartbeat_accepts_a_kind_this_version_does_not_know(self):
+        from stage2_web.cluster.coordinator import _capabilities
+        from stage2_web.cluster.errors import ClusterError
+        caps = {"protocol_version": 1, "app_version": "1", "job_kinds": ["generate", "generate_batch", "later_kind"],
+                "slots": {"generate": {"total": 1, "used": 0}, "train": {"total": 1, "used": 0}},
+                "evaluation": {"used": 0, "reserved": 0}, "cpu_count": 4, "cpu_percent": 1.0,
+                "memory_available": 1, "disk_free": 1, "reference_data": {"state": "ready", "reason": ""}}
+        _capabilities({"app_version": "1", "capabilities": caps})
+        with self.assertRaises(ClusterError):
+            _capabilities({"app_version": "1", "capabilities": {**caps, "job_kinds": ["Bad Kind"]}})
+
+
 class BatchPlanCases(unittest.TestCase):
     def test_no_cap_on_the_number_of_runs(self):
         from stage2_web import batch_plan

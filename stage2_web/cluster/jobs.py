@@ -14,6 +14,10 @@ FORMAT = "orbit-studio-job/1"
 MAX_SPEC = 1024 * 1024
 TERMINAL = ("succeeded", "failed", "cancelled")
 ACTIVE = ("preparing", "running", "publishing")
+# Both generation kinds use a node's generation slot; everything else is training.
+GENERATION = ("generate", "generate_batch")
+TRAINING = ("train_single", "train_group")
+KINDS = (*GENERATION, *TRAINING)
 STATES = ("queued", *ACTIVE, *TERMINAL, "unknown", "unreconciled")
 PHASES = ("delivered", "input_check", "input_transfer", "local_queue")
 MIGRATION = """
@@ -114,21 +118,30 @@ def validate_spec(spec):
     _fields(spec, ("format", "target_node_id", "kind", "inputs", "params"))
     _require(spec["format"] == FORMAT and grants.node_id(spec["target_node_id"]))
     inputs, params = spec["inputs"], spec["params"]
-    if spec["kind"] in ("train_single", "train_group"):
+    if spec["kind"] in TRAINING:
         from .training_spec import validate
         validate(spec["kind"], inputs, params)
     else:
-        _require(spec["kind"] == "generate")
+        _require(spec["kind"] in GENERATION)
         _fields(inputs, (), ("trajectory",))
         if "trajectory" in inputs:
             _require(grants.is_digest(inputs["trajectory"]))
-        _fields(params, ("name", "document", "config_sha256", "references"), ("tle_history",))
+        if spec["kind"] == "generate":
+            _fields(params, ("name", "document", "config_sha256", "references"), ("tle_history",))
+            doc = params["document"]
+            _require(grants.is_digest(params["config_sha256"]))
+        else:
+            # A batch is sent as its request; the node builds every scenario and must reach plan_token.
+            _fields(params, ("name", "request", "plan_token", "total_runs", "references"), ("tle_history",))
+            request = params["request"]
+            _require(isinstance(request, dict) and grants.is_digest(params["plan_token"])
+                     and type(params["total_runs"]) is int and params["total_runs"] > 0)
+            doc = request.get("base_config")
         _require(isinstance(params["name"], str) and len(params["name"]) <= 128)
         _require(isinstance(params.get("tle_history", {}), dict))
-        doc, refs = params["document"], params["references"]
+        refs = params["references"]
         _require(isinstance(doc, dict) and (doc.get("orbit_source") == "external") == ("trajectory" in inputs))
-        _require(grants.is_digest(params["config_sha256"]) and isinstance(refs, dict)
-                 and all(isinstance(k, str) and k and grants.is_digest(v) for k, v in refs.items()))
+        _require(isinstance(refs, dict) and all(isinstance(k, str) and k and grants.is_digest(v) for k, v in refs.items()))
     if len(canonical_bytes(spec)) > MAX_SPEC:
         raise ClusterError("invalid_request", 413)
     _require(_public(spec))
@@ -162,7 +175,8 @@ def check_session(conn, node, session, now, interval):
 
 def _busy(conn, target, slot="generate"):
     return conn.execute("""SELECT count(*) FROM attempts a JOIN jobs j USING(job_id)
-                        WHERE a.node_id=? AND (CASE WHEN j.kind='generate' THEN 'generate' ELSE 'train' END)=?
+                        WHERE a.node_id=? AND (CASE WHEN j.kind IN ('generate','generate_batch') THEN 'generate'
+                        ELSE 'train' END)=?
                         AND (a.state='running' OR (a.state='preparing' AND
                         (a.acked_at IS NULL OR a.phase='local_queue')))""", (target, slot)).fetchone()[0]
 
@@ -180,7 +194,7 @@ def _wait(conn, target, kind, now, interval):
     caps = json.loads(target["capabilities"] or "{}")
     if caps.get("protocol_version") != 1 or kind not in caps.get("job_kinds", ()):
         return "target_incompatible"
-    slot_name = "generate" if kind == "generate" else "train"
+    slot_name = "generate" if kind in GENERATION else "train"
     slot = caps["slots"][slot_name]
     if slot["used"] >= slot["total"] or _busy(conn, target["node_id"], slot_name) >= slot["total"]:
         return "target_busy"
@@ -258,7 +272,7 @@ def submit(conn, node, body, now, interval):
                         kind,spec,status,wait_reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                      (jid, node["node_id"], rid, digest, target["node_id"], spec["kind"], encoded.decode(),
                       status, _wait(conn, target, spec["kind"], now, interval), now, now))
-        if spec["kind"] != "generate":
+        if spec["kind"] in TRAINING:
             _reject_over_budget(conn, target, now, interval)
             status = _job(conn, jid)["status"]
     return {"job_id": jid, "request_id": rid, "request_sha256": digest, "created": existing is None, "status": status}
@@ -397,7 +411,7 @@ def claim(conn, node, body, now, interval):
                  (free["generate"], free.get("train", 0), nid))
     node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (nid,)).fetchone()
     _reject_over_budget(conn, node, now, interval)
-    for slot_name, kinds in (("generate", ("generate",)), ("train", ("train_single", "train_group"))):
+    for slot_name, kinds in (("generate", GENERATION), ("train", TRAINING)):
         available = free.get(slot_name, 0)
         if not available:
             continue
@@ -454,22 +468,29 @@ def _event_payload(event, kind="generate"):
         _require(type(event["progress"]) in (float, int) and 0 <= event["progress"] <= 100)
     if event.get("summary") is not None:
         _require(isinstance(event["summary"], dict) and len(canonical_bytes(event["summary"])) <= 65536)
-        if kind != "generate" and event["state"] == "running":
+        if kind in TRAINING and event["state"] == "running":
             from .training_spec import validate_progress
             validate_progress(kind, event["summary"])
+        if kind == "generate_batch" and event["state"] in ("running", *TERMINAL) and "batch" in event["summary"]:
+            counts = event["summary"]["batch"]
+            _fields(counts, ("total", "done", "failed"))
+            _require(all(_uint(v) for v in counts.values()) and counts["done"] + counts["failed"] <= counts["total"])
     if event.get("result") is not None:
         result = event["result"]
-        if kind != "generate":
+        if kind in TRAINING:
             _require(event["state"] in TERMINAL)
             from .training_spec import validate_result
             validate_result(kind, result, event["state"])
         else:
             _fields(result, ("node_id", "local_id"), ("assets", "assets_reason"))
         _require(grants.node_id(result["node_id"]) and _id(result["local_id"]))
-        if kind == "generate" and result.get("assets") is not None:
-            _fields(result["assets"], ("generation_result",), ("dataset", "trajectory"))
+        if kind in GENERATION and result.get("assets") is not None:
+            if kind == "generate":
+                _fields(result["assets"], ("generation_result",), ("dataset", "trajectory"))
+            else:
+                _fields(result["assets"], ("collection",))
             _require(all(grants.is_digest(v) for v in result["assets"].values()))
-        if kind == "generate" and "assets_reason" in result:
+        if kind in GENERATION and "assets_reason" in result:
             _require(result.get("assets") is None and result["assets_reason"] == "inventory_pending")
     data = canonical_bytes(event)
     _require(_public(event))
@@ -510,7 +531,7 @@ def record_events(conn, node, aid, body, now, interval):
     for event, packet in zip(batch, packets):
         if event.get("result") is not None:
             _require(event["result"]["node_id"] == node["node_id"] and event["result"]["local_id"] == lid)
-            if job["kind"] != "generate":
+            if job["kind"] in TRAINING:
                 _require(event["result"]["assets"] == json.loads(job["spec"])["inputs"])
         seq = event["seq"]
         if seq <= last:
@@ -535,7 +556,7 @@ def record_events(conn, node, aid, body, now, interval):
         event = json.loads(packet)
         state = "preparing" if event["state"] == "accepted" else event["state"]
         outcome = event.get("result")
-        if outcome and job["kind"] != "generate":
+        if outcome and job["kind"] in TRAINING:
             from .result_views import attach_curve_ids
             attach_curve_ids(conn, outcome)
         result = canonical_bytes(outcome).decode() if outcome is not None else None

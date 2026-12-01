@@ -63,8 +63,9 @@ window.ClusterPlacement = (() => {
     if (node.compatible === false || (caps && (caps.protocol_version !== 1 || !caps.job_kinds?.includes(kind)))) return "target_incompatible";
     if (node.state !== "online") return "target_offline";
     if (!caps) return "target_incompatible";
-    const slots = caps.slots[kind === "generate" ? "generate" : "train"];
-    const wait = kind === "generate" ? node.generate_wait_reason : node.train_wait_reason;
+    const generation = kind === "generate" || kind === "generate_batch";
+    const slots = caps.slots[generation ? "generate" : "train"];
+    const wait = generation ? node.generate_wait_reason : node.train_wait_reason;
     if (wait && wait !== "waiting_claim") return wait;
     return slots.used >= slots.total ? "target_busy" : null;
   }
@@ -158,10 +159,12 @@ window.ClusterPlacement = (() => {
     const {kind} = data;
     const refs = [];
     let params;
-    if (kind === "generate") {
-      params = {document:request, name:request.name || ""};
-      if (request.orbit_source === "external") {
-        const item = await api("placement/trajectory/" + encodeURIComponent(request.upload_id));
+    if (kind === "generate" || kind === "generate_batch") {
+      // A batch is sent as its request; the target builds every scenario again.
+      const scenario = kind === "generate" ? request : request.base_config;
+      params = kind === "generate" ? {document:request, name:request.name || ""} : {request, name:request.name || ""};
+      if (scenario.orbit_source === "external") {
+        const item = await api("placement/trajectory/" + encodeURIComponent(scenario.upload_id));
         const asset = data.assets.get(item.asset_id) || {...item, dependencies:{}, replicas:[{node_id:data.self,availability:"confirmed"}]};
         data.assets.set(asset.asset_id, asset);
         refs.push({asset, alias:asset.aliases?.[0] || {display_name:"업로드 궤적",origin_node_id:data.self}});
@@ -218,6 +221,10 @@ window.ClusterPlacement = (() => {
     dialog.append(info("estimate","p","다운로드 예상 크기 · " + plan.bytes.toLocaleString("ko-KR") + " 바이트"));
     if (data.kind === "generate") {
       dialog.append(info("confirm-generate","p","생성 설정 · " + params.document.orbit_source + " · " + params.document.duration_s + "초"));
+    } else if (data.kind === "generate_batch") {
+      const r = params.request, runs = r.count * r.replicas;
+      dialog.append(info("confirm-generate","p",`생성 설정 · ${r.base_config.orbit_source} · ${r.duration_s}초 · `
+        + `실행 ${runs.toLocaleString("ko-KR")}개 (시나리오 ${r.count.toLocaleString("ko-KR")}개 × 반복 ${r.replicas}회)`));
     } else {
       const methods = params.methods?.map(m => m.toUpperCase());
       if (methods && !methods.includes("C2") && methods.some(m => !["C2","C3"].includes(m))) methods.push("의존 C2");

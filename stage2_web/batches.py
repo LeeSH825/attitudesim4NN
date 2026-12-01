@@ -78,6 +78,7 @@ class BatchManager:
             raise ValueError("일괄 생성 저장 폴더의 경로를 확인하세요.")
         self.lock = Lock()
         self.records = {}
+        self.withheld = set()
         self.closing = False
         self.thread = Thread(target=self._consume, name="scenario-batches", daemon=True)
         for path in self.folder.glob("*/batch.json"):
@@ -159,6 +160,42 @@ class BatchManager:
         with self.lock:
             return self._view(self._record(batch_id), detail=True, page=page)
 
+    def busy(self):
+        """A queued or running batch holds this PC's generation slot between its members."""
+        with self.lock:
+            return any(r["status"] in ("queued", "running") and key not in self.withheld
+                       for key, r in self.records.items())
+
+    def withhold_cluster(self, confirmed):
+        """Hold batches made for remote jobs until the node confirms they are still its own."""
+        with self.lock:
+            self.withheld = {key for key, r in self.records.items() if "cluster" in r and key not in confirmed}
+
+    def resume_cluster(self, local_ids):
+        with self.lock:
+            self.withheld.difference_update(local_ids)
+        self.store.jobs_changed.set()
+
+    def find_cluster(self, local_id):
+        """The batch a node created for a remote job, with its counts."""
+        if not _identifier(local_id):
+            raise ValueError("실행 식별자를 확인하세요.")
+        with self.lock:
+            record = self.records.get(local_id)
+            return None if record is None else {**record, "counts": self._counts(record)}
+
+    def cancel(self, local_id):
+        """Stop submitting members. A member that is already running finishes on its own."""
+        with self.lock:
+            record = self.records.get(local_id)
+            if record is None or record["status"] not in ("queued", "running", "paused"):
+                return False
+            if record.get("publishing"):
+                return False
+            self._save({**record, "status": "cancelled", "error": "원격 요청으로 취소되었습니다."})
+        self.store.jobs_changed.set()
+        return True
+
     def _repeat_request(self, batch_id, request_digest):
         existing = self.records.get(batch_id)
         if existing is not None:
@@ -193,7 +230,7 @@ class BatchManager:
                 pass  # The same preview is already kept.
         return plan
 
-    def _staged(self, payload, request_digest):
+    def _saved_preview(self, payload, request_digest):
         token = payload.get("preview_token")
         if not isinstance(token, str) or not _TOKEN.fullmatch(token):
             return None
@@ -204,11 +241,23 @@ class BatchManager:
             return None
         if saved.get("request_digest") != request_digest or saved["plan"].get("preview_token") != token:
             return None
+        return directory, saved
+
+    def staged_plan(self, payload):
+        """The plan a preview of exactly this request already built, if it is still kept."""
+        saved = self._saved_preview(payload, _request_digest(payload))
+        return saved[1]["plan"] if saved else None
+
+    def _staged(self, payload, request_digest):
+        found = self._saved_preview(payload, request_digest)
+        if not found:
+            return None
+        directory, saved = found
         if shutil.disk_usage(self.folder).free < saved["plan"]["estimated_bytes"]:
             raise ValueError("예상 결과 크기가 저장소의 남은 공간보다 큽니다. 실행 수 또는 길이를 줄여 주세요.")
         return directory, saved["plan"]
 
-    def create(self, payload, **catalog_paths):
+    def create(self, payload, *, cluster=None, **catalog_paths):
         if not isinstance(payload, dict):
             raise ValueError("일괄 생성 설정이 필요합니다.")
         batch_id = payload.get("request_id", uuid4().hex)
@@ -244,6 +293,8 @@ class BatchManager:
             record = {"id": batch_id, "name": plan["name"], "request_digest": request_digest,
                       "created_at": _utc_now(), "status": "queued", "collection_id": None, "error": None,
                       "plan": plan, "next": 0, "redo": [], "failed": [], "active": None, "attempts": {}}
+            if cluster is not None:
+                record["cluster"] = dict(cluster)
             write_json(directory / "batch.json", record)
             with self.lock:
                 existing = self._repeat_request(batch_id, request_digest)
@@ -259,10 +310,11 @@ class BatchManager:
         with self.lock:
             record = self._record(batch_id)
             state = record["status"]
-            target = {"pause": "paused", "resume": "running", "retry": "running"}[action]
+            target = {"pause": "paused", "resume": "running", "retry": "running", "cancel": "cancelled"}[action]
             if state == target:
                 return self._view(record, detail=True)
-            allowed = {"pause": ("running", "queued"), "resume": ("paused",), "retry": ("failed",)}
+            allowed = {"pause": ("running", "queued"), "resume": ("paused",), "retry": ("failed",),
+                       "cancel": ("running", "queued", "paused", "failed")}
             if state not in allowed[action]:
                 raise CollectionConflictError("현재 상태에서는 요청한 일괄 생성 작업을 수행할 수 없습니다.")
             if action == "retry":
@@ -332,7 +384,7 @@ class BatchManager:
     def _advance(self, batch_id):
         with self.lock:
             record = self.records[batch_id]
-            if self.closing or record["status"] not in ("queued", "running"):
+            if self.closing or record["status"] not in ("queued", "running") or batch_id in self.withheld:
                 return
             active = record["active"]
             if active is not None:
@@ -416,3 +468,7 @@ def resume_batch(store, batch_id):
 
 def retry_batch(store, batch_id):
     return store.batches.transition(batch_id, "retry")
+
+
+def cancel_batch(store, batch_id):
+    return store.batches.transition(batch_id, "cancel")

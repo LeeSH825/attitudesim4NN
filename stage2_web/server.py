@@ -21,7 +21,8 @@ from srcs.configs.spacecraft import (
 )
 
 from .attitude_preview import saved_attitude_preview
-from .batches import create_batch, get_batch, list_batches, pause_batch, preview_batch, resume_batch, retry_batch
+from .batches import (cancel_batch, create_batch, get_batch, list_batches, pause_batch, preview_batch, resume_batch,
+                      retry_batch)
 from .cluster.config import read_cluster_settings
 from .cluster.resources import ResourceUnavailable
 from .collections import (
@@ -238,7 +239,10 @@ class Handler(BaseHTTPRequestHandler):
             if limit is not None and (not limit.isdigit() or not 0 < int(limit) <= 100000):
                 raise ClientError(400, "목록 개수를 확인하세요.")
             # The history page asks for the newest runs only; a batch can add many thousands.
-            self._json(200, {"jobs": self.store.list(None if limit is None else int(limit)), "total": self.store.count()})
+            if limit is None:
+                self._json(200, {"jobs": self.store.list()})
+            else:
+                self._json(200, {"jobs": self.store.list(int(limit)), "total": self.store.count()})
             return
         elif path.startswith("/api/jobs/"):
             parts = path.split("/")
@@ -299,7 +303,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, preview_batch(self.store, self._json_object(), **catalogs))
             if path == "/api/batches":
                 return self._json(202, create_batch(self.store, self._json_object(), **catalogs))
-            actions = {"pause": pause_batch, "resume": resume_batch, "retry": retry_batch}
+            actions = {"pause": pause_batch, "resume": resume_batch, "retry": retry_batch, "cancel": cancel_batch}
             if len(parts) == 4 and IDENTIFIER.fullmatch(parts[2]) and parts[3] in actions:
                 return self._json(200, actions[parts[3]](self.store, parts[2]))
         raise ClientError(404, "요청한 일괄 생성 주소를 찾을 수 없습니다.")

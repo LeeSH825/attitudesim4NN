@@ -12,7 +12,9 @@ from .transfer import _length, _response_error, record_bytes
 
 
 PARTS = {"generation_result": ("settings", "summary", "download"),
-         "training_result": ("model", "config"), "training_curve": ("curve",)}
+         "training_result": ("model", "config"), "training_curve": ("curve",),
+         # A batch's collection is fetched whole through a transfer, not opened part by part.
+         "collection": ()}
 NAMES = {"settings": ("request.json", "configuration.json"), "summary": ("summary.json",),
          "download": ("results.zip",), "config": ("config.json", "web_result.json"), "curve": ("curve.json",)}
 CHUNK = 64 * 1024
@@ -74,6 +76,9 @@ def _job_assets(conn, job):
     local = result.get("local_id")
     if job["kind"] == "generate":
         yield "generation_result", local, (result.get("assets") or {}).get("generation_result")
+        return
+    if job["kind"] == "generate_batch":
+        yield "collection", local, (result.get("assets") or {}).get("collection")
         return
     for run in result.get("children", [result.get("run") or {}]):
         local_id = run.get("local_id", local)

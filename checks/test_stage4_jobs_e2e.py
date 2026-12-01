@@ -316,6 +316,39 @@ class RemoteGenerationCases(unittest.TestCase):
                          if a["asset_id"] == output_asset), None)
         self.assertEqual(wait_for("출력 의존 자산", published, 45)["dependencies"]["trajectory"], aid)
 
+    def test_remote_batch_generation(self):
+        # Node 2 builds and runs the whole batch, then shares its collection as the job's result.
+        request = dict(name="원격 묶음", base_config=generation_payload(), duration_s=80, window_s=80, count=2,
+                       replicas=2, spacing_s=86400, ratios={"TRAIN": 50, "VALID": 50, "TEST": 0})
+        preview = self.first.ok("/api/batches/preview", request)
+        jid = self.submit({"request_id": secrets.token_hex(16), "target_node_id": self.ids[2], "kind": "generate_batch",
+                           "params": {"name": request["name"],
+                                      "request": {**request, "preview_token": preview["preview_token"]}}})
+
+        def poll():
+            record = self.first.ok("jobs/" + jid)
+            if record["status"] in ("failed", "cancelled"):
+                self.fail(f"묶음 {record['status']} ({record['attempts'][-1]['reason']})")
+            return record if record["status"] == "succeeded" else None
+        result = wait_for("원격 묶음 결과", poll, 420)
+        params = result["spec"]["params"]
+        self.assertEqual((params["plan_token"], params["total_runs"]), (preview["preview_token"], 4))
+        self.assertNotIn("preview_token", params["request"])
+        local = result["result"]["local_id"]
+        batch = self.second.ok("/api/batches/" + local)
+        self.assertEqual((batch["status"], batch["counts"]["done"], batch["counts"]["total"]), ("done", 4, 4))
+        collection = self.second.ok("/api/collections/" + batch["collection_id"])
+        self.assertEqual(len(collection["members"]), 4)
+        aid = result["result"]["assets"]["collection"]
+        states = list(dict.fromkeys(e["state"] for e in result["events"]))
+        self.assertEqual(states, ["accepted", "preparing", "running", "publishing", "succeeded"])
+        self.assertEqual(result["summary"]["batch"], {"total": 4, "done": 4, "failed": 0})
+        # The issuer only previewed; nothing ran there.
+        self.assertEqual((self.first.ok("/api/batches")["batches"], starts(self.first)), ([], []))
+        listed = wait_for("공유된 묶음", lambda: next((a for a in self.third.ok("catalog?kind=collection")["assets"]
+                                                    if a["asset_id"] == aid), None), 60)
+        self.assertEqual(len(listed["dependencies"]), 4)
+
     def test_tle_history_differs_between_nodes(self):
         # The coordinator synced a history the executing node does not have.
         from checks.test_stage4_generation import write_synced_copy

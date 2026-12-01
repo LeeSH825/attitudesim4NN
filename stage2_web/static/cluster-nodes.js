@@ -9,7 +9,7 @@
   const warnings = {invalid_witness: "폐기 통지의 원장 서명을 확인하지 못했습니다.",
     witness_ahead: "노드가 조정자보다 높은 원장 순번을 보고했습니다.",
     witness_conflict: "같은 원장 순번의 해시가 서로 다릅니다.", ledger_regressed: "조정자의 원장 순번이 저장된 증인보다 낮습니다."};
-  const jobNames = {generate: "데이터 생성", train_single: "단일 학습", train_group: "그룹 학습"};
+  const jobNames = {generate: "데이터 생성", generate_batch: "묶음 생성", train_single: "단일 학습", train_group: "그룹 학습"};
   let view = null;
   let csrf = "";
 

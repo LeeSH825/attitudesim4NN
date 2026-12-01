@@ -3,7 +3,7 @@
 window.DatasetBatches = (function datasetBatches() {
   const el = (id) => get("batch-" + id);
   const splits = ["TRAIN", "VALID", "TEST"];
-  const statusLabels = {queued: "대기 중", running: "생성 중", paused: "일시 정지", failed: "실패", done: "완료", pending: "등록 예정"};
+  const statusLabels = {queued: "대기 중", running: "생성 중", paused: "일시 정지", failed: "실패", done: "완료", pending: "등록 예정", cancelled: "취소"};
   const post = (path, body) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   const integer = (id, label, value, min, max) => `<label class="field"><span>${label}</span><input id="batch-${id}" type="number" value="${value}" step="1" min="${min}" ${max == null ? "" : `max="${max}"`} required></label>`;
   let generation = 0;
@@ -244,6 +244,16 @@ window.DatasetBatches = (function datasetBatches() {
       notice("notice", error.message, true);
       return;
     }
+    // A remote node chosen in 「실행 위치」 builds and runs the whole batch.
+    const remote = window.ClusterPlacement?.intercept(el("create"), {...request.spec, preview_token: request.token});
+    if (remote) {
+      try {
+        await remote;
+      } catch (error) {
+        notice("notice", error.message, true);
+      }
+      return;
+    }
     creating = true;
     for (const control of el("form").elements) control.disabled = true;
     notice("notice", "생성 계획을 확정하고 작업을 등록하는 중입니다.");
@@ -269,6 +279,7 @@ window.DatasetBatches = (function datasetBatches() {
 
   async function changeStatus(action) {
     if (actionBusy || !selected) return;
+    if (action === "cancel" && !window.confirm("남은 실행을 더 등록하지 않고 이 묶음을 중단할까요? 이미 생성 중인 실행은 끝까지 진행되고, 중단한 묶음은 다시 이어갈 수 없습니다.")) return;
     const id = selected.id;
     actionBusy = true;
     renderRecord(selected);
@@ -314,6 +325,7 @@ window.DatasetBatches = (function datasetBatches() {
       <p class="hint">실행 중 ${fmt(c.running)} · 대기 ${fmt(c.queued + c.pending)} · 실패 ${fmt(c.failed)}</p>
       ${record.error ? `<p class="history-notice error">${esc(record.error)}</p>` : ""}
       <div class="dc-actions">${action ? `<button class="button secondary" type="button" data-batch-action="${action[0]}" ${actionBusy ? "disabled" : ""}>${action[1]}</button>` : ""}
+      ${["queued", "running", "paused", "failed"].includes(record.status) ? `<button class="button secondary" type="button" data-batch-action="cancel" ${actionBusy ? "disabled" : ""}>생성 중단</button>` : ""}
       ${record.collection_id ? `<a class="button secondary" href="#collections/version/${collectionId}">저장된 분할 보기</a>
         <a class="button secondary" href="/api/collections/${collectionId}/training-index.csv" download>학습 인덱스 CSV</a>
         <a class="button secondary" href="#filter/collection/${collectionId}">필터 RMSE 평가</a>
@@ -390,6 +402,7 @@ window.DatasetBatches = (function datasetBatches() {
 
   function open(host, wanted) {
     if (!mounted) mount(host);
+    window.ClusterPlacement?.mount(el("create"), "generate_batch");
     if (workspaceTab === null) {
       workspaceTab = state.tab;
       el("editor-slot").append(get("editor"));

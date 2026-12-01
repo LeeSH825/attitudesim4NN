@@ -15,6 +15,8 @@ def for_kind(runtime, kind):
     """Return the local record owner and its preparation and publication functions."""
     if kind == "generate":
         return runtime.store, prepare, publish
+    if kind == "generate_batch":
+        return runtime.store.batches, prepare_batch, publish_batch
     if kind in ("train_single", "train_group"):
         from . import training_exec
         return runtime.training, training_exec.prepare, training_exec.publish
@@ -108,8 +110,8 @@ def _trajectory(runtime, attempt, asset_id, document):
     return None
 
 
-def prepare(runtime, attempt):
-    from ..submissions import submit_generation
+def _checked_spec(runtime, attempt):
+    """Validate the delivered spec and the release files and TLE history it was frozen against."""
     from .capabilities import _reference_data
 
     spec = attempt["spec"]
@@ -123,8 +125,7 @@ def prepare(runtime, attempt):
     if reference_state["state"] != "ready":
         raise ClusterError("reference_data_missing", missing=[reference_state["reason"]])
     params = spec["params"]
-    document = {**params["document"], "name": params["name"]}
-    expected_keys = document.pop(submitter.KEY_HASHES, None)
+    document = params["document"] if spec["kind"] == "generate" else params["request"]["base_config"]
     try:
         actual_refs = submitter.references(document)
     except (ValueError, KeyError):
@@ -142,6 +143,15 @@ def prepare(runtime, attempt):
                                           tle_history.folder(runtime.store))
     elif "tle_history" in params:
         raise ClusterError("unsupported_spec")
+    return spec, params, history
+
+
+def prepare(runtime, attempt):
+    from ..submissions import submit_generation
+
+    spec, params, history = _checked_spec(runtime, attempt)
+    document = {**params["document"], "name": params["name"]}
+    expected_keys = document.pop(submitter.KEY_HASHES, None)
     asset = spec["inputs"].get("trajectory")
     if asset:
         waiting = _trajectory(runtime, attempt, asset, document)
@@ -192,3 +202,61 @@ def publish(runtime, attempt):
     return dict(result=result, summary={k: summary[k] for k in
                 ("duration_s", "environment_samples", "attitude_samples", "archive_bytes")
                 if type(summary.get(k)) is int and 0 <= summary[k] < 2**63})
+
+
+def batch_counts(record):
+    return {k: record["counts"][k] for k in ("total", "done", "failed")}
+
+
+def prepare_batch(runtime, attempt):
+    """Build the batch on this node from the request, and check it reaches the submitter's plan."""
+    from copy import deepcopy
+    from ..collections import CollectionConflictError
+
+    spec, params, history = _checked_spec(runtime, attempt)
+    request = deepcopy(params["request"])
+    base = request["base_config"]
+    asset = spec["inputs"].get("trajectory")
+    if asset:
+        holder = {"duration_s": request.get("duration_s", base.get("duration_s"))}
+        waiting = _trajectory(runtime, attempt, asset, holder)
+        if waiting:
+            return waiting
+        base["upload_id"] = holder["upload_id"]
+    cluster = {key: attempt[key] for key in ("attempt_id", "job_id", "request_sha256", "issuer_node_id")}
+    payload = {**request, "name": params["name"], "preview_token": params["plan_token"],
+               "request_id": attempt["local_id"]}
+    catalog, stations = submitter.catalog_paths(runtime)
+    try:
+        with tle_history.pinned(history):
+            runtime.store.batches.create(payload, cluster=cluster, catalog_path=catalog,
+                                         ground_station_catalog_path=stations)
+    except CollectionConflictError:
+        # Every scenario was built here, and together they differ from the submitter's plan.
+        raise ClusterError("config_mismatch", changed_keys=[]) from None
+    except ValueError as exc:
+        raise submitter.InvalidGeneration(str(exc)) from None
+    return None
+
+
+def publish_batch(runtime, attempt):
+    """Share the batch's collection and report it once the inventory has confirmed it."""
+    local_id = attempt["local_id"]
+    record = runtime.store.batches.find_cluster(local_id)
+    collection = record["collection_id"]
+    inventory = runtime.inventory
+    with db.transaction(inventory.path) as conn:
+        inserted = conn.execute("INSERT OR IGNORE INTO inventory_shares VALUES('collection',?,1)",
+                                (collection,)).rowcount
+    if inserted:
+        inventory.enqueue("collection", collection)
+    item = inventory.lookup_item("collection", collection) or {}
+    result = dict(node_id=runtime.agent.store.read()["node_id"], local_id=local_id)
+    if item.get("availability") == "confirmed" and item.get("asset"):
+        result["assets"] = {"collection": item["asset"]["asset_id"]}
+    elif time.time() - attempt["updated_at"] >= 600 + record["plan"]["total_runs"]:
+        # Hashing every member takes longer for a larger batch.
+        result.update(assets=None, assets_reason="inventory_pending")
+    else:
+        return None
+    return dict(result=result, summary={"batch": batch_counts(record)})

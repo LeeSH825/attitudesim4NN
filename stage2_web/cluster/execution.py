@@ -292,10 +292,13 @@ class Execution:
             if (cluster.get("attempt_id"), cluster.get("request_sha256")) != (row["attempt_id"], row["request_sha256"]):
                 raise ClusterError("local_id_mismatch")
         training = row["kind"] in ("train_single", "train_group")
+        batch = row["kind"] == "generate_batch"
         if row["cancel_requested"]:
-            if record is None or (not training and store.cancel_queued(local_id)):
+            if record is None or (not training and not batch and store.cancel_queued(local_id)):
                 self.event(row, "cancelled")
                 return
+            if batch and store.cancel(local_id):
+                record = store.find_cluster(local_id)
             if training and record["status"] in ("queued", "running", "cancelled"):
                 if not store.cancel_cluster(local_id):
                     return
@@ -320,6 +323,9 @@ class Execution:
         if training:
             self._advance_training(row, record, publish)
             return
+        if batch:
+            self._advance_batch(row, record, publish)
+            return
         status = record["status"]
         if status == "queued":
             ledger = getattr(store, "resources", None)
@@ -341,6 +347,33 @@ class Execution:
             if row["state"] != "publishing":
                 if row["state"] != "running":
                     self.event(row, "running", stage="done", progress=100)
+                self.event(row, "publishing")
+                return
+            result = publish(self.runtime, row)
+            if result is not None:
+                self.event(row, "succeeded", **result)
+
+    def _advance_batch(self, row, record, publish):
+        from .artifact_scanners import _public_error
+        from .executors import batch_counts
+
+        status = record["status"]
+        summary = {"batch": batch_counts(record)}
+        if status in ("running", "paused"):
+            # Report changed counts at most every few seconds; identical events are not resent.
+            if row["state"] != "running" or time.time() - row["updated_at"] >= 5:
+                counts = summary["batch"]
+                self.event(row, "running", stage="paused" if status == "paused" else "generating",
+                           progress=round(100 * counts["done"] / max(1, counts["total"]), 3), summary=summary)
+        elif status == "failed":
+            self.event(row, "failed", reason="generation_failed",
+                       summary={**summary, "error": _public_error(record.get("error"))})
+        elif status == "cancelled":
+            self.event(row, "cancelled", summary=summary)
+        elif status == "done":
+            if row["state"] != "publishing":
+                if row["state"] != "running":
+                    self.event(row, "running", stage="done", progress=100, summary=summary)
                 self.event(row, "publishing")
                 return
             result = publish(self.runtime, row)

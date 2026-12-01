@@ -124,7 +124,7 @@ def collect(store, training):
     volume = next(p for p in (STATE_ROOT, *STATE_ROOT.parents) if p.exists())
     return {
         "protocol_version": 1, "app_version": _version(),
-        "job_kinds": ["generate", "train_single", "train_group"],
+        "job_kinds": ["generate", "generate_batch", "train_single", "train_group"],
         "slots": {"generate": {"total": 1, "used": int(generating)}, "train": {"total": 1, "used": int(training_now)}},
         "evaluation": _evaluation(store.experiments),
         **({"resources": store.resources.heartbeat()} if getattr(store, "resources", None) else {}),

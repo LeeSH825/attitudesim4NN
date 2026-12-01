@@ -8,7 +8,7 @@ window.ClusterResults = (() => {
     succeeded:"완료",done:"완료",cancelled:"취소",failed:"실패",unknown:"미확정"};
   const parts = {settings:["settings", "생성 설정"], summary:["graph", "생성 그래프"], download:["zip", "생성 ZIP 다운로드"],
     model:["model", "모델 다운로드"], config:["config", "학습 설정"], curve:["curve", "VALID 곡선"]};
-  const kinds = {generation_result:"생성 결과",training_result:"선택 모델",training_curve:"학습 곡선"};
+  const kinds = {generation_result:"생성 결과",training_result:"선택 모델",training_curve:"학습 곡선",collection:"데이터셋 묶음"};
   function el(tag, text) {
     const node = document.createElement(tag);
     if (text != null) node.textContent = text;
@@ -40,6 +40,11 @@ window.ClusterResults = (() => {
     }
     if (job.kind === "generate") return card;
     const result = latest?.result || {}, progress = job.summary || events.at(-1)?.summary || {};
+    if (job.kind === "generate_batch") {
+      const counts = progress.batch;
+      if (counts) card.append(info("last-progress", `묶음 실행 · 완료 ${counts.done.toLocaleString("ko-KR")} / ${counts.total.toLocaleString("ko-KR")} · 실패 ${counts.failed.toLocaleString("ko-KR")}`));
+      return card;
+    }
     const rows = result.children || progress.children || [result.run || progress.training || {}];
     const table = el("table"), head = table.createTHead().insertRow(), body = table.createTBody();
     const columns = [

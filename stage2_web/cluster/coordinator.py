@@ -149,7 +149,10 @@ def _capabilities(body):
     if version != body["app_version"]:
         raise ClusterError("invalid_request", 400)
     kinds = caps["job_kinds"]
-    if not isinstance(kinds, list) or any(k not in ("generate","train_single","train_group") for k in kinds):
+    # Accept kinds this version does not know, so a newer node stays online and is shown as
+    # incompatible for them; a job of an unknown kind is still refused when it is submitted.
+    if (not isinstance(kinds, list) or len(kinds) > 32
+            or any(not isinstance(k, str) or not re.fullmatch(r"[a-z][a-z_]{0,31}", k) for k in kinds)):
         raise ClusterError("invalid_request", 400)
     _schema(caps["slots"], ("generate", "train"))
     for slot in caps["slots"].values():

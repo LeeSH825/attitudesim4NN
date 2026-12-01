@@ -65,10 +65,69 @@ def references(document):
     return result
 
 
+def _shipped_history(runtime, document, resolve):
+    """The TLE history copy sent with a job, checked by resolving again from exactly that copy."""
+    from srcs.scenario.tle_catalog import get_tle_history
+
+    shipped = tle_history.payload(get_tle_history(document["tle"]["history_id"]), document)
+    # A sync between the two reads, or a copy that leaves out something generation needs,
+    # stops here instead of on the node.
+    copy = tle_history.materialize(tle_history.checked(shipped, document), tle_history.folder(runtime.store))
+    before = resolve()
+    with tle_history.pinned(copy):
+        if resolve() != before:
+            raise ValueError("TLE 이력이 제출하는 동안 갱신되었습니다. 다시 제출하세요.")
+    return shipped
+
+
+def _batch_snapshot(runtime, body):
+    """Freeze a batch request. The node builds every scenario again and must reach the same plan."""
+    from ..batch_plan import build_batch_plan
+    from ..configuration import build_config
+
+    params = body["params"]
+    if (not isinstance(params, dict) or set(params) != {"name", "request"} or not isinstance(params["request"], dict)
+            or not isinstance(params["request"].get("base_config"), dict) or not isinstance(params["name"], str)):
+        raise ClusterError("invalid_request")
+    request = {k: deepcopy(v) for k, v in params["request"].items() if k not in ("request_id", "preview_token", "name")}
+    catalogs = dict(zip(("catalog_path", "ground_station_catalog_path"), catalog_paths(runtime)))
+    # The browser previews first; reuse that plan instead of building every scenario again.
+    plan = (runtime.store.batches.staged_plan({**params["request"], "name": params["name"]})
+            or build_batch_plan(runtime.store, {**request, "name": params["name"]}, **catalogs))
+    if not plan["name"]:
+        raise ValueError("저장할 데이터셋 묶음의 이름을 입력하세요.")
+    if not plan["can_split"]:
+        raise ValueError(" ".join(plan["warnings"]))
+    base = request["base_config"]
+    inputs = {}
+    if base.get("orbit_source") == "external":
+        inputs["trajectory"] = trajectory_item(runtime.inventory, base["upload_id"])["asset"]["asset_id"]
+    shipped_base = {k: v for k, v in base.items() if k != "upload_id"}
+    extra = {}
+    if tle_history.uses_history(base):
+        # Compare the first and last scenarios: a copy that misses either end of the span shows there.
+        scenario = {k: v for k, v in shipped_base.items() if k != "name"}
+        scenario["duration_s"] = request.get("duration_s", base.get("duration_s", 600))
+
+        def ends():
+            return [jobs.request_digest(json_config(build_config({**scenario, "epoch_utc_iso": epoch},
+                                                                 memory_capacity=2**62, **catalogs)))
+                    for epoch in (plan["first_utc"], plan["last_utc"])]
+        extra["tle_history"] = _shipped_history(runtime, base, ends)
+    spec = dict(format=jobs.FORMAT, target_node_id=body["target_node_id"], kind=body["kind"], inputs=inputs,
+                params=dict(name=params["name"], request={**request, "base_config": shipped_base},
+                            plan_token=plan["preview_token"], total_runs=plan["total_runs"],
+                            references=references(shipped_base), **extra))
+    jobs.validate_spec(spec)
+    return spec
+
+
 def _snapshot(runtime, body):
     if body["kind"] in ("train_single", "train_group"):
         from .training_spec import snapshot
         return snapshot(runtime, body)
+    if body["kind"] == "generate_batch":
+        return _batch_snapshot(runtime, body)
 
     from srcs.configs.ground_stations import (ground_station_settings, load_ground_station_catalog,
                                              select_ground_station_profile)
@@ -112,17 +171,12 @@ def _snapshot(runtime, body):
         inputs["trajectory"] = item["asset"]["asset_id"]
     extra = {}
     if tle_history.uses_history(doc):
-        from srcs.scenario.tle_catalog import get_tle_history
-
-        shipped = tle_history.payload(get_tle_history(doc["tle"]["history_id"]), doc)
-        # Resolve again from exactly what is sent. A sync between the two reads, or a copy that
-        # leaves out something generation needs, stops here instead of on the node.
-        copy = tle_history.materialize(tle_history.checked(shipped, doc), tle_history.folder(runtime.store))
-        with tle_history.pinned(copy):
+        def resolved():
             _, again = generation_configuration(runtime.store, {**source, "name": params["name"]}, *catalogs)
-        if jobs.request_digest(json_config(again)) != jobs.request_digest(cfg):
+            return jobs.request_digest(json_config(again))
+        if resolved() != jobs.request_digest(cfg):
             raise ValueError("TLE 이력이 제출하는 동안 갱신되었습니다. 다시 제출하세요.")
-        extra["tle_history"] = shipped
+        extra["tle_history"] = _shipped_history(runtime, doc, resolved)
     spec = dict(format=jobs.FORMAT, target_node_id=body["target_node_id"], kind=body["kind"], inputs=inputs,
                 params=dict(name=params["name"], document=doc, config_sha256=jobs.request_digest(cfg),
                             references=references(doc), **extra))
@@ -147,12 +201,12 @@ def submit(runtime, body):
         else:
             if body.keys() - {"request_id"} != {"kind", "params", "target_node_id"}:
                 raise ClusterError("invalid_request")
-            if body["kind"] not in ("generate", "train_single", "train_group"):
+            if body["kind"] not in jobs.KINDS:
                 raise ClusterError("invalid_request")
             try:
                 spec = _snapshot(runtime, body)
             except ValueError as exc:
-                if body["kind"] == "generate":
+                if body["kind"] in jobs.GENERATION:
                     raise InvalidGeneration(str(exc)) from None
                 err = ClusterError("invalid_training")
                 message = _public_error(str(exc))

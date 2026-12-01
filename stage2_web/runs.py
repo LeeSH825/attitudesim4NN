@@ -245,11 +245,14 @@ class RunStore:
                 if self._records.get(key, {}).get("status") == "queued":
                     self._queue.put(key)
         self.training.resume_cluster(local_ids)
+        self.batches.resume_cluster(local_ids)
 
     def generation_busy(self):
         with self._lock:
-            return any(key not in self._withheld and row["status"] in ("queued", "running")
+            busy = any(key not in self._withheld and row["status"] in ("queued", "running")
                        for key, row in self._records.items())
+        # Checked outside the run lock: a batch takes its own lock before reading run states.
+        return busy or self.batches.busy()
 
     def _complete(self, key):
         directory = self.jobs / key
@@ -299,6 +302,7 @@ class RunStore:
             self.training.open_queue()
         else:
             self.training.open_queue(cluster_ids=cluster_ids)
+            self.batches.withhold_cluster(cluster_ids)
         self._start_consumers()
 
     def _start_consumers(self):

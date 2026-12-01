@@ -124,7 +124,9 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
                 resolve_attitude_repeat(cfg, initial_state=initial_state)
         except (ValueError, OverflowError) as exc:
             raise ValueError(f"시나리오 {index + 1} ({epoch}): {exc}") from exc
-        digest.update(json.dumps(cfg, sort_keys=True, allow_nan=False, default=_json_value).encode())
+        # The TLE file path differs per PC, as for a single remote generation (submitter.json_config).
+        portable = {**cfg, "tle": {k: v for k, v in cfg["tle"].items() if k != "path"}} if "tle" in cfg else cfg
+        digest.update(json.dumps(portable, sort_keys=True, allow_nan=False, default=_json_value).encode())
         estimated_bytes += replicas * _disk_estimate(cfg, window_count)
         if index == 0:
             repeat = cfg["attitude"].get("repeat")
@@ -161,10 +163,12 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
               "external_sha256": external_hash, "upload_id": upload_id}
     if station_visibility is not None:
         result["station_visibility"] = station_visibility
-    token = fingerprint([result, digest.hexdigest(), base])
+    # The upload ID is local to each PC. Leave it out so another node that receives the same
+    # trajectory reaches the same token.
+    token = fingerprint([{k: v for k, v in result.items() if k != "upload_id"}, digest.hexdigest(), base])
     if upload_id is not None:
         base["upload_id"] = upload_id
     if directory is not None:
         write_json(directory / "template.json", base)
     return {**result, "free_bytes": free, "can_create": can_split and estimated_bytes <= free,
-            "warnings": warnings, "preview_token": token}
+            "can_split": can_split, "warnings": warnings, "preview_token": token}
