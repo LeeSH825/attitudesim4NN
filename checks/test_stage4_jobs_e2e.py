@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from urllib.parse import urlencode
 
 import psutil
 
@@ -348,6 +349,25 @@ class RemoteGenerationCases(unittest.TestCase):
         listed = wait_for("공유된 묶음", lambda: next((a for a in self.third.ok("catalog?kind=collection")["assets"]
                                                     if a["asset_id"] == aid), None), 60)
         self.assertEqual(len(listed["dependencies"]), 4)
+        # Node 1 imports the collection to compare filters on its own PC.
+        def imported():
+            reply = self.first.ok("import", {"asset_id": aid, "kind": "collection"})
+            return reply if reply["state"] == "imported" else None
+        reply = wait_for("묶음 가져오기", imported, 180)
+        local = self.first.ok("/api/collections/" + reply["local_id"])
+        self.assertTrue(all(m["id"].startswith("asset:") for m in local["members"]))
+        self.assertEqual(sorted(m["split"] for m in local["members"]), sorted(m["split"] for m in collection["members"]))
+        self.assertEqual(self.first.ok("import", {"asset_id": aid, "kind": "collection"})["local_id"], reply["local_id"])
+        self.assertEqual([i["asset_id"] for i in self.first.ok("imports")["imports"]], [aid])
+        profile = "MTI2_COMMON_SPEC"
+        matrix = self.first.ok("/api/experiments/matrix?" + urlencode({"gyro_profile": profile, "mag_profile": profile}))
+        raw = next(c for c in matrix["conditions"] if c["id"] == "mekf-direct-raw")
+        preview = self.first.ok("/api/experiments/preview", {"collection_id": reply["local_id"], "split": "VALID",
+                                                              "conditions": [raw], "reference_id": raw["id"]})
+        self.assertEqual((preview["available_total"], preview["total"]), (2, 2))
+        # Trimming keeps the imported files, and removing them by hand is refused.
+        code, refusal = self.first.raw("cache/remove", {"asset_id": next(iter(listed["dependencies"].values()))})
+        self.assertEqual((code, refusal["reason"]), (409, "asset_imported"))
 
     def test_tle_history_differs_between_nodes(self):
         # The coordinator synced a history the executing node does not have.

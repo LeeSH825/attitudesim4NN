@@ -21,6 +21,7 @@ from . import operations, recovery, result_schema
 from .execution import SCHEMA as EXECUTION_SCHEMA, check_control_scope
 from .inventory import MIGRATION as INVENTORY_MIGRATION
 from .cache import CACHE_SCHEMA
+from .imports import SCHEMA as IMPORT_SCHEMA
 from .transfer import TRANSFER_SCHEMA
 from .keys import ensure_key_dir, read_secret, write_secret
 
@@ -28,7 +29,7 @@ from .keys import ensure_key_dir, read_secret, write_secret
 AGENT_MIGRATIONS = ("""
 CREATE TABLE agent_state(id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL);
 """, INVENTORY_MIGRATION, CACHE_SCHEMA + TRANSFER_SCHEMA, EXECUTION_SCHEMA,
-    operations.AGENT_SCHEMA + result_schema.AGENT_SCHEMA + recovery.AGENT_SCHEMA)
+    operations.AGENT_SCHEMA + result_schema.AGENT_SCHEMA + recovery.AGENT_SCHEMA, IMPORT_SCHEMA)
 INITIAL = {"role": "unconfigured", "state": "unconfigured", "permissions": []}
 
 

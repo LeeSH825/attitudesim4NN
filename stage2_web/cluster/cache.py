@@ -31,10 +31,19 @@ CREATE TABLE cache_leases (
 PROTECTED_INPUTS = """
 WITH RECURSIVE protected(id) AS (
                     SELECT asset_id FROM cache_leases UNION SELECT asset_id FROM job_inputs
+                    UNION SELECT asset_id FROM cluster_imports WHERE local_id IS NOT NULL
                     UNION SELECT m.asset_id FROM transfer_members m JOIN transfer_requests r USING(request_id) WHERE r.state='preparing'
                     UNION SELECT input.value FROM execution_inbox i, json_each(i.spec,'$.inputs') input
                     WHERE i.state NOT IN ('succeeded','failed','cancelled','stale')
                     UNION SELECT child.value FROM protected p JOIN cache_entries e ON e.asset_id=p.id,
+                    json_each(e.dependencies) child)
+"""
+
+
+IMPORTED = """
+WITH RECURSIVE imported(id) AS (
+                    SELECT asset_id FROM cluster_imports WHERE local_id IS NOT NULL
+                    UNION SELECT child.value FROM imported p JOIN cache_entries e ON e.asset_id=p.id,
                     json_each(e.dependencies) child)
 """
 
@@ -359,6 +368,9 @@ class VerifiedCache:
                 return
             if conn.execute("SELECT 1 FROM cache_leases WHERE asset_id=?", (asset_id,)).fetchone():
                 raise ClusterError("asset_in_use", 409)
+            if conn.execute(IMPORTED + "SELECT 1 FROM imported WHERE id=?", (asset_id,)).fetchone():
+                # A local collection or model added by an import reads these files.
+                raise ClusterError("asset_imported", 409)
             root = self._folder(f"objects/{asset_id}")
             if root.exists():
                 trash = self._folder("quarantine") / uuid.uuid4().hex

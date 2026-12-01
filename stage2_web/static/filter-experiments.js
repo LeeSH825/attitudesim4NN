@@ -75,6 +75,7 @@ window.FilterExperiments = (() => {
       if (v !== visit) return;
       trainingGroup = group;
       builder();
+      remoteInputs(v);
       el("collection").replaceChildren(...collections.map(c => option(`${c.name} · v${c.version}`, c.id)));
       if (!collections.length) {
         notice("평가할 묶음이 없습니다. 데이터셋 관리에서 평가용 묶음과 분할을 저장한 뒤 이 화면을 새로고침하세요.");
@@ -96,6 +97,98 @@ window.FilterExperiments = (() => {
       if (v === visit) notice(error.message, true);
     }
   }
+  // Collections and trained models shared by other nodes. An experiment runs on this PC, so
+  // importing fetches the verified files here and adds them to this page's lists.
+  const clusterApi = async (path, body) => {
+    const options = {credentials: "same-origin", cache: "no-store", redirect: "error"};
+    if (body) {
+      const {csrf} = await clusterApi("session");
+      Object.assign(options, {method: "POST", headers: {"Content-Type": "application/json", "X-Orbit-CSRF": csrf},
+        body: JSON.stringify(body)});
+    }
+    const response = await fetch("/api/cluster/" + path, options);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "다른 노드의 자료를 확인하지 못했습니다.");
+    return data;
+  };
+  const bytes = n => n >= 1073741824 ? (n / 1073741824).toFixed(1) + " GB" : n >= 1048576 ? (n / 1048576).toFixed(1) + " MB"
+    : Math.max(1, Math.round(n / 1024)) + " KB";
+  async function sharedAssets(kind) {
+    const found = [], nodes = new Map();
+    let cursor;
+    do {
+      const query = new URLSearchParams({limit: "100", kind});
+      if (cursor) query.set("cursor", cursor);
+      const page = await clusterApi("catalog?" + query);
+      for (const node of page.nodes || []) nodes.set(node.node_id, node);
+      found.push(...page.assets.filter(a => a.kind === kind));
+      cursor = page.next_cursor;
+    } while (cursor);
+    return {found, nodes};
+  }
+  async function remoteInputs(v) {
+    const box = el("imports");
+    if (!box) return;
+    try {
+      const status = await clusterApi("status");
+      if (v !== visit || !status.enabled || !status.network) return;
+      box.hidden = false;
+      if (!status.session) {
+        box.innerHTML = '<p class="hint">다른 노드의 묶음·모델을 가져오려면 <a href="#cluster">노드 네트워크에 로그인</a>하세요.</p>';
+        return;
+      }
+      const [collections, models, {imports}] = await Promise.all([sharedAssets("collection"), sharedAssets("training_result"),
+        clusterApi("imports")]);
+      if (v !== visit) return;
+      const done = new Map(imports.filter(i => i.local_id).map(i => [i.asset_id, i]));
+      const row = (asset, kind, nodes) => {
+        const alias = asset.aliases.find(a => a.origin_node_id !== status.node_id);
+        if (!alias) return "";
+        const node = nodes.get(alias.origin_node_id);
+        const place = node ? `${node.label} · ${node.display_no}번` : "다른 노드";
+        const action = done.has(asset.asset_id) ? '<span class="hint">가져옴</span>'
+          : `<button type="button" class="mini-button" data-import="${esc(asset.asset_id)}" data-kind="${kind}">가져오기</button>`;
+        return `<li><span>${esc(alias.display_name || asset.asset_id.slice(0, 12))} · ${esc(place)} · ${esc(bytes(asset.bytes))}</span>${action}</li>`;
+      };
+      const list = (title, {found, nodes}, kind) => {
+        const rows = found.map(a => row(a, kind, nodes)).filter(Boolean);
+        return rows.length ? `<h3>${title}</h3><ul class="dc-list">${rows.join("")}</ul>` : "";
+      };
+      const body = list("데이터셋 묶음", collections, "collection") + list("학습된 모델", models, "training_result");
+      box.innerHTML = `<details class="dc-groups"><summary>다른 노드의 묶음·모델 가져오기</summary>
+        <p class="hint">실험은 이 PC에서 실행합니다. 가져오기를 누르면 검증된 파일을 받아 이 화면의 묶음 버전과 학습된 모델 목록에 추가합니다.</p>
+        ${body || '<p class="hint">가져올 수 있는 다른 노드의 묶음이나 모델이 없습니다.</p>'}<p class="hint" id="exp-import-note" role="status"></p></details>`;
+      box.onclick = event => {
+        const button = event.target.closest("[data-import]");
+        if (button) bringIn(button, v);
+      };
+    } catch (error) {
+      if (v === visit) { box.hidden = false; box.textContent = error.message; }
+    }
+  }
+  async function bringIn(button, v) {
+    const note = el("import-note");
+    button.disabled = true;
+    try {
+      for (;;) {
+        const result = await clusterApi("import", {asset_id: button.dataset.import, kind: button.dataset.kind});
+        if (v !== visit) return;
+        if (result.state === "transferring") {
+          const total = result.total_bytes ? ` ${bytes(result.received_bytes)} / ${bytes(result.total_bytes)}` : "";
+          note.textContent = `받는 중${total}`;
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          if (v !== visit) return;
+          continue;
+        }
+        note.textContent = result.kind === "collection" ? "묶음 버전을 가져왔습니다." : "학습된 모델을 가져왔습니다.";
+        if (result.kind === "collection") location.hash = "#experiments/collection/" + encodeURIComponent(result.local_id);
+        else open("collection", el("collection")?.value);
+        return;
+      }
+    } catch (error) {
+      if (v === visit) { note.textContent = error.message; button.disabled = false; }
+    }
+  }
   function builder() {
     el("content").innerHTML = `<section class="card dc-card exp-section"><h2>평가 데이터</h2>
       <div class="exp-fields">${field("collection", "묶음 버전")}${field("split", "분할")}
@@ -104,7 +197,7 @@ window.FilterExperiments = (() => {
           <option value="600s">600초 가중치</option><option value="3600s">3600초 가중치</option></select></label>
         <label class="field"><span>동시 평가 프로세스</span><select id="exp-workers" disabled></select></label>
         <label class="field"><span>실험 이름</span><input id="exp-name" maxlength="100" placeholder="예: FiLM 전달 효과"></label>
-      </div></section><div id="exp-training"></div>
+      </div><div id="exp-imports" class="exp-imports" hidden></div></section><div id="exp-training"></div>
       <section class="card dc-card exp-section"><h2>비교할 기법</h2>
       <div class="exp-presets" id="exp-presets" aria-label="비교 조합 선택">
         ${[["all","전체 조합"],["baseline","기준 필터"],["initial","초기화"],["sensor","센서 보정"],["film","FiLM 전달"],["stage9","학습된 모델 비교"]].map(([id,title]) =>

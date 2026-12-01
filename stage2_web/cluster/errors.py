@@ -110,6 +110,9 @@ MESSAGES = {
     "invalid_challenge": "가입 요청의 소유 증명을 확인할 수 없습니다.",
     "unknown_node": "등록된 노드를 찾을 수 없습니다.",
     "coordinator_node": "조정자 자신의 노드(1번)는 폐기할 수 없습니다.",
+    "asset_imported": "이 PC로 가져온 묶음이나 모델이 쓰는 파일이라 캐시에서 지울 수 없습니다.",
+    "import_failed": "받은 파일을 이 PC의 묶음·모델 목록에 추가하지 못했습니다.",
+    "import_pending": "받은 파일을 아직 열 수 없습니다. 잠시 뒤 다시 가져오세요.",
     "renewal_pending": "이 노드에 확인을 기다리는 새 인증서가 있습니다.",
 }
 
