@@ -482,6 +482,10 @@ class Coordinator:
                 conn.execute("UPDATE nodes SET permissions=? WHERE node_id=?", (json.dumps(perms),nid))
                 self._record(conn, cfg, "permissions_changed", nid, {"previous": json.loads(node["permissions"]), "new": perms})
                 return {"permissions": perms}
+            if node["display_no"] == 1:
+                # Node 1 is the coordinator itself. Revoking it locks the coordinator out of its own
+                # network, and nothing in the app can undo that.
+                raise ClusterError("coordinator_node", 409)
             certs = conn.execute("SELECT * FROM certificates WHERE node_id=? AND state!='revoked'", (nid,)).fetchall()
             for cert in certs:
                 self._revoke_cert(conn, cfg, cert, "node_revoked")

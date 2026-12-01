@@ -109,6 +109,7 @@ MESSAGES = {
     "enrollment_pending": "운영자의 가입 승인을 기다리고 있습니다.",
     "invalid_challenge": "가입 요청의 소유 증명을 확인할 수 없습니다.",
     "unknown_node": "등록된 노드를 찾을 수 없습니다.",
+    "coordinator_node": "조정자 자신의 노드(1번)는 폐기할 수 없습니다.",
     "renewal_pending": "이 노드에 확인을 기다리는 새 인증서가 있습니다.",
 }
 

@@ -251,10 +251,11 @@
         controls = el("div");
         const editor = permissionEditor(value.permissions);
         controls.append(button(value.admin_drain ? "admin-resume" : "admin-stop", value.admin_drain ? "관리자 접수 중지 해제" : "관리자 신규 접수 중지",
-          () => request("drain",{node_id:node.node_id,enabled:!value.admin_drain})),editor, button("save-permissions", "권한 저장", () => request("permissions", {node_id: node.node_id, permissions: selected(editor)})),
-          button("revoke", "노드 폐기", async () => {
-            if (window.confirm(node.label + " 노드의 모든 인증서를 폐기할까요?")) await request("revoke", {node_id: node.node_id});
-          }));
+          () => request("drain",{node_id:node.node_id,enabled:!value.admin_drain})),editor, button("save-permissions", "권한 저장", () => request("permissions", {node_id: node.node_id, permissions: selected(editor)})));
+        // Node 1 is the coordinator itself, and the coordinator refuses to revoke it.
+        if (node.display_no !== 1) controls.append(button("revoke", "노드 폐기", async () => {
+          if (window.confirm(node.label + " 노드의 모든 인증서를 폐기할까요?")) await request("revoke", {node_id: node.node_id});
+        }));
         row.append(controls);
         lastPermissions = permissions;
       }

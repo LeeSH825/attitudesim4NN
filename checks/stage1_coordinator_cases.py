@@ -59,13 +59,29 @@ class CoordinatorCases(unittest.TestCase):
         self.assertEqual(expect, got.exception.reason)
         return got.exception
 
-    def beat(self, witness=None):
+    def beat(self, witness=None, der=None):
         caps = {"protocol_version": 1, "app_version": "1", "job_kinds": ["generate","train_single","train_group"],
                 "slots": {"generate": {"total": 1, "used": 0}, "train": {"total": 1, "used": 0}},
                 "evaluation": {"used": 2, "reserved": 3}, "cpu_count": 4, "cpu_percent": 21.5,
                 "memory_available": 100, "disk_free": 10, "reference_data": {"state": "ready", "reason": ""}}
         return self.co.dispatch("POST", "/v1/heartbeat", dict(witness=witness, app_version="1",
-                                capabilities=caps, protocol_version=1), self.der)
+                                capabilities=caps, protocol_version=1), der or self.der)
+
+    def peer(self, label="2번"):
+        with db.transaction(self.path) as conn:
+            node = self.co._register(conn, self.co._config(conn), label, pki.new_key().public_key(), ["read"])
+        return node["node_id"], pki.load_cert(node["certificate"]).public_bytes(Encoding.DER)
+
+    def test_coordinator_node_cannot_be_revoked(self):
+        before = len(ledger.read_ledger(self.path))
+        self.reason("coordinator_node", self.co.admin, "revoke", {"node_id": self.net["node_id"]})
+        self.assertEqual(len(ledger.read_ledger(self.path)), before)
+        self.assertIn("witness", self.beat())
+        nodes = {n["node_id"]: n["state"] for n in self.co.admin("nodes", {})["nodes"]}
+        self.assertNotEqual(nodes[self.net["node_id"]], "revoked")
+        peer, der = self.peer()
+        self.assertEqual(self.co.admin("revoke", {"node_id": peer}), {"state": "revoked"})
+        self.reason("certificate_revoked", self.beat, None, der)
 
     def test_schema_version_and_future_database(self):
         for schema, migrations in (("coordinator", COORDINATOR_MIGRATIONS), ("agent", AGENT_MIGRATIONS)):
@@ -159,8 +175,9 @@ class CoordinatorCases(unittest.TestCase):
             self.invite()
             self.assertEqual(len(ledger.read_ledger(reader)), prior)
             self.assertEqual(len(ledger.read_ledger(self.path)), prior + 1)
-        self.co.admin("revoke", {"node_id": self.net["node_id"]})
-        denied = self.reason("certificate_revoked", self.beat)
+        peer, der = self.peer()
+        self.co.admin("revoke", {"node_id": peer})
+        denied = self.reason("certificate_revoked", self.beat, None, der)
         head = denied.details["witness"]
         self.assertTrue(ledger.verify_head(**head, ca_certificate=self.net["ca_certificate"],
                                           network_id=self.net["network_id"], generation=1))

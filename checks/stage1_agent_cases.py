@@ -332,9 +332,18 @@ class AgentCases(unittest.TestCase):
             get_nodes(alien_name, pem)
         self.assertEqual(mismatched.exception.reason, "certificate_mismatch")
 
-        coordinator.admin("revoke", {"node_id": cfg["node_id"]})
+        # The coordinator's own node stays usable. A second node is the one revoked.
+        with self.assertRaises(ClusterError) as own:
+            coordinator.admin("revoke", {"node_id": cfg["node_id"]})
+        self.assertEqual(own.exception.reason, "coordinator_node")
+        self.assertEqual(len(get_nodes(node_name, cfg["certificate"])["nodes"]), 1)
+        peer_key, peer_name = agent.create_key("node")
+        with db.transaction(coordinator.path) as conn:
+            peer = coordinator._register(conn, coordinator._config(conn), "둘째 노드", peer_key.public_key(), ["read"])
+        self.assertEqual(len(get_nodes(peer_name, peer["certificate"])["nodes"]), 2)
+        coordinator.admin("revoke", {"node_id": peer["node_id"]})
         with self.assertRaises(ClusterError) as revoked:
-            get_nodes(node_name, cfg["certificate"])
+            get_nodes(peer_name, peer["certificate"])
         self.assertEqual(revoked.exception.reason, "certificate_revoked")
         witness = revoked.exception.details["witness"]
         self.assertTrue(ledger.verify_head(witness["head"], witness["signature"], ca, cfg["network_id"], 1))
