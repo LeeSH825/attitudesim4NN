@@ -29,7 +29,11 @@ ROUTES = {
     ("POST", "/v1/attempts/{id}/events"),
 }
 MAX_BODY = 65536
-MAX_INVENTORY_BODY = 1024 * 1024
+# Large enough for one inventory item of a 100,000-member collection (inventory.MAX_COLLECTION_ITEM).
+MAX_INVENTORY_BODY = 64 * 1024 * 1024
+# A transfer plan holds one signed grant per asset, about 800 bytes each (catalog.MAX_GRAPH_ASSETS).
+RESPONSE_LIMITS = {"/v1/transfers": 128 << 20, "/v1/catalog": 64 << 20, "/v1/jobs/{id}": 16 << 20,
+                   "/v1/jobs/{id}/result": 16 << 20, "/v1/claims": 16 << 20}
 LARGE_REQUESTS = {"/v1/inventory", "/v1/transfers", "/v1/jobs", "/v1/attempts/{id}/events", "/v1/recovery/report"}
 TIMEOUT = 5
 
@@ -163,7 +167,7 @@ def request(endpoint, path, body=None, *, ca_certificate=None, certificate=None,
         response = connection.getresponse()
         if response.headers.get_content_type() != "application/json":
             raise ClusterError("invalid_response", 502)
-        response_limit = (16 if route in ("/v1/transfers", "/v1/jobs/{id}", "/v1/jobs/{id}/result", "/v1/claims") else 4) * 1024 * 1024
+        response_limit = RESPONSE_LIMITS.get(route, 4 << 20)
         wire = response.read(response_limit + 1)
         if len(wire) > response_limit:
             raise ClusterError("invalid_response", 502)

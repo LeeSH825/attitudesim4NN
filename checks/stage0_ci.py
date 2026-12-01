@@ -25,7 +25,7 @@ def check_workflow():
         "fast": ["checks.stage0_ci workflow", "checks.test_dev_stage_labels", "checks.test_tle_server_settings",
                  "checks.stage0_ci support-data",
                  "checks.test_stage9_groups checks.test_web_publish checks.test_release_web checks.test_web_multi_profile "
-                 "checks.test_earth_pointing checks.test_station_contacts checks.test_launcher_login checks.test_batch_scale checks.test_cluster_imports",
+                 "checks.test_earth_pointing checks.test_station_contacts checks.test_launcher_login checks.test_batch_scale checks.test_cluster_imports checks.test_large_collections",
                  "checks.test_stage0_services checks.test_stage0_cluster",
                  "checks.test_stage1_cluster_logic checks.test_stage1_cluster_e2e",
                  "checks.test_stage2_inventory_logic checks.test_stage2_inventory_e2e",

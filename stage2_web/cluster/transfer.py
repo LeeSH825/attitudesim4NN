@@ -23,7 +23,9 @@ from .grants import KINDS, grant_headers, sign_grant, verify_grant
 WORKERS = 2
 FILE_WORKERS = 4
 PARALLEL_FILE_THRESHOLD = 32
-MAX_PLAN_ASSETS = 4096
+MAX_PLAN_ASSETS = 100_001  # catalog.MAX_GRAPH_ASSETS: a collection and its member datasets
+# Above this many verified local assets, a plan request lists only the ones the input needs.
+NARROW_LOCAL = 4096
 BLOCK = 16 * 1024
 CHECKPOINT = 4 * 1024 * 1024
 TERMINAL = ("verified", "local", "failed")
@@ -350,7 +352,7 @@ class TransferManager:
 
     def _local_for_plan(self, root, known):
         candidates = set(self.cache.candidate_ids())
-        if len(candidates) > MAX_PLAN_ASSETS:
+        if len(candidates) > NARROW_LOCAL:
             # Existing mappings are immutable for this hash. On its first request only,
             # use catalog metadata to narrow a large local library to the selected input.
             if len(known) == 1:

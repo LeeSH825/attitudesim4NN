@@ -19,6 +19,9 @@ from .errors import ClusterError
 SHARE_SCOPES = ("generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model")
 SCOPES = (*SHARE_SCOPES, "job_input")
 MAX_BODY = 1024 * 1024
+# A collection item lists every member (about 260 bytes each), so a large batch needs far more
+# room. Such an item is sent in a request of its own (_pages), within transport.MAX_INVENTORY_BODY.
+MAX_COLLECTION_ITEM = 60 * 1024 * 1024
 PATH_PREVIEW = 50
 CHUNK = 1024 * 1024
 JOB_ID = re.compile(r"[a-f0-9]{32}")
@@ -61,8 +64,9 @@ def _bounded_item(item):
             item[key] = item[key][:PATH_PREVIEW]
     # Leave room for revision, timestamps and either protocol envelope. Use the
     # same projection for the observation, a snapshot and a replayed old event.
+    limit = MAX_COLLECTION_ITEM if item.get("kind") == "collection" else MAX_BODY
     if (len(item["display_name"]) <= 512 and len(item["status"]) <= 512
-            and len(_dump(item).encode()) <= MAX_BODY - 1024):
+            and len(_dump(item).encode()) <= limit - 1024):
         return item
     minimal = {k: item[k] for k in ("kind", "local_id", "scope", "revision", "last_success_at") if k in item}
     return dict(minimal, display_name=item["local_id"], status=item["status"][:512],

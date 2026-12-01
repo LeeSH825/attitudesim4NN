@@ -15,7 +15,9 @@ from .artifacts import read_provenance, validate_path
 MAX_FILES = 200_000
 MAX_BYTES = 128 << 30
 MAX_FILE = 8 << 30
-MAX_JSON = MAX_MANIFEST = 64 << 20
+# A collection document keeps every member's windows, about 1.4 KB each.
+MAX_JSON = 512 << 20
+MAX_MANIFEST = 64 << 20
 MAX_NPY_ENTRIES = 256
 MAX_MODEL = 512 << 20
 MAX_ARRAY_BYTES = 512 << 20

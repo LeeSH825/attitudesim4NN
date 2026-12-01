@@ -55,7 +55,9 @@ ABSOLUTE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|(?:^|[\s\"'(=])/)")
 PRIVATE_KEY = re.compile(r"(?:^|_)(?:private_key|invite_code|login_code|session_cookie|csrf|challenge)(?:_|$)", re.I)
 HEX64 = re.compile("[0-9a-f]{64}")
 HEX32 = re.compile("[0-9a-f]{32}")
-MAX_RESPONSE = 4 * 1024 * 1024
+MAX_RESPONSE = 60 * 1024 * 1024  # One entry of a 100,000-member collection fits; see transport.RESPONSE_LIMITS.
+# A collection and its member datasets in one transfer plan.
+MAX_GRAPH_ASSETS = 100_001
 MAX_INT = 2**63 - 1
 
 
@@ -485,7 +487,7 @@ def transfer_assets(conn, root, *, include_members=True):
             done.add(aid)
             yield opened.pop(aid)
             continue
-        if aid in opened or len(opened) + len(done) >= 4096:
+        if aid in opened or len(opened) + len(done) >= MAX_GRAPH_ASSETS:
             raise ClusterError("invalid_request")
         row = conn.execute("SELECT * FROM assets WHERE asset_id=?", (aid,)).fetchone()
         asset = {"asset_id": aid, "kind": None, "schema": None, "bytes": 0, "files": 0, "dependencies": {}}
@@ -496,7 +498,7 @@ def transfer_assets(conn, root, *, include_members=True):
         stack.append((aid, True))
         if include_members and asset["kind"] == "collection":
             children = set(asset["dependencies"].values())
-            if len(children) >= 4096:
+            if len(children) >= MAX_GRAPH_ASSETS:
                 raise ClusterError("invalid_request")
             stack.extend((child, False) for child in sorted(children, reverse=True))
 
