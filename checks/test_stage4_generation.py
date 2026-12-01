@@ -16,6 +16,27 @@ from stage2_web.cluster import artifacts, cache_validation, db, executors, jobs,
 from stage2_web.cluster.errors import ClusterError
 
 
+def write_synced_copy(live, drop_last=1):
+    """A synced BEE1012 history that differs from the release file: the last records are missing."""
+    from srcs.scenario.tle_catalog import TLEHistory
+    from srcs.configs.orbit import BEE1012_TLE_PATH
+
+    shipped = TLEHistory("BEE1012", "BEE-1012", BEE1012_TLE_PATH, 100960)
+    pairs = shipped.read_pairs()[:-drop_last]
+    sidecar = json.loads(shipped.path.with_suffix(".json").read_text(encoding="utf-8-sig"))
+    kept = {tuple(p) for p in pairs}
+    records = [r for r in sidecar["records"] if tuple(r["tle"]) in kept]
+    snap = Path(live) / "snapshot-test"
+    snap.mkdir(parents=True)
+    (snap / "0-100960.tle").write_text("".join(f"{a}\n{b}\n" for a, b in pairs), encoding="ascii", newline="\n")
+    (snap / "0-100960.json").write_text(json.dumps({**sidecar, "records": records, "count": len(records),
+                                                    "sync_source_url": "http://tle.invalid/api/orbit?satellite=bee1012"}),
+                                        encoding="utf-8")
+    (Path(live) / "current.json").write_text(json.dumps({"paths": {"BEE1012": "snapshot-test/0-100960.tle"}}),
+                                             encoding="utf-8")
+    return len(pairs)
+
+
 class GenerationCases(unittest.TestCase):
     def setUp(self):
         for var in ("ORBIT_STUDIO_STATE_DIR", "ORBIT_STUDIO_CLUSTER_KEY_DIR", "ORBIT_STUDIO_CLUSTER_CACHE_DIR"):
@@ -144,22 +165,7 @@ class GenerationCases(unittest.TestCase):
             self.assertEqual(register.call_count, 1)
 
     def synced_copy(self, live, drop_last=1):
-        """A synced history that differs from the release file: the last records are missing."""
-        from srcs.scenario.tle_catalog import get_tle_history
-
-        shipped = get_tle_history("BEE1012")
-        pairs = shipped.read_pairs()[:-drop_last]
-        sidecar = json.loads(shipped.path.with_suffix(".json").read_text(encoding="utf-8-sig"))
-        kept = {tuple(p) for p in pairs}
-        records = [r for r in sidecar["records"] if tuple(r["tle"]) in kept]
-        snap = live / "snapshot-test"
-        snap.mkdir(parents=True)
-        (snap / "0-100960.tle").write_text("".join(f"{a}\n{b}\n" for a, b in pairs), encoding="ascii", newline="\n")
-        (snap / "0-100960.json").write_text(json.dumps({**sidecar, "records": records, "count": len(records),
-                                                        "sync_source_url": "http://tle.invalid/api/orbit?satellite=bee1012"}),
-                                            encoding="utf-8")
-        (live / "current.json").write_text(json.dumps({"paths": {"BEE1012": "snapshot-test/0-100960.tle"}}), encoding="utf-8")
-        return len(pairs)
+        return write_synced_copy(live, drop_last)
 
     def tle_body(self):
         document = dict(self.body["params"]["document"], orbit_source="tle", attitude={"model": "sun_pointing"},

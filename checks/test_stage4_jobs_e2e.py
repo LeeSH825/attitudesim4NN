@@ -316,6 +316,22 @@ class RemoteGenerationCases(unittest.TestCase):
                          if a["asset_id"] == output_asset), None)
         self.assertEqual(wait_for("출력 의존 자산", published, 45)["dependencies"]["trajectory"], aid)
 
+    def test_tle_history_differs_between_nodes(self):
+        # The coordinator synced a history the executing node does not have.
+        from checks.test_stage4_generation import write_synced_copy
+
+        count = write_synced_copy(self.first.state / "data" / "tle" / "live")
+        document = dict(short_generation(), orbit_source="tle",
+                        tle={"selection": "on_tle_arrival", "history_id": "BEE1012"})
+        result, directory = self.check_success(self.submit(self.body(document)))
+        params = result["spec"]["params"]
+        self.assertEqual(len(params["tle_history"]["pairs"]), count)
+        self.assertNotIn("tle.invalid", json.dumps(result["spec"]))
+        cfg = json.loads((directory / "configuration.json").read_bytes())
+        self.assertEqual(cfg["tle"]["catalog_size"], count)
+        cfg["tle"].pop("path")
+        self.assertEqual(sha256(canonical(cfg)).hexdigest(), params["config_sha256"])
+
     def test_missing_reference_then_recovery(self):
         self.second.stop()
         cache = safe_state(self.second.root / "empty-support")
