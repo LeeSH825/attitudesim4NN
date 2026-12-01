@@ -472,6 +472,7 @@ function renderForms() {
         grid(select("visibility-station", "조건을 적용할 지상국", []) +
           field("visibility-min", "최소 고도각 (°)", a.station_visibility?.min_elevation_deg ?? 10, "number", 'min="0" max="90" step="any" required')) +
         sub("visibility-slew-field", number("visibility-slew", "진입·복귀 각각의 기동 시간 (초)", a.station_visibility?.slew_s ?? 10, 0)) +
+        grid(field("visibility-min-contact", "최소 가시 시간 (초)", a.station_visibility?.min_contact_s ?? "", "number", 'min="0" step="any"')) +
         '<p class="hint" id="visibility-help"></p>'
       )
     ) +
@@ -725,10 +726,15 @@ function sync() {
   const visibility = get("station-visibility-enabled").checked;
   show("station-visibility-fields", visibility);
   show("visibility-slew-field", !commandMode());
-  get("visibility-help").textContent = commandMode()
+  const slewValue = Number(get("visibility-slew").value);
+  get("visibility-min-contact").placeholder = commandMode()
+    ? "비우면 0초"
+    : `비우면 기동 시간의 두 배${slewValue > 0 ? ` (${fmt(2 * slewValue)}초)` : ""}`;
+  get("visibility-help").textContent = (commandMode()
     ? "선택한 지상국에서 본 위성의 고도각이 기준 이상이면 지상국 추적 명령을 보냅니다. 기준 아래로 내려가면 그 시각의 기존 목표를 추적하며, 실제 자세는 휠의 토크와 속도 한계에 따라 변합니다."
-    : "선택한 지상국에서 본 위성의 고도각이 기준 이상인 구간 안에서 지상국으로 전환한 뒤 원래 지향으로 복귀합니다. 짧은 통과에서는 두 기동 시간이 줄어듭니다." +
-      (mode === "reaction_wheels" ? " 실제 자세는 휠의 토크와 속도 한계에 따라 변합니다." : "");
+    : "선택한 지상국에서 본 위성의 고도각이 기준 이상인 구간 안에서 지상국으로 전환한 뒤 원래 지향으로 복귀합니다. 최소 가시 시간이 기동 시간의 두 배보다 짧으면 짧은 통과에서 두 기동 시간이 줄어듭니다." +
+      (mode === "reaction_wheels" ? " 실제 자세는 휠의 토크와 속도 한계에 따라 변합니다." : "")) +
+    " 최소 가시 시간보다 짧은 구간은 건너뛰고 기존 목표를 유지합니다.";
   const sensorNames = [...document.querySelectorAll("#stage3-profiles legend")].map(legend => legend.textContent);
   for (const step of document.querySelectorAll(".pipeline-stage3")) step.hidden = sensorNames.length === 0;
   const duration = simDuration(),
@@ -752,7 +758,11 @@ function sync() {
     summary.push(["결과 ZIP에 센서 데이터", get("stage3-enabled").checked ? "포함" : "제외"]);
   }
   if (get("overrides").value.trim()) summary.push(["고급 설정", "재정의 적용"]);
-  if (visibility) summary.push(["지상국 지향 조건", `${get("visibility-station").selectedOptions[0]?.text ?? "—"} · ${get("visibility-min").value || "—"}° 이상`]);
+  if (visibility) {
+    const contact = get("visibility-min-contact").value.trim();
+    summary.push(["지상국 지향 조건", `${get("visibility-station").selectedOptions[0]?.text ?? "—"} · ${get("visibility-min").value || "—"}° 이상` +
+      (contact ? ` · ${contact}초 이상 구간` : "")]);
+  }
   get("summary-list").innerHTML = `<dl>${summary
     .map(
       ([key, value]) => `<div class="summary-line"><dt>${esc(key)}</dt><dd>${esc(value)}</dd></div>`
@@ -990,6 +1000,13 @@ function payload(batchTiming) {
       if (!(rule.slew_s > 0)) {
         revealField(get("visibility-slew"));
         throw new Error("지상국 진입·복귀 기동 시간은 0초보다 커야 합니다.");
+      }
+    }
+    if (get("visibility-min-contact").value.trim() !== "") {
+      rule.min_contact_s = n("visibility-min-contact");
+      if (!(rule.min_contact_s >= 0)) {
+        revealField(get("visibility-min-contact"));
+        throw new Error("최소 가시 시간은 0초 이상이어야 합니다.");
       }
     }
     cfg.attitude.station_visibility = rule;
@@ -1881,6 +1898,9 @@ async function launcherLogin() {
   if (!match) return;
   window.history.replaceState(window.history.state, "", location.pathname + location.search);
   try {
+    // 이미 로그인되어 있으면 쿠키를 바꾸지 않는다. 열려 있는 다른 탭의 CSRF 토큰이 그대로 유효하다.
+    const status = await fetch("/api/cluster/status", { credentials: "same-origin", cache: "no-store", redirect: "error" });
+    if (status.ok && (await status.json()).session === true) return;
     await fetch("/api/cluster/session", {
       method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: match[1] }),

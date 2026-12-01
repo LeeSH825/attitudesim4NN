@@ -54,8 +54,9 @@ def scenario(utc, duration, selection):
 
 
 def attitude(cfg, env, threshold, model="sun_pointing", timed=False):
+    # min_contact_s=0 keeps every contact, including the grazing pass this script checks.
     settings = {"model": model, "station_visibility": {"station_id": SITE_ID,
-                "min_elevation_deg": float(threshold), "slew_s": 10.0}}
+                "min_elevation_deg": float(threshold), "slew_s": 10.0, "min_contact_s": 0.0}}
     if timed:
         settings["schedule_s"] = {"initial_target": "sun", "transitions": []}
     return make_attitude(env, {**cfg, "attitude": settings})

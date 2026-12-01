@@ -7,7 +7,7 @@ import secrets
 import threading
 import time
 
-from . import db, jobs
+from . import db, jobs, tle_history
 from .artifact_scanners import _public_error, trajectory_item
 from .errors import ClusterError
 
@@ -47,19 +47,12 @@ def key_hashes(cfg):
 
 
 def references(document):
+    """Release files a generation reads. TLE histories differ per PC and travel with the job instead."""
     from srcs.configs.orbit import BEE1012_TLE_PATH
     from srcs.configs.reaction_wheels import REACTION_WHEEL_CATALOG_PATH
     from srcs.configs.stage3 import RECEIPTS_PATH, SENSOR_MODEL_PATH
-    from srcs.scenario.tle_catalog import TLE_CATALOG_PATH, get_tle_history
 
     paths = {BEE1012_TLE_PATH, RECEIPTS_PATH, SENSOR_MODEL_PATH}
-    tle = document.get("tle", {})
-    if document.get("orbit_source") == "tle" and tle.get("selection") != "manual":
-        history_file = get_tle_history(tle["history_id"]).path
-        paths.update((TLE_CATALOG_PATH, history_file))
-        sidecar = history_file.with_suffix(".json")
-        if tle["selection"] == "on_tle_arrival" and "received_at_utc" not in tle and sidecar.is_file():
-            paths.add(sidecar)
     if "actuator" in document:
         paths.add(REACTION_WHEEL_CATALOG_PATH)
     result = {}
@@ -117,9 +110,22 @@ def _snapshot(runtime, body):
     if cfg["orbit_source"] == "external":
         item = trajectory_item(runtime.inventory, source["upload_id"])
         inputs["trajectory"] = item["asset"]["asset_id"]
+    extra = {}
+    if tle_history.uses_history(doc):
+        from srcs.scenario.tle_catalog import get_tle_history
+
+        shipped = tle_history.payload(get_tle_history(doc["tle"]["history_id"]), doc)
+        # Resolve again from exactly what is sent. A sync between the two reads, or a copy that
+        # leaves out something generation needs, stops here instead of on the node.
+        copy = tle_history.materialize(tle_history.checked(shipped, doc), tle_history.folder(runtime.store))
+        with tle_history.pinned(copy):
+            _, again = generation_configuration(runtime.store, {**source, "name": params["name"]}, *catalogs)
+        if jobs.request_digest(json_config(again)) != jobs.request_digest(cfg):
+            raise ValueError("TLE 이력이 제출하는 동안 갱신되었습니다. 다시 제출하세요.")
+        extra["tle_history"] = shipped
     spec = dict(format=jobs.FORMAT, target_node_id=body["target_node_id"], kind=body["kind"], inputs=inputs,
                 params=dict(name=params["name"], document=doc, config_sha256=jobs.request_digest(cfg),
-                            references=references(doc)))
+                            references=references(doc), **extra))
     jobs.validate_spec(spec)
     return spec
 

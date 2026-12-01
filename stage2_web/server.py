@@ -581,6 +581,11 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = do_HEAD = do_DELETE = do_GET
 
 
+class _AppServer(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets a second program bind the same port and receive its connections.
+    allow_reuse_address = os.name != "nt"
+
+
 def main():
     parser = argparse.ArgumentParser(description="BEE-1012 시나리오 데이터 생성 웹앱")
     parser.add_argument("--port", type=int, default=8012)
@@ -598,7 +603,7 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     # Reserve the local port before a new instance touches persistent job history.
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler, bind_and_activate=False) as server:
+    with _AppServer(("127.0.0.1", args.port), Handler, bind_and_activate=False) as server:
         server.server_bind()
         server.server_activate()
         startup = None

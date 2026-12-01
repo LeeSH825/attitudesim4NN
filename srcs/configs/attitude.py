@@ -40,8 +40,9 @@ def normalize_station_visibility(value, stations, *, timed_slew=True):
     """Validate and freeze an optional ground-station elevation override."""
     if value is None:
         return None
-    if not isinstance(value, Mapping) or set(value) - {"station_id", "min_elevation_deg", "slew_s"}:
-        raise ValueError("지상국 고도각 지향 설정에는 station_id, min_elevation_deg와 선택 항목 slew_s를 지정하세요.")
+    if not isinstance(value, Mapping) or set(value) - {"station_id", "min_elevation_deg", "slew_s", "min_contact_s"}:
+        raise ValueError("지상국 고도각 지향 설정에는 station_id, min_elevation_deg와 선택 항목 slew_s, "
+                         "min_contact_s를 지정하세요.")
     station = value.get("station_id")
     if not isinstance(station, str) or not isinstance(stations, Mapping) or station not in stations:
         raise ValueError("고도각 기준을 적용할 지상국을 등록된 목록에서 선택하세요.")
@@ -51,12 +52,19 @@ def normalize_station_visibility(value, stations, *, timed_slew=True):
         from attitude.visibility import validate_min_elevation
     elevation = validate_min_elevation(value.get("min_elevation_deg"))
     normalized = {"station_id": station, "min_elevation_deg": elevation}
-    if not timed_slew:
-        return normalized
-    slew = value.get("slew_s", 10.0)
-    if isinstance(slew, bool) or not isinstance(slew, Real) or not isfinite(slew) or slew <= 0:
-        raise ValueError("고도각 지향 전환 시간은 유한한 양수(초)여야 합니다.")
-    normalized["slew_s"] = float(slew)
+    # 최소 가시 시간보다 짧은 구간은 건너뛴다. 기본값은 진입·복귀 기동을 모두 넣을 수 있는 기동 시간의 두 배이고,
+    # 휠 명령 모드는 기동 시간이 없어 0초(모든 구간 사용)이다.
+    contact = 0.0
+    if timed_slew:
+        slew = value.get("slew_s", 10.0)
+        if isinstance(slew, bool) or not isinstance(slew, Real) or not isfinite(slew) or slew <= 0:
+            raise ValueError("고도각 지향 전환 시간은 유한한 양수(초)여야 합니다.")
+        normalized["slew_s"] = float(slew)
+        contact = 2 * float(slew)
+    contact = value.get("min_contact_s", contact)
+    if isinstance(contact, bool) or not isinstance(contact, Real) or not isfinite(contact) or contact < 0:
+        raise ValueError("최소 가시 시간은 0 이상의 유한한 수(초)여야 합니다.")
+    normalized["min_contact_s"] = float(contact)
     return normalized
 
 
@@ -67,6 +75,9 @@ def resolve_attitude_config(cfg=None):
     model = overrides.get("model", ATTITUDE_CONFIG["model"])
     schedule = overrides.get("schedule_s", cfg.get("schedule_s"))
     if callable(model):
+        if overrides.get("station_visibility") is not None:
+            # 고도각 조건은 등록된 지향 모드에만 적용된다. 함수 법칙에 그대로 넘기면 오류가 나거나 조용히 무시된다.
+            raise ValueError("지상국 고도각 조건은 태양·지구·예약 지향과 반작용휠 모드에서만 사용할 수 있습니다.")
         options = ATTITUDE_CONFIG.copy() if model is ATTITUDE_CONFIG["model"] else {}
         options.update(overrides)
     elif isinstance(model, str) and model in ("sun_pointing", "earth_pointing", "scheduled_pointing", "reaction_wheels"):

@@ -143,6 +143,112 @@ class GenerationCases(unittest.TestCase):
                 executors.prepare(self.runner, a)
             self.assertEqual(register.call_count, 1)
 
+    def synced_copy(self, live, drop_last=1):
+        """A synced history that differs from the release file: the last records are missing."""
+        from srcs.scenario.tle_catalog import get_tle_history
+
+        shipped = get_tle_history("BEE1012")
+        pairs = shipped.read_pairs()[:-drop_last]
+        sidecar = json.loads(shipped.path.with_suffix(".json").read_text(encoding="utf-8-sig"))
+        kept = {tuple(p) for p in pairs}
+        records = [r for r in sidecar["records"] if tuple(r["tle"]) in kept]
+        snap = live / "snapshot-test"
+        snap.mkdir(parents=True)
+        (snap / "0-100960.tle").write_text("".join(f"{a}\n{b}\n" for a, b in pairs), encoding="ascii", newline="\n")
+        (snap / "0-100960.json").write_text(json.dumps({**sidecar, "records": records, "count": len(records),
+                                                        "sync_source_url": "http://tle.invalid/api/orbit?satellite=bee1012"}),
+                                            encoding="utf-8")
+        (live / "current.json").write_text(json.dumps({"paths": {"BEE1012": "snapshot-test/0-100960.tle"}}), encoding="utf-8")
+        return len(pairs)
+
+    def tle_body(self):
+        document = dict(self.body["params"]["document"], orbit_source="tle", attitude={"model": "sun_pointing"},
+                        tle={"selection": "on_tle_arrival", "history_id": "BEE1012"})
+        return dict(self.body, params=dict(name="TLE 생성", document=document))
+
+    def test_tle_history_travels_with_the_job(self):
+        # The coordinator synced a history that this node does not have. The node resolves the
+        # job from the copy in the spec, so its configuration equals the coordinator's.
+        coordinator_live = self.root / "one-live"
+        count = self.synced_copy(coordinator_live)
+        with patch("srcs.scenario.tle_catalog.TLE_LIVE_DIR", coordinator_live):
+            spec = submitter._snapshot(self.source, self.tle_body())
+        params = spec["params"]
+        shipped = params["tle_history"]
+        self.assertEqual((shipped["id"], shipped["label"], shipped["norad_cat_id"], len(shipped["pairs"])),
+                         ("BEE1012", "BEE-1012", 100960, count))
+        self.assertTrue(all(len(r) == 2 and "tle" in r for r in shipped["records"]))
+        wire = json.dumps(spec)
+        self.assertNotIn("tle.invalid", wire)
+        self.assertEqual(set(params["references"]), {"bee1012_tle_history_20261124.tle", "sensor_model.jsonc",
+                                                     "bee1012_bcn_receipts_20261125.csv"})
+        a = self.attempt(spec)
+        with patch("stage2_web.cluster.capabilities._reference_data", return_value={"state": "ready"}):
+            executors.prepare(self.runner, a)
+        actual = json.loads((self.runner.store.jobs / a["local_id"] / "configuration.json").read_bytes())
+        self.assertEqual(actual["tle"]["catalog_size"], count)
+        self.assertEqual(jobs.request_digest(submitter.json_config(actual)), params["config_sha256"])
+        # The node's own catalog still resolves the release file.
+        from stage2_web.submissions import generation_configuration
+        document = {k: v for k, v in params["document"].items() if k != submitter.KEY_HASHES}
+        _, local = generation_configuration(self.runner.store, {**document, "name": "x"},
+                                            *submitter.catalog_paths(self.runner))
+        self.assertEqual(local["tle"]["catalog_size"], count + 1)
+
+    def test_tle_history_copy_is_checked(self):
+        spec = submitter._snapshot(self.source, self.tle_body())
+        with patch("stage2_web.cluster.capabilities._reference_data", return_value={"state": "ready"}):
+            missing = deepcopy(spec)
+            del missing["params"]["tle_history"]
+            with self.assertRaises(ClusterError) as err:
+                executors.prepare(self.runner, self.attempt(missing))
+            self.assertEqual((err.exception.reason, err.exception.details["files"]), ("reference_mismatch", ["tle_history"]))
+            for change in (lambda h: h.update(id="UEL-Y-Sys"), lambda h: h["pairs"][0].__setitem__(0, "1 short"),
+                           lambda h: h.update(extra=1), lambda h: h["records"][0].update(fetched_utc="x"),
+                           lambda h: h.update(norad_cat_id=True)):
+                broken = deepcopy(spec)
+                change(broken["params"]["tle_history"])
+                with self.subTest(change=change), self.assertRaises(ClusterError) as err:
+                    executors.prepare(self.runner, self.attempt(broken))
+                self.assertEqual(err.exception.reason, "unsupported_spec")
+            fewer = deepcopy(spec)
+            fewer["params"]["tle_history"]["pairs"].pop()
+            with self.assertRaises(ClusterError) as err:
+                executors.prepare(self.runner, self.attempt(fewer))
+            self.assertEqual(err.exception.reason, "config_mismatch")
+            stray = submitter._snapshot(self.source, self.body)
+            stray["params"]["tle_history"] = spec["params"]["tle_history"]
+            with self.assertRaises(ClusterError) as err:
+                executors.prepare(self.runner, self.attempt(stray))
+            self.assertEqual(err.exception.reason, "unsupported_spec")
+            self.assertEqual(list(self.runner.store.jobs.glob("*/job.json")), [])
+
+    def test_tle_history_changed_while_submitting_is_refused(self):
+        from stage2_web.cluster import tle_history
+
+        real = tle_history.payload
+        def synced_in_between(history, document):
+            data = real(history, document)
+            data["pairs"].pop()
+            return data
+        with patch.object(tle_history, "payload", side_effect=synced_in_between), self.assertRaises(ValueError):
+            submitter._snapshot(self.source, self.tle_body())
+
+    def test_deleted_synced_copy_falls_back_to_release_file(self):
+        from srcs.scenario.tle_catalog import load_tle_histories
+
+        live = self.root / "lost-live"
+        self.synced_copy(live)
+        _, histories = load_tle_histories(live_dir=live)
+        self.assertEqual(histories["BEE1012"].path.parent.name, "snapshot-test")
+        import shutil
+        shutil.rmtree(live / "snapshot-test")
+        _, histories = load_tle_histories(live_dir=live)
+        self.assertEqual(histories["BEE1012"].path.name, "bee1012_tle_history_20261124.tle")
+        (live / "current.json").write_text(json.dumps({"paths": {"BEE1012": "../outside.tle"}}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_tle_histories(live_dir=live)
+
     def test_input_alias_equals_dependency_and_serves_original(self):
         import numpy as np
         from checks.stage2_artifact_cases import dataset, json_file

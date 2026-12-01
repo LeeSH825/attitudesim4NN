@@ -31,8 +31,10 @@ def _due(state, now):
     success = state.get("last_success_utc")
     due = now
     if success:
-        next_day = datetime.fromisoformat(success).astimezone(KST).date() + timedelta(days=1)
-        due = datetime.combine(next_day, DAILY_TIME).astimezone(timezone.utc)
+        # The next 09:00 KST after the last success: a catch-up at 08:00 still checks at 09:00.
+        last = datetime.fromisoformat(success).astimezone(KST)
+        slot = datetime.combine(last.date(), DAILY_TIME)
+        due = (slot if last < slot else slot + timedelta(days=1)).astimezone(timezone.utc)
     if state.get("last_error") and state.get("last_finished_utc"):
         retry = datetime.fromisoformat(state["last_finished_utc"]) + RETRY_DELAY
         due = max(due, retry) if success else retry
@@ -86,6 +88,8 @@ class DailyTleSync:
             stamp = state.get(key)
             if stamp is not None and (not isinstance(stamp, str) or datetime.fromisoformat(stamp).utcoffset() is None):
                 raise ValueError(f"동기화 상태 파일의 {key} 값을 확인하세요.")
+        if not isinstance(state.get("last_error") or "", str) or not isinstance(state.get("phase") or "", str):
+            raise ValueError("동기화 상태 파일의 오류·단계 값을 확인하세요.")
         return state
 
     def status(self):
@@ -167,6 +171,9 @@ class DailyTleSync:
                 self.run_due()
             except (OSError, ValueError) as exc:
                 print(f"TLE 동기화 상태 저장소 오류: {_public_error(str(exc))}", file=sys.stderr, flush=True)
+            except Exception as exc:
+                # Keep the daily thread alive; the next minute retries.
+                print(f"TLE 동기화 오류: {type(exc).__name__}", file=sys.stderr, flush=True)
             # Recheck the clock after system sleep or a time correction.
             self.stopped.wait(60)
 

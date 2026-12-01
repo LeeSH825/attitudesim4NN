@@ -23,6 +23,21 @@ def access_knots(knots, intervals, orbit_times, resets):
     return merge_knots(knots, extras)
 
 
+def long_contacts(intervals, start, stop, min_contact_s, final_visible):
+    """Split contacts into those used for pointing and those shorter than min_contact_s.
+
+    A contact that covers the whole run needs no slew and is always used. Skipping the
+    last contact also drops its final-sample visibility.
+    """
+    used, skipped = [], []
+    for rise, setting in intervals:
+        whole = rise <= start and setting >= stop - _tolerance(stop) and final_visible
+        (used if whole or setting - rise >= min_contact_s else skipped).append((rise, setting))
+    if not used or used[-1] != intervals[-1]:
+        final_visible = False
+    return used, skipped, final_visible
+
+
 def access_schedule(intervals, start, stop, slew_s, final_visible):
     """Fit entry/return slews inside each contact; a clipped endpoint needs no slew."""
     transitions = []

@@ -37,6 +37,15 @@ class EarthPointingTest(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 resolve_attitude_config({"attitude": {"model": "earth_pointing", **extra}})
 
+    def test_function_law_refuses_the_elevation_rule(self):
+        def law(t, **_):
+            return None
+
+        self.assertIs(resolve_attitude_config({"attitude": {"model": law}})["model"], law)
+        rule = {"station_id": "yonsei_science_hall", "min_elevation_deg": 10.0}
+        with self.assertRaisesRegex(ValueError, "고도각"):
+            resolve_attitude_config({"attitude": {"model": law, "station_visibility": rule}})
+
     def test_body_axes_follow_nadir_and_orbit_normal(self):
         env = _circular_env()
         att = make_attitude(env, {"attitude": {"model": "earth_pointing", "knot_step_s": 1.0}})
@@ -72,7 +81,7 @@ class EarthPointingTest(unittest.TestCase):
         rule = {"station_id": station, "min_elevation_deg": 10}
         gated = build_config({**base, "attitude": {"model": "earth_pointing", "station_visibility": rule}})["attitude"]
         self.assertEqual(set(gated) - set(cfg["attitude"]), {"ground_stations", "station_visibility"})
-        self.assertEqual(gated["station_visibility"], {**rule, "min_elevation_deg": 10.0, "slew_s": 10.0})
+        self.assertEqual(gated["station_visibility"], {**rule, "min_elevation_deg": 10.0, "slew_s": 10.0, "min_contact_s": 20.0})
         self.assertEqual(build_config({**base, "attitude": gated})["attitude"], gated)
         for extra in ({"repeat": {"mode": "orbit"}}, {"commands": [{"time_s": 1, "target": "sun"}]},
                       {"schedule_s": {"initial_target": "earth", "transitions": [

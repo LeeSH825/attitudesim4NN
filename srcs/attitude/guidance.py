@@ -160,11 +160,16 @@ def make_attitude(env, cfg=None):
     knots = _knot_times(times, options.pop("knot_step_s"))
     visibility = options.pop("station_visibility", None) if isinstance(model, str) else None
     intervals = []
+    skipped = []
     final_visible = False
     if visibility is not None:
         from .visibility import station_access
+        from .visibility_guidance import long_contacts
         station = options["ground_stations"][visibility["station_id"]]
         intervals, final_visible = station_access(env, station, visibility["min_elevation_deg"])
+        if intervals:
+            intervals, skipped, final_visible = long_contacts(
+                intervals, times[0], times[-1], visibility.get("min_contact_s", 0.0), final_visible)
     if model == "earth_pointing":
         # Earth pointing is an Earth-only schedule on the same target-frame path as scheduled pointing.
         options["schedule_s"] = {"initial_target": "earth"}
@@ -181,4 +186,5 @@ def make_attitude(env, cfg=None):
         result = RotationSpline(knots, rotations)
     if visibility is not None:
         result.station_access_intervals_s = intervals
+        result.station_skipped_intervals_s = skipped
     return result

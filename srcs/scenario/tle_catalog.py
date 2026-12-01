@@ -1,5 +1,7 @@
 """Registered, single-spacecraft TLE histories used by the workbench and scenario API."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +20,7 @@ else:
 
 TLE_CATALOG_PATH = writable_catalog("tle_histories.json")
 TLE_LIVE_DIR = STATE_ROOT / "data" / "tle" / "live"
+_PINNED = ContextVar("pinned_tle_histories", default=None)
 
 
 @dataclass(frozen=True)
@@ -61,10 +64,11 @@ def current_history_paths(live_dir):
     for key, name in read_catalog_document(pointer)["paths"].items():
         relative = Path(name)
         target = (pointer.parent / relative).resolve()
-        if (relative.is_absolute() or not target.is_relative_to(pointer.parent.resolve())
-                or target.suffix != ".tle" or not target.is_file() or not target.with_suffix(".json").is_file()):
+        if relative.is_absolute() or not target.is_relative_to(pointer.parent.resolve()) or target.suffix != ".tle":
             raise ValueError(f"{key}의 동기화된 TLE 이력 경로가 잘못되었습니다.")
-        paths[key] = target
+        # A deleted synced copy falls back to the registered file; the next sync publishes a new copy.
+        if target.is_file() and target.with_suffix(".json").is_file():
+            paths[key] = target
     return paths
 
 
@@ -92,7 +96,22 @@ def load_tle_histories(*, catalog_path=None, live_dir=None):
     return default, histories
 
 
+@contextmanager
+def pinned_histories(histories):
+    """Resolve these histories by id instead of this PC's catalog, e.g. the copy sent with a remote job."""
+    token = _PINNED.set(dict(histories))
+    try:
+        yield
+    finally:
+        _PINNED.reset(token)
+
+
 def get_tle_history(history_id):
+    pinned = _PINNED.get()
+    if pinned is not None:
+        if not isinstance(history_id, str) or history_id not in pinned:
+            raise ValueError(f"작업과 함께 받은 TLE 이력이 아닙니다. {history_id}")
+        return pinned[history_id]
     _, histories = load_tle_histories()
     if not isinstance(history_id, str) or history_id not in histories:
         raise ValueError(f"등록된 TLE 이력을 선택하세요. {history_id}")

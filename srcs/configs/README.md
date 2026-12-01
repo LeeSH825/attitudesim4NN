@@ -194,17 +194,18 @@ wheel_speed = att.telemetry["wheel_speed_rad_s"]   # 시각 × 휠, 본체에 �
 
 목록의 `default_station_id`는 기본 지상국을 지정합니다. `ground_stations`에는 지상국별 값을, `station_defaults`에는 높이나 축을 생략한 지상국에 적용할 값을 보관합니다. `axis_B`, `roll_axis_B`는 해당 지상국을 지향할 때 쓰는 위성 본체 축이며 기본 안테나 지향축은 +Z입니다.
 
-자동 통과 지향은 아래처럼 `attitude` 설정에 추가합니다. `min_elevation_deg`는 해당 지상국의 수평면을 기준으로 하는 고도각(0~90°)입니다. 조건을 만족하는 동안 지상국이 우선하고, 통과가 끝나면 원래 시간표의 현재 목표로 복귀합니다. `slew_s`는 시간 지정 기동의 진입·복귀 각각에 적용됩니다. 반작용휠의 시각별 명령 모드에서는 휠 제어기가 기동 시간을 결정합니다.
+자동 통과 지향은 아래처럼 `attitude` 설정에 추가합니다. `min_elevation_deg`는 해당 지상국의 수평면을 기준으로 하는 고도각(0~90°)입니다. 조건을 만족하는 동안 지상국이 우선하고, 통과가 끝나면 원래 시간표의 현재 목표로 복귀합니다. `slew_s`는 시간 지정 기동의 진입·복귀 각각에 적용됩니다. 반작용휠의 시각별 명령 모드에서는 휠 제어기가 기동 시간을 결정합니다. `min_contact_s`(최소 가시 시간)보다 짧은 구간은 건너뛰고 기존 목표를 유지합니다. 생략하면 시간 지정 기동은 `slew_s`의 두 배, 휠 명령 모드는 0초입니다. 실행 전체가 한 구간 안에 있으면 길이와 관계없이 지상국을 추적합니다.
 
 ```python
 cfg.setdefault("attitude", {})["station_visibility"] = {
     "station_id": "yonsei_science_hall",
     "min_elevation_deg": 20.0,
     "slew_s": 10.0,
+    "min_contact_s": 20.0,
 }
 ```
 
-`make_attitude(env, cfg)`로 생성한 자세의 `station_access_intervals_s`에서 조건을 만족한 시작·종료 시각 쌍(경과 초)을 조회할 수 있습니다. 옵션을 생략하거나 `None`으로 설정하면 기존 지향 일정을 그대로 사용합니다.
+`make_attitude(env, cfg)`로 생성한 자세의 `station_access_intervals_s`에서 지상국을 추적한 시작·종료 시각 쌍(경과 초)을, `station_skipped_intervals_s`에서 최소 가시 시간보다 짧아 건너뛴 구간을 조회할 수 있습니다. 옵션을 생략하거나 `None`으로 설정하면 기존 지향 일정을 그대로 사용합니다.
 
 워크벤치에서 저장한 지상국은 Python에서도 같은 식별자로 불러올 수 있습니다. 아래는 BEE-1012 합성 궤도에서 과학관이 보이는 120초를 택한 지향 예입니다.
 

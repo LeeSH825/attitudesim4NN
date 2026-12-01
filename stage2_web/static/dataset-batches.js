@@ -192,7 +192,8 @@ window.DatasetBatches = (function datasetBatches() {
 
   function visibilityLabel(rule) {
     const slew = rule.slew_s != null ? ` · 진입·복귀 각 ${fmt(rule.slew_s)}초` : "";
-    return `${rule.station_id} · ${fmt(rule.min_elevation_deg)}° 이상${slew}`;
+    const contact = rule.min_contact_s != null ? ` · ${fmt(rule.min_contact_s)}초 미만 구간 건너뜀` : "";
+    return `${rule.station_id} · ${fmt(rule.min_elevation_deg)}° 이상${slew}${contact}`;
   }
 
   function renderPlan(plan) {

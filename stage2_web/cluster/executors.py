@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 from . import db, jobs
 from .artifacts import asset_manifest
 from .errors import ClusterError
-from . import submitter
+from . import submitter, tle_history
 
 
 def for_kind(runtime, kind):
@@ -134,6 +134,14 @@ def prepare(runtime, attempt):
                          if actual_refs.get(key) != expected_refs.get(key))
     if differences:
         raise ClusterError("reference_mismatch", files=differences)
+    history = None
+    if tle_history.uses_history(document):
+        if "tle_history" not in params:
+            raise ClusterError("reference_mismatch", files=["tle_history"])
+        history = tle_history.materialize(tle_history.checked(params["tle_history"], document),
+                                          tle_history.folder(runtime.store))
+    elif "tle_history" in params:
+        raise ClusterError("unsupported_spec")
     asset = spec["inputs"].get("trajectory")
     if asset:
         waiting = _trajectory(runtime, attempt, asset, document)
@@ -152,8 +160,9 @@ def prepare(runtime, attempt):
 
     cluster = {key: attempt[key] for key in ("attempt_id", "job_id", "request_sha256", "issuer_node_id")}
     try:
-        submit_generation(runtime.store, document, *submitter.catalog_paths(runtime), job_id=attempt["local_id"],
-                          cluster=cluster, validate_config=validate)
+        with tle_history.pinned(history):
+            submit_generation(runtime.store, document, *submitter.catalog_paths(runtime), job_id=attempt["local_id"],
+                              cluster=cluster, validate_config=validate)
     except ValueError:
         raise ClusterError("config_mismatch", changed_keys=[]) from None
     return None

@@ -25,7 +25,7 @@ const savedSettingLabels = {
   schedule_s: "지향 전환 일정", commands: "지향 명령", initial_target: "초기 지향 대상", target: "지향 대상",
   repeat: "지향 일정 반복", mode: "방식", period_s: "반복 주기 (초)",
   station_visibility: "지상국 고도각 조건", station_id: "지상국 식별자",
-  min_elevation_deg: "최소 고도각 (°)", slew_s: "진입·복귀 각각의 기동 시간 (초)",
+  min_elevation_deg: "최소 고도각 (°)", slew_s: "진입·복귀 각각의 기동 시간 (초)", min_contact_s: "최소 가시 시간 (초)",
   start_s: "시작 (s)", end_s: "종료 (s)", time_s: "명령 시각 (s)",
   ground_station_profile: "선택한 지상국 식별자", ground_stations: "실행에 설정된 지상국",
   latitude_deg: "위도 (°)", longitude_deg: "경도 (°)",
@@ -47,7 +47,9 @@ const savedSettingLabels = {
 
 function stationVisibilityDisclosure(rule, epochUtc) {
   const intervals = rule.intervals_s;
-  const title = `지상국 고도각 · ${rule.station_id} · ${fmt(rule.min_elevation_deg)}° 이상`;
+  const skipped = rule.skipped_intervals_s?.length ?? 0;
+  const title = `지상국 고도각 · ${rule.station_id} · ${fmt(rule.min_elevation_deg)}° 이상` +
+    (skipped ? ` · ${fmt(rule.min_contact_s)}초 미만 ${fmt(skipped)}개 건너뜀` : "");
   if (!intervals.length) {
     const note = document.createElement("p");
     note.className = "history-msg";

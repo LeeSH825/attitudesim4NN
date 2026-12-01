@@ -122,8 +122,9 @@ def validate_spec(spec):
         _fields(inputs, (), ("trajectory",))
         if "trajectory" in inputs:
             _require(grants.is_digest(inputs["trajectory"]))
-        _fields(params, ("name", "document", "config_sha256", "references"))
+        _fields(params, ("name", "document", "config_sha256", "references"), ("tle_history",))
         _require(isinstance(params["name"], str) and len(params["name"]) <= 128)
+        _require(isinstance(params.get("tle_history", {}), dict))
         doc, refs = params["document"], params["references"]
         _require(isinstance(doc, dict) and (doc.get("orbit_source") == "external") == ("trajectory" in inputs))
         _require(grants.is_digest(params["config_sha256"]) and isinstance(refs, dict)

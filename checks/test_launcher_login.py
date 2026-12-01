@@ -75,6 +75,48 @@ class LauncherLoginTest(unittest.TestCase):
         self.assertEqual(code, 0)
         opened.assert_called_once_with("http://127.0.0.1:49124/")
 
+    def test_second_start_with_a_non_http_program_on_the_port_keeps_the_error(self):
+        from http.client import BadStatusLine
+
+        code, opened, out, err = self.run_second_start(BadStatusLine("garbage"))
+        self.assertEqual(code, 1)
+        opened.assert_not_called()
+        self.assertIn("이미 Orbit Studio가 실행 중이거나 설치 중입니다.", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_scheduled_sync_without_a_console_opens_no_window(self):
+        (self.root / "current.json").write_text(json.dumps({"tag": "v1.1.1"}), encoding="utf-8")
+        for stdout, flags in ((None, getattr(launcher.subprocess, "CREATE_NO_WINDOW", 0) if launcher.os.name == "nt" else 0),
+                              (io.StringIO(), 0)):
+            with self.subTest(console=stdout is not None), ExitStack() as stack:
+                stack.enter_context(patch.object(sys, "argv", ["start", "--sync-tle"]))
+                stack.enter_context(patch.object(launcher, "configure_output"))
+                stack.enter_context(patch.object(launcher, "_version_dir", return_value=self.root))
+                stack.enter_context(patch.object(launcher, "_environment", return_value=self.root / "python.exe"))
+                run = stack.enter_context(patch.object(launcher.subprocess, "run"))
+                run.return_value.returncode = 0
+                stack.enter_context(patch.object(sys, "stdout", stdout))
+                self.assertEqual(launcher.main(self.root), 0)
+                self.assertEqual(run.call_args.kwargs["creationflags"], flags)
+
+
+class AppServerPortTest(unittest.TestCase):
+    def test_a_second_listener_cannot_share_the_app_port(self):
+        import os
+        import socket
+        from stage2_web.server import _AppServer
+
+        self.assertEqual(_AppServer.allow_reuse_address, os.name != "nt")
+        if os.name != "nt":
+            self.skipTest("Windows에서만 SO_REUSEADDR로 같은 포트를 함께 열 수 있다.")
+        squatter = socket.socket()
+        self.addCleanup(squatter.close)
+        squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        squatter.bind(("127.0.0.1", 0))
+        squatter.listen()
+        with self.assertRaises(OSError):
+            _AppServer(("127.0.0.1", squatter.getsockname()[1]), object).server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

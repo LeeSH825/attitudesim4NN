@@ -3,6 +3,7 @@
 from argparse import ArgumentParser, SUPPRESS
 from contextlib import contextmanager
 from hashlib import sha256
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -192,7 +193,7 @@ def _open_when_ready(proc, port, root, started_ns, env):
             with opener.open(url, timeout=0.5) as response:
                 if response.status == 200 and proc.poll() is None:
                     break
-        except (OSError, URLError):
+        except (OSError, URLError, HTTPException):
             pass
         time.sleep(0.5)
     else:
@@ -233,7 +234,8 @@ def _open_running(root, port):
         with opener.open(url, timeout=1) as response:
             if response.status != 200:
                 return False
-    except (OSError, URLError):
+    except (OSError, URLError, HTTPException):
+        # Another program on the port, or one that does not speak HTTP: keep the "already running" error.
         return False
     webbrowser.open(_login_target(opener, url, port, root, _app_env(root), None))
     print("이미 실행 중인 Orbit Studio를 엽니다.", flush=True)
@@ -255,8 +257,11 @@ def main(root):
             tag = _read(root / "current.json")["tag"]
             app = _version_dir(root, tag)
             python = _environment(root, app)
-            return subprocess.run([str(python), "-B", "-m", "stage2_web.tle_sync"],
-                                  cwd=app, env=_app_env(root)).returncode
+            # The scheduled task starts the launcher with pythonw. Without a console of its own the
+            # sync would open a console window every morning.
+            quiet = os.name == "nt" and sys.stdout is None
+            return subprocess.run([str(python), "-B", "-m", "stage2_web.tle_sync"], cwd=app, env=_app_env(root),
+                                  creationflags=subprocess.CREATE_NO_WINDOW if quiet else 0).returncode
         with _session(root):
             if args.cluster_mode:
                 print("--cluster-mode는 v1.1.1부터 쓰지 않습니다. 노드 네트워크는 앱의 «노드 네트워크» 화면에서 만들거나 참가합니다.")

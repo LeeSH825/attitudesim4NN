@@ -136,6 +136,37 @@ class TleServerSettings(unittest.TestCase):
         self.assertNotIn(host, sync.status_path.read_text(encoding="utf-8"))
         self.assertNotIn(host, json.dumps(sync.status()))
 
+    def test_catch_up_before_nine_still_checks_at_nine(self):
+        from stage2_web.tle_sync import _due
+
+        now = datetime(2026, 11, 30, 1, tzinfo=timezone.utc)
+        for success, due in (("2026-11-29T23:00:00+00:00", datetime(2026, 11, 30, tzinfo=timezone.utc)),   # 08:00 KST
+                             ("2026-11-30T00:00:00+00:00", datetime(2026, 12, 1, tzinfo=timezone.utc)),    # 09:00 KST
+                             ("2026-11-30T01:00:00+00:00", datetime(2026, 12, 1, tzinfo=timezone.utc))):   # 10:00 KST
+            with self.subTest(success=success):
+                self.assertEqual(_due({"last_success_utc": success}, now), due)
+
+    def test_corrupt_status_keeps_the_page_and_the_daily_thread(self):
+        tle_server.set_tle_server(LOCAL_URL)
+        fetch = Mock(return_value={"histories": {}, "updated": False})
+        sync = DailyTleSync(self.root / "live", fetch=fetch)
+        sync.directory.mkdir()
+        for broken in ({"last_error": 42}, {"phase": ["x"]}):
+            with self.subTest(broken=broken):
+                sync.status_path.write_text(json.dumps(broken), encoding="utf-8")
+                self.assertEqual(sync.status()["phase"], "failed")
+        self.assertEqual(sync.run_due(), "success")
+        self.assertEqual(sync.status()["phase"], "success")
+
+        def fail_once():
+            sync.stopped.set()
+            raise TypeError("unexpected")
+
+        logs = io.StringIO()
+        with patch.object(sync, "run_due", side_effect=fail_once), redirect_stderr(logs):
+            sync._loop()
+        self.assertEqual(logs.getvalue().splitlines(), ["TLE 동기화 오류: TypeError"])
+
     def test_loop_logs_error_detail_without_url(self):
         sync = DailyTleSync(self.root / "live")
 
