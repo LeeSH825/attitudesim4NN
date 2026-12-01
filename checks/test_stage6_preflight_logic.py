@@ -46,6 +46,46 @@ class PreflightCases(unittest.TestCase):
             restart.assert_not_called()
             self.assertEqual(snapshot(source),invalid)
 
+    def test_state_folder_reached_through_a_link(self):
+        # An installation may link its state folder elsewhere. The app resolves that link, so
+        # the preflight must check the keys at the resolved path, while a linked key folder
+        # itself is still refused.
+        from stage2_web.cluster import preflight
+        from stage2_web.cluster.agent import Agent
+
+        def link(target, path):
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(target), str(path))
+            else:
+                os.symlink(target, path, target_is_directory=True)
+
+        with TemporaryDirectory(dir=check_paths()) as tmp:
+            base = safe_state(tmp)
+            real = safe_state(base/"real")
+            keys = safe_state(real/"cluster-keys")
+            Agent(safe_state(real/"runtime/cluster"), keys, lambda: {}).create_key("node")
+            install = base/"install"
+            install.mkdir()
+            link(real, install/"state")
+            with patch.dict(os.environ, {"ORBIT_STUDIO_STATE_DIR": str(base/"copy")}), \
+                    patch.object(preflight.subprocess, "run") as restart:
+                os.environ.pop("ORBIT_STUDIO_CLUSTER_KEY_DIR", None)
+                preflight.main([str(install/"state")])
+                restart.assert_called_once()
+            other = safe_state(base/"other-keys")
+            other.mkdir()
+            for item in keys.iterdir():
+                os.replace(item, other/item.name)
+            keys.rmdir()
+            link(other, keys)
+            with patch.dict(os.environ, {"ORBIT_STUDIO_STATE_DIR": str(base/"copy-2")}), \
+                    patch.object(preflight.subprocess, "run") as restart, self.assertRaises(SystemExit) as refused:
+                os.environ.pop("ORBIT_STUDIO_CLUSTER_KEY_DIR", None)
+                preflight.main([str(install/"state")])
+            self.assertIn("키 폴더 접근 권한", str(refused.exception))
+            restart.assert_not_called()
+
     def test_live_wal_commit_is_present_in_backup(self):
         from stage2_web.cluster.preflight import database_copy, PreflightError
         with TemporaryDirectory(dir=check_paths()) as tmp:

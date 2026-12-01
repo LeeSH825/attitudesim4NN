@@ -39,7 +39,8 @@ def preflight(root,app,python,env):
     with TemporaryDirectory(dir=root,prefix="preflight-") as tmp:
         scratch = Path(tmp) / "state"
         try:
-            result = subprocess.run([str(python),"-B","-m","stage2_web.cluster.preflight",str(root / "state")],
+            # The app resolves its state folder; a state junction must be checked at its real path.
+            result = subprocess.run([str(python),"-B","-m","stage2_web.cluster.preflight",str((root / "state").resolve())],
                                     env={**env,"ORBIT_STUDIO_STATE_DIR":str(scratch)}, cwd=app,
                                     capture_output=True,timeout=180)
             if result.returncode:

@@ -224,14 +224,22 @@ def serve(folder):
             store.close()
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("source",type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    # The app resolves its state folder (srcs.configs.paths.STATE_ROOT), so an installation whose
+    # state folder is a junction keeps its keys at the resolved path. Check the same folder.
+    # A link at the key folder itself is still refused by check_private.
+    source = args.source.resolve()
     try:
-        check(args.source,Path(os.environ["ORBIT_STUDIO_STATE_DIR"]),
-              Path(os.environ.get("ORBIT_STUDIO_CLUSTER_KEY_DIR",args.source / "cluster-keys")))
+        check(source,Path(os.environ["ORBIT_STUDIO_STATE_DIR"]),
+              Path(os.environ.get("ORBIT_STUDIO_CLUSTER_KEY_DIR",source / "cluster-keys")))
     except PreflightError as exc:
         sys.exit(f"사전 검사 실패 · {exc}")
     except Exception as exc:
         sys.exit(f"사전 검사 실패 · 상태 검사 ({type(exc).__name__})")
+
+
+if __name__ == "__main__":
+    main()
