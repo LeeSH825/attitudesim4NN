@@ -2,6 +2,7 @@
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
 import json
+import os
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -21,6 +22,13 @@ def _reply(payload):
 
 class LauncherLoginTest(unittest.TestCase):
     def setUp(self):
+        # CI and the Linux lane run every test with the node network off and their own key folders.
+        # The launcher passes its environment on, so this test starts from an installed app's environment.
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("ORBIT_STUDIO_CLUSTER_MODE", "ORBIT_STUDIO_CLUSTER_KEY_DIR"):
+            os.environ.pop(name, None)
         self.temp = TemporaryDirectory(dir=check_paths())
         self.addCleanup(self.temp.cleanup)
         self.root = safe_state(self.temp.name)
