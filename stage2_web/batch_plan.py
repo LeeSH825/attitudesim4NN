@@ -17,7 +17,6 @@ from .configuration import build_config, host_memory_capacity, sensor_choices
 from .runs import _json_value, write_json
 
 
-MAX_RUNS = 1000
 MAX_SEED = 2**32 - 1
 
 
@@ -72,8 +71,6 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
     count = _integer(payload, "count", 1, 1)
     replicas = _integer(payload, "replicas", 1, 1)
     total = count * replicas
-    if total > MAX_RUNS:
-        raise ValueError(f"한 배치에는 센서 반복을 포함해 {MAX_RUNS:,}개까지 등록할 수 있습니다.")
     duration = _integer(payload, "duration_s", base.get("duration_s", 600), 1)
     window = _integer(payload, "window_s", stage3.get("window_s", duration), 1)
     if window > duration:

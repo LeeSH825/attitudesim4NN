@@ -84,6 +84,8 @@ const state = {
   uploadVersion: 0,
   posting: false,
   tabJobs: 0,
+  historyLimit: 200,
+  historyTotal: 0,
   previewType: "field_uT",
   clockMode: "utc",
   sampleIndex: 0,
@@ -1250,7 +1252,9 @@ function historyList() {
           job.status
         )}</span></button>`
     )
-    .join("");
+    .join("") + (state.historyTotal > state.history.length
+      ? `<button class="button secondary" type="button" data-more-jobs>이전 기록 더 보기 (${fmt(state.history.length)} / ${fmt(state.historyTotal)})</button>`
+      : "");
 }
 function sizeText(bytes) {
   if (!Number.isFinite(bytes)) return "";
@@ -1593,13 +1597,19 @@ async function refreshHistory() {
   window.clearTimeout(state.timer);
   if (get("history").hidden) return;
   try {
-    const data = await api("/api/jobs");
+    // Only the newest runs are listed. A run opened from a batch can be older than that page.
+    const data = await api("/api/jobs?limit=" + state.historyLimit);
     if (ticket !== state.tabJobs) return;
     connection(true);
     state.history = data.jobs || [];
+    state.historyTotal = data.total ?? state.history.length;
     let requested = location.hash.slice("#history/".length);
     if (!location.hash.startsWith("#history/")) requested = "";
-    const exists = state.history.some((job) => job.id === requested);
+    let exists = state.history.some((job) => job.id === requested);
+    if (requested && !exists) {
+      exists = await api("/api/jobs/" + encodeURIComponent(requested)).then(() => true, () => false);
+      if (ticket !== state.tabJobs) return;
+    }
     const selected = exists ? requested : state.history[0]?.id || null;
     if (requested && !exists) {
       window.history.replaceState(null, "", selected ? "#history/" + encodeURIComponent(selected) : "#history");
@@ -1879,6 +1889,11 @@ function installListeners() {
   });
   get("refresh").addEventListener("click", refreshHistory);
   get("job-list").addEventListener("click", (e) => {
+    if (e.target.closest("[data-more-jobs]")) {
+      state.historyLimit += 200;
+      refreshHistory();
+      return;
+    }
     const btn = e.target.closest("[data-job]");
     if (btn) location.hash = "history/" + encodeURIComponent(btn.dataset.job);
   });

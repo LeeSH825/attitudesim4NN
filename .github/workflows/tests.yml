@@ -46,7 +46,7 @@ jobs:
       # The existing web publication regression runs a two-second Basilisk scenario.
       - name: Fetch Basilisk gravity, magnetic field and SPICE files
         run: python -B -m checks.stage0_ci support-data
-      - run: python -B -m unittest checks.test_stage9_groups checks.test_web_publish checks.test_release_web checks.test_web_multi_profile checks.test_earth_pointing checks.test_station_contacts checks.test_launcher_login
+      - run: python -B -m unittest checks.test_stage9_groups checks.test_web_publish checks.test_release_web checks.test_web_multi_profile checks.test_earth_pointing checks.test_station_contacts checks.test_launcher_login checks.test_batch_scale
       - run: python -B -m unittest checks.test_stage0_services checks.test_stage0_cluster
       - run: python -B -m unittest checks.test_stage1_cluster_logic checks.test_stage1_cluster_e2e
       - run: python -B -m unittest checks.test_stage2_inventory_logic checks.test_stage2_inventory_e2e

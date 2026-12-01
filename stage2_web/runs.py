@@ -398,11 +398,15 @@ class RunStore:
         with self._lock:
             return {key: self._records[key].copy() for key in job_ids if key in self._records}
 
-    def list(self):
+    def count(self):
+        with self._lock:
+            return len(self._records)
+
+    def list(self, limit=None):
         with self._lock:
             ids = sorted(self._records, key=lambda key: self._records[key]["created_at"], reverse=True)
         records = []
-        for key in ids:
+        for key in ids[:limit]:
             try:
                 records.append(self.get(key, summary=False))
             except KeyError:

@@ -3,16 +3,22 @@
 from contextlib import ExitStack
 from datetime import timedelta
 from math import isfinite
+from pathlib import Path
+import re
+from threading import Lock
 from zipfile import BadZipFile, ZipFile
 
 from srcs.datasets.collection_split import SPLITS, assign_splits, fingerprint, group_scenarios, split_options
-from srcs.datasets.collection_store import list_versions, publish_version, read_version
+from srcs.datasets.collection_store import publish_version, read_version
 from srcs.datasets.metadata import sha256_file
 from srcs.datasets.split import as_utc
 from srcs.datasets.windows import profile_filename
 
 from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, saved_file, validate_input_profiles
 from .runs import inventory_changed, read_json, saved_settings
+
+
+_VERSION_ID = re.compile(r"[0-9a-f]{32}")
 
 
 class CollectionConflictError(ValueError):
@@ -223,8 +229,34 @@ def create_collection(store, payload, *, source_batch_id=None):
     return version
 
 
+_LISTED = {}
+_LISTED_LOCK = Lock()
+
+
 def list_collections(store):
-    return list_versions(store.folder)
+    """List saved versions, reading a manifest again only when its file changed.
+
+    A manifest grows with its member count, and the list is requested on every page view.
+    """
+    folder = Path(store.folder).resolve() / "collections"
+    if not folder.is_dir():
+        return []
+    items = []
+    for path in folder.iterdir():
+        manifest = path / "manifest.json"
+        if not _VERSION_ID.fullmatch(path.name) or not manifest.is_file():
+            continue
+        stat = manifest.stat()
+        signature = (stat.st_mtime_ns, stat.st_size)
+        with _LISTED_LOCK:
+            cached = _LISTED.get(manifest)
+        if cached is None or cached[0] != signature:
+            version = read_version(store.folder, path.name)
+            cached = (signature, {key: version[key] for key in ("id", "name", "version", "created_at", "counts")})
+            with _LISTED_LOCK:
+                _LISTED[manifest] = cached
+        items.append(cached[1])
+    return sorted(items, key=lambda item: item["created_at"], reverse=True)
 
 
 def get_collection(store, collection_id):

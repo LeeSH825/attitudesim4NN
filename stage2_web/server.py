@@ -180,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
             self._collection_request(path)
             return
         if path == "/api/batches" or path.startswith("/api/batches/"):
-            self._batch_request(path)
+            self._batch_request(path, url.query)
             return
         if self.command == "DELETE":
             prefix = "/api/jobs/"
@@ -234,7 +234,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, load_spacecraft_catalog(self.catalog_path))
             return
         elif path == "/api/jobs":
-            self._json(200, {"jobs": self.store.list()})
+            limit = parse_qs(url.query, max_num_fields=2).get("limit", [None])[0]
+            if limit is not None and (not limit.isdigit() or not 0 < int(limit) <= 100000):
+                raise ClientError(400, "목록 개수를 확인하세요.")
+            # The history page asks for the newest runs only; a batch can add many thousands.
+            self._json(200, {"jobs": self.store.list(None if limit is None else int(limit)), "total": self.store.count()})
             return
         elif path.startswith("/api/jobs/"):
             parts = path.split("/")
@@ -279,13 +283,16 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(400, "업데이트 요청 형식을 확인하세요.")
         raise ClientError(404, "요청한 업데이트 주소를 찾을 수 없습니다.")
 
-    def _batch_request(self, path):
+    def _batch_request(self, path, query=""):
         parts = path.strip("/").split("/")
         if self.command in ("GET", "HEAD"):
             if len(parts) == 2:
                 return self._json(200, {"batches": list_batches(self.store)})
             if len(parts) == 3 and IDENTIFIER.fullmatch(parts[2]):
-                return self._json(200, get_batch(self.store, parts[2]))
+                page = parse_qs(query, max_num_fields=2).get("page", ["0"])[0]
+                if not page.isdigit() or len(page) > 9:
+                    raise ClientError(400, "목록 쪽 번호를 확인하세요.")
+                return self._json(200, get_batch(self.store, parts[2], int(page)))
         elif self.command == "POST":
             catalogs = {"catalog_path": self.catalog_path, "ground_station_catalog_path": self.ground_station_catalog_path}
             if path == "/api/batches/preview":

@@ -1,7 +1,10 @@
 """검증한 시나리오를 기존 실행 큐에 공급하고 완료된 배치를 묶음 버전으로 확정한다."""
 
 from datetime import datetime, timezone
+import math
+import re
 import shutil
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread
@@ -15,12 +18,56 @@ from .collections import CollectionConflictError, create_collection
 from .runs import IDENTIFIER, read_json, write_json
 
 
+PAGE_SIZE = 20
+_MISSING = "원본 실행을 찾을 수 없습니다."
+_STAGED = ".preview-"
+_STAGED_HOURS = 12
+_TOKEN = re.compile(r"[0-9a-f]{64}")
+
+
+def _request_digest(payload):
+    return fingerprint({k: v for k, v in payload.items() if k not in ("request_id", "preview_token")})
+
+
 def _utc_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _identifier(value):
     return isinstance(value, str) and IDENTIFIER.fullmatch(value)
+
+
+def _job_id(record, index):
+    """Members run in order, so each run ID follows from the batch, the index and the attempt."""
+    override = record.get("ids", {}).get(str(index))
+    if override:
+        return override
+    attempt = record["attempts"].get(str(index), 0)
+    return uuid5(NAMESPACE_URL, f"stage2-batch:{record['id']}:{index}:{attempt}").hex
+
+
+def _member_name(record, index):
+    scenario, replica = divmod(index, record["plan"]["replicas"])
+    return f"{record['name']} · {scenario + 1:03d}-{replica + 1:02d}"
+
+
+def _upgrade(record):
+    """Convert a record that listed every member's run ID into the compact form.
+
+    The list grew with the batch and was rewritten after every member. The compact form keeps
+    the next member to submit, the members to submit again and the member that is running.
+    """
+    if "children" not in record:
+        return record
+    children = record["children"]
+    compact = {key: value for key, value in record.items() if key != "children"}
+    submitted = max((i for i, key in enumerate(children) if key), default=-1) + 1
+    compact.update(next=submitted, redo=[i for i in range(submitted) if not children[i]], failed=[],
+                   active=submitted - 1 if submitted else None)
+    overrides = {str(i): key for i, key in enumerate(children) if key and key != _job_id(compact, i)}
+    if overrides:
+        compact["ids"] = overrides
+    return compact
 
 
 class BatchManager:
@@ -37,7 +84,7 @@ class BatchManager:
             if _identifier(path.parent.name) and path.resolve() == path:
                 record = read_json(path)
                 if record["id"] == path.parent.name:
-                    self.records[record["id"]] = record
+                    self.records[record["id"]] = _upgrade(record)
 
     def start(self):
         self.thread.start()
@@ -58,29 +105,49 @@ class BatchManager:
         write_json(self.folder / record["id"] / "batch.json", record)
         self.records[record["id"]] = record
 
-    def _jobs(self, record):
-        states = self.store.batch_job_states(record["children"])
-        replicas = record["plan"]["replicas"]
-        for index, job_id in enumerate(record["children"]):
-            scenario, replica = divmod(index, replicas)
-            state = states.get(job_id, {})
-            status = state.get("status", "failed" if job_id else "pending")
-            yield {"id": job_id, "scenario_index": scenario + 1, "replica_index": replica + 1,
-                   "name": f"{record['name']} · {scenario + 1:03d}-{replica + 1:02d}",
-                   "status": status, "error": state.get("error", "원본 실행을 찾을 수 없습니다." if job_id and not state else None),
+    def _state(self, record, index):
+        key = _job_id(record, index)
+        return key, self.store.batch_job_states([key]).get(key)
+
+    def _counts(self, record):
+        total = record["plan"]["total_runs"]
+        active = record["active"]
+        failed = len(record["failed"])
+        counts = dict.fromkeys(("pending", "queued", "running", "done", "failed"), 0)
+        counts["pending"] = total - record["next"] + len(record["redo"])
+        counts["done"] = record["next"] - len(record["redo"]) - failed - (active is not None)
+        counts["failed"] = failed
+        if active is not None:
+            _, state = self._state(record, active)
+            counts[state["status"] if state else "failed"] += 1
+        counts["total"] = total
+        return counts
+
+    def _rows(self, record, indices):
+        redo = set(record["redo"])
+        keys = {i: _job_id(record, i) for i in indices if i < record["next"] and i not in redo}
+        states = self.store.batch_job_states(list(keys.values()))
+        for index in indices:
+            scenario, replica = divmod(index, record["plan"]["replicas"])
+            key = keys.get(index)
+            state = states.get(key, {}) if key else {}
+            status = state.get("status", "failed" if key else "pending")
+            yield {"id": key, "scenario_index": scenario + 1, "replica_index": replica + 1,
+                   "name": _member_name(record, index), "status": status,
+                   "error": state.get("error", _MISSING if key and not state else None),
                    "interrupted": state.get("interrupted", False),
                    "sensor_seed": record["plan"]["sensor_seed"] + index}
 
-    def _view(self, record, *, detail):
-        jobs = list(self._jobs(record))
-        counts = dict.fromkeys(("pending", "queued", "running", "done", "failed"), 0)
-        for job in jobs:
-            counts[job["status"]] += 1
-        counts["total"] = len(jobs)
+    def _view(self, record, *, detail, page=0):
         summary = {k: record[k] for k in ("id", "name", "status", "error", "created_at", "collection_id")}
-        summary.update(counts=counts, estimated_split_groups=record["plan"]["estimated_split_groups"])
+        summary.update(counts=self._counts(record), estimated_split_groups=record["plan"]["estimated_split_groups"])
         if detail:
-            summary.update(jobs=jobs, plan=record["plan"])
+            total = record["plan"]["total_runs"]
+            pages = max(1, math.ceil(total / PAGE_SIZE))
+            page = min(max(0, page), pages - 1)
+            indices = range(page * PAGE_SIZE, min(total, (page + 1) * PAGE_SIZE))
+            summary.update(plan=record["plan"], jobs=list(self._rows(record, indices)),
+                           page={"index": page, "size": PAGE_SIZE, "pages": pages})
         return summary
 
     def list(self):
@@ -88,9 +155,9 @@ class BatchManager:
             return [self._view(r, detail=False) for r in
                     sorted(self.records.values(), key=lambda r: r["created_at"], reverse=True)]
 
-    def get(self, batch_id):
+    def get(self, batch_id, page=0):
         with self.lock:
-            return self._view(self._record(batch_id), detail=True)
+            return self._view(self._record(batch_id), detail=True, page=page)
 
     def _repeat_request(self, batch_id, request_digest):
         existing = self.records.get(batch_id)
@@ -99,13 +166,55 @@ class BatchManager:
                 raise CollectionConflictError("같은 요청 ID로 다른 생성 설정이 등록되었습니다.")
             return self._view(existing, detail=True)
 
+    def _trim_previews(self):
+        cutoff = time.time() - _STAGED_HOURS * 3600
+        for path in self.folder.glob(_STAGED + "*"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    shutil.rmtree(path)
+            except OSError:
+                continue
+
+    def preview(self, payload, **catalog_paths):
+        """Validate every scenario and keep the configurations, so creating the batch reuses them.
+
+        Building one configuration per scenario is the slow part of a large batch.
+        """
+        self.folder.mkdir(exist_ok=True)
+        self._trim_previews()
+        with TemporaryDirectory(prefix=".planning-", dir=self.folder) as temp:
+            directory = Path(temp) / "plan"
+            directory.mkdir()
+            plan = build_batch_plan(self.store, payload, directory=directory, **catalog_paths)
+            write_json(directory / "preview.json", {"request_digest": _request_digest(payload), "plan": plan})
+            try:
+                directory.rename(self.folder / (_STAGED + plan["preview_token"]))
+            except OSError:
+                pass  # The same preview is already kept.
+        return plan
+
+    def _staged(self, payload, request_digest):
+        token = payload.get("preview_token")
+        if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+            return None
+        directory = self.folder / (_STAGED + token)
+        try:
+            saved = read_json(directory / "preview.json")
+        except (OSError, ValueError):
+            return None
+        if saved.get("request_digest") != request_digest or saved["plan"].get("preview_token") != token:
+            return None
+        if shutil.disk_usage(self.folder).free < saved["plan"]["estimated_bytes"]:
+            raise ValueError("예상 결과 크기가 저장소의 남은 공간보다 큽니다. 실행 수 또는 길이를 줄여 주세요.")
+        return directory, saved["plan"]
+
     def create(self, payload, **catalog_paths):
         if not isinstance(payload, dict):
             raise ValueError("일괄 생성 설정이 필요합니다.")
         batch_id = payload.get("request_id", uuid4().hex)
         if not _identifier(batch_id):
             raise ValueError("요청 ID는 32자리 소문자 16진수여야 합니다.")
-        request_digest = fingerprint({k: v for k, v in payload.items() if k not in ("request_id", "preview_token")})
+        request_digest = _request_digest(payload)
         with self.lock:
             existing = self._repeat_request(batch_id, request_digest)
         if existing:
@@ -113,8 +222,19 @@ class BatchManager:
         self.folder.mkdir(exist_ok=True)
         with TemporaryDirectory(prefix=".planning-", dir=self.folder) as temp:
             directory = Path(temp) / batch_id
-            directory.mkdir()
-            plan = build_batch_plan(self.store, payload, directory=directory, **catalog_paths)
+            staged = self._staged(payload, request_digest)
+            if staged:
+                try:
+                    staged[0].rename(directory)
+                    (directory / "preview.json").unlink()
+                except OSError:
+                    staged = None  # Another request took this preview first.
+                    shutil.rmtree(directory, ignore_errors=True)
+                else:
+                    plan = staged[1]
+            if not staged:
+                directory.mkdir()
+                plan = build_batch_plan(self.store, payload, directory=directory, **catalog_paths)
             if not plan["name"]:
                 raise ValueError("저장할 데이터셋 묶음의 이름을 입력하세요.")
             if not plan["can_create"]:
@@ -123,7 +243,7 @@ class BatchManager:
                 raise CollectionConflictError("미리보기 이후 생성 기준이 바뀌었습니다. 다시 미리보세요.")
             record = {"id": batch_id, "name": plan["name"], "request_digest": request_digest,
                       "created_at": _utc_now(), "status": "queued", "collection_id": None, "error": None,
-                      "plan": plan, "children": [None] * plan["total_runs"], "attempts": {}}
+                      "plan": plan, "next": 0, "redo": [], "failed": [], "active": None, "attempts": {}}
             write_json(directory / "batch.json", record)
             with self.lock:
                 existing = self._repeat_request(batch_id, request_digest)
@@ -155,21 +275,30 @@ class BatchManager:
         self.store.jobs_changed.set()
         return result
 
-    def _reset_failed(self, record, *, interrupted_only=False):
-        children = record["children"].copy()
+    @staticmethod
+    def _redo(record, indices):
         attempts = record["attempts"].copy()
-        for i, job in enumerate(self._jobs(record)):
-            if job["status"] == "failed" and (not interrupted_only or job["interrupted"]):
-                attempts[str(i)] = attempts.get(str(i), 0) + 1
-                children[i] = None
-        return {**record, "children": children, "attempts": attempts}
+        for index in indices:
+            attempts[str(index)] = attempts.get(str(index), 0) + 1
+        ids = {k: v for k, v in record.get("ids", {}).items() if int(k) not in indices}
+        return {**record, "attempts": attempts, "ids": ids, "redo": sorted(set(record["redo"]).union(indices)),
+                "failed": [i for i in record["failed"] if i not in indices],
+                "active": None if record["active"] in indices else record["active"]}
+
+    def _reset_failed(self, record):
+        indices = list(record["failed"])
+        if record["active"] is not None:
+            _, state = self._state(record, record["active"])
+            if not state or state["status"] == "failed":
+                indices.append(record["active"])
+        return self._redo(record, indices)
 
     def _submit_member(self, record, index):
         plan = record["plan"]
         if shutil.disk_usage(self.folder).free < plan["estimated_bytes"] // plan["total_runs"]:
             raise ValueError("다음 실행을 저장할 공간이 부족합니다. 공간을 확보한 뒤 다시 시도하세요.")
         directory = self.folder / record["id"]
-        scenario, replica = divmod(index, plan["replicas"])
+        scenario, _ = divmod(index, plan["replicas"])
         cfg = read_json(directory / f"scenario-{scenario}.json")
         request = read_json(directory / "template.json")
         if plan["upload_id"] and sha256_file(self.store.upload_path(plan["upload_id"])) != plan["external_sha256"]:
@@ -177,42 +306,67 @@ class BatchManager:
         seed = plan["sensor_seed"] + index
         request.update(epoch_utc_iso=cfg["epoch_utc_iso"])
         cfg["stage3"]["seed"] = request["stage3"]["seed"] = seed
-        name = f"{record['name']} · {scenario + 1:03d}-{replica + 1:02d}"
+        name = _member_name(record, index)
         request["name"] = name
-        attempt = record["attempts"].get(str(index), 0)
-        job_id = uuid5(NAMESPACE_URL, f"stage2-batch:{record['id']}:{index}:{attempt}").hex
-        self.store.submit(name, request, cfg, job_id=job_id, batch_id=record["id"])
-        children = record["children"].copy()
-        children[index] = job_id
-        self._save({**record, "status": "running", "children": children})
+        self.store.submit(name, request, cfg, job_id=_job_id(record, index), batch_id=record["id"])
+        if record["redo"] and record["redo"][0] == index:
+            record = {**record, "redo": record["redo"][1:]}
+        else:
+            record = {**record, "next": index + 1}
+        self._save({**record, "status": "running", "active": index})
+
+    def _unfinished(self, record):
+        """Check every member once before publishing. Members may be deleted from the history."""
+        failed, interrupted = [], []
+        total = record["plan"]["total_runs"]
+        for start in range(0, total, 4096):
+            keys = {i: _job_id(record, i) for i in range(start, min(total, start + 4096))}
+            states = self.store.batch_job_states(list(keys.values()))
+            for index, key in keys.items():
+                state = states.get(key)
+                if state and state["status"] == "done":
+                    continue
+                (interrupted if state and state.get("interrupted") else failed).append(index)
+        return failed, interrupted
 
     def _advance(self, batch_id):
         with self.lock:
             record = self.records[batch_id]
             if self.closing or record["status"] not in ("queued", "running"):
                 return
-            jobs = list(self._jobs(record))
-            if any(job["interrupted"] and job["status"] == "failed" for job in jobs):
-                record = self._reset_failed(record, interrupted_only=True)
-                self._save(record)
-                jobs = list(self._jobs(record))
-            for job in jobs:
-                if job["status"] == "failed":
-                    raise ValueError(f"{job['name']} · {job['error']}")
-                if job["status"] in ("queued", "running"):
+            active = record["active"]
+            if active is not None:
+                _, state = self._state(record, active)
+                status = state["status"] if state else "failed"
+                if status in ("queued", "running"):
                     return
-            if None in record["children"]:
-                self._submit_member(record, record["children"].index(None))
-                return
+                if status == "failed" and not (state and state.get("interrupted")):
+                    raise ValueError(f"{_member_name(record, active)} · {state.get('error') if state else _MISSING}")
+                record = self._redo(record, [active]) if status == "failed" else {**record, "active": None}
+                self._save(record)
+            if record["redo"]:
+                return self._submit_member(record, record["redo"][0])
+            if record["next"] < record["plan"]["total_runs"]:
+                return self._submit_member(record, record["next"])
+            failed, interrupted = self._unfinished(record)
+            if interrupted:
+                record = self._redo(record, interrupted)
+                self._save(record)
+                return self._submit_member(record, record["redo"][0])
+            if failed:
+                self._save({**record, "failed": failed})
+                rows = next(self._rows(record, [failed[0]]))
+                raise ValueError(f"{rows['name']} · {rows['error'] or _MISSING}")
             record = {**record, "publishing": True}
             self._save(record)
         plan = record["plan"]
-        version = create_collection(self.store, {"name": record["name"], "dataset_ids": record["children"],
+        dataset_ids = [_job_id(record, i) for i in range(plan["total_runs"])]
+        version = create_collection(self.store, {"name": record["name"], "dataset_ids": dataset_ids,
                                     "ratios": plan["ratios"], "seed": plan["split_seed"],
                                     "split_order": plan.get("split_order", "seeded"),
                                     "group_overlaps": plan["group_overlaps"]}, source_batch_id=batch_id)
         with self.lock:
-            self._save({**record, "publishing": False, "status": "done", "collection_id": version["id"]})
+            self._save({**self.records[batch_id], "publishing": False, "status": "done", "collection_id": version["id"]})
 
     def _consume(self):
         while True:
@@ -237,7 +391,7 @@ class BatchManager:
 
 
 def preview_batch(store, payload, **catalog_paths):
-    return build_batch_plan(store, payload, **catalog_paths)
+    return store.batches.preview(payload, **catalog_paths)
 
 
 def create_batch(store, payload, **catalog_paths):
@@ -248,8 +402,8 @@ def list_batches(store):
     return store.batches.list()
 
 
-def get_batch(store, batch_id):
-    return store.batches.get(batch_id)
+def get_batch(store, batch_id, page=0):
+    return store.batches.get(batch_id, page)
 
 
 def pause_batch(store, batch_id):

@@ -3,6 +3,8 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from math import isfinite
+from pathlib import Path
+from threading import Lock
 
 import numpy as np
 
@@ -53,9 +55,32 @@ def _stage3_defaults(profiles):
             "seed": stage3.SEED, "noise_scale": stage3.NOISE_SCALE, "profiles": profiles}
 
 
+_PARSED = {}
+_PARSED_LOCK = Lock()
+
+
+def _parsed(loader, path):
+    """Parse a settings file again only after it changes.
+
+    A batch builds one configuration per scenario, and re-reading these files dominated that time.
+    """
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return loader(path)
+    key, signature = (loader, str(path)), (stat.st_mtime_ns, stat.st_size)
+    with _PARSED_LOCK:
+        hit = _PARSED.get(key)
+    if hit is None or hit[0] != signature:
+        hit = (signature, loader(path))
+        with _PARSED_LOCK:
+            _PARSED[key] = hit
+    return deepcopy(hit[1])
+
+
 def _sensor_model():
     try:
-        return load_sensor_config(stage3.SENSOR_MODEL_PATH)
+        return _parsed(load_sensor_config, stage3.SENSOR_MODEL_PATH)
     except (OSError, ValueError) as exc:
         raise ValueError(f"센서 설정 파일을 확인하세요. {stage3.SENSOR_MODEL_PATH} ({exc})") from exc
 
@@ -635,7 +660,7 @@ def build_config(payload, *, catalog_path=SPACECRAFT_CATALOG_PATH,
 
 
 def _build_config(payload, catalog_path, ground_station_catalog_path, memory_capacity=None):
-    station_catalog = load_ground_station_catalog(ground_station_catalog_path)
+    station_catalog = _parsed(load_ground_station_catalog, ground_station_catalog_path)
     defaults = _defaults(catalog_path, station_catalog, payload.get("spacecraft_profile"),
                          payload.get("ground_station_profile"))
     _fields(payload, {*defaults, "stage3", "spacecraft_profile", "ground_station_profile"}, "시나리오")

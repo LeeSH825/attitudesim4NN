@@ -44,9 +44,9 @@ window.DatasetBatches = (function datasetBatches() {
           </details>
           <div class="batch-fields">
             ${integer("duration", "실행 길이 (초)", 600, 1)}
-            ${integer("count", "시나리오 수", 100, 1, 1000)}
+            ${integer("count", "시나리오 수", 100, 1)}
             ${integer("window", "학습 시간창 길이 (초)", 600, 1)}
-            ${integer("replicas", "시나리오당 센서 잡음 생성 횟수", 1, 1, 1000)}
+            ${integer("replicas", "시나리오당 센서 잡음 생성 횟수", 1, 1)}
             <label class="field"><span>첫 시작 시각 (UTC)</span><input type="datetime-local" id="batch-start" step="1" required></label>
             ${integer("spacing", "시나리오 시작 간격 (초)", 600, 0)}
           </div>
@@ -111,8 +111,9 @@ window.DatasetBatches = (function datasetBatches() {
       if (!button || !selected) return;
       if (button.dataset.batchAction) changeStatus(button.dataset.batchAction);
       if (button.dataset.page) {
-        page += Number(button.dataset.page);
-        renderJobs();
+        // The server returns one page of members, so a large batch never loads its whole list.
+        page = Math.max(0, (selected.page?.index ?? page) + Number(button.dataset.page));
+        selectBatch(selected.id);
       }
     });
     el("detail").addEventListener("toggle", (event) => {
@@ -174,8 +175,6 @@ window.DatasetBatches = (function datasetBatches() {
   function specification() {
     if (!state.settings) throw new Error("시나리오 설정을 불러오는 중입니다.");
     const value = (id) => el(id).valueAsNumber;
-    const num = value("count") * value("replicas");
-    if (num > 1000) throw new Error(`총 ${fmt(num)}개 실행을 요청했습니다. 한 작업에는 최대 1,000개 실행을 등록할 수 있습니다.`);
     const ratios = Object.fromEntries(splits.map((split) => [split, value(split)]));
     if (Math.abs(Object.values(ratios).reduce((acc, n) => acc + n, 0) - 100) > 1e-8)
       throw new Error("TRAIN, VALID, TEST 비율의 합을 100%로 맞춰 주세요.");
@@ -287,18 +286,18 @@ window.DatasetBatches = (function datasetBatches() {
   function renderJobs() {
     const target = el("job-list");
     if (!target || !selected?.jobs) return;
-    const jobs = selected.jobs;
-    const lastPage = Math.max(0, Math.ceil(jobs.length / 20) - 1);
-    page = Math.min(Math.max(0, page), lastPage);
-    const rows = jobs.slice(page * 20, page * 20 + 20).map(j => {
+    const current = selected.page?.index ?? 0;
+    const lastPage = Math.max(0, (selected.page?.pages ?? 1) - 1);
+    page = current;
+    const rows = selected.jobs.map(j => {
       const title = `${j.scenario_index}번 시나리오 · 센서 잡음 생성 ${j.replica_index}회차`;
       const link = j.id && ["queued", "running", "done", "failed"].includes(j.status)
         ? `<a href="#history/${encodeURIComponent(j.id)}">${esc(title)}</a>` : esc(title);
       return `<li><span>${link}${j.error ? `<small>${esc(j.error)}</small>` : ""}</span><span>${esc(statusLabels[j.status] || j.status)}</span></li>`;
     });
-    target.innerHTML = `<ul>${rows.join("")}</ul>${jobs.length > 20 ? `<div class="dc-actions">
-      <button type="button" data-page="-1" class="mini-button" ${page === 0 ? "disabled" : ""}>이전</button>
-      <span>${page + 1} / ${lastPage + 1}</span><button type="button" data-page="1" class="mini-button" ${page === lastPage ? "disabled" : ""}>다음</button></div>` : ""}`;
+    target.innerHTML = `<ul>${rows.join("")}</ul>${lastPage > 0 ? `<div class="dc-actions">
+      <button type="button" data-page="-1" class="mini-button" ${current === 0 ? "disabled" : ""}>이전</button>
+      <span>${fmt(current + 1)} / ${fmt(lastPage + 1)}</span><button type="button" data-page="1" class="mini-button" ${current === lastPage ? "disabled" : ""}>다음</button></div>` : ""}`;
   }
 
   function renderRecord(record) {
@@ -330,7 +329,7 @@ window.DatasetBatches = (function datasetBatches() {
           ["분할 비율", splits.map(s => `${s} ${fmt(plan.ratios[s])}%`).join(" · ")],
           ...(plan.attitude_repeat?.period_s ? [["첫 반복 주기", `${fmt(plan.attitude_repeat.period_s)}초`]] : [])
         ].map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl></details>` : ""}
-      ${record.jobs?.length ? `<details id="batch-jobs" class="dc-groups" ${jobListOpen ? "open" : ""}><summary>실행별 진행 상태 (${fmt(c.total)}개)</summary><div id="batch-job-list"></div></details>` : ""}`;
+      ${c.total ? `<details id="batch-jobs" class="dc-groups" ${jobListOpen ? "open" : ""}><summary>실행별 진행 상태 (${fmt(c.total)}개)</summary><div id="batch-job-list"></div></details>` : ""}`;
     if (jobListOpen) renderJobs();
   }
 
@@ -341,7 +340,7 @@ window.DatasetBatches = (function datasetBatches() {
       el("detail").textContent = "실행별 진행 상태를 불러오는 중…";
     }
     try {
-      const record = await api("/api/batches/" + encodeURIComponent(id));
+      const record = await api("/api/batches/" + encodeURIComponent(id) + "?page=" + (selected?.id === id ? page : 0));
       if (token !== inspecting || !active()) return;
       selected = record;
       renderRecord(record);
