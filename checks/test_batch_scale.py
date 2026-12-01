@@ -35,6 +35,15 @@ class FakeStore:
         self.lookups.append(len(job_ids))
         return {key: dict(self.runs[key]) for key in job_ids if key in self.runs}
 
+    def resume_cluster(self, local_ids):
+        pass
+
+    def cancel_queued(self, key):
+        if self.runs.get(key, {}).get("status") != "queued":
+            return False
+        self.runs[key].update(status="failed", cancelled=True)
+        return True
+
 
 def run_id(batch, index, attempt=0):
     return uuid5(NAMESPACE_URL, f"stage2-batch:{batch}:{index}:{attempt}").hex
@@ -156,7 +165,9 @@ class BatchScaleCases(unittest.TestCase):
             self.store.runs[key] = {"id": key, "status": "done"}
         manager = self.manager()
         upgraded = manager.records[batch]
-        self.assertEqual((upgraded["next"], upgraded["redo"], upgraded["active"]), (3, [1], 2))
+        # Both submitted runs finished, so none is in flight; the reset member waits to run again.
+        self.assertEqual((upgraded["next"], upgraded["redo"], upgraded["active"], upgraded["failed"]),
+                         (3, [1], None, []))
         self.assertNotIn("ids", upgraded)
         counts = manager.get(batch)["counts"]
         self.assertEqual((counts["done"], counts["pending"], counts["total"]), (2, 2, 4))
@@ -172,10 +183,12 @@ class BatchScaleCases(unittest.TestCase):
             (directory / "scenario-0.json").write_text(json.dumps(
                 {"epoch_utc_iso": "2026-01-01T00:00:00Z", "stage3": {"seed": 0}}), encoding="utf-8")
             (directory / "template.json").write_text(json.dumps({"stage3": {"seed": 0}}), encoding="utf-8")
-            return {**_plan(1), "preview_token": "a" * 64}
+            return {**_plan(1), "preview_token": "a" * 64, "edge_digests": ["first", "last"]}
 
+        edges = ["first", "last"]
         spec = {"name": "미리보기", "count": 1}
-        with patch("stage2_web.batches.build_batch_plan", side_effect=plan):
+        with patch("stage2_web.batches.build_batch_plan", side_effect=plan), \
+                patch("stage2_web.batches.edge_digests", side_effect=lambda *a, **k: list(edges)):
             preview = manager.preview(spec)
             self.assertTrue((self.root / "batches" / (".preview-" + "a" * 64) / "scenario-0.json").is_file())
             created = manager.create({**spec, "preview_token": preview["preview_token"], "request_id": "e" * 32})
@@ -186,6 +199,47 @@ class BatchScaleCases(unittest.TestCase):
             manager.preview(spec)
             manager.create({**spec, "count": 2, "preview_token": "a" * 64, "request_id": "f" * 32})
             self.assertEqual(len(built), 3)
+            # Settings that changed after the preview (a TLE sync, a sensor-model edit) build again.
+            manager.preview(spec)
+            edges[1] = "changed"
+            manager.create({**spec, "preview_token": "a" * 64, "request_id": "9" * 32})
+            self.assertEqual(len(built), 5)
+
+    def test_cancel_also_cancels_a_member_still_in_the_queue(self):
+        manager = self.manager()
+        batch = self.create(manager, 3)["id"]
+        manager._advance(batch)
+        from stage2_web.batches import _job_id
+        member = _job_id(manager.records[batch], 0)
+        manager.transition(batch, "cancel")
+        self.assertEqual((manager.records[batch]["status"], self.store.runs[member]["status"]), ("cancelled", "failed"))
+        manager._advance(batch)
+        self.assertEqual(len(self.store.runs), 1)
+
+    def test_older_record_tracks_the_member_still_in_flight(self):
+        batch = "c" * 32
+        folder = self.root / "batches" / batch
+        folder.mkdir(parents=True)
+        # Member 1 was reset and resubmitted after member 2 had finished; it is still running.
+        children = [run_id(batch, 0), run_id(batch, 1, 1), run_id(batch, 2), None]
+        record = {"id": batch, "name": "이전 묶음", "request_digest": "x", "created_at": "2026-01-01T00:00:00Z",
+                  "status": "running", "collection_id": None, "error": None, "plan": _plan(4),
+                  "children": children, "attempts": {"1": 1}}
+        (folder / "batch.json").write_text(json.dumps(record), encoding="utf-8")
+        for index in range(4):
+            (folder / f"scenario-{index}.json").write_text(json.dumps(
+                {"epoch_utc_iso": "2026-01-01T00:00:00Z", "stage3": {"seed": 0}}), encoding="utf-8")
+        (folder / "template.json").write_text(json.dumps({"stage3": {"seed": 0}}), encoding="utf-8")
+        self.store.runs[children[0]] = {"id": children[0], "status": "done"}
+        self.store.runs[children[1]] = {"id": children[1], "status": "running"}
+        self.store.runs[children[2]] = {"id": children[2], "status": "done"}
+        manager = self.manager()
+        self.assertEqual((manager.records[batch]["active"], manager.records[batch]["failed"]), (1, []))
+        manager._advance(batch)  # member 1 still running: nothing new is submitted
+        self.assertEqual(len(self.store.runs), 3)
+        self.store.runs[children[1]]["status"] = "done"
+        self.drive(manager, batch)
+        self.assertEqual(self.published[-1], children[:3] + [run_id(batch, 3)])
 
     def test_member_list_is_paged(self):
         manager = self.manager()

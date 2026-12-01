@@ -209,7 +209,9 @@ window.DatasetBatches = (function datasetBatches() {
       ${plan.warnings?.length ? `<ul class="dc-warnings">${plan.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}`;
     el("plan").hidden = false;
     el("create").textContent = `${fmt(plan.total_runs)}개 실행 생성`;
-    el("create").hidden = !plan.can_create;
+    // A remote node checks its own free space, so only an impossible split hides the button.
+    // Creating here still refuses a batch that does not fit this PC.
+    el("create").hidden = !plan.can_split;
   }
 
   async function preview(event) {
@@ -324,6 +326,7 @@ window.DatasetBatches = (function datasetBatches() {
       <progress max="${esc(c.total || 1)}" value="${esc(c.done)}" aria-label="완료된 실행"></progress>
       <p class="hint">실행 중 ${fmt(c.running)} · 대기 ${fmt(c.queued + c.pending)} · 실패 ${fmt(c.failed)}</p>
       ${record.error ? `<p class="history-notice error">${esc(record.error)}</p>` : ""}
+      ${record.withheld ? `<p class="hint">다른 PC가 맡긴 묶음입니다. 노드 네트워크가 이 작업을 확인할 때까지 기다립니다. 이 PC에서 바로 이어서 생성하려면 일시 정지한 뒤 생성 계속을 누르세요.</p>` : ""}
       <div class="dc-actions">${action ? `<button class="button secondary" type="button" data-batch-action="${action[0]}" ${actionBusy ? "disabled" : ""}>${action[1]}</button>` : ""}
       ${["queued", "running", "paused", "failed"].includes(record.status) ? `<button class="button secondary" type="button" data-batch-action="cancel" ${actionBusy ? "disabled" : ""}>생성 중단</button>` : ""}
       ${record.collection_id ? `<a class="button secondary" href="#collections/version/${collectionId}">저장된 분할 보기</a>

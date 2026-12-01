@@ -57,6 +57,13 @@ def _collection(runtime, asset_id, root, info, dependencies):
         return read_version(runtime.store.folder, local)["id"]
     except (FileNotFoundError, ValueError):
         pass
+    # The list pages sort and show these fields for every collection; check them before writing.
+    if not (isinstance(doc.get("name"), str) and 0 < len(doc["name"]) <= 100 and type(doc.get("version")) is int
+            and isinstance(doc.get("created_at"), str) and len(doc["created_at"]) <= 64
+            and isinstance(doc.get("counts"), dict) and isinstance(doc.get("members"), list)
+            and isinstance(doc.get("groups"), list) and isinstance(doc.get("assignments"), dict)
+            and all(isinstance(m, dict) and m.get("id") in dependencies for m in doc["members"])):
+        raise ValueError("공유된 묶음 기록의 형식을 확인할 수 없습니다.")
     # Members point at the cached datasets, as a remote collection does for training.
     ids = {m["id"]: "asset:" + dependencies[m["id"]] for m in doc["members"]}
     imported = {**doc, "id": local, "name": doc["name"][:100 - len(_SUFFIX)] + _SUFFIX,
@@ -85,7 +92,10 @@ def _model(asset_id, root, info):
         staged = target.with_name(f".{target.name}-{uuid4().hex}")
         try:
             shutil.copytree(root, staged)
-            _publish_output(staged, target)
+            try:
+                _publish_output(staged, target)
+            except FileExistsError:
+                pass  # A concurrent import of the same model finished first; it is checked below.
         finally:
             shutil.rmtree(staged, ignore_errors=True)
     # The copy must read back as the same model.
@@ -94,8 +104,12 @@ def _model(asset_id, root, info):
 
 
 def bring(runtime, body):
-    """Import an asset, asking for its transfer first when this PC does not have it yet."""
-    if not isinstance(body, dict) or set(body) != {"asset_id", "kind"} or body["kind"] not in KINDS:
+    """Import an asset, asking for its transfer first when this PC does not have it yet.
+
+    A failed transfer is reported, and asked for again only with retry=true.
+    """
+    if (not isinstance(body, dict) or not {"asset_id", "kind"} <= set(body) <= {"asset_id", "kind", "retry"}
+            or body["kind"] not in KINDS or type(body.get("retry", False)) is not bool):
         raise ClusterError("invalid_request")
     asset_id, kind = body["asset_id"], body["kind"]
     if not artifacts.is_digest(asset_id):
@@ -105,12 +119,18 @@ def bring(runtime, body):
     row = _row(runtime, asset_id)
     if row and row["kind"] != kind:
         raise ClusterError("invalid_request")
+    retry = body.get("retry", False)
     for _ in range(2):
         try:
-            with runtime.cache.lease(asset_id, kind) as (root, info, dependencies):
+            # Members are checked in one query: leasing each one takes tens of milliseconds.
+            with runtime.cache.lease(asset_id, kind, members=False) as (root, info, dependencies):
                 if info["source"] == "cluster_origin":
                     # This PC published it; its own entry is already in the lists.
                     return {"state": "local", "kind": kind, "local_id": info["id"]}
+                if kind == "collection" and runtime.cache.verified(dependencies.values()) != set(dependencies.values()):
+                    raise FileNotFoundError
+                # Recorded first, so the files stay pinned from here on.
+                _save(runtime, asset_id, kind)
                 local = (_collection(runtime, asset_id, root, info, dependencies) if kind == "collection"
                          else _model(asset_id, root, info))
         except FileNotFoundError:
@@ -131,11 +151,15 @@ def bring(runtime, body):
                 transfer = runtime.transfers.get_request(row["request_id"])
             except ClusterError:
                 transfer = None
-        if transfer is None or transfer["state"] == "failed":
+        if transfer is not None and transfer["state"] == "failed" and not retry:
+            return {"state": "failed", "kind": kind, "reason": transfer.get("reason")}
+        # A finished transfer whose files are gone (removed or found invalid) is fetched again.
+        if transfer is None or transfer["state"] in ("failed", "verified", "local"):
             request = runtime.transfers.request(asset_id)
             _save(runtime, asset_id, kind, request_id=request)
             row = _row(runtime, asset_id)
             transfer = runtime.transfers.get_request(request)
+            retry = False
         if transfer["state"] not in ("verified", "local"):
             with db.transaction(runtime.agent.store.path, write=False) as conn:
                 received, total = conn.execute(
@@ -151,3 +175,24 @@ def listing(runtime):
     with db.transaction(runtime.agent.store.path, write=False) as conn:
         return {"imports": [dict(r) for r in conn.execute(
             "SELECT asset_id,kind,local_id,created_at FROM cluster_imports ORDER BY created_at DESC")]}
+
+
+def remove(runtime, body):
+    """Take an imported collection off this PC's list and let cache trimming reclaim its files.
+
+    A copied model stays in runs/cluster; only its import record goes.
+    """
+    if not isinstance(body, dict) or set(body) != {"asset_id"} or not artifacts.is_digest(body["asset_id"]):
+        raise ClusterError("invalid_request")
+    row = _row(runtime, body["asset_id"])
+    if row is None:
+        raise ClusterError("unknown_asset", 404)
+    if row["kind"] == "collection" and row["local_id"]:
+        folder = runtime.store.folder.resolve() / "collections" / row["local_id"]
+        if folder.parent.name == "collections" and (folder / "manifest.json").is_file():
+            shutil.rmtree(folder)
+            from ..runs import inventory_changed
+            inventory_changed(runtime.store, "collection", row["local_id"])
+    with db.transaction(runtime.agent.store.path) as conn:
+        conn.execute("DELETE FROM cluster_imports WHERE asset_id=?", (body["asset_id"],))
+    return {"asset_id": body["asset_id"], "state": "removed"}

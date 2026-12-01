@@ -18,6 +18,8 @@ from .runs import _json_value, write_json
 
 
 MAX_SEED = 2**32 - 1
+# The largest collection a transfer plan carries (cluster.catalog.MAX_GRAPH_ASSETS less the collection).
+SHARE_LIMIT = 20_000
 
 
 def _integer(payload, key, default, minimum):
@@ -51,7 +53,16 @@ def _disk_estimate(cfg, windows):
     return int(2 * physics + (1 + int(stage3["include_in_zip"])) * measurements + 32768)
 
 
-def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
+def edge_digests(store, payload, **catalog_paths):
+    """Digests of the first and last scenario as they resolve now.
+
+    A kept preview is reused only while these still match: a sensor-model edit or a TLE
+    sync after the preview changes them.
+    """
+    return build_batch_plan(store, payload, edges_only=True, **catalog_paths)["edge_digests"]
+
+
+def build_batch_plan(store, payload, *, directory=None, edges_only=False, **catalog_paths):
     if not isinstance(payload, dict):
         raise ValueError("일괄 생성 설정을 입력하세요.")
     fields = {"name", "base_config", "count", "replicas", "duration_s", "window_s", "start_utc",
@@ -115,7 +126,8 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
     estimated_bytes = 0
     repeat = None
     station_visibility = None
-    for index in range(count):
+    edges = {}
+    for index in ((0, count - 1) if edges_only else range(count)):
         epoch = _iso(start + timedelta(seconds=index * spacing))
         try:
             cfg = build_config({**base, "epoch_utc_iso": epoch}, memory_capacity=capacity, **catalog_paths)
@@ -126,13 +138,20 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
             raise ValueError(f"시나리오 {index + 1} ({epoch}): {exc}") from exc
         # The TLE file path differs per PC, as for a single remote generation (submitter.json_config).
         portable = {**cfg, "tle": {k: v for k, v in cfg["tle"].items() if k != "path"}} if "tle" in cfg else cfg
-        digest.update(json.dumps(portable, sort_keys=True, allow_nan=False, default=_json_value).encode())
+        encoded = json.dumps(portable, sort_keys=True, allow_nan=False, default=_json_value).encode()
+        digest.update(encoded)
+        if index in (0, count - 1):
+            edges[index] = sha256(encoded).hexdigest()
+        if edges_only:
+            continue
         estimated_bytes += replicas * _disk_estimate(cfg, window_count)
         if index == 0:
             repeat = cfg["attitude"].get("repeat")
             station_visibility = cfg["attitude"].get("station_visibility")
         if directory is not None:
             write_json(directory / f"scenario-{index}.json", cfg)
+    if edges_only:
+        return {"edge_digests": [edges[0], edges[count - 1]]}
     free = shutil.disk_usage(store.folder).free
     estimated_groups = 1 if overlaps and spacing < duration else count
     groups = [{"id": str(i), "first_utc": _iso(start + timedelta(seconds=i * spacing))}
@@ -151,6 +170,8 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
         warnings.append(f"각 실행의 마지막 {duration % window:,}초는 완전한 창이 아니어서 제외합니다.")
     if estimated_bytes > free:
         warnings.append("예상 결과 크기가 저장소의 남은 공간보다 큽니다. 실행 수 또는 길이를 줄여 주세요.")
+    if total > SHARE_LIMIT:
+        warnings.append(f"실행이 {SHARE_LIMIT:,}개를 넘는 묶음은 다른 노드로 전송할 수 없습니다. 생성한 PC에서는 그대로 쓸 수 있습니다.")
     result = {"name": name.strip(), "count": count, "replicas": replicas, "total_runs": total,
               "duration_s": duration, "total_duration_s": duration * total, "window_s": window,
               "windows_per_run": window_count, "total_windows": total * window_count,
@@ -171,4 +192,5 @@ def build_batch_plan(store, payload, *, directory=None, **catalog_paths):
     if directory is not None:
         write_json(directory / "template.json", base)
     return {**result, "free_bytes": free, "can_create": can_split and estimated_bytes <= free,
-            "can_split": can_split, "warnings": warnings, "preview_token": token}
+            "can_split": can_split, "warnings": warnings, "preview_token": token,
+            "edge_digests": [edges[0], edges[count - 1]]}

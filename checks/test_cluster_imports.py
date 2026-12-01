@@ -25,7 +25,7 @@ class ImportCases(unittest.TestCase):
         cached.mkdir()
         origin, members = "1" * 32, ["a" * 32, "b" * 32]
         doc = {"schema": "scenario-collection-v1", "id": origin, "name": "원격 묶음", "version": 3,
-               "created_at": "2026-12-01T00:00:00Z", "preview_token": "p",
+               "created_at": "2026-12-01T00:00:00Z", "preview_token": "p", "counts": {},
                "members": [{"id": key, "split": split, "windows": [{"id": 0}]} for key, split in zip(members, ("TRAIN", "VALID"))],
                "groups": [{"id": "g", "dataset_ids": members, "split": "TRAIN"}],
                "assignments": dict(zip(members, ("TRAIN", "VALID")))}
@@ -72,6 +72,71 @@ class ImportCases(unittest.TestCase):
         self.assertEqual(inspected.call_count, 1)
         reread.assert_called_with(identifier, "s" * 64, recover_width=False)
         self.assertFalse([p for p in (runs / "cluster").iterdir() if p.name.startswith(".")])
+
+    def test_failed_transfer_is_reported_and_asked_again_only_on_retry(self):
+        from contextlib import contextmanager
+        import sqlite3
+        from stage2_web.cluster import imports
+
+        from contextlib import closing
+        path = self.root / "agent.sqlite3"
+        with closing(sqlite3.connect(path)) as conn:
+            conn.executescript(imports.SCHEMA + """
+                CREATE TABLE transfer_assets(asset_id TEXT PRIMARY KEY, received_bytes INTEGER, total_bytes INTEGER);
+                CREATE TABLE transfer_members(request_id TEXT, asset_id TEXT, position INTEGER);""")
+
+        class Cache:
+            @contextmanager
+            def lease(self, *args, **kwargs):
+                raise FileNotFoundError
+                yield
+
+            def verified(self, ids):
+                return set()
+
+        class Transfers:
+            def __init__(self):
+                self.states = {}
+
+            def request(self, asset_id):
+                key = f"{len(self.states):032x}"
+                self.states[key] = ("queued", None)
+                return key
+
+            def get_request(self, key):
+                state, reason = self.states[key]
+                return {"state": state, "reason": reason}
+
+        transfers = Transfers()
+        runtime = SimpleNamespace(cache=Cache(), transfers=transfers,
+                                  agent=SimpleNamespace(store=SimpleNamespace(path=path)))
+        body = {"asset_id": "e" * 64, "kind": "collection"}
+        self.assertEqual(imports.bring(runtime, body)["state"], "transferring")
+        first = next(iter(transfers.states))
+        transfers.states[first] = ("failed", "limit_exceeded")
+        for _ in range(2):
+            self.assertEqual(imports.bring(runtime, body), {"state": "failed", "kind": "collection",
+                                                           "reason": "limit_exceeded"})
+        self.assertEqual(len(transfers.states), 1)
+        self.assertEqual(imports.bring(runtime, {**body, "retry": True})["state"], "transferring")
+        self.assertEqual(len(transfers.states), 2)
+        # A finished transfer whose files are gone is fetched again.
+        second = list(transfers.states)[-1]
+        transfers.states[second] = ("verified", None)
+        self.assertEqual(imports.bring(runtime, body)["state"], "transferring")
+        self.assertEqual(len(transfers.states), 3)
+
+    def test_malformed_shared_collection_is_refused(self):
+        from stage2_web.cluster import imports
+        cached = self.root / "bad"
+        cached.mkdir()
+        doc = {"schema": "scenario-collection-v1", "id": "1" * 32, "name": "x", "version": "1",
+               "created_at": 5, "counts": {}, "members": [], "groups": [], "assignments": {}}
+        (cached / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+        runtime = SimpleNamespace(store=SimpleNamespace(folder=self.root / "state", inventory_hook=None))
+        with self.assertRaises(ValueError):
+            imports._collection(runtime, "e" * 64, cached, {"origin": {"local_id": "1" * 32}}, {})
+        self.assertFalse((self.root / "state" / "collections").exists())
 
     def test_request_shape(self):
         from stage2_web.cluster import imports

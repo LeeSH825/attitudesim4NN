@@ -31,6 +31,7 @@ PUBLIC_ROUTES = frozenset("""
 api cluster filter options updates spacecraft ground-stations session status network nodes recovery backups
 enrollments invite join approve catalog shares inventory jobs execution transfers cache provider settings summary
 result config curve model download generation stage9 sources source groups collections datasets cancel
+import imports experiments batches matrix
 """.split())
 
 
@@ -567,6 +568,33 @@ class Driver:
             raise AssertionError("result_identifiers")
         return dict(job_id=jid,attempt_id=aid,local_id=lid,asset_ids=assets,sha256=digest)
 
+    def imported_model(self, page, group):
+        """Bring a model trained on node 3 into node 1's experiment lists from the experiment page."""
+        self.phase = "experiment-import"
+        aid = group["children"]["c4"]["asset_id"]
+        self.go(page,"1","experiments")
+        box = page.locator("#exp-imports")
+        expect(box).to_be_visible(timeout=60000)
+        box.locator("summary").click()
+        button = box.locator(f'[data-import="{aid}"]')
+        expect(button).to_be_visible(timeout=60000)
+        self.shot(page,"experiment-imports")
+        button.click()
+        # The page reloads its lists after the import; the model is then listed as imported.
+        expect(page.locator(f'#exp-imports [data-import="{aid}"]')).to_have_count(0,timeout=600000)
+        expect(page.locator("#exp-imports")).to_contain_text("가져옴",timeout=60000)
+        self.shot(page,"experiment-imported")
+        return dict(asset_id=aid,sha256=group["children"]["c4"]["sha256"])
+
+    def batch_placement(self, page):
+        self.phase = "batch-placement"
+        self.go(page,"1","workspace/batch")
+        select = page.locator('#batch-generation select[name="cluster_target"]')
+        expect(select).to_have_count(1,timeout=60000)
+        # The remote options are added once the node list has loaded.
+        expect(select.locator(f'option[value="{self.cfg["node2"]}"]')).to_have_count(1,timeout=60000)
+        self.shot(page,"batch-placement")
+
     def run(self):
         one,three = self.login("1"),self.login("3")
         self.node3 = self.enrollment(one,three)
@@ -587,11 +615,13 @@ class Driver:
         if self.results(one,"1",train,"training") != training:
             raise AssertionError("training_reader_mismatch")
         group = self.group_results(one,self.group(three))
+        imported = self.imported_model(one,group)
+        self.batch_placement(one)
         if self.errors:
             raise AssertionError(self.errors[0])
         self.save_retries()
         emit(event="done",nodes=nodes,generation=generation,training=training,group=group,shots=self.shots,
-             result_retries=self.result_retries)
+             result_retries=self.result_retries,imported=imported)
 
 
 def off_forms(browser, config, *, observations=None):

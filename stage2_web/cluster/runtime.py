@@ -592,8 +592,10 @@ class Runtime:
                 result = self.cache.settings(body[key])
             self.transfers.wake()
             return result
-        if name in {"import", "imports"} and self.transfers:
+        if name in {"import", "import/remove", "imports"} and self.transfers:
             from . import imports
+            if name == "import/remove":
+                return imports.remove(self, body)
             return imports.bring(self, body) if name == "import" else imports.listing(self)
         if name in {"transfers", "request_transfer"} and self.transfers:
             if name == "transfers":

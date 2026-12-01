@@ -426,18 +426,18 @@ class ReceiverCases(unittest.TestCase):
 
     def test_large_local_library_sends_only_selected_dependencies(self):
         ids = [digest(str(i).encode()) for i in range(20000)]
-        pages = [{"assets": [], "next_cursor": "next"},
-                 {"assets": [{"asset_id": self.asset, "dependencies": {"member": ids[12345]}}],
+        pages = [{"assets": [{"asset_id": self.asset, "dependencies": {"member": ids[12345]}}],
                   "next_cursor": None}]
         with (patch.object(self.cache, "candidate_ids", return_value=ids),
               patch.object(self.cache, "is_local", return_value=True) as verify,
               patch.object(self.agent, "relay", side_effect=pages) as catalog):
             known = {self.asset}
             self.assertEqual(self.rx._local_for_plan(self.asset, known), [ids[12345]])
-            self.assertEqual(catalog.call_count, 2)
+            # One filtered query for this collection, not a walk over every collection page.
+            catalog.assert_called_once_with(f"/v1/catalog?kind=collection&asset={self.asset}&limit=1")
             verify.assert_called_once_with(ids[12345])
             self.assertEqual(self.rx._local_for_plan(self.asset, known), [ids[12345]])
-            self.assertEqual(catalog.call_count, 2)
+            self.assertEqual(catalog.call_count, 1)
 
     def test_close_interrupts_detached_tls_body_and_joins_before_storage_release(self):
         reading = threading.Event()

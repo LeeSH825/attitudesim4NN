@@ -168,6 +168,12 @@ class BrowserAcceptance(unittest.TestCase):
                              [(group["attempt_id"],group["local_id"])])
             self.assertEqual(query(third.cluster/"agent.sqlite3","SELECT attempt_id,local_id FROM execution_inbox WHERE job_id=?",
                                    group["job_id"]),[(group["attempt_id"],group["local_id"])])
+            # Node 1 imported the c4 model trained on node 3; the copy in its runs folder is the same file.
+            imported = event["imported"]
+            copied = first.state / "runs" / "cluster" / imported["asset_id"][:32] / "best.pt"
+            self.assertEqual(sha256(copied.read_bytes()).hexdigest(), imported["sha256"])
+            self.assertEqual(query(first.cluster/"agent.sqlite3","SELECT kind,local_id FROM cluster_imports WHERE asset_id=?",
+                                   imported["asset_id"]),[("training_result","cluster/" + imported["asset_id"][:32])])
             children = {c["method"]:c for c in detail["result"]["children"]}
             self.assertEqual(set(children),{"c2","c4","c5"})
             self.assertEqual(set(group["children"]),set(children))

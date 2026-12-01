@@ -29,10 +29,13 @@ ROUTES = {
     ("POST", "/v1/attempts/{id}/events"),
 }
 MAX_BODY = 65536
-# Large enough for one inventory item of a 100,000-member collection (inventory.MAX_COLLECTION_ITEM).
-MAX_INVENTORY_BODY = 64 * 1024 * 1024
-# A transfer plan holds one signed grant per asset, about 800 bytes each (catalog.MAX_GRAPH_ASSETS).
-RESPONSE_LIMITS = {"/v1/transfers": 128 << 20, "/v1/catalog": 64 << 20, "/v1/jobs/{id}": 16 << 20,
+MAX_INVENTORY_BODY = 1024 * 1024
+# Each route gets only what it needs: an inventory post may carry one item of a 20,000-member
+# collection (inventory.MAX_COLLECTION_ITEM), and a plan request lists the assets held locally.
+# Bodies are read before revocation is checked, so the rest keep their earlier limits.
+BODY_LIMITS = {"/v1/inventory": 17 << 20, "/v1/transfers": 4 << 20, "/v1/recovery/report": 2 * MAX_INVENTORY_BODY}
+# A transfer plan holds one signed grant per asset, about 1 KB each (catalog.MAX_GRAPH_ASSETS).
+RESPONSE_LIMITS = {"/v1/transfers": 32 << 20, "/v1/catalog": 16 << 20, "/v1/jobs/{id}": 16 << 20,
                    "/v1/jobs/{id}/result": 16 << 20, "/v1/claims": 16 << 20}
 LARGE_REQUESTS = {"/v1/inventory", "/v1/transfers", "/v1/jobs", "/v1/attempts/{id}/events", "/v1/recovery/report"}
 TIMEOUT = 5
@@ -40,8 +43,8 @@ TIMEOUT = 5
 
 def _body_limit(route):
     # A maximum-size v1 job spec also fits inside a single receipt envelope.
-    if route == "/v1/recovery/report":
-        return 2 * MAX_INVENTORY_BODY
+    if route in BODY_LIMITS:
+        return BODY_LIMITS[route]
     return MAX_INVENTORY_BODY if route in LARGE_REQUESTS else MAX_BODY
 
 

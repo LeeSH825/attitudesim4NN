@@ -55,9 +55,11 @@ ABSOLUTE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|(?:^|[\s\"'(=])/)")
 PRIVATE_KEY = re.compile(r"(?:^|_)(?:private_key|invite_code|login_code|session_cookie|csrf|challenge)(?:_|$)", re.I)
 HEX64 = re.compile("[0-9a-f]{64}")
 HEX32 = re.compile("[0-9a-f]{32}")
-MAX_RESPONSE = 60 * 1024 * 1024  # One entry of a 100,000-member collection fits; see transport.RESPONSE_LIMITS.
-# A collection and its member datasets in one transfer plan.
-MAX_GRAPH_ASSETS = 100_001
+# A 20,000-member collection's entry (about 270 bytes per member) fits; see transport.RESPONSE_LIMITS.
+MAX_RESPONSE = 12 * 1024 * 1024
+# A collection and its member datasets in one transfer plan. The coordinator signs every grant
+# while it holds its write lock (about 2 s for 20,000), and the receiver leases each member.
+MAX_GRAPH_ASSETS = 20_001
 MAX_INT = 2**63 - 1
 
 
@@ -487,8 +489,10 @@ def transfer_assets(conn, root, *, include_members=True):
             done.add(aid)
             yield opened.pop(aid)
             continue
-        if aid in opened or len(opened) + len(done) >= MAX_GRAPH_ASSETS:
+        if aid in opened:
             raise ClusterError("invalid_request")
+        if len(opened) + len(done) >= MAX_GRAPH_ASSETS:
+            raise ClusterError("limit_exceeded")
         row = conn.execute("SELECT * FROM assets WHERE asset_id=?", (aid,)).fetchone()
         asset = {"asset_id": aid, "kind": None, "schema": None, "bytes": 0, "files": 0, "dependencies": {}}
         if row:
@@ -499,7 +503,8 @@ def transfer_assets(conn, root, *, include_members=True):
         if include_members and asset["kind"] == "collection":
             children = set(asset["dependencies"].values())
             if len(children) >= MAX_GRAPH_ASSETS:
-                raise ClusterError("invalid_request")
+                # A final reason: the receiver stops instead of asking for this plan again.
+                raise ClusterError("limit_exceeded")
             stack.extend((child, False) for child in sorted(children, reverse=True))
 
 
@@ -543,11 +548,13 @@ def _parse_query(query):
         _require(isinstance(query, str) and len(query) <= 8192 and "#" not in query)
         pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=5)
         args = dict(pairs)
-        _require(len(pairs) == len(args) and args.keys() <= {"kind", "origin", "node", "cursor", "limit"})
+        _require(len(pairs) == len(args) and args.keys() <= {"kind", "origin", "node", "cursor", "limit", "asset"})
         limit = args.pop("limit", "50")
         _require(re.fullmatch("[1-9][0-9]{0,2}", limit) and int(limit) <= 200)
         if "kind" in args:
             _enum(args["kind"], SCHEMAS.keys() | ALIAS_KINDS)
+        if "asset" in args:
+            _require(re.fullmatch("[0-9a-f]{64}", args["asset"]))
         for key in ("node", "origin"):
             if key in args:
                 _require(str(UUID(args[key])) == args[key])
@@ -571,7 +578,7 @@ def _keys_page(conn, args, after, limit):
         WITH candidates AS (
             SELECT 'a/' || a.asset_id AS k,'assets' AS section,a.asset_id,NULL AS node,NULL AS kind,
                    NULL AS local_id FROM assets a
-            WHERE (:kind IS NULL OR a.kind=:kind)
+            WHERE (:kind IS NULL OR a.kind=:kind) AND (:asset IS NULL OR a.asset_id=:asset)
               AND EXISTS(SELECT 1 FROM replicas r WHERE r.asset_id=a.asset_id AND (:node IS NULL OR r.node_id=:node))
               AND (:origin IS NULL OR EXISTS(SELECT 1 FROM aliases x
                           WHERE x.asset_id=a.asset_id AND x.origin_node_id=:origin))
@@ -582,11 +589,12 @@ def _keys_page(conn, args, after, limit):
                    asset_id,origin_node_id,kind,local_id FROM aliases x
             WHERE (kind IN ('training','generation') OR asset_id IS NULL)
               AND (:kind IS NULL OR kind=:kind) AND (:origin IS NULL OR origin_node_id=:origin)
+              AND (:asset IS NULL OR asset_id=:asset)
               AND (:node IS NULL OR (x.asset_id IS NULL AND origin_node_id=:node)
                    OR EXISTS(SELECT 1 FROM replicas r WHERE r.asset_id=x.asset_id AND r.node_id=:node))
         ) SELECT * FROM candidates WHERE k>:after ORDER BY k LIMIT :limit
     """, {"kind": args.get("kind"), "origin": args.get("origin"), "node": args.get("node"),
-          "after": after, "limit": limit + 1})
+          "asset": args.get("asset"), "after": after, "limit": limit + 1})
 
 
 def _alias_view(row):

@@ -23,7 +23,7 @@ from .grants import KINDS, grant_headers, sign_grant, verify_grant
 WORKERS = 2
 FILE_WORKERS = 4
 PARALLEL_FILE_THRESHOLD = 32
-MAX_PLAN_ASSETS = 100_001  # catalog.MAX_GRAPH_ASSETS: a collection and its member datasets
+MAX_PLAN_ASSETS = 20_001  # catalog.MAX_GRAPH_ASSETS: a collection and its member datasets
 # Above this many verified local assets, a plan request lists only the ones the input needs.
 NARROW_LOCAL = 4096
 BLOCK = 16 * 1024
@@ -356,19 +356,13 @@ class TransferManager:
             # Existing mappings are immutable for this hash. On its first request only,
             # use catalog metadata to narrow a large local library to the selected input.
             if len(known) == 1:
-                path = "/v1/catalog?kind=collection&limit=200"
-                cursor = None
-                while not self.closed:
-                    page = self.agent.relay(path if cursor is None else path + "&cursor=" + cursor)
-                    match = next((a for a in page["assets"] if a["asset_id"] == root), None)
-                    if match is not None:
-                        known.update(match["dependencies"].values())
-                        if len(known) > MAX_PLAN_ASSETS:
-                            raise ClusterError("limit_exceeded")
-                        break
-                    cursor = page["next_cursor"]
-                    if not cursor:
-                        break
+                # Ask for this one collection; a dataset or model root finds none and needs only itself.
+                page = self.agent.relay(f"/v1/catalog?kind=collection&asset={root}&limit=1")
+                match = next((a for a in page["assets"] if a["asset_id"] == root), None)
+                if match is not None:
+                    known.update(match["dependencies"].values())
+                    if len(known) > MAX_PLAN_ASSETS:
+                        raise ClusterError("limit_exceeded")
             candidates.intersection_update(known)
         return sorted(key for key in candidates if self.cache.is_local(key))
 

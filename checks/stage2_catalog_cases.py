@@ -255,7 +255,8 @@ class CatalogCases(unittest.TestCase):
             self.rejected("invalid_request", 413, request, "/v1/heartbeat", page)
             ctx = ssl.create_default_context(cadata=ca)
             ctx.load_cert_chain(directory / "node.pem", directory / "node.key")
-            for path, length in (("/v1/inventory", transport.MAX_INVENTORY_BODY + 1), ("/v1/heartbeat", 65537)):
+            for path, length in (("/v1/inventory", transport._body_limit("/v1/inventory") + 1),
+                                 ("/v1/jobs", transport.MAX_INVENTORY_BODY + 1), ("/v1/heartbeat", 65537)):
                 with closing(http.client.HTTPSConnection("127.0.0.1", tls.server_port, context=ctx, timeout=3)) as conn:
                     conn.request("POST", path, headers={"Content-Type": "application/json", "Content-Length": str(length)})
                     self.assertEqual(conn.getresponse().status, 413)

@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 from checks.stage0_runtime import safe_state
 
@@ -12,13 +13,23 @@ MEMBERS = 20_000
 
 class LimitCases(unittest.TestCase):
     def test_limits_fit_inside_each_other(self):
-        from stage2_web.cluster import catalog, inventory, transfer, transport
-        self.assertLess(inventory.MAX_COLLECTION_ITEM + 64 * 1024, transport.MAX_INVENTORY_BODY)
+        from stage2_web import batch_plan
+        from stage2_web.cluster import cache_validation, catalog, inventory, transfer, transport
+        self.assertLess(inventory.MAX_COLLECTION_ITEM + 64 * 1024, transport._body_limit("/v1/inventory"))
         self.assertLess(catalog.MAX_RESPONSE, transport.RESPONSE_LIMITS["/v1/catalog"])
         self.assertEqual(transfer.MAX_PLAN_ASSETS, catalog.MAX_GRAPH_ASSETS)
-        # About 260 bytes per member in a collection item, 800 bytes per grant in a plan.
-        self.assertGreaterEqual(inventory.MAX_COLLECTION_ITEM, 100_000 * 260)
-        self.assertGreaterEqual(transport.RESPONSE_LIMITS["/v1/transfers"], catalog.MAX_GRAPH_ASSETS * 800)
+        self.assertEqual(batch_plan.SHARE_LIMIT, catalog.MAX_GRAPH_ASSETS - 1)
+        # Per member: about 260 bytes in a collection item, 270 in a catalog entry, 1 KB per grant
+        # in a plan, 66 bytes per locally held asset in a plan request and 1.4 KB in the collection document.
+        limit = batch_plan.SHARE_LIMIT
+        self.assertGreaterEqual(inventory.MAX_COLLECTION_ITEM, limit * 260 * 2)
+        self.assertGreaterEqual(catalog.MAX_RESPONSE, limit * 270 * 2)
+        self.assertGreaterEqual(transport.RESPONSE_LIMITS["/v1/transfers"], catalog.MAX_GRAPH_ASSETS * 1024)
+        self.assertGreaterEqual(transport._body_limit("/v1/transfers"), limit * 66 * 2)
+        self.assertGreaterEqual(cache_validation.MAX_JSON, limit * 1400 * 2)
+        # Routes that need no more keep their earlier limits; bodies are read before revocation is checked.
+        for route in ("/v1/jobs", "/v1/attempts/{id}/events"):
+            self.assertEqual(transport._body_limit(route), 1 << 20)
 
     def test_a_large_collection_item_is_kept_and_other_items_stay_bounded(self):
         from stage2_web.cluster.inventory import MAX_BODY, _bounded_item
@@ -71,6 +82,23 @@ class PlanCases(unittest.TestCase):
         self.assertEqual(plan[-1]["asset_id"], self.collection)
         self.assertTrue(all(row["state"] == "granted" for row in plan))
         size = len(jobs.canonical_bytes(reply))
-        # Scale to the 100,000-member limit and keep a margin.
-        self.assertLess(size * 100_000 / MEMBERS, RESPONSE_LIMITS["/v1/transfers"] * 0.9)
+        self.assertLess(size, RESPONSE_LIMITS["/v1/transfers"] * 0.8)
         print(f"plan {len(plan)} assets: {size / 2**20:.1f} MiB in {elapsed:.1f} s")
+
+    def test_a_collection_above_the_limit_fails_with_a_final_reason(self):
+        from stage2_web.cluster import catalog, db
+        from stage2_web.cluster.errors import ClusterError
+        with db.transaction(self.path, write=False) as conn, \
+                unittest.mock.patch.object(catalog, "MAX_GRAPH_ASSETS", MEMBERS):
+            with self.assertRaises(ClusterError) as refused:
+                list(catalog.transfer_assets(conn, self.collection))
+        # The receiver marks limit_exceeded as failed instead of waiting to try again.
+        self.assertEqual(refused.exception.reason, "limit_exceeded")
+
+    def test_catalog_finds_one_collection_by_its_asset_id(self):
+        from stage2_web.cluster.catalog import _parse_query
+        args, _, _ = _parse_query(f"kind=collection&asset={self.collection}&limit=1")
+        self.assertEqual(args["asset"], self.collection)
+        from stage2_web.cluster.errors import ClusterError
+        with self.assertRaises(ClusterError):
+            _parse_query("asset=nothex")

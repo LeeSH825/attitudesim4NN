@@ -333,11 +333,13 @@ class RemoteGenerationCases(unittest.TestCase):
             return record if record["status"] == "succeeded" else None
         result = wait_for("원격 묶음 결과", poll, 420)
         params = result["spec"]["params"]
-        self.assertEqual((params["plan_token"], params["total_runs"]), (preview["preview_token"], 4))
+        self.assertEqual(params["total_runs"], 4)
         self.assertNotIn("preview_token", params["request"])
         local = result["result"]["local_id"]
         batch = self.second.ok("/api/batches/" + local)
         self.assertEqual((batch["status"], batch["counts"]["done"], batch["counts"]["total"]), ("done", 4, 4))
+        # The token is computed from the request as sent (profiles resolved), and the node reached it.
+        self.assertEqual(batch["plan"]["preview_token"], params["plan_token"])
         collection = self.second.ok("/api/collections/" + batch["collection_id"])
         self.assertEqual(len(collection["members"]), 4)
         aid = result["result"]["assets"]["collection"]
@@ -368,6 +370,38 @@ class RemoteGenerationCases(unittest.TestCase):
         # Trimming keeps the imported files, and removing them by hand is refused.
         code, refusal = self.first.raw("cache/remove", {"asset_id": next(iter(listed["dependencies"].values()))})
         self.assertEqual((code, refusal["reason"]), (409, "asset_imported"))
+
+    def test_remote_batch_with_external_orbit_and_local_profiles(self):
+        # The spacecraft and station tags exist only on the submitting PC, which sends their values.
+        tag, station = "batch-satellite", "batch-station"
+        self.first.ok("/api/spacecraft", {"model_tag": tag, "mass_kg": 12, "uniform_box_m": [.2, .2, .3]})
+        self.first.ok("/api/ground-stations", {"station_id": station, "latitude_deg": 37.4, "longitude_deg": 127.2})
+        upload = upload_orbit(self.first)
+        base = dict(generation_payload(), duration_s=120, orbit_source="external", upload_id=upload,
+                    spacecraft_profile=tag, ground_station_profile=station)
+        request = dict(name="외부 궤적 묶음", base_config=base, duration_s=120, window_s=120, count=1, replicas=2,
+                       start_utc=base["epoch_utc_iso"], ratios={"TRAIN": 100, "VALID": 0, "TEST": 0})
+        preview = self.first.ok("/api/batches/preview", request)
+        jid = self.submit({"request_id": secrets.token_hex(16), "target_node_id": self.ids[2], "kind": "generate_batch",
+                           "params": {"name": request["name"],
+                                      "request": {**request, "preview_token": preview["preview_token"]}}})
+
+        def poll():
+            record = self.first.ok("jobs/" + jid)
+            if record["status"] in ("failed", "cancelled"):
+                self.fail(f"묶음 {record['status']} ({record['attempts'][-1]['reason'] if record['attempts'] else record.get('wait_reason')})")
+            return record if record["status"] == "succeeded" else None
+        result = wait_for("외부 궤적 원격 묶음", poll, 420)
+        shipped = result["spec"]["params"]["request"]["base_config"]
+        self.assertFalse({"upload_id", "spacecraft_profile", "ground_station_profile"} & shipped.keys())
+        self.assertEqual(shipped["spacecraft"]["mass_kg"], 12)
+        self.assertIn(station, shipped["attitude"]["ground_stations"])
+        self.assertIn("input_transfer", [e.get("phase") for e in result["events"]])
+        batch = self.second.ok("/api/batches/" + result["result"]["local_id"])
+        self.assertEqual((batch["status"], batch["counts"]["done"]), ("done", 2))
+        member = batch["jobs"][0]["id"]
+        cfg = json.loads((self.second.state / "runtime" / "jobs" / member / "configuration.json").read_bytes())
+        self.assertEqual(cfg["spacecraft"]["mass_kg"], 12)
 
     def test_tle_history_differs_between_nodes(self):
         # The coordinator synced a history the executing node does not have.

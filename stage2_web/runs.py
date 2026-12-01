@@ -229,10 +229,15 @@ class RunStore:
             self._purge(removed)
 
     def _enqueue_waiting(self, cluster_ids=None):
+        # A member of a batch made for a remote job waits with its batch until the node confirms it.
+        batches = getattr(self, "batches", None)
+        held = set() if cluster_ids is None or batches is None else {
+            key for key, record in batches.records.items() if "cluster" in record and key not in cluster_ids}
         for record in sorted(self._records.values(), key=lambda item: item["created_at"]):
             if record["status"] == "queued":
                 key = record["id"]
-                if cluster_ids is not None and "cluster" in record and key not in cluster_ids:
+                if cluster_ids is not None and (("cluster" in record and key not in cluster_ids)
+                                                or record.get("batch_id") in held):
                     self._withheld.add(key)
                 else:
                     self._queue.put(key)
@@ -240,7 +245,9 @@ class RunStore:
     def resume_cluster(self, local_ids):
         """Resume only withheld reservations belonging to the confirmed original identity."""
         with self._lock:
-            for key in self._withheld.intersection(local_ids):
+            released = {key for key in self._withheld
+                        if key in local_ids or self._records.get(key, {}).get("batch_id") in local_ids}
+            for key in released:
                 self._withheld.remove(key)
                 if self._records.get(key, {}).get("status") == "queued":
                     self._queue.put(key)

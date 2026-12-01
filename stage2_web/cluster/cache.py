@@ -31,7 +31,7 @@ CREATE TABLE cache_leases (
 PROTECTED_INPUTS = """
 WITH RECURSIVE protected(id) AS (
                     SELECT asset_id FROM cache_leases UNION SELECT asset_id FROM job_inputs
-                    UNION SELECT asset_id FROM cluster_imports WHERE local_id IS NOT NULL
+                    UNION SELECT asset_id FROM cluster_imports WHERE kind='collection'
                     UNION SELECT m.asset_id FROM transfer_members m JOIN transfer_requests r USING(request_id) WHERE r.state='preparing'
                     UNION SELECT input.value FROM execution_inbox i, json_each(i.spec,'$.inputs') input
                     WHERE i.state NOT IN ('succeeded','failed','cancelled','stale')
@@ -42,7 +42,7 @@ WITH RECURSIVE protected(id) AS (
 
 IMPORTED = """
 WITH RECURSIVE imported(id) AS (
-                    SELECT asset_id FROM cluster_imports WHERE local_id IS NOT NULL
+                    SELECT asset_id FROM cluster_imports WHERE kind='collection' AND local_id IS NOT NULL
                     UNION SELECT child.value FROM imported p JOIN cache_entries e ON e.asset_id=p.id,
                     json_each(e.dependencies) child)
 """
@@ -271,7 +271,8 @@ class VerifiedCache:
         return verified_origin(self.inventory, key)
 
     @contextmanager
-    def lease(self, asset_id, kind=None):
+    def lease(self, asset_id, kind=None, *, members=True):
+        """members=False leases only a collection's own files; its members stay unleased."""
         if not is_digest(asset_id):
             raise FileNotFoundError
         with ExitStack() as stack:
@@ -281,9 +282,16 @@ class VerifiedCache:
                 if dependencies and info.get("kind") != "generation_result":
                     if info.get("kind") != "collection":
                         raise FileNotFoundError
-                    for dep in set(dependencies.values()):
+                    for dep in set(dependencies.values()) if members else ():
                         stack.enter_context(self.lease(dep, "dataset"))
             yield result
+
+    def verified(self, asset_ids):
+        """Which of these assets are verified here, in one query instead of a lease each."""
+        with db.transaction(self.db_path, write=False) as conn:
+            return {r[0] for r in conn.execute(
+                "SELECT asset_id FROM cache_entries WHERE state='verified' AND asset_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(set(asset_ids))),))}
 
     def _acquire(self, key, kind, stack):
         with db.transaction(self.db_path, write=False) as conn:

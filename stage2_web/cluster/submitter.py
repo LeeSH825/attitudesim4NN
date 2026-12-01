@@ -82,6 +82,8 @@ def _shipped_history(runtime, document, resolve):
 
 def _batch_snapshot(runtime, body):
     """Freeze a batch request. The node builds every scenario again and must reach the same plan."""
+    from srcs.configs.ground_stations import (ground_station_settings, load_ground_station_catalog,
+                                             select_ground_station_profile)
     from ..batch_plan import build_batch_plan
     from ..configuration import build_config
 
@@ -91,27 +93,52 @@ def _batch_snapshot(runtime, body):
         raise ClusterError("invalid_request")
     request = {k: deepcopy(v) for k, v in params["request"].items() if k not in ("request_id", "preview_token", "name")}
     catalogs = dict(zip(("catalog_path", "ground_station_catalog_path"), catalog_paths(runtime)))
-    # The browser previews first; reuse that plan instead of building every scenario again.
-    plan = (runtime.store.batches.staged_plan({**params["request"], "name": params["name"]})
-            or build_batch_plan(runtime.store, {**request, "name": params["name"]}, **catalogs))
+    base = request["base_config"]
+    first = build_batch_plan(runtime.store, {**request, "name": params["name"]}, edges_only=True, **catalogs)
+    scenario = {k: v for k, v in base.items() if k not in ("name", "upload_id")}
+    scenario["duration_s"] = request.get("duration_s", base.get("duration_s", 600))
+
+    def resolved(document, epoch):
+        return json_config(build_config({**document, "epoch_utc_iso": epoch}, memory_capacity=2**62, **catalogs))
+
+    # A spacecraft or ground-station profile may exist only on this PC. Send the resolved values,
+    # as a single remote generation does, so the node does not look the tags up in its catalogs.
+    start = request.get("start_utc", base.get("epoch_utc_iso"))
+    cfg = resolved(scenario, start)
+    shipped_base = {k: v for k, v in base.items()
+                    if k not in ("upload_id", "name", "spacecraft_profile", "ground_station_profile")}
+    shipped_base["spacecraft"] = cfg["spacecraft"]
+    attitude = dict(base.get("attitude", {}))
+    if "ground_stations" in cfg["attitude"]:
+        attitude["ground_stations"] = cfg["attitude"]["ground_stations"]
+    else:
+        catalog = load_ground_station_catalog(catalogs["ground_station_catalog_path"])
+        station = select_ground_station_profile(catalog, base.get("ground_station_profile"))
+        attitude["ground_stations"] = {station["station_id"]: ground_station_settings(station)}
+    shipped_base["attitude"] = attitude
+    unchanged = shipped_base == {k: v for k, v in base.items() if k not in ("upload_id", "name")}
+    # The plan must be the one the node reaches from shipped_base. A kept browser preview of the
+    # same request is reused when nothing had to be resolved.
+    plan = unchanged and runtime.store.batches.staged_plan({**params["request"], "name": params["name"]}, **catalogs)
+    if not plan:
+        local = {**shipped_base, **({"upload_id": base["upload_id"]} if "upload_id" in base else {})}
+        plan = build_batch_plan(runtime.store, {**request, "base_config": local, "name": params["name"]}, **catalogs)
+        if first["edge_digests"] != plan["edge_digests"]:
+            raise ValueError("우주선·지상국 설정을 이 PC의 값으로 확정하는 중에 시나리오가 달라졌습니다. 다시 제출하세요.")
     if not plan["name"]:
         raise ValueError("저장할 데이터셋 묶음의 이름을 입력하세요.")
     if not plan["can_split"]:
         raise ValueError(" ".join(plan["warnings"]))
-    base = request["base_config"]
     inputs = {}
     if base.get("orbit_source") == "external":
         inputs["trajectory"] = trajectory_item(runtime.inventory, base["upload_id"])["asset"]["asset_id"]
-    shipped_base = {k: v for k, v in base.items() if k != "upload_id"}
     extra = {}
     if tle_history.uses_history(base):
         # Compare the first and last scenarios: a copy that misses either end of the span shows there.
-        scenario = {k: v for k, v in shipped_base.items() if k != "name"}
-        scenario["duration_s"] = request.get("duration_s", base.get("duration_s", 600))
+        shipped_scenario = {**shipped_base, "duration_s": scenario["duration_s"]}
 
         def ends():
-            return [jobs.request_digest(json_config(build_config({**scenario, "epoch_utc_iso": epoch},
-                                                                 memory_capacity=2**62, **catalogs)))
+            return [jobs.request_digest(resolved(shipped_scenario, epoch))
                     for epoch in (plan["first_utc"], plan["last_utc"])]
         extra["tle_history"] = _shipped_history(runtime, base, ends)
     spec = dict(format=jobs.FORMAT, target_node_id=body["target_node_id"], kind=body["kind"], inputs=inputs,
@@ -216,6 +243,9 @@ def submit(runtime, body):
             except (OSError, KeyError, TypeError, OverflowError, RecursionError):
                 raise ClusterError("invalid_request", 400) from None
             stamp = time.time()
+            # A batch carries its scenario, external trajectory included, as the request's base_config.
+            scenario = (body["params"]["document"] if spec["kind"] == "generate"
+                        else body["params"].get("request", {}).get("base_config", {}))
             with db.transaction(path) as conn:
                 conn.execute("""INSERT INTO submissions(request_id,body_sha256,spec,request_sha256,target_node_id,
                     kind,job_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,NULL,'pending',?,?)""",
@@ -223,9 +253,9 @@ def submit(runtime, body):
                               spec["target_node_id"], spec["kind"], stamp, stamp))
                 if "trajectory" in spec["inputs"]:
                     conn.execute("INSERT INTO job_inputs(job_id,asset_id,kind,local_id) VALUES(?,?,'trajectory',?)",
-                                 ("request:" + key, spec["inputs"]["trajectory"], body["params"]["document"]["upload_id"]))
+                                 ("request:" + key, spec["inputs"]["trajectory"], scenario["upload_id"]))
             if "trajectory" in spec["inputs"]:
-                runtime.inventory.enqueue("job_input", body["params"]["document"]["upload_id"])
+                runtime.inventory.enqueue("job_input", scenario["upload_id"])
     return resend(runtime, key)
 
 

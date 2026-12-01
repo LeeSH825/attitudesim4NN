@@ -146,7 +146,9 @@ window.FilterExperiments = (() => {
         if (!alias) return "";
         const node = nodes.get(alias.origin_node_id);
         const place = node ? `${node.label} · ${node.display_no}번` : "다른 노드";
-        const action = done.has(asset.asset_id) ? '<span class="hint">가져옴</span>'
+        const action = done.has(asset.asset_id)
+          ? '<span class="hint">가져옴</span>' + (kind === "collection"
+            ? ` <button type="button" class="mini-button" data-remove-import="${esc(asset.asset_id)}">목록에서 빼기</button>` : "")
           : `<button type="button" class="mini-button" data-import="${esc(asset.asset_id)}" data-kind="${kind}">가져오기</button>`;
         return `<li><span>${esc(alias.display_name || asset.asset_id.slice(0, 12))} · ${esc(place)} · ${esc(bytes(asset.bytes))}</span>${action}</li>`;
       };
@@ -161,21 +163,42 @@ window.FilterExperiments = (() => {
       box.onclick = event => {
         const button = event.target.closest("[data-import]");
         if (button) bringIn(button, v);
+        const removing = event.target.closest("[data-remove-import]");
+        if (removing && confirm("가져온 묶음을 이 PC의 목록에서 뺄까요? 받은 파일은 캐시 정리 때 지워질 수 있습니다.")) {
+          removing.disabled = true;
+          clusterApi("import/remove", {asset_id: removing.dataset.removeImport})
+            .then(() => open("collection", ""), error => { el("import-note").textContent = error.message; removing.disabled = false; });
+        }
       };
     } catch (error) {
       if (v === visit) { box.hidden = false; box.textContent = error.message; }
     }
   }
+  const importReasons = {no_provider:"공급 노드 대기", provider_unreachable:"공급 노드 연결 실패",
+    provider_not_authorized:"공급 노드 권한 없음", insufficient_space:"저장 공간 부족", cache_busy:"캐시 사용 중",
+    limit_exceeded:"전송 한도(실행 2만 개) 초과", permission_denied:"권한 없음", hash_mismatch:"파일 해시 불일치",
+    split_mismatch:"분할 기록 불일치", transfer_failed:"전송 실패", queued:"대기", preparing:"준비 중"};
   async function bringIn(button, v) {
     const note = el("import-note");
+    const retry = button.dataset.failed === "true";
     button.disabled = true;
     try {
-      for (;;) {
-        const result = await clusterApi("import", {asset_id: button.dataset.import, kind: button.dataset.kind});
+      for (let first = true;; first = false) {
+        const body = {asset_id: button.dataset.import, kind: button.dataset.kind, ...(retry && first ? {retry: true} : {})};
+        const result = await clusterApi("import", body);
         if (v !== visit) return;
+        if (result.state === "failed") {
+          // A failed transfer is asked for again only when the user presses the button again.
+          note.textContent = `받지 못했습니다 · ${importReasons[result.reason] || result.reason || "원인 미상"}`;
+          button.dataset.failed = "true";
+          button.textContent = "다시 받기";
+          button.disabled = false;
+          return;
+        }
         if (result.state === "transferring") {
           const total = result.total_bytes ? ` ${bytes(result.received_bytes)} / ${bytes(result.total_bytes)}` : "";
-          note.textContent = `받는 중${total}`;
+          const why = importReasons[result.reason] || importReasons[result.transfer_state] || "";
+          note.textContent = `받는 중${total}${why ? " · " + why : ""}`;
           await new Promise(resolve => setTimeout(resolve, 2000));
           if (v !== visit) return;
           continue;

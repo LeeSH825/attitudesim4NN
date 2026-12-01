@@ -21,7 +21,7 @@ SCOPES = (*SHARE_SCOPES, "job_input")
 MAX_BODY = 1024 * 1024
 # A collection item lists every member (about 260 bytes each), so a large batch needs far more
 # room. Such an item is sent in a request of its own (_pages), within transport.MAX_INVENTORY_BODY.
-MAX_COLLECTION_ITEM = 60 * 1024 * 1024
+MAX_COLLECTION_ITEM = 16 * 1024 * 1024
 PATH_PREVIEW = 50
 CHUNK = 1024 * 1024
 JOB_ID = re.compile(r"[a-f0-9]{32}")

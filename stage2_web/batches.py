@@ -13,7 +13,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 
-from .batch_plan import build_batch_plan
+from .batch_plan import build_batch_plan, edge_digests
 from .collections import CollectionConflictError, create_collection
 from .runs import IDENTIFIER, read_json, write_json
 
@@ -22,6 +22,7 @@ PAGE_SIZE = 20
 _MISSING = "원본 실행을 찾을 수 없습니다."
 _STAGED = ".preview-"
 _STAGED_HOURS = 12
+_STAGED_KEEP = 3
 _TOKEN = re.compile(r"[0-9a-f]{64}")
 
 
@@ -51,23 +52,44 @@ def _member_name(record, index):
     return f"{record['name']} · {scenario + 1:03d}-{replica + 1:02d}"
 
 
-def _upgrade(record):
+def _upgrade(record, states):
     """Convert a record that listed every member's run ID into the compact form.
 
     The list grew with the batch and was rewritten after every member. The compact form keeps
-    the next member to submit, the members to submit again and the member that is running.
+    the next member to submit, the members to submit again, the failed members and the member
+    that is running. states holds the member runs' records as the store opened them.
     """
     if "children" not in record:
         return record
     children = record["children"]
     compact = {key: value for key, value in record.items() if key != "children"}
     submitted = max((i for i, key in enumerate(children) if key), default=-1) + 1
-    compact.update(next=submitted, redo=[i for i in range(submitted) if not children[i]], failed=[],
-                   active=submitted - 1 if submitted else None)
+    active, failed = None, []
+    for index, key in enumerate(children[:submitted]):
+        state = states.get(key) if key else None
+        if not key:
+            continue
+        if state is None or state["status"] == "failed":
+            failed.append(index)
+        elif state["status"] in ("queued", "running"):
+            active = index
+    compact.update(next=submitted, redo=[i for i in range(submitted) if not children[i]], failed=failed,
+                   active=active)
     overrides = {str(i): key for i, key in enumerate(children) if key and key != _job_id(compact, i)}
     if overrides:
         compact["ids"] = overrides
     return compact
+
+
+def _rename(source, target):
+    # Windows can briefly refuse to rename a folder that a scanner or indexer has open.
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2):
+        try:
+            source.rename(target)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    source.rename(target)
 
 
 class BatchManager:
@@ -85,7 +107,8 @@ class BatchManager:
             if _identifier(path.parent.name) and path.resolve() == path:
                 record = read_json(path)
                 if record["id"] == path.parent.name:
-                    self.records[record["id"]] = _upgrade(record)
+                    states = store.batch_job_states([key for key in record.get("children", []) if key])
+                    self.records[record["id"]] = _upgrade(record, states)
 
     def start(self):
         self.thread.start()
@@ -141,7 +164,8 @@ class BatchManager:
 
     def _view(self, record, *, detail, page=0):
         summary = {k: record[k] for k in ("id", "name", "status", "error", "created_at", "collection_id")}
-        summary.update(counts=self._counts(record), estimated_split_groups=record["plan"]["estimated_split_groups"])
+        summary.update(counts=self._counts(record), estimated_split_groups=record["plan"]["estimated_split_groups"],
+                       remote="cluster" in record, withheld=record["id"] in self.withheld)
         if detail:
             total = record["plan"]["total_runs"]
             pages = max(1, math.ceil(total / PAGE_SIZE))
@@ -192,9 +216,16 @@ class BatchManager:
                 return False
             if record.get("publishing"):
                 return False
-            self._save({**record, "status": "cancelled", "error": "원격 요청으로 취소되었습니다."})
+            record = {**record, "status": "cancelled", "error": "원격 요청으로 취소되었습니다."}
+            self._save(record)
+        self._cancel_queued_member(record)
         self.store.jobs_changed.set()
         return True
+
+    def _cancel_queued_member(self, record):
+        # A member still waiting in the run queue would otherwise start after the cancel.
+        if record["active"] is not None:
+            self.store.cancel_queued(_job_id(record, record["active"]))
 
     def _repeat_request(self, batch_id, request_digest):
         existing = self.records.get(batch_id)
@@ -203,14 +234,19 @@ class BatchManager:
                 raise CollectionConflictError("같은 요청 ID로 다른 생성 설정이 등록되었습니다.")
             return self._view(existing, detail=True)
 
-    def _trim_previews(self):
+    def _trim_previews(self, keep=_STAGED_KEEP):
+        # A kept preview holds one configuration per scenario; keep only the newest few.
         cutoff = time.time() - _STAGED_HOURS * 3600
+        kept = []
         for path in self.folder.glob(_STAGED + "*"):
             try:
-                if path.stat().st_mtime < cutoff:
-                    shutil.rmtree(path)
+                kept.append((path.stat().st_mtime, path))
             except OSError:
                 continue
+        kept.sort(reverse=True)
+        for position, (mtime, path) in enumerate(kept):
+            if position >= keep or mtime < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
 
     def preview(self, payload, **catalog_paths):
         """Validate every scenario and keep the configurations, so creating the batch reuses them.
@@ -218,19 +254,21 @@ class BatchManager:
         Building one configuration per scenario is the slow part of a large batch.
         """
         self.folder.mkdir(exist_ok=True)
-        self._trim_previews()
+        self._trim_previews(keep=_STAGED_KEEP - 1)
         with TemporaryDirectory(prefix=".planning-", dir=self.folder) as temp:
             directory = Path(temp) / "plan"
             directory.mkdir()
             plan = build_batch_plan(self.store, payload, directory=directory, **catalog_paths)
             write_json(directory / "preview.json", {"request_digest": _request_digest(payload), "plan": plan})
-            try:
-                directory.rename(self.folder / (_STAGED + plan["preview_token"]))
-            except OSError:
-                pass  # The same preview is already kept.
+            target = self.folder / (_STAGED + plan["preview_token"])
+            if not target.exists():
+                try:
+                    _rename(directory, target)
+                except OSError:
+                    pass  # Kept by a concurrent preview of the same request.
         return plan
 
-    def _saved_preview(self, payload, request_digest):
+    def _saved_preview(self, payload, request_digest, catalog_paths):
         token = payload.get("preview_token")
         if not isinstance(token, str) or not _TOKEN.fullmatch(token):
             return None
@@ -241,15 +279,21 @@ class BatchManager:
             return None
         if saved.get("request_digest") != request_digest or saved["plan"].get("preview_token") != token:
             return None
+        # The settings files or the TLE history may have changed since the preview; then build again.
+        try:
+            if saved["plan"].get("edge_digests") != edge_digests(self.store, payload, **catalog_paths):
+                return None
+        except ValueError:
+            return None
         return directory, saved
 
-    def staged_plan(self, payload):
-        """The plan a preview of exactly this request already built, if it is still kept."""
-        saved = self._saved_preview(payload, _request_digest(payload))
+    def staged_plan(self, payload, **catalog_paths):
+        """The plan a preview of exactly this request built, if it is kept and still current."""
+        saved = self._saved_preview(payload, _request_digest(payload), catalog_paths)
         return saved[1]["plan"] if saved else None
 
-    def _staged(self, payload, request_digest):
-        found = self._saved_preview(payload, request_digest)
+    def _staged(self, payload, request_digest, catalog_paths):
+        found = self._saved_preview(payload, request_digest, catalog_paths)
         if not found:
             return None
         directory, saved = found
@@ -271,10 +315,10 @@ class BatchManager:
         self.folder.mkdir(exist_ok=True)
         with TemporaryDirectory(prefix=".planning-", dir=self.folder) as temp:
             directory = Path(temp) / batch_id
-            staged = self._staged(payload, request_digest)
+            staged = self._staged(payload, request_digest, catalog_paths)
             if staged:
                 try:
-                    staged[0].rename(directory)
+                    _rename(staged[0], directory)
                     (directory / "preview.json").unlink()
                 except OSError:
                     staged = None  # Another request took this preview first.
@@ -300,7 +344,7 @@ class BatchManager:
                 existing = self._repeat_request(batch_id, request_digest)
                 if existing:
                     return existing
-                directory.rename(self.folder / batch_id)
+                _rename(directory, self.folder / batch_id)
                 self.records[batch_id] = record
                 response = self._view(record, detail=True)
         self.store.jobs_changed.set()
@@ -323,7 +367,14 @@ class BatchManager:
                 raise CollectionConflictError("데이터셋 버전을 확정 중입니다.")
             record = {**record, "status": target, "error": None}
             self._save(record)
+            # Asking on this PC to go on runs the batch here, even if it was made for a remote job
+            # this node no longer holds.
+            self.withheld.discard(batch_id)
             result = self._view(record, detail=True)
+        if action == "cancel":
+            self._cancel_queued_member(record)
+        elif action in ("resume", "retry"):
+            self.store.resume_cluster({batch_id})  # also releases a member the store held with it
         self.store.jobs_changed.set()
         return result
 
@@ -369,7 +420,7 @@ class BatchManager:
 
     def _unfinished(self, record):
         """Check every member once before publishing. Members may be deleted from the history."""
-        failed, interrupted = [], []
+        failed, interrupted, running = [], [], []
         total = record["plan"]["total_runs"]
         for start in range(0, total, 4096):
             keys = {i: _job_id(record, i) for i in range(start, min(total, start + 4096))}
@@ -378,8 +429,12 @@ class BatchManager:
                 state = states.get(key)
                 if state and state["status"] == "done":
                     continue
+                if state and state["status"] in ("queued", "running"):
+                    # An older record could leave a member in flight besides the tracked one.
+                    running.append(index)
+                    continue
                 (interrupted if state and state.get("interrupted") else failed).append(index)
-        return failed, interrupted
+        return failed, interrupted, running
 
     def _advance(self, batch_id):
         with self.lock:
@@ -400,7 +455,10 @@ class BatchManager:
                 return self._submit_member(record, record["redo"][0])
             if record["next"] < record["plan"]["total_runs"]:
                 return self._submit_member(record, record["next"])
-            failed, interrupted = self._unfinished(record)
+            failed, interrupted, running = self._unfinished(record)
+            if running:
+                self._save({**record, "active": running[0]})
+                return
             if interrupted:
                 record = self._redo(record, interrupted)
                 self._save(record)
