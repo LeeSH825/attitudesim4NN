@@ -523,7 +523,10 @@ class ProviderCases(unittest.TestCase):
             if header and aid == asset:
                 if not ranges and service is self.service:
                     if revoke:
-                        self.co.admin("revoke", {"node_id": first})
+                        # The source here is node 1, which an operator cannot revoke. Apply the
+                        # same revocation directly to exercise a provider revoked mid-transfer.
+                        with db.transaction(self.co.path) as conn:
+                            self.co._revoke_node(conn, self.co._config(conn), first)
                     else:
                         self.co.admin("permissions", {"node_id": first, "permissions": ["read"]})
                 ranges.append((service, header, handler.headers.get("If-Range")))
