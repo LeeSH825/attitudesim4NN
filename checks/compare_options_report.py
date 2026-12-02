@@ -7,10 +7,10 @@ from pathlib import Path
 
 import numpy as np
 
-from checks.compare_options_segments import SEGMENTS, segment_bounds, selection_digest
+from checks.compare_options_segments import SEGMENTS, current_bounds, partner_ids, roll_lanes, segment_bounds, selection_digest
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
-from srcs.training.options import resolve_options
+from srcs.training.options import resolve_options, validate_feature_options
 
 
 METRICS = {
@@ -25,9 +25,27 @@ RAW = "원시 센서"
 CENTER = "TRAIN 평균 자세"
 
 
-def _condition(options):
-    opts = resolve_options(options)
-    return ", ".join(f"{key}={value}" for key, value in opts.items() if key != "seed")
+def _condition(options, features):
+    opts = resolve_options(options, features=bool(features))
+    if features is None:
+        return f"gyro_nn={opts['gyro_nn']}, mag_nn={opts['mag_nn']}"
+    fields = [] if features else ["특징 없음"]
+    for key in ("gyro_nn", "mag_nn"):
+        if opts[key] != "legacy":
+            fields.append(f"{key}={opts[key]}")
+    if features:
+        fields.append("feature_sources=" + "+".join(opts["feature_sources"]))
+        if opts["feature_control"] != "none":
+            fields.append("feature_control=" + opts["feature_control"])
+        if opts["feature_norm"] != "legacy":
+            fields.append("feature_norm=" + opts["feature_norm"])
+    return ", ".join(fields)
+
+
+def _run_condition(run):
+    mode = run["method"]
+    features = None if mode in ("sensor", "baseline") else mode.endswith("+FiLM")
+    return _condition(run["options"], features)
 
 
 def _reference(value):
@@ -36,11 +54,29 @@ def _reference(value):
         key, field = (v.strip() for v in item.split("=", 1))
         if key == "seed" or key in fields:
             raise ValueError("기준 조건에는 시드를 제외한 서로 다른 옵션을 지정하세요.")
-        try:
-            fields[key] = json.loads(field)
-        except ValueError:
+        if key == "features":
+            if field.lower() not in ("true", "false"):
+                raise ValueError("기준 조건의 features는 true 또는 false여야 합니다.")
+            fields[key] = field.lower() == "true"
+        elif key == "feature_sources":
+            fields[key] = field.split("+") if field else []
+        else:
             fields[key] = field
-    return _condition(fields)
+    opts = {k: v for k, v in fields.items() if k != "features"}
+    validate_feature_options(opts, features=fields.get("features", True))
+    return fields
+
+
+def _reference_name(reference, method, series):
+    opts = {k: v for k, v in reference.items() if k != "features"}
+    if method in ("baseline", "sensor"):
+        return _condition(opts, None)
+    if "features" in reference:
+        return _condition(opts, reference["features"])
+    if any(k.startswith("feature_") for k in opts):
+        return _condition(opts, True)
+    disabled = _condition(opts, False)
+    return disabled if disabled in series else _condition(opts, True)
 
 
 def _average(values):
@@ -54,7 +90,7 @@ def _rms(values):
 def _window_values(sensor, attitude, i, mask, segment):
     values = {}
     for name in ("split_err_deg", "mekf_err_deg", "train_mean_err_deg"):
-        if name in attitude and (name != "train_mean_err_deg" or segment == "sun"):
+        if name in attitude and (name != "train_mean_err_deg" or segment == "no_contact"):
             values[name] = _rms(attitude[name][i, mask])
     if sensor is None:
         return values
@@ -102,9 +138,15 @@ def _epochs(folder, record):
                                                          for k in ("window_ids", "dataset_ids", "epochs"))):
         raise ValueError("저장된 평가 파일의 창 목록이 다릅니다.")
     width = attitude["err_deg"].shape[1]
-    if (fingerprint([bounds[str(i)] for i in ids]) != record["segments_sha256"]
-            or any(bounds[str(i)] != segment_bounds(metadata[i], width) for i in ids)):
+    selected = [current_bounds(bounds[str(i)]) for i in ids]
+    legacy = [{("sun" if k == "no_contact" else k): v for k, v in b.items()} for b in selected]
+    if (record["segments_sha256"] not in (fingerprint(selected), fingerprint(legacy))
+            or any(b != segment_bounds(metadata[i], width) for i, b in zip(ids, selected))):
         raise ValueError("구간 경계가 평가 당시 기록과 다릅니다.")
+    if record["options"].get("feature_control") == "batch_roll":
+        partners = record["partner_window_ids"]
+        if attitude["partner_window_ids"].tolist() != partners or partners != partner_ids(ids, roll_lanes(ids, metadata)):
+            raise ValueError("대조군 특징의 짝 창 기록이 다릅니다.")
     source = dict(kind=record["source_kind"], fingerprint=record["fingerprint"])
     if (selection_digest(ids, metadata, source) != record["selection_sha256"]
             or attitude["epochs"].tolist() != [metadata[i]["epoch_utc"] for i in ids]
@@ -122,13 +164,13 @@ def _epochs(folder, record):
             continue
         if row["intervals_s"]:
             contact_epochs.add(epoch)
-        for seg, (lo, hi) in bounds[str(window_id)].items():
+        for seg, (lo, hi) in selected[i].items():
             mask = (times >= lo) & (times < hi)
             if mask.any():
                 for metric, value in _window_values(sensor, attitude, i, mask, seg).items():
                     windows[(metric, seg)][epoch].append(value)
     return ({key: {t: _average(v) for t, v in entries.items()} for key, entries in windows.items()},
-            sorted(contact_epochs), excluded)
+            sorted(contact_epochs), excluded, fingerprint(selected))
 
 
 def _bootstrap(differences):
@@ -175,8 +217,9 @@ def _profile_table(group, baseline, method, reference):
     series = defaultdict(dict)
     for run in group:
         seed = run["options"]["seed"]
-        series[_condition(run["options"])][seed] = run["values"]
-    ref = series.get(reference, {})
+        series[_run_condition(run)][seed] = run["values"]
+    reference_name = _reference_name(reference, method, series)
+    ref = series.get(reference_name, {})
     methods = set(metric for run in group for metric, _ in run["values"])
     if baseline and not group:
         methods = {metric for metric, _ in baseline["values"]}
@@ -184,6 +227,11 @@ def _profile_table(group, baseline, method, reference):
         methods.update(k for k in METRICS if k not in ("mekf_err_deg", "split_err_deg"))
     tables = {}
     notes = []
+    for run in group:
+        if run.get("agreement_skip_reason"):
+            pairs = ", ".join(f"{i}←{j}" for i, j in zip(run["window_ids"], run["partner_window_ids"]))
+            notes.append(f"{_run_condition(run)} (시드 {run['options']['seed']}) · 웹 경로 일치 확인 해당 없음. "
+                         f"{run['agreement_skip_reason']} 특징을 받은 창←준 창 {pairs}.")
     contacts = sorted(set().union(*(set(r["contacts"]) for r in [*group, *([baseline] if baseline else [])])))
     for name, by_seed in series.items():
         if set(ref) != set(by_seed):
@@ -211,10 +259,12 @@ def _profile_table(group, baseline, method, reference):
                     ref_seed = {s: data.get((metric, seg), {}) for s, data in ref.items()}
                     rows[label][seg] = summarize({"baseline": points}, ref_seed, baseline=True)
         tables[metric] = rows
-    return dict(method=method, tables=tables, notes=notes, contact_epochs=contacts)
+    return dict(method=method, reference=reference_name, tables=tables, notes=notes, contact_epochs=contacts)
 
 
 def make_report(eval_root, reference):
+    if isinstance(reference, str):
+        reference = _reference(reference)
     report = dict(reference=reference, groups=[], omitted=[])
     cohorts = defaultdict(list)
     for folder in sorted(Path(eval_root).iterdir()):
@@ -229,9 +279,9 @@ def make_report(eval_root, reference):
             record = json.loads(marker.read_bytes())
             if record.get("state") != "complete":
                 raise ValueError(record.get("error", record.get("state", "미완료")))
-            values, contacts, excluded = _epochs(folder, record)
+            values, contacts, excluded, segment_hash = _epochs(folder, record)
             group_key = tuple(record[k] for k in ("profile", "fingerprint", "manifest_sha256", "split_sha256",
-                                                  "selection_sha256", "segments_sha256"))
+                                                  "selection_sha256")) + (segment_hash,)
             cohorts[group_key].append(dict(record, folder=folder.name, values=values, contacts=contacts,
                                            excluded=excluded))
         except (OSError, ValueError, KeyError) as exc:
@@ -239,7 +289,7 @@ def make_report(eval_root, reference):
     for group_key, cohort in sorted(cohorts.items()):
         unique = defaultdict(list)
         for run in cohort:
-            unique[(run["method"], _condition(run["options"]), run["options"].get("seed"))].append(run)
+            unique[(run["method"].removesuffix("+FiLM"), _run_condition(run), run["options"].get("seed"))].append(run)
         methods = defaultdict(list)
         baseline = None
         for (method, _, _), runs in unique.items():
@@ -284,7 +334,7 @@ def _cell(cell):
 
 
 def markdown(report):
-    lines = ["# 센서 보정 비교", "", f"기준 조건은 `{report['reference']}`입니다.", "",
+    lines = ["# 센서 보정 비교", "",
              "로컬 실행은 `<상태 폴더>/runs/web_stage9/<실행 ID>`에 있습니다. "
              "가져온 원격 실행은 `<상태 폴더>/runs/cluster/<asset_id 앞 32자리>`에 있습니다.", "",
              "n은 시작 시각 수입니다. 차이의 95% 구간은 시작 시각을 2,000회 복원 추출해 계산했습니다."]
@@ -292,6 +342,7 @@ def markdown(report):
     rule = "|" + "---|" * (1 + len(SEGMENTS))
     for group in report["groups"]:
         lines += ["", f"## {group['profile']} · {group['method']}", "",
+                  f"기준 조건은 `{group['reference']}`입니다.", "",
                   f"자료 지문 `{group['fingerprint']}` · VALID 목록 `{group['selection_sha256'][:16]}`",
                   "", f"구간 표에서 제외한 다중 접촉 창 {group['multiple_contact_windows']}개. "
                   f"접촉 기록이 없어 무접촉으로 처리한 VALID 창 {group['missing_contact_windows']}개."]

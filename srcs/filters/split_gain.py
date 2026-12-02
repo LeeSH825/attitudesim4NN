@@ -7,7 +7,13 @@ import warnings
 import torch
 from torch import nn
 
+from .split_context import block_widths
 from .split_features import ATTITUDE_SCALE_RAD
+
+if "." in __package__:
+    from ..training.options import checkpoint_features, checkpoint_options, diagnostic_reason, validate_feature_options
+else:
+    from training.options import checkpoint_features, checkpoint_options, diagnostic_reason, validate_feature_options
 
 
 class SplitGain(NamedTuple):
@@ -35,11 +41,22 @@ class SplitGainNet(nn.Module):
 
     _version = 2
 
-    def __init__(self, initial_gain_scale=1.0, *, context=False, mag_scale_uT=1.0, seed=11):
+    def __init__(self, initial_gain_scale=1.0, *, context=False, mag_scale_uT=1.0, seed=11, options=None):
         super().__init__()
         if not math.isfinite(initial_gain_scale):
             raise ValueError("initial_gain_scale은 유한해야 합니다.")
         self.use_context = context
+        options = validate_feature_options(options, features=context)
+        self.feature_sources = tuple(options["feature_sources"])
+        self.feature_norm = options["feature_norm"]
+        self.feature_control = options["feature_control"]
+        self.gyro_nn = options["gyro_nn"]
+        self.diagnostic_reason = diagnostic_reason(options)
+        if context:
+            widths = [block_widths(source, self.gyro_nn) for source in self.feature_sources]
+            ng, nm = map(sum, zip(*widths))
+        else:
+            ng, nm = 240, 192
 
         # 시드와 생성 순서는 초기 은닉 상태의 값까지 결정한다.
         factory_kwargs = {"dtype": torch.float32, "device": "cpu"}
@@ -57,8 +74,8 @@ class SplitGainNet(nn.Module):
 
             if context:
                 torch.default_generator.manual_seed(seed + 10000)
-                self.project_g = nn.Linear(240, 8, **factory_kwargs)
-                self.project_m = nn.Linear(192, 8, **factory_kwargs)
+                self.project_g = nn.Linear(ng, 8, **factory_kwargs) if ng else None
+                self.project_m = nn.Linear(nm, 8, **factory_kwargs)
                 self.mod_g = nn.Linear(8, 960, **factory_kwargs)
                 self.mod_m = nn.Linear(16, 960, **factory_kwargs)
 
@@ -66,10 +83,10 @@ class SplitGainNet(nn.Module):
         double_cpu = {"dtype": torch.float64, "device": "cpu"}
         self.register_buffer("mag_scale", torch.tensor(float(mag_scale_uT), **double_cpu))
         self.register_buffer("D", torch.full((3,), ATTITUDE_SCALE_RAD, **double_cpu))
-        self.register_buffer("gmean", torch.zeros(240, **double_cpu))
-        self.register_buffer("gscale", torch.ones(240, **double_cpu))
-        self.register_buffer("mmean", torch.zeros(192, **double_cpu))
-        self.register_buffer("mscale", torch.ones(192, **double_cpu))
+        self.register_buffer("gmean", torch.zeros(ng, **double_cpu))
+        self.register_buffer("gscale", torch.ones(ng, **double_cpu))
+        self.register_buffer("mmean", torch.zeros(nm, **double_cpu))
+        self.register_buffer("mscale", torch.ones(nm, **double_cpu))
         identity = torch.eye(3, **double_cpu).reshape(9)
         with torch.no_grad():
             for head, scale in ((self.l2, 1.0), (self.l4, initial_gain_scale)):
@@ -89,16 +106,32 @@ class SplitGainNet(nn.Module):
                 state_dict[prefix + key] = getattr(self, key)
         super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
 
+    @property
+    def needs_details(self):
+        return self.use_context and any(source != "hidden" for source in self.feature_sources)
+
     def project_context(self, hg, hm):
-        """측정 시각의 센서 은닉 특징을 정규화하고 각각 8개 성분에 투영한다."""
+        """같은 시각의 두 센서 특징을 정규화하고 각각 8개 성분에 투영한다."""
         if not self.use_context:
-            raise ValueError("은닉 특징을 투영하려면 context=True가 필요합니다.")
-        if (hg is None or hm is None or hg.ndim != 2 or hg.shape[1] != 240
-                or hm.shape != (hg.shape[0], 192)):
-            raise ValueError("센서 은닉 특징은 자이로 (B, 240)과 자력계 (B, 192)여야 합니다.")
-        gyro = self.project_g((hg - self.gmean) / self.gscale)
+            raise ValueError("특징을 투영하려면 context=True가 필요합니다.")
+        if hm is None or hm.ndim != 2 or hm.shape[-1] != self.mmean.numel():
+            raise ValueError("자력계 특징의 차원이 투영층 구성과 다릅니다.")
+        if hg is None and self.project_g is None:
+            hg = hm[:, :0]
+        if hg is None or hg.shape != (hm.shape[0], self.gmean.numel()):
+            raise ValueError("자이로 특징의 차원이 투영층 구성과 다릅니다.")
+        if self.feature_control == "batch_roll":
+            if hm.shape[0] < 2:
+                raise ValueError("batch_roll에는 묶음마다 창이 두 개 이상 필요합니다.")
+            hg, hm = torch.roll(hg, -1, 0), torch.roll(hm, -1, 0)
+        gyro = self.project_g((hg - self.gmean) / self.gscale) if self.project_g is not None else None
         mag = self.project_m((hm - self.mmean) / self.mscale)
-        return _bounded_feature(gyro), _bounded_feature(mag)
+        zg = _bounded_feature(gyro) if gyro is not None else hm.new_zeros((hm.shape[0], 8))
+        return zg, _bounded_feature(mag)
+
+    def inject_context(self, a1, a2, zg, zm):
+        """두 가지의 첫 선형층 출력에 투영한 센서 특징을 반영한다."""
+        return _film(a1, self.mod_g(zg)), _film(a2, self.mod_m(torch.cat((zg, zm), dim=-1)))
 
     def initial_hidden(self, batch_size):
         """새 관측 시퀀스의 가지별 은닉 상태를 (2, B, 36)으로 복사한다."""
@@ -124,8 +157,7 @@ class SplitGainNet(nn.Module):
             zg, zm = projected
             if zg.shape != (f1.shape[0], 8) or zm.shape != zg.shape:
                 raise ValueError("투영한 센서 특징은 각각 (B, 8)이어야 합니다.")
-            a1 = _film(a1, self.mod_g(zg))
-            a2 = _film(a2, self.mod_m(torch.cat((zg, zm), dim=-1)))
+            a1, a2 = self.inject_context(a1, a2, zg, zm)
 
         # FiLM은 첫 Linear와 ReLU 사이에 적용한다. GRU의 시퀀스 길이는 1이다.
         y1, h1 = self.GRU1(self.l1[1](a1).unsqueeze(0), h1)
@@ -145,7 +177,7 @@ def _film(activation, modulation):
     return (1 + scale) * activation + shift
 
 
-def build_gain(norm, context=False, *, initial_gain_scale=None, seed=11):
+def build_gain(norm, context=False, *, initial_gain_scale=None, seed=11, options=None):
     """학습 데이터의 자기장 척도와 초기 이득 α를 사용해 Split 필터를 만든다."""
     from .split_filter import SplitKalmanNet
 
@@ -156,22 +188,24 @@ def build_gain(norm, context=False, *, initial_gain_scale=None, seed=11):
             warnings.warn("정규화에 alpha가 없어 초기 이득 1.0을 사용합니다. "
                           "새 이득망의 초기값은 initial_gain_scale로 지정할 수 있습니다.", stacklevel=2)
             initial_gain_scale = 1.0
-    return SplitKalmanNet(norm["fieldscale"], context=context, initial_gain_scale=initial_gain_scale, seed=seed)
+    options = {"gyro_nn": norm.get("gyro_nn", "legacy"), **(options or {})}
+    return SplitKalmanNet(norm["fieldscale"], context=context, initial_gain_scale=initial_gain_scale,
+                          seed=seed, options=options)
 
 
-def load_gain(path):
+def load_gain(path, *, allow_diagnostic=False):
     """추론 체크포인트에 저장된 특징 구성, 이득 파라미터와 정규화 버퍼를 복원한다."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    if "." in __package__:
-        from ..training.options import checkpoint_options
-    else:
-        from training.options import checkpoint_options
     options = checkpoint_options(checkpoint, path=path)
+    context = checkpoint_features(checkpoint, path=path)
+    reason = diagnostic_reason(options)
+    if reason and not allow_diagnostic:
+        raise ValueError(reason)
     state = checkpoint.get("gain")
     if state is None:
         raise ValueError("이 체크포인트에는 Split 이득 가중치가 없습니다.")
     # 구형 추론 파일에는 alpha가 없을 수 있다. 초기 이득을 포함한 두 머리는 바로 아래에서 복원한다.
-    model = build_gain(checkpoint["norm"], context="split.project_g.weight" in state,
-                       initial_gain_scale=1.0, seed=options["seed"])
+    model = build_gain(checkpoint["norm"], context=context, options=options, initial_gain_scale=1.0,
+                       seed=options["seed"])
     model.load_state_dict(state, strict=True)
     return model.eval()

@@ -25,14 +25,21 @@ def validate_chunk_seconds(chunk_s):
         raise ValueError("chunk_s에는 양의 정수 초가 필요합니다.")
 
 
-def sensor_chunk(sensor, raw_gyro, raw_mag, start_s, stop_s, *, return_hidden=True):
+def sensor_chunk(sensor, raw_gyro, raw_mag, start_s, stop_s, *, return_hidden=True, details=False):
     """앞선 이력으로 보정하되 [start_s, stop_s) 구간의 보정값과 은닉 특징만 반환한다."""
     start, stop = start_s * SENSOR_NN_GYRO_HZ, stop_s * SENSOR_NN_GYRO_HZ
     history_start = max(0, start - GYRO_HISTORY_SAMPLES)
     packet = {"g": raw_gyro[:, history_start:stop], "m": raw_mag[:, start_s:stop_s]}
     active = start - history_start
     if hasattr(sensor, "correct_interval"):
+        if details:
+            return sensor.correct_interval(packet, start_s, stop_s, active, return_hidden=return_hidden, details=True)
         return sensor.correct_interval(packet, start_s, stop_s, active, return_hidden=return_hidden)
+    if details:
+        if not hasattr(sensor, "outputs"):
+            raise ValueError("선택한 센서는 특징 계산에 필요한 보정기 출력을 제공하지 않습니다.")
+        return sensor.outputs(packet["g"], packet["m"], active_start=active,
+                              return_hidden=return_hidden, details=True)
     corrected_g, hg, corrected_m, hm = sensor(packet)
     return corrected_g[:, active:], hg[:, active:] if hg is not None else None, corrected_m, hm
 

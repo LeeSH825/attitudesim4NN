@@ -1,5 +1,6 @@
 """관측 창의 초 표본을 접촉 경계에 따라 나눈다."""
 
+from collections import defaultdict
 import json
 import math
 from pathlib import Path
@@ -9,7 +10,7 @@ from srcs.datasets.metadata import write_json
 
 
 SEGMENTS = {
-    "initial": "초기화", "sun": "태양지향 창", "before": "접촉 전", "entry": "진입 기동",
+    "initial": "초기화", "no_contact": "접촉 없는 창", "before": "접촉 전", "entry": "진입 기동",
     "tracking": "추적", "return": "복귀 기동", "after": "복귀 직후", "later": "그 뒤",
 }
 
@@ -27,7 +28,7 @@ def segment_bounds(row, window_s):
             bounds[name] = [left, right]
 
     if not contacts:
-        add("sun", 61, window_s + 1)
+        add("no_contact", 61, window_s + 1)
         return bounds
     a, b = map(float, contacts[0])
     slew = float(row["slew_s"])
@@ -47,10 +48,38 @@ def segment_bounds(row, window_s):
     return bounds
 
 
+def roll_lanes(ids, rows):
+    """동일 시각의 실현을 한 개씩 순회하고 마지막 외톨이 창은 앞 묶음에 붙인다."""
+    if len(ids) < 2:
+        raise ValueError("batch_roll 평가에는 VALID 창이 두 개 이상 필요합니다.")
+    by_epoch = defaultdict(list)
+    for i in sorted(ids):
+        by_epoch[rows[i]["epoch_utc"]].append(i)
+    ordered = sorted((rank, epoch.removesuffix("Z"), i) for epoch, members in by_epoch.items()
+                     for rank, i in enumerate(members))
+    lanes = [[i for _, _, i in ordered[start:start + 4]] for start in range(0, len(ids), 4)]
+    if len(lanes[-1]) == 1:
+        last = lanes.pop()
+        lanes[-1].extend(last)
+    return lanes
+
+
+def partner_ids(ids, lanes):
+    donors = {i: lane[(j + 1) % len(lane)] for lane in lanes for j, i in enumerate(lane)}
+    return [donors[i] for i in ids]
+
+
 def selection_digest(ids, rows, source):
     # 고정 분할의 원격 ID와 로컬 폴더 이름은 같은 데이터에도 다를 수 있다.
     return fingerprint([[i, source["fingerprint"] if source["kind"] == "dataset" else rows[i]["dataset_id"],
                          rows[i]["epoch_utc"]] for i in ids])
+
+
+def current_bounds(bounds):
+    """기존 평가에 저장된 무접촉 구간 키를 현재 표기로 읽는다."""
+    if "sun" in bounds and "no_contact" in bounds:
+        raise ValueError("무접촉 구간 경계가 중복되었습니다.")
+    return {("no_contact" if key == "sun" else key): value for key, value in bounds.items()}
 
 
 def prepare_segments(input_folder):
@@ -60,8 +89,10 @@ def prepare_segments(input_folder):
     segments = {str(row["window_id"]): segment_bounds(row, width) for row in rows}
     target = folder / "segments.json"
     if target.exists():
-        if json.loads(target.read_bytes()) != segments:
+        existing = json.loads(target.read_bytes())
+        if existing == segments:
+            return segments
+        if {i: current_bounds(v) for i, v in existing.items()} != segments:
             raise ValueError("저장된 구간 경계가 입력 메타데이터와 다릅니다.")
-    else:
-        write_json(target, segments)
+    write_json(target, segments)
     return segments

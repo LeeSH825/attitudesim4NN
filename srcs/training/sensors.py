@@ -2,7 +2,6 @@
 
 import copy
 import math
-from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -11,31 +10,22 @@ from torch.nn import functional as F
 from .data import make_batch
 
 if "." in __package__:
+    from ..filters.split_context import context_blocks
     from ..filters.split_dynamics import qconj, qexp, qlog, qmul
+    from ..sensors.calibration import SensorOutputs
 else:
+    from filters.split_context import context_blocks
     from filters.split_dynamics import qconj, qexp, qlog, qmul
+    from sensors.calibration import SensorOutputs
 
 
 ATTITUDE_LOSS_SCALE = math.radians(1.0) ** 2
 
 
-class SensorOutputs(NamedTuple):
-    """gyro, hg는 CNN 이력을 제거한 10 Hz 값이며, 나머지는 1 Hz 값이다."""
-
-    gyro: torch.Tensor
-    hg: torch.Tensor | None
-    mag: torch.Tensor
-    hm: torch.Tensor | None
-    affine: torch.Tensor
-    mu: torch.Tensor
-    log_variance: torch.Tensor
-
-
-def sensor_outputs(sensor, inputs, *, return_hidden=True):
+def sensor_outputs(sensor, inputs, *, return_hidden=True, details=False):
     """필터와 보조 손실이 같은 센서 순전파의 결과를 사용하도록 한다."""
-    gyro, hg = sensor.gyro(inputs["g"], active_start=inputs["active_start"], return_hidden=return_hidden)
-    affine, mu, log_variance, hm = sensor.mag_distribution(inputs["m"], return_hidden=return_hidden)
-    return SensorOutputs(gyro, hg, affine + mu, hm, affine, mu, log_variance)
+    return sensor.outputs(inputs["g"], inputs["m"], active_start=inputs["active_start"],
+                          return_hidden=return_hidden, details=details)
 
 
 def _increment_loss(truth, predicted):
@@ -209,34 +199,73 @@ def pretrain_sensor(sensor, ds, scales, updates=300, lr=1e-4, batch=128, *, on_r
     return dict(updates=updates, selected_step=selected_step, records=records, validation=validation)
 
 
+def _context_offsets(window_s, normalization):
+    if normalization == "legacy":
+        return (60,)
+    return np.linspace(60, window_s - 10, 8, dtype=int)
+
+
+def _normalization_samples(sources, outputs, inputs, labels):
+    """특징 순서대로 센서·블록별 통계에 포함할 표본을 낸다."""
+    if "hidden" in sources:
+        for side, hidden in enumerate((outputs.hg, outputs.hm)):
+            if hidden is not None:
+                yield (side, "hidden"), hidden.flatten(0, 1)
+    selected = tuple(name for name in sources if name != "hidden")
+    if not selected:
+        return
+    rows = [[], []]
+    window = None
+    for t in range(outputs.mag.shape[1]):
+        gyro, mag, window = context_blocks(selected, outputs, inputs["BI"][:, t], labels["q"][:, t + 1],
+                                            t, labels=labels, window=window, statistics=True)
+        rows[0].append(gyro)
+        rows[1].append(mag)
+    for side, seconds in enumerate(rows):
+        for name in seconds[0]:
+            block = torch.stack([row[name] for row in seconds], dim=1)
+            if side == 1 and name == "window":
+                # 두 이동 평균은 매초의 y, 이동 표준편차는 구간 전체에서 한 번만 센다.
+                yield (side, name), block[:, :, :2].reshape(-1, 2)
+                yield (side, "window_std"), block[:, -1, 2:]
+            else:
+                yield (side, name), block.flatten(0, 1)
+
+
 @torch.no_grad()
 def refit_context(gain, sensor, ds, *, mag_nn="legacy"):
-    """최대 64개 TRAIN 창의 활성 특징으로 버퍼를 채우고 첫 묶음의 손실 척도를 낸다."""
+    """최대 64개 TRAIN 창의 특징 모멘트와 첫 네 창의 손실 척도를 구한다."""
     sensor.eval()
     chosen = _context_ids(ds)
     net = gain.split
-    totals = [torch.zeros_like(net.gmean), torch.zeros_like(net.mmean)]
-    squares = [torch.zeros_like(net.gmean), torch.zeros_like(net.mmean)]
-    counts = [0, 0]
-    # 이력과 중간 CNN 출력을 64창 모두에 대해 동시에 보관하지 않는다.
+    sources = net.feature_sources if net.use_context else ("hidden",)
+    moments = {}
     for i in range(0, len(chosen), 4):
-        inputs, labels = make_batch(ds, chosen[i:i + 4], 60, 10, sensor_only=True)
-        outputs = sensor_outputs(sensor, inputs)
-        if i == 0:
-            scales = _scales(*_loss_terms(outputs, labels, mag_nn))
-        for j, hidden in enumerate((outputs.hg, outputs.hm)):
-            if hidden is None:
-                continue
-            active = hidden.flatten(0, 1)
-            totals[j] += active.sum(dim=0)
-            squares[j] += active.square().sum(dim=0)
-            counts[j] += len(active)
-    for j, (mean_buffer, scale_buffer) in enumerate(((net.gmean, net.gscale), (net.mmean, net.mscale))):
-        if not counts[j]:
-            continue
-        mean, second = totals[j] / counts[j], squares[j] / counts[j]
+        for k, off in enumerate(_context_offsets(ds.window_s, net.feature_norm)):
+            inputs, labels = make_batch(ds, chosen[i:i + 4], off, 10, sensor_only=not net.needs_details,
+                                        include_qinit=False)
+            outputs = sensor_outputs(sensor, inputs, return_hidden="hidden" in sources, details=net.needs_details)
+            if i == 0 and k == 0:
+                scales = _scales(*_loss_terms(outputs, labels, mag_nn))
+            for key, active in _normalization_samples(sources, outputs, inputs, labels):
+                if key not in moments:
+                    zero = active.new_zeros(active.shape[-1])
+                    moments[key] = [zero, zero.clone(), 0]
+                moments[key][0] += active.sum(dim=0)
+                moments[key][1] += active.square().sum(dim=0)
+                moments[key][2] += len(active)
+    starts = [0, 0]
+    buffers = ((net.gmean, net.gscale), (net.mmean, net.mscale))
+    for (side, name), (total, squares, count) in moments.items():
+        mean, second = total / count, squares / count
         std = (second - mean.square()).clamp_min(0).sqrt()
-        floor = (0.05 * second.mean().sqrt()).clamp_min(1e-3)
-        mean_buffer.copy_(mean)
-        scale_buffer.copy_(std.clamp_min(floor))
+        if name == "hidden":
+            floor = (0.05 * second.mean().sqrt()).clamp_min(1e-3)
+        else:
+            floor = (0.05 * second.sqrt()).clamp_min(1e-12)
+        end = starts[side] + len(mean)
+        mean_buf, scale_buf = buffers[side]
+        mean_buf[starts[side]:end].copy_(mean)
+        scale_buf[starts[side]:end].copy_(std.clamp_min(floor))
+        starts[side] = end
     return scales

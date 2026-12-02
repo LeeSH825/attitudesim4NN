@@ -14,7 +14,7 @@ import numpy as np
 from checks.compare_options_eval import _agreement, _evaluate, main, sensor_metrics
 from checks.compare_options_fixture import PROFILE, make_runtime
 from checks.compare_options_report import _reference, main as report_main, make_report, markdown, summarize
-from checks.compare_options_segments import segment_bounds, selection_digest
+from checks.compare_options_segments import roll_lanes, segment_bounds, selection_digest
 from checks.compare_options_source import evaluation_source
 from srcs.attitude.quaternion import qexp, qmul, qnormalize
 from srcs.datasets.collection_split import fingerprint
@@ -27,7 +27,7 @@ class MetricsTest(unittest.TestCase):
     def test_segments(self):
         def bounds(contacts, slew=10, skipped=()):
             return segment_bounds(dict(intervals_s=contacts, skipped_intervals_s=skipped, slew_s=slew), 600)
-        self.assertEqual(bounds([], skipped=[[75, 78]]), {"initial": [1, 61], "sun": [61, 601]})
+        self.assertEqual(bounds([], skipped=[[75, 78]]), {"initial": [1, 61], "no_contact": [61, 601]})
         self.assertEqual(bounds([[0, 120]]), dict(initial=[1, 61], tracking=[61, 110], **{
             "return": [110, 120], "after": [120, 420], "later": [420, 601]}))
         clipped = bounds([[521, 600]])
@@ -78,6 +78,16 @@ class MetricsTest(unittest.TestCase):
         self.assertNotIn("5", stat["per_seed"])
         self.assertEqual(summarize({7: {"x": 1.}}, ref)["mean"], None)
 
+    def test_roll_lanes(self):
+        rows = {i: {"epoch_utc": str(i // 2)} for i in range(9)}
+        lanes = roll_lanes(list(reversed(rows)), rows)
+        self.assertEqual(lanes, [[0, 2, 4, 6], [8, 1, 3, 5, 7]])
+        for lane in lanes:
+            for i, donor in zip(lane, lane[1:] + lane[:1]):
+                self.assertNotEqual(rows[i]["epoch_utc"], rows[donor]["epoch_utc"])
+        with self.assertRaisesRegex(ValueError, "batch_roll"):
+            roll_lanes([1], rows)
+
 
 class ReportTest(unittest.TestCase):
     def test_realizations_before_paired_epochs(self):
@@ -118,11 +128,39 @@ class ReportTest(unittest.TestCase):
             with patch("sys.argv", ["report", "--eval", str(root)]):
                 report_main()
             table = json.loads((root / "report.json").read_bytes())["groups"][0]["tables"]["mekf_err_deg"]
-            cell = table["gyro_nn=affine, mag_nn=legacy"]["sun"]
+            cell = table["gyro_nn=affine, mag_nn=legacy"]["no_contact"]
             self.assertEqual(cell["epoch_values"], {"same": 10., "other": 6.})
             self.assertEqual((cell["mean"], cell["delta"], cell["n_epochs"]), (8., 4., 2))
             self.assertEqual(cell["seed_deltas"], {"11": 4., "12": 4.})
-            self.assertIn("태양지향 창", (root / "report.md").read_text(encoding="utf-8"))
+            self.assertIn("접촉 없는 창", (root / "report.md").read_text(encoding="utf-8"))
+
+            for features, scale in ((False, 2), (True, 3)):
+                folder = root / f"split-{features}"
+                folder.mkdir()
+                mode = "frozen" + ("+FiLM" if features else "")
+                extra = dict(partner_window_ids=[11, 12, 10]) if features else {}
+                errors = np.full((3, 120), scale)
+                np.savez(folder / "attitude.npz", **fields, **extra, err_deg=errors, split_err_deg=errors)
+                (folder / "sensor.npz").write_bytes((root / "legacy-11" / "sensor.npz").read_bytes())
+                opts = dict(seed=11)
+                if features:
+                    opts.update(feature_sources=["hidden", "calibrator"], feature_control="batch_roll")
+                    extra["agreement_skip_reason"] = "batch_roll 대조군"
+                else:
+                    old_bounds = [{("sun" if k == "no_contact" else k): v for k, v in b.items()} for b in bounds.values()]
+                    extra["segments_sha256"] = fingerprint(old_bounds)
+                write_json(folder / "result.json", dict(shared, method=mode, checkpoint_sha256=folder.name,
+                           options=opts, output_sha256={p.name: sha256_file(p) for p in folder.glob("*.npz")}, **extra))
+            condition = "feature_sources=hidden+calibrator, feature_control=batch_roll"
+            for ref, delta in (("", 1), ("features=false", 1), (condition, 0)):
+                report = make_report(root, _reference(ref))
+                groups = [g for g in report["groups"] if g["method"] == "frozen"]
+                self.assertEqual(len(groups), 1)
+                split = groups[0]["tables"]["split_err_deg"]
+                self.assertIn("특징 없음", split)
+                self.assertEqual(split[condition]["no_contact"]["delta"], delta)
+                self.assertIn("10←11", markdown(report))
+                self.assertIn("웹 경로 일치 확인 해당 없음", markdown(report))
 
 
 class EvaluationTest(unittest.TestCase):
@@ -166,7 +204,7 @@ class EvaluationTest(unittest.TestCase):
             for group in report["groups"]:
                 self.assertEqual(len(group["contact_epochs"]), 1)
                 rows = group["tables"]["mekf_err_deg"]
-                self.assertEqual(rows["TRAIN 평균 자세"]["sun"]["n_epochs"], 1)
+                self.assertEqual(rows["TRAIN 평균 자세"]["no_contact"]["n_epochs"], 1)
                 self.assertIsNone(rows["TRAIN 평균 자세"]["tracking"]["mean"])
             self.assertIn("gyro_nn=legacy, mag_nn=legacy", markdown(report))
             with (marker.parent / "sensor.npz").open("ab") as stream:

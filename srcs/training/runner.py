@@ -17,7 +17,8 @@ from .artifacts import (code_sha256, load_checkpoint, log_record, restore_log,
                         save_checkpoint, start_run, write_json)
 from .data import fit_norm, make_batch
 from .gain import SEGMENT_SECONDS, make_optimizers, train_round, training_schedule, validate
-from .options import checkpoint_options, config_options, nondefault_options, resolve_options
+from .options import (checkpoint_features, checkpoint_options, config_options, nondefault_options,
+                      validate_feature_options)
 from .sensors import ATTITUDE_LOSS_SCALE, loss_scales, pretrain_sensor, refit_context
 
 if "." in __package__:
@@ -53,7 +54,7 @@ def _runtime(ds):
                                  ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")})
 
 
-def _config(ds, threads, batch, options):
+def _config(ds, threads, batch, options, *, features):
     if type(batch) is not int or batch < 1:
         raise ValueError("배치는 양의 정수여야 합니다.")
     if not len(ds.ids("TRAIN")) or not len(ds.validation_ids):
@@ -64,7 +65,11 @@ def _config(ds, threads, batch, options):
     config = dict(dataset=_dataset_key(ds), seed=options["seed"], threads=threads, batch=batch,
                   window_s=ds.window_s, train_windows=len(ds.ids("TRAIN")),
                   selected_validation_windows=len(ds.validation_ids), **source, **_runtime(ds))
-    config.update(nondefault_options(options))
+    if options["feature_control"] == "batch_roll":
+        if (batch < 2 or len(ds.ids("TRAIN")) % batch == 1 or len(ds.validation_ids) < 2
+                or len(ds.validation_ids) % batch == 1):
+            raise ValueError("batch_roll에는 모든 학습·검증 묶음마다 두 개 이상의 창이 필요합니다.")
+    config.update(nondefault_options(options, features=features))
     return config
 
 
@@ -92,23 +97,23 @@ def _prepare_sensor(ds, norm, out, config, on_pretrain_record):
     config["selected_step"] = result["selected_step"]
     save_checkpoint(out / "pretrain_selected.pt", dict(
         kind="stage9_pretrained_sensor", config=config, norm=norm, sensor=sensor.state_dict(),
-        scales=scales, selected_step=result["selected_step"], **_saved_options(options),
+        scales=scales, selected_step=result["selected_step"], **_saved_options(options, config),
     ))
     write_json(out / "config.json", config)
     return sensor
 
 
-def _saved_options(options):
-    values = nondefault_options(options)
+def _saved_options(options, config):
+    values = nondefault_options(options, features=config.get("features", False))
     return {"options": values} if values else {}
 
 
 def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=128, threads=1,
              on_pretrain_record=None, options=None):
     """프로파일의 센서를 한 번 학습하고, 다른 실행에 전달할 체크포인트 경로를 반환한다."""
-    options = resolve_options(options)
+    options = validate_feature_options(options, features=False)
     _setup(threads, seed=options["seed"])
-    config = _config(ds, threads, batch, options)
+    config = _config(ds, threads, batch, options, features=False)
     config.update(_pretrain_config(ds, "inline", pretrain_updates, batch, threads))
     out = start_run(out_dir, config)
     _prepare_sensor(ds, fit_norm(ds, gyro_nn=options["gyro_nn"]), out, config, on_pretrain_record)
@@ -124,18 +129,16 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     프로파일로 만든 pretrain_selected.pt를 넘긴다. 직접 사전학습하는 경우의 기본값은
     300회다. on_pretrain_record는 로그가 기록될 때마다 해당 행을 받는다.
     """
-    options = resolve_options(options)
-    changed = nondefault_options(options)
+    options = validate_feature_options(options, features=features)
+    changed = nondefault_options(options, features=features)
     if not sensor_nn and ("gyro_nn" in changed or "mag_nn" in changed):
         raise ValueError("gyro_nn 또는 mag_nn을 변경하려면 sensor_nn을 켜세요.")
-    if features and options["gyro_nn"] == "affine":
-        raise ValueError("affine 자이로는 은닉 특징을 제공하지 않습니다.")
     if (features or joint or pretrained is not None) and not sensor_nn:
         raise ValueError("특징, 연계 학습, 사전학습 가중치를 사용하려면 sensor_nn을 켜세요.")
     if pretrained_sha256 is not None and pretrained is None:
         raise ValueError("SHA-256을 확인할 사전학습 가중치가 필요합니다.")
     _setup(threads, seed=options["seed"])
-    config = _config(ds, threads, batch, options)
+    config = _config(ds, threads, batch, options, features=features)
     if pretrain_updates is not None and (type(pretrain_updates) is not int or pretrain_updates < 0):
         raise ValueError("사전학습 횟수는 0 이상의 정수여야 합니다.")
     if type(passes) is not int or passes < 1 or type(validate_every) is not int or validate_every < 1:
@@ -196,11 +199,12 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         out = start_run(out_dir, config)
         norm = fit_norm(ds, gyro_nn=options["gyro_nn"])
         sensor = _prepare_sensor(ds, norm, out, config, on_pretrain_record) if sensor_nn else None
-    gain = build_gain(norm, context=features, initial_gain_scale=norm["alpha"], seed=options["seed"])
+    gain = build_gain(norm, context=features, initial_gain_scale=norm["alpha"], seed=options["seed"],
+                      options=options)
     scales = (refit_context(gain, sensor, ds, mag_nn=options["mag_nn"]) if sensor is not None
               else (ATTITUDE_LOSS_SCALE, 1., 1.))
     initial = dict(norm=norm, gain=gain.state_dict(), sensor=sensor.state_dict() if sensor is not None else None,
-                   scales=scales, round=0, **_saved_options(options))
+                   scales=scales, round=0, **_saved_options(options, config))
     save_checkpoint(out / "joint_initial.pt", initial)
     with FileLock(out / ".training.lock", timeout=0):
         return _run_schedule(ds, out, config, gain, sensor, initial)
@@ -227,8 +231,9 @@ def resume_training(ds, out_dir):
                     {k: v for k, v in config.items() if k != "resume_history"}):
                 raise ValueError("config.json의 실행 설정이 resume.pt의 설정과 다릅니다.")
         _setup(config["threads"], seed=options["seed"])
-        gain = build_gain(saved["norm"], context=config["features"], initial_gain_scale=saved["norm"]["alpha"],
-                          seed=options["seed"])
+        features = checkpoint_features(saved, path=checkpoint_path)
+        gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"],
+                          seed=options["seed"], options=options)
         gain.load_state_dict(saved["gain"])
         sensor = build_sensor(saved["norm"]) if config["sensor_nn"] else None
         if sensor is not None:
@@ -307,7 +312,7 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
             if validation_due or completed % 100 == 0:
                 checkpoint = dict(norm=saved["norm"], scales=saved["scales"], round=completed,
                                   gain=gain.state_dict(), sensor=sensor.state_dict() if sensor is not None else None,
-                                  **_saved_options(options))
+                                  **_saved_options(options, config))
                 save_checkpoint(out / "resume.pt", dict(
                     checkpoint, config=config, state=tuple(state), best_value=best_value, best_round=best_round,
                     optimizers=[opt.state_dict() if opt is not None else None for opt in optimizers],

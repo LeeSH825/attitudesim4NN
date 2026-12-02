@@ -11,12 +11,13 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from checks.compare_options_eval import main as evaluate
-from checks.compare_options_fixture import PROFILE, make_dataset, make_runtime
+from checks.compare_options_fixture import PROFILE, _dataset, make_dataset, make_runtime
 from checks.compare_options_report import make_report
-from checks.compare_options_smoke import MODES, _eval_job, _train_job, smoke
+from checks.compare_options_smoke import FEATURE_CASES, MODES, _eval_job, _train_job, smoke, write_report
 from checks.compare_options_source import evaluation_source
 from srcs.datasets.metadata import sha256_file, write_json
 from stage2_web.experiments import _OfflineSources
@@ -142,7 +143,7 @@ class CompareOptionsIO(unittest.TestCase):
             again = smoke(*args, **kw)
         self.assertTrue(all(t["skipped"] for r in again["results"] for t in r["tasks"].values()))
         # 최초 경과 시간과 재개 확인을 함께 보존한다.
-        write_json(out / "smoke.json", dict(report, resume_skipped=True))
+        write_report(out, dict(report, resume_skipped=True))
         common = self.root / "evaluated"
         runs = []
         for mode in (MODES[0], MODES[-1]):
@@ -191,6 +192,54 @@ class CompareOptionsIO(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "retry"):
                 _eval_job(output, ckpt, self.runtime, self.collection, 2, 1, {}, "windows")
             self.assertTrue(list(output.parent.glob(".eval_sensor.incomplete-*/verified.json")))
+
+    def test_feature_suite_and_resume(self):
+        out = Path(os.environ.get("FEATURE_SMOKE_OUT", self.root / "features")).resolve()
+        if not out.is_relative_to(PROJECT / ".tmp"):
+            self.fail("시험 출력은 worktree의 .tmp 안에 두세요.")
+        runtime = out.parent / "feature-runtime"
+        collections = list((runtime / "collections").glob("*/manifest.json"))
+        if collections:
+            collection = read(collections[0])["id"]
+        else:
+            def windows(path, duration, splits, rotating, first):
+                count = 4 if first else 8
+                return _dataset(path, duration, [splits[0]] * count, rotating, 30 if first else 0)
+            with patch("checks.compare_options_fixture._dataset", side_effect=windows):
+                collection = make_runtime(runtime, duration=90)
+        args = (runtime, collection, PROFILE, out)
+        report = smoke(*args, suite="features")
+        self.assertEqual(report["valid_windows"], 4)
+        self.assertEqual(len(report["results"]), 2 + len(FEATURE_CASES))
+        sources = {}
+        for row in report["results"]:
+            tasks = row["tasks"]
+            self.assertTrue(all(t["state"] == "complete" for t in tasks.values()), (row["case"], tasks))
+            if "sensor" in tasks:
+                sources[row["gyro_nn"]] = tasks["sensor"]["checkpoint_sha256"]
+                continue
+            base = out / row["case"]
+            request = read(base / "split" / "worker.json")["request"]
+            self.assertEqual(request["pretrained_sha256"], sources[row["gyro_nn"]])
+            self.assertEqual(request["rounds"], 6)
+            measured = tasks["eval_split"]
+            if row["feature_control"] == "batch_roll":
+                self.assertIsNone(measured["agreement_max_rad"])
+                self.assertIn("batch_roll", measured["agreement_skip_reason"])
+                result = read(next((base / "eval_split").glob("model-*/result.json")))
+                with np.load(base / "eval_split" / ("model-" + result["checkpoint_sha256"][:12]) / "attitude.npz",
+                             allow_pickle=False) as saved:
+                    self.assertEqual(saved["partner_window_ids"].tolist(), result["partner_window_ids"])
+                    self.assertEqual(result["partner_window_ids"], result["window_ids"][1:] + result["window_ids"][:1])
+            else:
+                self.assertLessEqual(measured["agreement_max_rad"], 1e-9)
+        with redirect_stdout(io.StringIO()):
+            again = smoke(*args, suite="features")
+        self.assertTrue(all(t["skipped"] for row in again["results"] for t in row["tasks"].values()))
+        write_report(out, dict(report, resume_skipped=True))
+        table = (out / "smoke.tsv").read_text(encoding="utf-8")
+        self.assertEqual(len(table.splitlines()), 1 + sum(len(row["tasks"]) for row in report["results"]))
+        self.assertIn("해당 없음", table)
 
     def test_failed_sensor_only_blocks_dependent_split(self):
         out = self.root / "isolated"

@@ -14,6 +14,7 @@ from srcs.datasets.windows import profile_filename
 from srcs.filters import InsufficientGeometryError, run_mekf_window
 from srcs.filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
 from srcs.filters.mekf import sensor_variances
+from srcs.training.options import diagnostic_reason
 
 from .filter_data import validate_input_profiles
 from .filter_options import FILM_CHECKPOINT, parse_filter_config
@@ -79,6 +80,8 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
     if run is not None and run.sensor_nn and (gyro_hz != 10 or mag_hz != 1):
         nn_reason = "학습한 센서 보정 모델에는 10 Hz 자이로와 1 Hz 자력계 데이터가 필요합니다."
     reason = config.unavailable_reason or nn_reason
+    if run is not None and run.kind == "split":
+        reason = diagnostic_reason(run.options) or reason
     if not reason and raw60 and manifest["window_s"] < RAW60_SECONDS:
         reason = "raw60 초기화에는 60초 이상의 데이터 창이 필요합니다."
     if not reason and mag_hz != 1:
@@ -187,6 +190,7 @@ def _load_sensor(selection):
 
 class _SelectedSensors:
     def __init__(self, gyro_model, mag_model, prepared):
+        self.shared_model = gyro_model if gyro_model is mag_model else None
         self.gyro = gyro_model.gyro if gyro_model is not None else None
         self.mag = mag_model.correct_mag if mag_model is not None else None
         self.cache = prepared.corrections if prepared is not None else None
@@ -201,8 +205,13 @@ class _SelectedSensors:
             self.cache[key] = corrected
         return corrected, hidden
 
-    def correct_interval(self, packet, start_s, stop_s, active_start, *, return_hidden):
+    def correct_interval(self, packet, start_s, stop_s, active_start, *, return_hidden, details=False):
         g, m = packet["g"], packet["m"]
+        if details:
+            if self.shared_model is None:
+                raise ValueError("보정기 상세 특징을 얻으려면 같은 학습 모델의 자이로와 자력계를 선택하세요.")
+            return self.shared_model.outputs(g, m, active_start=active_start, return_hidden=return_hidden,
+                                             details=True)
         corrected_g, hg = g[:, active_start:], None
         corrected_m, hm = m, None
         interval = (start_s, stop_s)

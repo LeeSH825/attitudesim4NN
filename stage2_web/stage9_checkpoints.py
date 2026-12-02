@@ -12,7 +12,7 @@ from pickle import UnpicklingError
 
 from srcs.datasets.windows import profile_filename
 from srcs.configs.paths import STATE_ROOT
-from srcs.training.options import checkpoint_options, nondefault_options
+from srcs.training.options import checkpoint_options, diagnostic_reason, nondefault_options
 
 from .filter_data import PROJECT_DATASETS, SAMPLES
 
@@ -162,9 +162,7 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         sensor_nn, features, joint = (cfg[k] for k in ("sensor_nn", "features", "joint"))
         if not all(type(v) is bool for v in (sensor_nn, features, joint)) or ((features or joint) and not sensor_nn):
             raise ValueError("학습 실행의 센서·FiLM·연계 설정이 올바르지 않습니다.")
-        if (not isinstance(saved["gain"], dict) or
-                ("split.project_g.weight" in saved["gain"]) != features or
-                isinstance(saved["sensor"], dict) != sensor_nn):
+        if not isinstance(saved["gain"], dict) or isinstance(saved["sensor"], dict) != sensor_nn:
             raise ValueError("센서·이득 가중치가 기록된 학습 구성과 다릅니다.")
         best_round = saved["round"]
         if type(best_round) is not int or not 1 <= best_round <= cfg["rounds"]:
@@ -192,7 +190,8 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         pretrain_updates=cfg["pretrain_updates"] if sensor_nn else 0, selected_step=selected,
         best_round=best_round, checkpoint_sha256=digest, manifest_sha256=cfg["dataset"]["manifest_sha256"],
         split_sha256=cfg["dataset"]["split_sha256"], training_source=cfg.get("training_source"),
-        verified_folder=None if folder == RUNS / identifier else folder, options=nondefault_options(options),
+        verified_folder=None if folder == RUNS / identifier else folder,
+        options=nondefault_options(options, features=features),
     )
 
 
@@ -254,13 +253,13 @@ def stage9_catalog():
     return runs, errors
 
 
-def stage9_models(run):
+def stage9_models(run, *, allow_diagnostic=False):
     """동일 SHA의 센서·이득을 한 파일에서 함께 읽는다. 모델 실행 상태는 각 창에서 새로 만든다."""
-    return _models(run.path, run.checkpoint_sha256, run.kind, run.features, run.sensor_nn)
+    return _models(run.path, run.checkpoint_sha256, run.kind, run.features, run.sensor_nn, allow_diagnostic)
 
 
 @lru_cache(maxsize=12)
-def _models(path, digest, kind, features, sensor_nn):
+def _models(path, digest, kind, features, sensor_nn, allow_diagnostic=False):
     import torch
     from srcs.filters.split_gain import build_gain
     from srcs.sensors.calibration import build_sensor
@@ -269,12 +268,16 @@ def _models(path, digest, kind, features, sensor_nn):
     if sha256(data).hexdigest() != digest:
         raise ValueError("학습 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
     saved = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
+    options = checkpoint_options(saved, path=path)
+    if kind == "split" and not allow_diagnostic:
+        reason = diagnostic_reason(options)
+        if reason:
+            raise ValueError(reason)
     try:
-        options = checkpoint_options(saved)
         gain = sensor = None
         if kind == "split":
             gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"],
-                              seed=options["seed"])
+                              seed=options["seed"], options=options)
             gain.load_state_dict(saved["gain"], strict=True)
             gain.eval().requires_grad_(False)
         if sensor_nn:

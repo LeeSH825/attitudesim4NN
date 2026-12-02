@@ -32,7 +32,7 @@ def _make_cnn():
 
 
 class _GyroCNN(nn.Module):
-    def forward(self, g, *, active_start=0, return_hidden=True):
+    def forward(self, g, *, active_start=0, return_hidden=True, details=False):
         """선행 이력 뒤의 보정값과 선택한 은닉 특징을 반환한다.
 
         eval에서는 첫 활성 표본의 수용영역보다 앞선 입력을 생략한다. train에서는
@@ -59,8 +59,13 @@ class _GyroCNN(nn.Module):
                 # 왼쪽 패딩이 남은 중간층도 마지막 표본을 기준으로 입력 시각에 맞춘다.
                 hidden.append(x[..., -sample_count:].transpose(1, 2))
         delta = self.gyro_std * x[..., -sample_count:].transpose(1, 2)
-        corrected = base[:, -sample_count:] + self.residual_cap * torch.tanh(delta / self.residual_cap)
-        return corrected, torch.cat(hidden, dim=-1) if return_hidden else None
+        ratio = torch.tanh(delta / self.residual_cap)
+        correction = self.residual_cap * ratio
+        corrected = base[:, -sample_count:] + correction
+        features = torch.cat(hidden, dim=-1) if return_hidden else None
+        if details:
+            return corrected, features, correction.detach(), ratio.detach().abs()
+        return corrected, features
 
 
 class GyroNet(_GyroCNN):
@@ -95,10 +100,13 @@ class AffineGyro(nn.Module):
         self.register_buffer("S_inv", torch.tensor(norm["gyro_S_inv"], dtype=torch.float64, device="cpu"))
         self.register_buffer("bias", torch.tensor(norm["gyro_b"], dtype=torch.float64, device="cpu"))
 
-    def forward(self, g, *, active_start=0, return_hidden=True):
+    def forward(self, g, *, active_start=0, return_hidden=True, details=False):
         if not 0 <= active_start < g.shape[1]:
             raise ValueError("active_start는 자이로 입력 안의 활성 구간 시작 표본이어야 합니다.")
-        return (g[:, active_start:] - self.bias) @ self.S_inv.T, None
+        corrected = (g[:, active_start:] - self.bias) @ self.S_inv.T
+        if details:
+            return corrected, None, None, None
+        return corrected, None
 
 
 class AffineGyroCNN(_GyroCNN):

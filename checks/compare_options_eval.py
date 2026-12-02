@@ -38,7 +38,7 @@ if __name__ == "__main__":
 import numpy as np
 import torch
 
-from checks.compare_options_segments import prepare_segments, selection_digest
+from checks.compare_options_segments import partner_ids, prepare_segments, roll_lanes, selection_digest
 from srcs.attitude.quaternion import qangle, qconj, qexp, qmul, qnormalize
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
@@ -50,8 +50,8 @@ from srcs.filters.tracking import run_mekf_window
 from srcs.sensors.calibration import load_sensor
 from srcs.training.artifacts import code_sha256
 from srcs.training.data import TrainingData, make_batch
-from srcs.training.gain import _advance
-from srcs.training.options import checkpoint_options
+from srcs.training.gain import _advance, _sensor_outputs
+from srcs.training.options import DIAGNOSTIC_SOURCES, checkpoint_options, diagnostic_reason
 from srcs.training.sensors import sensor_outputs
 
 
@@ -131,9 +131,9 @@ def _split_lane(ds, ids, gain, sensor):
     parts = [prefix]
     state = gain.initial_state(torch.as_tensor(prefix[:, -1]).to(gain.mag_scale_uT))
     for start in range(RAW60_SECONDS, ds.window_s, 30):
-        inputs, _ = make_batch(ds, ids, start, min(30, ds.window_s - start), include_qinit=False)
-        outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context) if sensor else None
-        state, posterior = _advance(gain, state, inputs, outputs)
+        inputs, labels = make_batch(ds, ids, start, min(30, ds.window_s - start), include_qinit=False)
+        outputs = _sensor_outputs(gain, sensor, inputs)
+        state, posterior = _advance(gain, state, inputs, outputs, labels=labels)
         parts.append(posterior.numpy())
     return np.concatenate(parts, axis=1)
 
@@ -151,17 +151,19 @@ def _correct_lane(ds, ids, sensor):
 @torch.no_grad()
 def _measure(ds, ids, rows, *, gain, sensor, norm, folder):
     baseline = gain is None and sensor is None
+    rolled = gain is not None and gain.split.feature_control == "batch_roll"
+    oracle = gain is not None and bool(DIAGNOSTIC_SOURCES.intersection(gain.split.feature_sources))
     center = _mean_attitude(ds, rows) if baseline else None
-    if not baseline and len(ds.ids("VALID")) < 2:
+    if not baseline and not rolled and len(ds.ids("VALID")) < 2:
         raise ValueError("웹 추론과 비교할 VALID 창 두 개가 필요합니다.")
     # 한 창만 저장할 때에도 둘째 창에서 웹 추론 일치 여부를 확인한다.
-    checked = [] if baseline else ds.ids("VALID")[:2]
+    checked = [] if baseline or rolled else ds.ids("VALID")[:2]
     work = list(dict.fromkeys([*ids, *checked]))
     selected = set(ids)
     arrays, metrics = defaultdict(list), defaultdict(list)
     agreement = {}
-    for start in range(0, len(work), 4):
-        lane = work[start:start + 4]
+    lanes = roll_lanes(ids, rows) if rolled else [work[start:start + 4] for start in range(0, len(work), 4)]
+    for lane in lanes:
         if gain is not None:
             split_q = _split_lane(ds, lane, gain, sensor)
         if sensor is not None:
@@ -171,7 +173,8 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder):
             truth = data["q_true_wxyz"][1:]
             if gain is not None:
                 if i in checked:
-                    expected = run_split(data, ds.sigmas, gain, sensor, chunk_s=30, initial="raw60")
+                    expected = run_split(data, ds.sigmas, gain, sensor, chunk_s=30, initial="raw60",
+                                         allow_diagnostic=oracle)
                     diff = _agreement(split_q[pos], expected["qhat_wxyz"])
                     agreement["split"] = max(agreement.get("split", 0.), diff)
                 if i in selected:
@@ -193,18 +196,27 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder):
                         arrays["train_mean_err_deg"].append(np.rad2deg(qangle(center, truth)))
     identity = dict(window_ids=ids, dataset_ids=[rows[i]["dataset_id"] for i in ids],
                     epochs=[rows[i]["epoch_utc"] for i in ids])
+    details = {}
+    if rolled:
+        # 실행 순서와 무관하게 저장한 모든 배열은 원래 VALID 목록과 같은 순서다.
+        positions = {i: k for k, i in enumerate(i for lane in lanes for i in lane)}
+        for dataset in (arrays, metrics):
+            for key, values in dataset.items():
+                dataset[key] = [values[positions[i]] for i in ids]
+        details = dict(partner_window_ids=partner_ids(ids, lanes),
+                       agreement_skip_reason="batch_roll은 다른 창의 특징이 필요해 창 하나의 웹 추론에 해당하지 않습니다.")
     method = "split" if gain is not None else "raw_mekf" if baseline else "sensor_mekf"
     primary = np.stack(arrays["split_err_deg" if gain is not None else "mekf_err_deg"])
     if not all(np.isfinite(values).all() for values in arrays.values()):
         raise FloatingPointError("유한하지 않은 자세 오차가 있습니다.")
-    maximum = max(agreement.values(), default=0.)
+    maximum = None if rolled else max(agreement.values(), default=0.)
     np.savez(folder / "attitude.npz", **identity, **arrays, method=method, err_deg=primary,
-             agreement_max_rad=maximum)
+             agreement_max_rad=np.nan if rolled else maximum, **details)
     if metrics:
         np.savez(folder / "sensor.npz", **identity, **metrics)
     return dict(rms_deg=float(np.sqrt(np.square(primary).mean(axis=1)).mean()),
                 agreement_max_rad=maximum, agreement_by_method_rad=agreement, agreement_window_ids=checked,
-                train_mean_wxyz=None if center is None else center.tolist())
+                train_mean_wxyz=None if center is None else center.tolist(), **details)
 
 
 def _source_id(config, args):
@@ -256,6 +268,9 @@ def _evaluate(args, run):
     folder.mkdir(parents=True, exist_ok=True)
     marker = folder / "result.json"
     metadata = dict(checkpoint_sha256=digest, run_path=str(run) if run else None,
+                    evaluator_sha256=_digest([sha256_file(Path(__file__).with_name(name)) for name in
+                                              ("compare_options_eval.py", "compare_options_segments.py",
+                                               "compare_options_source.py")]),
                     inference_code_sha256=code_sha256(), training_code_sha256=(config or {}).get("code_sha256"))
     try:
         gain = sensor = norm = None
@@ -265,7 +280,7 @@ def _evaluate(args, run):
             profile = config["dataset"]["profile"]
             method = _method(config)
             if method != "sensor":
-                gain = load_gain(BytesIO(payload))
+                gain = load_gain(BytesIO(payload), allow_diagnostic=bool(diagnostic_reason(options)))
             if not method.startswith("raw"):
                 sensor = load_sensor(BytesIO(payload))
                 norm = saved["norm"]
@@ -291,9 +306,11 @@ def _evaluate(args, run):
                         missing_contact_metadata=[i for i in rows if not rows[i]["contact_recorded"]])
         if marker.is_file():
             old = json.loads(marker.read_bytes())
+            files = {"attitude.npz", "sensor.npz"} if sensor is not None or config is None else {"attitude.npz"}
+            hashes = old.get("output_sha256")
             if (old.get("state") == "complete" and all(old.get(k) == v for k, v in metadata.items())
-                    and old.get("output_sha256") and all((folder / k).is_file() and sha256_file(folder / k) == v
-                        for k, v in old["output_sha256"].items())):
+                    and isinstance(hashes, dict) and hashes.keys() == files
+                    and all((folder / k).is_file() and sha256_file(folder / k) == v for k, v in hashes.items())):
                 print(f"완료된 평가를 건너뜁니다. {folder}")
                 return old
         write_json(marker, dict(metadata, state="running"))
@@ -303,7 +320,9 @@ def _evaluate(args, run):
             files.append("sensor.npz")
         result = dict(metadata, **stats, state="complete", output_sha256={k: sha256_file(folder / k) for k in files})
         write_json(marker, result)
-        print(f"{folder.name}  VALID RMS {stats['rms_deg']:.7g}°  웹 경로 최대 차이 {stats['agreement_max_rad']:.3g} rad")
+        delta = stats["agreement_max_rad"]
+        agreement = "웹 경로 일치 확인 해당 없음" if delta is None else f"웹 경로 최대 차이 {delta:.3g} rad"
+        print(f"{folder.name}  VALID RMS {stats['rms_deg']:.7g}°  {agreement}")
         return result
     except Exception as exc:
         write_json(marker, dict(metadata, state="failed", error=str(exc)))

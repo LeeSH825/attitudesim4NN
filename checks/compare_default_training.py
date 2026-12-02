@@ -14,7 +14,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 LANES = ("raw", "pretrain", "frozen", "frozen_film", "joint_film")
 
 
-def train_copy(dataset, profile, output, shared):
+def train_copy(dataset, profile, output, shared, explicit_defaults=False):
     from srcs.training import TrainingData, pretrain, train
 
     ds = TrainingData(dataset, profile)
@@ -24,6 +24,9 @@ def train_copy(dataset, profile, output, shared):
     for name, features, joint in (("frozen", False, False), ("frozen_film", True, False),
                                  ("joint_film", True, True)):
         train(ds, output / name, True, features, joint, **common, warmup=0, pretrained=shared)
+    if explicit_defaults:
+        train(ds, output / "explicit_frozen_film", True, True, False, **common, warmup=0, pretrained=shared,
+              options={"feature_sources": ["hidden"], "feature_control": "none", "feature_norm": "legacy"})
 
 
 def compare_values(left, right, name):
@@ -53,8 +56,8 @@ def compare_outputs(base, current):
     import torch
 
     checked = {"checkpoints": 0, "logs": 0, "configs": 0, "best_sha256": {}, "differences": []}
-    for lane in LANES:
-        a, b = base / lane, current / lane
+    for lane in (*LANES, "explicit_frozen_film"):
+        a, b = base / ("frozen_film" if lane == "explicit_frozen_film" else lane), current / lane
         expected = {"config.json", "pretrain_selected.pt", "pretrain.jsonl"} if lane == "pretrain" else {
             "config.json", "best.pt", "resume.pt", "joint_initial.pt", "training.jsonl", "validation.jsonl"}
         for folder in (a, b):
@@ -120,10 +123,10 @@ def main():
     shared = out / "base/pretrain/pretrain_selected.pt"
     script = ("import runpy,sys; from pathlib import Path; "
               "runpy.run_path(sys.argv[1])['train_copy'](Path(sys.argv[2]), sys.argv[3], "
-              "Path(sys.argv[4]), Path(sys.argv[5]))")
+              "Path(sys.argv[4]), Path(sys.argv[5]), sys.argv[6] == 'current')")
     for root, label in ((base, "base"), (PROJECT, "current")):
         subprocess.run([sys.executable, "-B", "-c", script, str(Path(__file__).resolve()), str(dataset),
-                        args.profile, str(out / label), str(shared)], cwd=root, env=env, check=True)
+                        args.profile, str(out / label), str(shared), label], cwd=root, env=env, check=True)
     import torch
     torch.set_num_threads(1)
     result = compare_outputs(out / "base", out / "current")

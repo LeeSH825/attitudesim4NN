@@ -9,11 +9,11 @@ from .sensors import SensorOutputs, check_loss_scales, clip_gradients, direction
 if "." in __package__:
     from ..filters.acquisition import RAW60_SECONDS
     from ..filters.split_dynamics import qconj, qlog, qmul
-    from ..filters.split_filter import SplitState
+    from ..filters.split_filter import restore_split_state
 else:
     from filters.acquisition import RAW60_SECONDS
     from filters.split_dynamics import qconj, qlog, qmul
-    from filters.split_filter import SplitState
+    from filters.split_filter import restore_split_state
 
 
 SEGMENT_SECONDS = 10
@@ -45,14 +45,25 @@ def _gain_parameters(gain, branch):
     net = gain.split
     layers = [net.l1, net.GRU1, net.l2] if branch == 0 else [net.l3, net.GRU2, net.l4]
     if net.use_context:
-        layers.extend((net.project_g, net.project_m, net.mod_g, net.mod_m))
+        if net.gmean.numel():
+            layers.append(net.project_g)
+        layers.extend((net.project_m, net.mod_g, net.mod_m))
     return [parameter for layer in layers for parameter in layer.parameters()]
 
 
-def _advance(gain, state, inputs, outputs):
+def _sensor_outputs(gain, sensor, inputs):
+    if sensor is None:
+        return None
+    net = gain.split
+    return sensor_outputs(sensor, inputs, return_hidden=net.use_context and "hidden" in net.feature_sources,
+                          details=net.needs_details)
+
+
+def _advance(gain, state, inputs, outputs, labels=None, *, trace=False):
     if outputs is None:
-        return gain(state, inputs["g"][:, inputs["active_start"]:], inputs["m"], inputs["BI"])
-    return gain(state, outputs.gyro, outputs.mag, inputs["BI"], outputs.hg, outputs.hm)
+        return gain(state, inputs["g"][:, inputs["active_start"]:], inputs["m"], inputs["BI"], trace=trace)
+    return gain(state, outputs.gyro, outputs.mag, inputs["BI"], outputs.hg, outputs.hm,
+                outputs=outputs, labels=labels, trace=trace)
 
 
 def _attitude_loss(posterior, truth):
@@ -76,13 +87,13 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
     if joint and (sensor is None or opt_sensor is None):
         raise ValueError("연계 학습에는 센서 모델과 센서 옵티마이저가 필요합니다.")
     if gain.split.use_context and sensor is None:
-        raise ValueError("FiLM에는 센서 은닉 특징이 필요합니다.")
+        raise ValueError("FiLM에는 특징을 제공하는 센서 모델이 필요합니다.")
     if round_index < 0 or warmup < 0:
         raise ValueError("round_index와 warmup은 음수일 수 없습니다.")
     if state is None:
         initial = gain.initial_state(inputs["qinit"])
     else:
-        initial = SplitState(*(value.detach() for value in state))
+        initial = restore_split_state(tuple(value.detach() for value in state))
     branch = round_index % 2
     check_loss_scales(scales, mag_nn)
     s0, s1, s2 = scales[:3]
@@ -97,14 +108,14 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
     for parameter in active_gain:
         parameter.requires_grad_(True)
     with torch.set_grad_enabled(update_sensor):
-        outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context) if sensor is not None else None
+        outputs = _sensor_outputs(gain, sensor, inputs)
     if update_sensor:
         # 이득 단계는 센서 가중치를 바꾸지 않는다. 같은 센서 전진의 값을 분리해
         # 이득만 미분한 뒤, 보관한 그래프로 센서 단계를 미분한다.
         sensor_graph = outputs
         outputs = SensorOutputs(*(value.detach() if value is not None else None for value in sensor_graph))
         sensor.requires_grad_(False)
-    _, posterior = _advance(gain, initial, inputs, outputs)
+    _, posterior = _advance(gain, initial, inputs, outputs, labels)
     att = _attitude_loss(posterior, labels["q"][:, 1:])
     objective = att / s0
     norm, coef = _step(opt_gain, active_gain, objective)
@@ -116,7 +127,7 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
         sensor.requires_grad_(True)
         opt_gain.zero_grad(set_to_none=True)
         opt_sensor.zero_grad(set_to_none=True)
-        _, posterior = _advance(gain, initial, inputs, sensor_graph)
+        _, posterior = _advance(gain, initial, inputs, sensor_graph, labels)
         att = _attitude_loss(posterior, labels["q"][:, 1:])
         lg, lm = losses_from_outputs(sensor_graph, labels)
         objective = att / s0 + 0.1 * lg / s1 + 0.1 * lm / s2
@@ -130,10 +141,10 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
             records[-1]["ld"] = ld.item()
         del outputs, sensor_graph
         with torch.no_grad():
-            outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context)
+            outputs = _sensor_outputs(gain, sensor, inputs)
     # 센서가 고정된 round에는 이득 갱신 전후의 센서 출력이 같다.
     with torch.no_grad():
-        next_state, _ = _advance(gain, initial, inputs, outputs)
+        next_state, _ = _advance(gain, initial, inputs, outputs, labels)
     return next_state, records
 
 
@@ -164,8 +175,8 @@ def validate(gain, sensor, ds, ids=None, batch=128):
         state = gain.initial_state(prefix[:, -1])
         for off_s in range(RAW60_SECONDS, ds.window_s, 30):
             inputs, labels = make_batch(ds, lane, off_s, min(30, ds.window_s - off_s), include_qinit=False)
-            outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context) if sensor is not None else None
-            state, posterior = _advance(gain, state, inputs, outputs)
+            outputs = _sensor_outputs(gain, sensor, inputs)
+            state, posterior = _advance(gain, state, inputs, outputs, labels)
             squared += _squared_angle_deg(posterior, labels["q"][:, 1:]).sum(dim=1)
         scores.extend((squared / ds.window_s).sqrt().tolist())
     value = float(np.mean(scores))

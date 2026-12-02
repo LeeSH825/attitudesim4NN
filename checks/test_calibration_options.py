@@ -1,7 +1,10 @@
 """옵션의 저장 형식, 제약과 중단 후 재개의 재현성을 검사한다."""
 
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -14,7 +17,8 @@ from srcs.filters.split_gain import load_gain
 from srcs.sensors.calibration import load_sensor
 from srcs.training import TrainingData
 from srcs.training.artifacts import load_checkpoint
-from srcs.training.options import checkpoint_options, config_options, nondefault_options, resolve_options
+from srcs.training.options import (canonical_feature_sources, checkpoint_options, config_options, diagnostic_reason,
+                                   is_default_option, nondefault_options, option_fields, resolve_options)
 from srcs.training import runner
 from stage2_web.stage9_checkpoints import Stage9Run, inspect_checkpoint
 
@@ -39,19 +43,65 @@ class CalibrationOptionsTest(unittest.TestCase):
                     {"mag_nn": "angle"}, {"foo": 12}, []):
             with self.subTest(options=bad), self.assertRaises(ValueError):
                 resolve_options(bad)
-        self.assertEqual(checkpoint_options({"norm": {}}), defaults)
+        self.assertEqual(checkpoint_options({"norm": {}}), resolve_options(defaults, features=False))
         with self.assertRaisesRegex(ValueError, "norm"):
             checkpoint_options({"norm": {"gyro_nn": "affine"}})
         with self.assertRaisesRegex(ValueError, "seed"):
             checkpoint_options({"config": {"seed": 12}, "norm": {}})
         with self.assertRaisesRegex(ValueError, "options"):
             checkpoint_options({"options": None})
+        with self.assertRaisesRegex(ValueError, "특징을 끈"):
+            checkpoint_options({"gain": {}, "options": {"feature_control": "none"}})
 
     def test_incompatible_models(self):
         for kwargs in (dict(options={"gyro_nn": "affine"}), dict(options={"mag_nn": "direction"}),
-                       dict(sensor_nn=True, features=True, options={"gyro_nn": "affine"})):
+                       dict(sensor_nn=True, features=True, options={"feature_sources": []}),
+                       dict(sensor_nn=True, options={"feature_sources": ["window"]}),
+                       dict(sensor_nn=True, options={"feature_control": "batch_roll"}),
+                       dict(sensor_nn=True, options={"feature_norm": "spread"})):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 runner.train(None, None, **kwargs)
+
+    def test_feature_options(self):
+        self.assertEqual(canonical_feature_sources(["physical", "hidden", "window", "hidden"]),
+                         ["hidden", "window", "physical"])
+        for bad in (None, "hidden", ["window", "hidden"], ["hidden", "hidden"], [123], ["other"], [[]]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                resolve_options({"feature_sources": bad}, features=True)
+        for features, sources in ((False, []), (True, ["hidden"])):
+            opts = dict(feature_sources=sources, feature_control="none", feature_norm="legacy")
+            self.assertTrue(is_default_option("feature_sources", sources, features=features))
+            self.assertFalse(is_default_option("feature_sources", sources, features=not features))
+            self.assertEqual(option_fields(dict(features=features, **opts)), {})
+            self.assertEqual(nondefault_options(opts, features=features), {})
+            self.assertEqual(resolve_options(features=features)["feature_sources"], sources)
+        with self.assertRaises(TypeError):
+            is_default_option("feature_sources", ["hidden"])
+        self.assertIsNone(diagnostic_reason({}))
+        self.assertIn("batch_roll", diagnostic_reason({"feature_control": "batch_roll"}))
+        self.assertIn("oracle_magnitude", diagnostic_reason({"feature_sources": ["oracle_magnitude"]}))
+
+    def test_default_request_bytes(self):
+        from checks.test_web_training_options import SINGLE, SOURCE
+        from stage2_web.stage9_jobs import _settings
+
+        base = Path(__file__).resolve().parents[1] / ".tmp/base-0373150"
+        if not (base / "stage2_web/stage9_jobs.py").is_file():
+            self.skipTest("기준 커밋 사본이 필요합니다.")
+        cases = [dict(SINGLE, features=on, mode=mode, warmup=0)
+                 for on, mode in ((False, "frozen"), (True, "frozen"), (True, "joint"))]
+        script = ("import json,sys; from stage2_web.stage9_jobs import _settings; "
+                  "cases,source=json.load(sys.stdin); "
+                  "sys.stdout.buffer.write(json.dumps([_settings(c,source) for c in cases]).encode())")
+        expected = subprocess.run([sys.executable, "-B", "-c", script], cwd=base, capture_output=True, check=True,
+                                  input=json.dumps([cases, SOURCE]).encode(), env=dict(os.environ, PYTHONPATH="")).stdout
+        for explicit in (False, True):
+            requests = []
+            for case in cases:
+                options = dict(feature_control="none", feature_norm="legacy",
+                               feature_sources=["hidden"] if case["features"] else []) if explicit else {}
+                requests.append(_settings(dict(case, **options), SOURCE))
+            self.assertEqual(json.dumps(requests).encode(), expected)
 
     def test_resume_uses_recorded_options_and_seed(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / ".tmp") as directory:
@@ -84,7 +134,7 @@ class CalibrationOptionsTest(unittest.TestCase):
                 self.assertEqual((interrupted / name).read_bytes(), (root / "complete" / name).read_bytes())
             cfg_path = interrupted / "config.json"
             cfg = json.loads(cfg_path.read_bytes())
-            self.assertEqual(config_options(cfg), kwargs["options"])
+            self.assertEqual(config_options(cfg), resolve_options(kwargs["options"], features=False))
             cfg_path.write_text(json.dumps(dict(cfg, seed=27)), encoding="utf-8")
             for loader in (load_sensor, load_gain):
                 with self.assertRaisesRegex(ValueError, "seed"):
