@@ -33,6 +33,25 @@ def activity(agent):
     return dict(active_attempts=active, active_transfers=receiving + sending + agent.active_views)
 
 
+def leave_blockers(agent):
+    """Work that leaving the network would abandon.
+
+    running: attempts whose local job is being prepared, run or published.
+    pending: claimed attempts not started, finished attempts whose result is not reported yet,
+    and transfers, including requests waiting for a provider or coordinator.
+    """
+    with db.transaction(agent.store.path, write=False) as conn:
+        running = conn.execute("""SELECT COUNT(*) FROM execution_inbox
+            WHERE state IN ('preparing','running','publishing')""").fetchone()[0]
+        unreported = conn.execute("""SELECT COUNT(*) FROM execution_inbox i WHERE state!='stale'
+            AND state NOT IN ('preparing','running','publishing') AND (state NOT IN ('succeeded','cancelled','failed')
+            OR EXISTS (SELECT 1 FROM execution_outbox o WHERE o.attempt_id=i.attempt_id AND sent=0))""").fetchone()[0]
+        receiving = conn.execute("""SELECT COUNT(DISTINCT asset_id) FROM transfer_requests
+            WHERE state NOT IN ('verified','local','failed')""").fetchone()[0]
+    sending = agent.provider.connections() if agent.provider else 0
+    return dict(running=running, pending=unreported + receiving + sending + agent.active_views)
+
+
 def local_status(runtime, state):
     from .capabilities import _version
     info = dict(app_version=_version(), protocol_version=1, job_kinds=["generate","generate_batch","train_single","train_group"],

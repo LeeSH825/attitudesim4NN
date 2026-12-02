@@ -85,6 +85,10 @@ class Runtime:
             from .ownership import installation_binding
             self.agent.binding = lambda: installation_binding(self.store.folder)
             state = self.agent.store.read()
+            if state.get("retiring_identity"):
+                # An identity archive stopped midway, also before this PC had a binding. Finish it first.
+                self.clone = True
+                return
             if state["state"] == "active" or "installation_binding" in state:
                 binding = self.agent.binding()
                 if state.get("retiring_identity") or state.get("installation_binding", binding) != binding:
@@ -348,8 +352,10 @@ class Runtime:
         Its identity and cluster state are archived as for a copied state folder
         (runtime/cluster-retired-<id> and cluster-keys/retired-<id>); nothing is deleted.
         """
-        if body != {"confirm": True}:
+        if (set(body) not in ({"confirm"}, {"confirm", "discard"}) or body["confirm"] is not True
+                or body.get("discard", True) is not True):
             raise ClusterError("invalid_request")
+        from . import imports
         with self.lock:
             state = self.agent.store.read()
             if state["role"] == "unconfigured":
@@ -357,21 +363,33 @@ class Runtime:
             # A revoked or rejected PC can no longer report; its leftovers need not finish.
             finishing = state["state"] not in ("revoked", "rejected")
 
-            def busy():
-                found = operations.activity(self.agent)
-                return finishing and bool(found["active_attempts"] or found["active_transfers"])
+            def blocked():
+                if not finishing:
+                    return None
+                found = operations.leave_blockers(self.agent)
+                if found["running"]:
+                    return "leave_running"
+                # Unreported results and transfers can wait forever for a coordinator that is gone.
+                return "leave_busy" if found["pending"] and not body.get("discard") else None
 
-            if busy():
-                raise ClusterError("leave_busy", 409)
+            if reason := blocked():
+                raise ClusterError(reason, 409)
             self.stop.set()
             self.wake.set()
         self._stop_services()
         with self.lock:
-            if busy():
-                # An attempt or transfer arrived while the services stopped. Keep this network.
+            try:
+                if reason := blocked():
+                    # Work arrived while the services stopped. Keep this network.
+                    raise ClusterError(reason, 409)
+                # Imported collections read their members from the cluster cache, which is archived.
+                for row in imports.listing(self)["imports"]:
+                    if row["kind"] == "collection":
+                        imports.remove(self, {"asset_id": row["asset_id"]})
+            except BaseException:
                 self._started = False
                 self.start()
-                raise ClusterError("leave_busy", 409)
+                raise
             self.clone = True
         return self._resolve_clone("clone/rejoin", owned=True)
 
@@ -402,9 +420,11 @@ class Runtime:
                 # Keep the recovery destination stable across a crash between individual key moves.
                 if not suffix:
                     suffix = uuid4().hex
-                    self.agent.store.update(retiring_identity=suffix)
+                    self.agent.store.update(retiring_identity=suffix, **({"retiring_owned": True} if owned else {}))
                 if not re.fullmatch("[0-9a-f]{32}", suffix):
                     raise ClusterError("cluster_state_incomplete", 503)
+                # A leave that stopped midway is finished by clone/rejoin and still moves its own keys.
+                owned = owned or state.get("retiring_owned") is True
                 archived = ensure_key_dir(self.keys / ("retired-" + suffix))
                 shared_keys = not owned and (
                     state.get("installation_binding", {}).get("machine_guid_sha256") ==
@@ -444,7 +464,8 @@ class Runtime:
         if state.get("role") != "coordinator":
             public.pop("endpoint", None)
         execution = self.startup.status() if self.startup else {}
-        reason = ("clone_suspected" if self.clone else None) or execution.get("reason") or self.failure or self.service_error or state.get("reason")
+        clone = "rejoin_in_progress" if state.get("retiring_identity") else "clone_suspected"
+        reason = (clone if self.clone else None) or execution.get("reason") or self.failure or self.service_error or state.get("reason")
         if not reason and self.reconnecting_listener:
             reason = "coordinator_reconnecting"
         return {"enabled": True, "role": "unconfigured", **public, "execution_state": self.execution_state(),
@@ -555,7 +576,7 @@ class Runtime:
         if self.agent is None and name != "execution":
             raise ClusterError("cluster_unavailable", 503)
         if self.coordinator and name not in {"nodes", "enrollments", "revoke", "recovery", "recovery/resume",
-                                           "recovery/reset", "backups"}:
+                                           "recovery/reset", "backups", "leave"}:
             from . import db, recovery
             with db.transaction(self.coordinator.path, write=False) as conn:
                 if recovery.is_recovering(conn):

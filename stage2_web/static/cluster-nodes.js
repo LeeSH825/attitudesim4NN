@@ -84,7 +84,9 @@
       if (data.reason === "operator_session_required" || data.reason === "csrf_failed") csrf = "";
       const fingerprint = data.received_fingerprint || data.ca_fingerprint;
       const detail = data.reason === "ca_fingerprint_mismatch" && fingerprint ? " 받은 지문 " + fingerprint : "";
-      throw new Error((data.error || "요청을 처리할 수 없습니다.") + detail);
+      const error = new Error((data.error || "요청을 처리할 수 없습니다.") + detail);
+      error.reason = data.reason;
+      throw error;
     }
     return data;
   }
@@ -300,14 +302,22 @@
     if (status.node_id && !["revoked", "rejected"].includes(status.state)) {
       local.append(button("renew", "인증서 갱신", () => request("renew", {})));
     }
-    if (status.network && status.role !== "unconfigured" && status.execution_state !== "clone_suspected") {
+    if (status.network && status.role !== "unconfigured" && status.execution_state !== "clone_suspected"
+        && !status.binding_confirmation_pending) {
       // Archives this PC's identity and network state, so it can create or join a network afresh.
       local.append(button("leave", "이 PC를 네트워크에서 빼기", async () => {
         const warning = status.role === "coordinator"
           ? "이 PC는 조정자입니다. 네트워크에서 빼면 이 네트워크가 없어지고, 다른 노드는 새 네트워크에 다시 참가해야 합니다. 계속할까요?"
           : "이 PC를 네트워크에서 뺄까요? 다시 쓰려면 초대를 받아 새로 참가해야 합니다.";
-        if (window.confirm(warning) && window.confirm("키와 네트워크 기록은 지우지 않고 보관 폴더로 옮깁니다. 정말 뺄까요?"))
+        const archive = "키와 네트워크 기록은 지우지 않고 보관 폴더로 옮깁니다. 다른 노드에서 가져온 묶음은 목록에서 빠지고, 가져온 모델은 남습니다. 정말 뺄까요?";
+        if (!window.confirm(warning) || !window.confirm(archive)) return;
+        try {
           await request("leave", {confirm: true});
+        } catch (error) {
+          const discard = "보고하지 못한 결과나 끝나지 않은 전송이 있습니다. 조정자에 연결할 수 없으면 끝나지 않습니다. 이것들을 버리고 뺄까요?";
+          if (error.reason !== "leave_busy" || !window.confirm(discard)) throw error;
+          await request("leave", {confirm: true, discard: true});
+        }
       }));
     }
     if (status.execution_state === "clone_suspected" || status.binding_confirmation_pending) {
