@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from .data import make_batch
-from .sensors import SensorOutputs, clip_gradients, losses_from_outputs, sensor_outputs
+from .sensors import SensorOutputs, check_loss_scales, clip_gradients, direction_loss, losses_from_outputs, sensor_outputs
 
 if "." in __package__:
     from ..filters.acquisition import RAW60_SECONDS
@@ -19,7 +19,7 @@ else:
 SEGMENT_SECONDS = 10
 
 
-def training_schedule(train_ids, batch, passes, window_s):
+def training_schedule(train_ids, batch, passes, window_s, *, seed=11):
     """각 pass의 창을 한 번 섞고, 같은 창 묶음의 10초 구간을 시간순으로 낸다."""
     if batch < 1 or passes < 1:
         raise ValueError("batch와 passes는 양수여야 합니다.")
@@ -27,7 +27,7 @@ def training_schedule(train_ids, batch, passes, window_s):
     if tracking_s <= 0 or tracking_s % SEGMENT_SECONDS:
         raise ValueError("raw60 뒤에 10초 단위의 학습 구간이 필요합니다.")
     for epoch in range(passes):
-        order = np.random.default_rng(11 + epoch).permutation(train_ids)
+        order = np.random.default_rng(seed + epoch).permutation(train_ids)
         for start in range(0, len(order), batch):
             lane = order[start:start + batch].tolist()
             for off_s in range(RAW60_SECONDS, window_s, SEGMENT_SECONDS):
@@ -69,7 +69,8 @@ def _step(optimizer, parameters, objective):
     return norm, coef
 
 
-def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, joint, warmup, scales):
+def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, joint, warmup, scales,
+                *, mag_nn="legacy"):
     """한 round의 (갱신한 모델로 재계산한 SplitState, 단계별 학습 기록)을 반환한다."""
     opt_gain, opt_sensor = optimizers
     if joint and (sensor is None or opt_sensor is None):
@@ -83,7 +84,8 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
     else:
         initial = SplitState(*(value.detach() for value in state))
     branch = round_index % 2
-    s0, s1, s2 = scales
+    check_loss_scales(scales, mag_nn)
+    s0, s1, s2 = scales[:3]
     update_sensor = joint and round_index >= warmup
     gain.eval().requires_grad_(False)
     if sensor is not None:
@@ -118,9 +120,14 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
         att = _attitude_loss(posterior, labels["q"][:, 1:])
         lg, lm = losses_from_outputs(sensor_graph, labels)
         objective = att / s0 + 0.1 * lg / s1 + 0.1 * lm / s2
+        if len(scales) == 4:
+            ld = direction_loss(sensor_graph.mag, labels["mag"])
+            objective = objective + 0.1 * ld / scales[3]
         norm, coef = _step(opt_sensor, sensor.parameters(), objective)
         records.append(dict(phase="sensor", att=att.item(), lg=lg.item(), lm=lm.item(),
                             objective=objective.item(), gradient_norm=norm, clip=coef))
+        if len(scales) == 4:
+            records[-1]["ld"] = ld.item()
         del outputs, sensor_graph
         with torch.no_grad():
             outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context)

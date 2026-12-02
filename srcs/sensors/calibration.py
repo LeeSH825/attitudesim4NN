@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from .gyro_nn import GyroNet
+from .gyro_nn import AffineGyro, AffineGyroCNN, GyroNet
 from .mag_nn import MagHNN
 
 
@@ -12,7 +12,11 @@ class JointSensors(nn.Module):
 
     def __init__(self, norm):
         super().__init__()
-        self.gyro = GyroNet(norm)
+        gyro_type = norm.get("gyro_nn", "legacy")
+        modules = {"legacy": GyroNet, "affine": AffineGyro, "affine_cnn": AffineGyroCNN}
+        if not isinstance(gyro_type, str) or gyro_type not in modules:
+            raise ValueError(f"알 수 없는 자이로 보정 방식: {gyro_type}")
+        self.gyro = modules[gyro_type](norm)
         self.mag = MagHNN()
         for name in ("mmean", "mstd", "affine_C", "affine_d"):
             value = torch.as_tensor(norm[name], dtype=torch.float64, device="cpu")
@@ -47,6 +51,11 @@ def build_sensor(norm):
 def load_sensor(path):
     """센서가 포함된 추론 체크포인트에서 파라미터와 버퍼 전체를 복원한다."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if "." in __package__:
+        from ..training.options import checkpoint_options
+    else:
+        from training.options import checkpoint_options
+    checkpoint_options(checkpoint, path=path)
     if checkpoint.get("sensor") is None:
         raise ValueError("이 체크포인트에는 센서 보정 가중치가 없습니다.")
     sensor = build_sensor(checkpoint["norm"])

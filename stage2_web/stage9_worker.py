@@ -9,6 +9,7 @@ import traceback
 def run(directory):
     from srcs.datasets.metadata import write_json
     from srcs.training import TrainingData, pretrain, train
+    from srcs.training.options import option_fields
 
     job = json.loads((directory / "worker.json").read_bytes())
     request = job["request"]
@@ -21,6 +22,7 @@ def run(directory):
         raise ValueError("선택한 데이터셋의 manifest 또는 고정 분할이 변경되었습니다.")
     dest = Path(job["output"])
     common = {k: request[k] for k in ("threads", "batch")}
+    common["options"] = option_fields(request)
     if request["mode"] == "sensor":
         pretrain(ds, dest, **common, pretrain_updates=request["pretrain_updates"])
         result = {}

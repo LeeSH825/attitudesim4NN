@@ -1,7 +1,7 @@
 """프로젝트 runs 아래에서 학습에서 선택한 센서와 Split 가중치를 찾는다."""
 
 from contextlib import contextmanager
-from dataclasses import InitVar, asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass, field
 from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
@@ -12,6 +12,7 @@ from pickle import UnpicklingError
 
 from srcs.datasets.windows import profile_filename
 from srcs.configs.paths import STATE_ROOT
+from srcs.training.options import checkpoint_options, nondefault_options
 
 from .filter_data import PROJECT_DATASETS, SAMPLES
 
@@ -39,12 +40,16 @@ class Stage9Run:
     split_sha256: str
     training_source: dict | None
     verified_folder: InitVar[Path | None] = None
+    options: dict = field(default_factory=dict)
 
     def __post_init__(self, verified_folder):
         object.__setattr__(self, "_folder", verified_folder)
 
     def public(self):
-        return asdict(self)
+        record = asdict(self)
+        if not self.options:
+            del record["options"]
+        return record
 
     @property
     def path(self):
@@ -151,6 +156,7 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
     data = (folder / filename).read_bytes()
     digest = sha256(data).hexdigest()
     saved = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
+    options = checkpoint_options(saved, config=cfg)
     kind = "split" if filename == "best.pt" else "sensor"
     if kind == "split":
         sensor_nn, features, joint = (cfg[k] for k in ("sensor_nn", "features", "joint"))
@@ -180,11 +186,13 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
     result = _read_json(folder / "web_result.json", marker_sig) if marker_sig else None
     name = (result or {}).get("name") or identifier
     return Stage9Run(
-        identifier, f"{label} ({name})", filename, profile, kind, sensor_nn, features, joint,
-        cfg["warmup"] if joint else 0, _training_width(cfg, folder) if recover_width or "window_s" in cfg else None,
-        cfg["pretrain_updates"] if sensor_nn else 0,
-        selected, best_round, digest, cfg["dataset"]["manifest_sha256"], cfg["dataset"]["split_sha256"],
-        cfg.get("training_source"), None if folder == RUNS / identifier else folder,
+        id=identifier, label=f"{label} ({name})", filename=filename, profile=profile, kind=kind,
+        sensor_nn=sensor_nn, features=features, joint=joint, warmup=cfg["warmup"] if joint else 0,
+        window_s=_training_width(cfg, folder) if recover_width or "window_s" in cfg else None,
+        pretrain_updates=cfg["pretrain_updates"] if sensor_nn else 0, selected_step=selected,
+        best_round=best_round, checkpoint_sha256=digest, manifest_sha256=cfg["dataset"]["manifest_sha256"],
+        split_sha256=cfg["dataset"]["split_sha256"], training_source=cfg.get("training_source"),
+        verified_folder=None if folder == RUNS / identifier else folder, options=nondefault_options(options),
     )
 
 
@@ -262,9 +270,11 @@ def _models(path, digest, kind, features, sensor_nn):
         raise ValueError("학습 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
     saved = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
     try:
+        options = checkpoint_options(saved)
         gain = sensor = None
         if kind == "split":
-            gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"])
+            gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"],
+                              seed=options["seed"])
             gain.load_state_dict(saved["gain"], strict=True)
             gain.eval().requires_grad_(False)
         if sensor_nn:

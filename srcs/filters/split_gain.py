@@ -35,7 +35,7 @@ class SplitGainNet(nn.Module):
 
     _version = 2
 
-    def __init__(self, initial_gain_scale=1.0, *, context=False, mag_scale_uT=1.0):
+    def __init__(self, initial_gain_scale=1.0, *, context=False, mag_scale_uT=1.0, seed=11):
         super().__init__()
         if not math.isfinite(initial_gain_scale):
             raise ValueError("initial_gain_scale은 유한해야 합니다.")
@@ -44,7 +44,7 @@ class SplitGainNet(nn.Module):
         # 시드와 생성 순서는 초기 은닉 상태의 값까지 결정한다.
         factory_kwargs = {"dtype": torch.float32, "device": "cpu"}
         with torch.random.fork_rng(devices=[]):
-            torch.default_generator.manual_seed(11)
+            torch.default_generator.manual_seed(seed)
             self.l1 = nn.Sequential(nn.Linear(18, 480, **factory_kwargs), nn.ReLU())
             self.register_buffer("hidden1_initial", torch.randn(2, 1, 36, **factory_kwargs))
             self.GRU1 = nn.GRU(480, 36, num_layers=2, **factory_kwargs)
@@ -56,7 +56,7 @@ class SplitGainNet(nn.Module):
             self.l4 = _factor_head(factory_kwargs)
 
             if context:
-                torch.default_generator.manual_seed(10011)
+                torch.default_generator.manual_seed(seed + 10000)
                 self.project_g = nn.Linear(240, 8, **factory_kwargs)
                 self.project_m = nn.Linear(192, 8, **factory_kwargs)
                 self.mod_g = nn.Linear(8, 960, **factory_kwargs)
@@ -145,7 +145,7 @@ def _film(activation, modulation):
     return (1 + scale) * activation + shift
 
 
-def build_gain(norm, context=False, *, initial_gain_scale=None):
+def build_gain(norm, context=False, *, initial_gain_scale=None, seed=11):
     """학습 데이터의 자기장 척도와 초기 이득 α를 사용해 Split 필터를 만든다."""
     from .split_filter import SplitKalmanNet
 
@@ -156,16 +156,22 @@ def build_gain(norm, context=False, *, initial_gain_scale=None):
             warnings.warn("정규화에 alpha가 없어 초기 이득 1.0을 사용합니다. "
                           "새 이득망의 초기값은 initial_gain_scale로 지정할 수 있습니다.", stacklevel=2)
             initial_gain_scale = 1.0
-    return SplitKalmanNet(norm["fieldscale"], context=context, initial_gain_scale=initial_gain_scale)
+    return SplitKalmanNet(norm["fieldscale"], context=context, initial_gain_scale=initial_gain_scale, seed=seed)
 
 
 def load_gain(path):
     """추론 체크포인트에 저장된 특징 구성, 이득 파라미터와 정규화 버퍼를 복원한다."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if "." in __package__:
+        from ..training.options import checkpoint_options
+    else:
+        from training.options import checkpoint_options
+    options = checkpoint_options(checkpoint, path=path)
     state = checkpoint.get("gain")
     if state is None:
         raise ValueError("이 체크포인트에는 Split 이득 가중치가 없습니다.")
     # 구형 추론 파일에는 alpha가 없을 수 있다. 초기 이득을 포함한 두 머리는 바로 아래에서 복원한다.
-    model = build_gain(checkpoint["norm"], context="split.project_g.weight" in state, initial_gain_scale=1.0)
+    model = build_gain(checkpoint["norm"], context="split.project_g.weight" in state,
+                       initial_gain_scale=1.0, seed=options["seed"])
     model.load_state_dict(state, strict=True)
     return model.eval()

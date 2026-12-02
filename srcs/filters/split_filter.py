@@ -43,11 +43,11 @@ class SplitKalmanNet(nn.Module):
 
     _version = 2
 
-    def __init__(self, mag_scale_uT, *, initial_gain_scale=1.0, context=False):
+    def __init__(self, mag_scale_uT, *, initial_gain_scale=1.0, context=False, seed=11):
         super().__init__()
         if not math.isfinite(mag_scale_uT) or mag_scale_uT <= 0:
             raise ValueError("mag_scale_uT에는 µT 단위의 유한한 양수가 필요합니다.")
-        self.split = SplitGainNet(initial_gain_scale, context=context, mag_scale_uT=mag_scale_uT)
+        self.split = SplitGainNet(initial_gain_scale, context=context, mag_scale_uT=mag_scale_uT, seed=seed)
         self.eval()
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):

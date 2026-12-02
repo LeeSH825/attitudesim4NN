@@ -74,6 +74,30 @@ def sensor_losses(sensor, inputs, labels):
     return losses_from_outputs(sensor_outputs(sensor, inputs, return_hidden=False), labels)
 
 
+def direction_loss(corrected, truth):
+    """자기장 벡터 사이 각도의 평균 제곱을 rad²로 계산한다."""
+    cross = torch.linalg.vector_norm(torch.linalg.cross(corrected, truth, dim=-1), dim=-1)
+    dot = (corrected * truth).sum(dim=-1)
+    # 영벡터의 atan2(0, 0)은 값과 기울기를 모두 0으로 둔다.
+    dot = torch.where((cross == 0) & (dot == 0), torch.ones_like(dot), dot)
+    return torch.atan2(cross, dot).square().mean()
+
+
+def _loss_terms(outputs, labels, mag_nn):
+    lg, lm = losses_from_outputs(outputs, labels)
+    if mag_nn == "direction":
+        return lg, lm, direction_loss(outputs.mag, labels["mag"])
+    if mag_nn != "legacy":
+        raise ValueError(f"알 수 없는 자력계 손실: {mag_nn}")
+    return lg, lm
+
+
+def check_loss_scales(scales, mag_nn):
+    """선택한 자력계 손실에 맞는 척도 수를 확인한다."""
+    if {"legacy": 3, "direction": 4}.get(mag_nn) != len(scales):
+        raise ValueError(f"자력계 손실 {mag_nn}과 척도 {len(scales)}개의 구성이 다릅니다.")
+
+
 def _context_ids(ds):
     """고르게 최대 64개의 서로 다른 TRAIN 창을 고른다."""
     ids = np.asarray(ds.ids("TRAIN"))
@@ -82,18 +106,19 @@ def _context_ids(ds):
     return ids[np.linspace(0, len(ids) - 1, min(64, len(ids)), dtype=int)]
 
 
-def _scales(lg, lm):
-    if not torch.isfinite(lg) or not torch.isfinite(lm):
+def _scales(*terms):
+    if not all(torch.isfinite(value) for value in terms):
         raise FloatingPointError("센서 보조 손실의 척도가 유한하지 않습니다.")
-    return ATTITUDE_LOSS_SCALE, max(abs(lg.item()), 1e-8), max(abs(lm.item()), 1e-8)
+    return (ATTITUDE_LOSS_SCALE, *(max(abs(value.item()), 1e-8) for value in terms))
 
 
 @torch.no_grad()
-def loss_scales(sensor, ds):
+def loss_scales(sensor, ds, *, mag_nn="legacy"):
     """사전학습 전, 고정한 TRAIN 창 가운데 처음 네 창(최대)에서 척도를 잰다."""
     sensor.eval()
     inputs, labels = make_batch(ds, _context_ids(ds)[:4], 60, 10, sensor_only=True)
-    return _scales(*sensor_losses(sensor, inputs, labels))
+    outputs = sensor_outputs(sensor, inputs, return_hidden=False)
+    return _scales(*_loss_terms(outputs, labels, mag_nn))
 
 
 @torch.no_grad()
@@ -117,7 +142,8 @@ def clip_gradients(parameters):
     return norm, coef
 
 
-def pretrain_sensor(sensor, ds, scales, updates=300, lr=1e-4, batch=128, *, on_record=None):
+def pretrain_sensor(sensor, ds, scales, updates=300, lr=1e-4, batch=128, *, on_record=None,
+                    seed=11, mag_nn="legacy"):
     """선택 VAL에서 최선인 센서를 복원한다. 각 갱신·검증이 끝나면 on_record를 호출한다."""
     if updates < 0 or batch < 1 or not math.isfinite(lr) or lr <= 0:
         raise ValueError("갱신 수는 0 이상, 배치 크기와 학습률은 양수여야 합니다.")
@@ -125,20 +151,24 @@ def pretrain_sensor(sensor, ds, scales, updates=300, lr=1e-4, batch=128, *, on_r
     val_ids = ds.validation_ids
     if len(train_ids) == 0 or len(val_ids) == 0 or ds.window_s < 70:
         raise ValueError("사전학습에는 70초 이상의 TRAIN과 선택 VAL 창이 필요합니다.")
-    _, s1, s2 = scales
-    if not all(math.isfinite(s) and s > 0 for s in (s1, s2)):
+    check_loss_scales(scales, mag_nn)
+    _, s1, s2 = scales[:3]
+    if not all(math.isfinite(s) and s > 0 for s in scales[1:]):
         raise ValueError("센서 보조 손실 척도는 유한한 양수여야 합니다.")
     sensor.eval().requires_grad_(True)
-    rng = np.random.default_rng(111)
+    rng = np.random.default_rng(seed + 100)
     optimizer = torch.optim.Adam(sensor.parameters(), lr=lr)
 
     def objective(ids, offset):
         inputs, labels = make_batch(ds, ids, offset, 10, sensor_only=True)
-        lg, lm = sensor_losses(sensor, inputs, labels)
-        value = lg / s1 + lm / s2
+        outputs = sensor_outputs(sensor, inputs, return_hidden=False)
+        terms = _loss_terms(outputs, labels, mag_nn)
+        value = terms[0] / s1 + terms[1] / s2
+        if len(terms) == 3:
+            value = value + terms[2] / scales[3]
         if not torch.isfinite(value):
             raise FloatingPointError("센서 사전학습 목적이 유한하지 않습니다.")
-        return value, lg, lm
+        return value, terms
 
     @torch.no_grad()
     def score():
@@ -154,12 +184,15 @@ def pretrain_sensor(sensor, ds, scales, updates=300, lr=1e-4, batch=128, *, on_r
         ids = rng.choice(train_ids, size=min(batch, len(train_ids)), replace=False)
         offset = int(rng.integers(0, ds.window_s - 10))
         optimizer.zero_grad(set_to_none=True)
-        value, lg, lm = objective(ids, offset)
+        value, terms = objective(ids, offset)
+        lg, lm = terms[:2]
         value.backward()
         norm, coef = clip_gradients(sensor.parameters())
         optimizer.step()
         records.append(dict(step=step, ids=ids.tolist(), offset=offset, objective=value.item(),
                             lg=lg.item(), lm=lm.item(), gradient_norm=norm, clip=coef))
+        if len(terms) == 3:
+            records[-1]["ld"] = terms[2].item()
         if on_record is not None:
             on_record(records[-1])
         if step % 50 == 0 or step == updates:
@@ -177,7 +210,7 @@ def pretrain_sensor(sensor, ds, scales, updates=300, lr=1e-4, batch=128, *, on_r
 
 
 @torch.no_grad()
-def refit_context(gain, sensor, ds):
+def refit_context(gain, sensor, ds, *, mag_nn="legacy"):
     """최대 64개 TRAIN 창의 활성 특징으로 버퍼를 채우고 첫 묶음의 손실 척도를 낸다."""
     sensor.eval()
     chosen = _context_ids(ds)
@@ -190,13 +223,17 @@ def refit_context(gain, sensor, ds):
         inputs, labels = make_batch(ds, chosen[i:i + 4], 60, 10, sensor_only=True)
         outputs = sensor_outputs(sensor, inputs)
         if i == 0:
-            scales = _scales(*losses_from_outputs(outputs, labels))
+            scales = _scales(*_loss_terms(outputs, labels, mag_nn))
         for j, hidden in enumerate((outputs.hg, outputs.hm)):
+            if hidden is None:
+                continue
             active = hidden.flatten(0, 1)
             totals[j] += active.sum(dim=0)
             squares[j] += active.square().sum(dim=0)
             counts[j] += len(active)
     for j, (mean_buffer, scale_buffer) in enumerate(((net.gmean, net.gscale), (net.mmean, net.mscale))):
+        if not counts[j]:
+            continue
         mean, second = totals[j] / counts[j], squares[j] / counts[j]
         std = (second - mean.square()).clamp_min(0).sqrt()
         floor = (0.05 * second.mean().sqrt()).clamp_min(1e-3)

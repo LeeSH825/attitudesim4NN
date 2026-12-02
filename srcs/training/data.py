@@ -171,8 +171,69 @@ def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=Tru
     return inputs, labels
 
 
-def fit_norm(ds):
+class _GyroAffineFit:
+    """창별 회귀 모멘트와 보정 척도 계산에 필요한 축약 표본을 보관한다."""
+
+    def __init__(self):
+        self.design = []
+        self.response = []
+        self.raw_subset = []
+        self.raw_blocks = []
+        self.true_blocks = []
+        self.diff_sum = np.zeros(3)
+        self.count = 0
+
+    def add(self, gyro, truth):
+        x = np.column_stack((truth, np.ones(len(truth))))
+        self.design.append(x.T @ x)
+        self.response.append(x.T @ gyro)
+        self.diff_sum += (gyro - truth).sum(axis=0)
+        self.count += len(gyro)
+        self.raw_subset.append(gyro[::10].copy())
+        n = len(gyro) // 600 * 600
+        self.raw_blocks.append(gyro[:n].reshape(-1, 600, 3).mean(axis=1))
+        self.true_blocks.append(truth[:n].reshape(-1, 600, 3).mean(axis=1))
+
+    def result(self, gyro_nn):
+        G = len(self.design)
+        design, response = np.stack(self.design), np.stack(self.response)
+        A = design.sum(axis=0)
+        # 축 단위의 차이로 회전 부족을 오판하지 않도록 열의 길이를 맞춰 계수를 센다.
+        lengths = np.sqrt(np.maximum(A.diagonal(), 0))
+        lengths[lengths == 0] = 1
+        rank = np.linalg.matrix_rank(A / lengths[:, None] / lengths)
+        fallback = G < 2 or rank < 4
+        S_se, b_se = [[None] * 3 for _ in range(3)], [None] * 3
+        if not fallback:
+            beta = np.linalg.solve(A, response.sum(axis=0))
+            S, b = beta[:3].T, beta[3]
+            scores = response - design @ beta
+            # 창의 점수에 A의 역행렬을 적용한 뒤 대각 분산만 합한다.
+            influence = np.linalg.solve(A, scores.transpose(1, 0, 2).reshape(4, -1))
+            se = np.sqrt((influence.reshape(4, G, 3)**2).sum(axis=1) * G / (G - 1))
+            S_se, b_se = se[:3].T.tolist(), se[3].tolist()
+            fallback = bool(np.any(np.diag(se[:3]) > 0.001))
+        if fallback:
+            S, b = np.eye(3), self.diff_sum / self.count
+        inverse = np.linalg.inv(S)
+        u = (np.concatenate(self.raw_subset) - b) @ inverse.T
+        scale = 1.4826 * np.median(np.abs(u - np.median(u, axis=0)), axis=0)
+        block_raw = np.concatenate(self.raw_blocks)
+        if not len(block_raw):
+            raise ValueError("아핀 보정 척도에는 60초 이상의 TRAIN 창이 필요합니다.")
+        residual = (block_raw - b) @ inverse.T - np.concatenate(self.true_blocks)
+        cap = 3 * residual.std(axis=0)
+        return {"gyro_nn": gyro_nn, "gyro_S": S.tolist(), "gyro_b": b.tolist(),
+                "gyro_S_inv": inverse.tolist(), "gyro_S_se": S_se, "gyro_b_se": b_se,
+                "gyro_affine_fallback": fallback, "gyro_u_scale": scale.clip(1e-6).tolist(),
+                "gyro_u_cap": cap.clip(1e-9).tolist(), "gyro_affine_windows": G}
+
+
+def fit_norm(ds, *, gyro_nn="legacy"):
     """TRAIN 전체의 모집단 모멘트와 정규방정식을 창 단위로 누적한다."""
+    if gyro_nn not in ("legacy", "affine", "affine_cnn"):
+        raise ValueError(f"알 수 없는 자이로 보정 방식: {gyro_nn}")
+    affine_fit = None if gyro_nn == "legacy" else _GyroAffineFit()
     train_ids = ds.ids("TRAIN")
     if not train_ids:
         raise ValueError("정규화를 맞출 TRAIN 창이 필요합니다.")
@@ -185,6 +246,8 @@ def fit_norm(ds):
     for window_id in train_ids:
         window = ds.window(window_id)
         gyro, mag = window["gyro_raw_rad_s"], window["mag_raw_uT"]
+        if affine_fit is not None:
+            affine_fit.add(gyro, window["gyro_true_rad_s"])
         for i, samples in enumerate((gyro, mag)):
             counts[i] += len(samples)
             sums[i] += samples.sum(axis=0)
@@ -201,7 +264,7 @@ def fit_norm(ds):
     if fieldscale <= 0:
         raise ValueError("TRAIN 기준 자기장 크기의 중앙값은 양수여야 합니다.")
     alpha = 0.5 / ((np.deg2rad(2)**2 * fields.max()**2 + ds.sigmas["mag_uT"]**2) / fieldscale**2)
-    return {
+    norm = {
         "gmean": mean[0].tolist(), "gstd": std[0].tolist(),
         "mmean": mean[1].tolist(), "mstd": std[1].tolist(),
         "affine_C": weights[:3].T.tolist(), "affine_d": weights[3].tolist(),
@@ -210,3 +273,6 @@ def fit_norm(ds):
         "samples": {"gyro": int(counts[0]), "mag": int(counts[1])},
         "ols_condition": float(np.linalg.cond(xx)),
     }
+    if affine_fit is not None:
+        norm.update(affine_fit.result(gyro_nn))
+    return norm
