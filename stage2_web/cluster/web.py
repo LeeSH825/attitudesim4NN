@@ -182,7 +182,7 @@ def _dispatch(handler, cluster, name):
     elif method == "POST" and name in ("network", "join", "invite", "approve", "reject", "permissions",
                                        "revoke", "renew", "renew-tls", "drain", "jobs", "invite_revoke", "rescan", "shares",
                                        "provider", "transfers", "cache/settings", "cache/remove", "import",
-                                       "import/remove"):
+                                       "import/remove", "leave"):
         body = _body(handler, 1 << 20 if name == "jobs" else 65536)
         name = {"shares": "set_shares", "provider": "set_provider", "transfers": "request_transfer"}.get(name, name)
     else:

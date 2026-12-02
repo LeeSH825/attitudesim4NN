@@ -300,6 +300,16 @@
     if (status.node_id && !["revoked", "rejected"].includes(status.state)) {
       local.append(button("renew", "인증서 갱신", () => request("renew", {})));
     }
+    if (status.network && status.role !== "unconfigured" && status.execution_state !== "clone_suspected") {
+      // Archives this PC's identity and network state, so it can create or join a network afresh.
+      local.append(button("leave", "이 PC를 네트워크에서 빼기", async () => {
+        const warning = status.role === "coordinator"
+          ? "이 PC는 조정자입니다. 네트워크에서 빼면 이 네트워크가 없어지고, 다른 노드는 새 네트워크에 다시 참가해야 합니다. 계속할까요?"
+          : "이 PC를 네트워크에서 뺄까요? 다시 쓰려면 초대를 받아 새로 참가해야 합니다.";
+        if (window.confirm(warning) && window.confirm("키와 네트워크 기록은 지우지 않고 보관 폴더로 옮깁니다. 정말 뺄까요?"))
+          await request("leave", {confirm: true});
+      }));
+    }
     if (status.execution_state === "clone_suspected" || status.binding_confirmation_pending) {
       window.ClusterJobs.cloneActions(local, request, button, status.binding_confirmation_pending);
       return;

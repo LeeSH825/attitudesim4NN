@@ -331,7 +331,52 @@ class Runtime:
         if self.execution and not self.clone and not self.awaiting_session:
             self.execution.reconcile()
 
-    def _resolve_clone(self, name):
+    def _stop_services(self):
+        # Join outside the listener lock. No old session may race the identity archive.
+        self.close()
+        self.thread = self.control_thread = self.execution = None
+        self.provider = self.transfers = self.cache = self.inventory = None
+        self.coordinator = None
+        self.failure = self.service_error = None
+        self.reconnecting_listener = False
+        self.awaiting_session = False
+        self.stop.clear()
+
+    def _leave(self, body):
+        """Take this PC out of its network and start again as a PC in no network.
+
+        Its identity and cluster state are archived as for a copied state folder
+        (runtime/cluster-retired-<id> and cluster-keys/retired-<id>); nothing is deleted.
+        """
+        if body != {"confirm": True}:
+            raise ClusterError("invalid_request")
+        with self.lock:
+            state = self.agent.store.read()
+            if state["role"] == "unconfigured":
+                raise ClusterError("network_unconfigured", 409)
+            # A revoked or rejected PC can no longer report; its leftovers need not finish.
+            finishing = state["state"] not in ("revoked", "rejected")
+
+            def busy():
+                found = operations.activity(self.agent)
+                return finishing and bool(found["active_attempts"] or found["active_transfers"])
+
+            if busy():
+                raise ClusterError("leave_busy", 409)
+            self.stop.set()
+            self.wake.set()
+        self._stop_services()
+        with self.lock:
+            if busy():
+                # An attempt or transfer arrived while the services stopped. Keep this network.
+                self._started = False
+                self.start()
+                raise ClusterError("leave_busy", 409)
+            self.clone = True
+        return self._resolve_clone("clone/rejoin", owned=True)
+
+    def _resolve_clone(self, name, *, owned=False):
+        """owned=True: this installation alone holds the keys, so they are moved, not copied."""
         from stage2_web.jobs import _publish_output
         from .keys import ensure_key_dir, read_secret, write_secret
 
@@ -343,15 +388,7 @@ class Runtime:
                 self.stop.set()
                 self.wake.set()
         if retiring_pending:
-            # Join outside the listener lock. No old session may race the identity archive.
-            self.close()
-            self.thread = self.control_thread = self.execution = None
-            self.provider = self.transfers = self.cache = self.inventory = None
-            self.coordinator = None
-            self.failure = self.service_error = None
-            self.reconnecting_listener = False
-            self.awaiting_session = False
-            self.stop.clear()
+            self._stop_services()
         with self.lock:
             if not self.clone:
                 raise ClusterError("invalid_request", 409)
@@ -369,9 +406,10 @@ class Runtime:
                 if not re.fullmatch("[0-9a-f]{32}", suffix):
                     raise ClusterError("cluster_state_incomplete", 503)
                 archived = ensure_key_dir(self.keys / ("retired-" + suffix))
-                shared_keys = (state["installation_binding"]["machine_guid_sha256"] ==
-                               self.agent.binding()["machine_guid_sha256"] and state.get("key_directory_sha256") in
-                               (None, self.agent.key_directory_digest()))
+                shared_keys = not owned and (
+                    state.get("installation_binding", {}).get("machine_guid_sha256") ==
+                    self.agent.binding()["machine_guid_sha256"] and state.get("key_directory_sha256") in
+                    (None, self.agent.key_directory_digest()))
                 keys = {self.agent.key_path(state[field]) for field in
                         ("key_name", "next_key_name", "server_key_name", "ca_key_name") if state.get(field)}
                 for key in keys:
@@ -533,6 +571,9 @@ class Runtime:
             raise ClusterError("clone_suspected", 409)
         if self.awaiting_session:
             raise ClusterError("session_conflict", 409)
+        if name == "leave":
+            with self.identity_lock:
+                return self._leave(body)
         if name == "drain":
             return operations.drain(self, body)
         if name == "renew-tls":

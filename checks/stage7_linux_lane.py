@@ -21,7 +21,7 @@ GROUPS = [
             "test_web_multi_profile test_earth_pointing test_station_contacts test_launcher_login test_batch_scale test_cluster_imports test_large_collections", False),
     ("release", "test_release_launcher test_update_client", False),
     ("stage0", "test_stage0_services test_stage0_cluster", False),
-    ("stage1", "test_stage1_cluster_logic test_stage1_cluster_e2e", False),
+    ("stage1", "test_stage1_cluster_logic test_stage1_cluster_e2e test_cluster_leave_logic test_cluster_rejoin_e2e", False),
     ("stage2", "test_stage2_inventory_logic test_stage2_inventory_e2e", False),
     ("stage3", "test_stage3_transfer_logic test_stage3_transfer_e2e", False),
     ("stage4", "test_stage4_jobs_logic test_stage4_ledger test_stage4_generation test_stage4_ownership_logic "

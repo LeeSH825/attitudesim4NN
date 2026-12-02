@@ -291,9 +291,14 @@ class Coordinator:
         _schema(body, ("protocol_version", "app_version", "invite_code", "csr", "label"), ("previous_node_id",))
         previous = body.get("previous_node_id")
         if previous is not None:
-            marker = recovery.marker(conn)
-            if not grants.node_id(previous) or not marker or marker["state"] != "reset":
+            if not grants.node_id(previous):
                 raise ClusterError("invalid_request")
+            marker = recovery.marker(conn)
+            if (not marker or marker["state"] != "reset" or not conn.execute(
+                    "SELECT 1 FROM retired_trust WHERE node_id=?", (previous,)).fetchone()):
+                # A node revoked in another network, or before a trust reset this network never
+                # made, joins as a new node. The operator still approves it like any other.
+                previous = None
         _protocol(body)
         version = _text(body, "app_version", 120)
         code = _text(body, "invite_code")
