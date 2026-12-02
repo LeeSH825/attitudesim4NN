@@ -125,6 +125,23 @@ class Stage9GroupTest(unittest.TestCase):
         self.assertEqual(matrix[1]["config"], dict(initial="raw60", stage9_run=run["id"],
             stage9_sha256=digest, **options, gyro_sigma_rad_s=DEFAULT_GYRO_SIGMA_RAD_S, mag_sigma_uT=DEFAULT_MAG_SIGMA_UT))
 
+    def test_comparison_includes_each_film_job_in_order(self):
+        group = self.manager.create_group({**self.payload, "methods": ["c5"],
+                                           "filter_variants": [{}, {"feature_sources": ["physical"]}]})
+        jobs = [job for job in group["jobs"] if job["method"] == "c5"]
+        self.assertEqual(len(jobs), 2)
+        for index, job in enumerate(jobs, 1):
+            job.update(status="done", result={"checkpoint_sha256": str(index) * 64})
+
+        def lookup(run_id, digest):
+            run = dict(id=run_id, label="FiLM", profile="test", checkpoint_sha256=digest)
+            return SimpleNamespace(public=lambda: run)
+
+        with patch("stage2_web.experiment_metrics.get_stage9_run", side_effect=lookup):
+            conditions = matrix_response(dict(gyro_profile="test", mag_profile="test"),
+                                         training_group=group)["conditions"]
+        self.assertEqual([row["stage9"]["id"] for row in conditions[1:]], [job["run_id"] for job in jobs])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,8 +41,7 @@ class RemoteOptions(unittest.TestCase):
             cfg.update(gyro_nn="affine")
             if options["kind"] == "train_single":
                 cfg.update(features=True)
-            with self.assertRaises(ClusterError):
-                jobs.validate_spec(options)
+            self.assertEqual(jobs.validate_spec(options), options)
             if spec["kind"] == "train_single":
                 spec["params"]["training"].update(gyro_nn="affine")
                 with self.assertRaises(ClusterError):
@@ -78,21 +77,78 @@ class RemoteOptions(unittest.TestCase):
             params["seed"] = [12, 13]
             with self.assertRaises((ValueError, ClusterError)):
                 training_spec.snapshot(runtime, body)
+            params.pop("seed")
+            if spec["kind"] == "train_single":
+                params.update(features=True, feature_sources=["physical", "hidden"], feature_norm="legacy")
+                cfg = training_spec.snapshot(runtime, body)["params"]["training"]
+                self.assertEqual(cfg["feature_sources"], ["hidden", "physical"])
+                self.assertNotIn("feature_norm", cfg)
+            else:
+                params["filter_variants"] = [{"feature_sources": ["hidden"]}, {"feature_sources": ["physical", "hidden"]}]
+                cfg = training_spec.snapshot(runtime, body)["params"]["training"]
+                self.assertEqual(cfg["filter_variants"], [{}, {"feature_sources": ["hidden", "physical"]}])
+                params["filter_variants"] = [{"feature_sources": ["hidden"], "feature_norm": "legacy"}]
+                self.assertNotIn("filter_variants", training_spec.snapshot(runtime, body)["params"]["training"])
+            roll = {"feature_control": "batch_roll"}
+            if spec["kind"] == "train_single":
+                params.update(roll)
+            else:
+                params.update(filter_variants=[{}, roll])
+            params.update(batch=4)
+            for train_count, valid_count in ((5, 4), (4, 1), (4, 5)):
+                info.update(train_windows=train_count, validation_windows=valid_count)
+                with self.subTest(kind=spec["kind"], train=train_count, valid=valid_count), self.assertRaisesRegex(
+                        ValueError, "batch_roll"):
+                    training_spec.snapshot(runtime, body)
+            info.update(train_windows=4, validation_windows=4)
+            accepted = training_spec.snapshot(runtime, body)["params"]["training"]
+            if spec["kind"] == "train_single":
+                self.assertEqual(accepted["feature_control"], "batch_roll")
+            else:
+                self.assertEqual(accepted["filter_variants"], [{}, roll])
+
+    def test_filter_options_wire(self):
+        single, group = [row["spec"] for row in json.loads(FIXTURES.read_bytes())]
+        single["params"]["training"].update(features=True, mode="joint", pretrain_updates=1, batch=2)
+        group["params"]["training"]["batch"] = 2
+        variants = [{}, {"feature_sources": ["hidden", "physical"], "feature_control": "batch_roll"},
+                    {"feature_sources": ["oracle_vector"], "feature_norm": "spread"}]
+        for spec, edits in ((single, variants[1]), (group, {"filter_variants": variants})):
+            valid = deepcopy(spec)
+            valid["params"]["training"].update(edits)
+            self.assertEqual(jobs.validate_spec(valid), valid)
+        malformed = [{"feature_sources": ["hidden"]}, {"feature_control": "none"}, {"feature_norm": "legacy"},
+                     {"feature_sources": []}, {"feature_sources": ["physical", "hidden"]},
+                     {"feature_sources": ["window", "window"]}, {"feature_sources": [["window"]]},
+                     {"feature_control": ["batch_roll"]}, {"feature_norm": "other"}]
+        bad_single = [*malformed, {"filter_variants": variants}, {"features": False, **variants[1]},
+                      {"batch": 1, "feature_control": "batch_roll"}]
+        bad_group = [{"filter_variants": [v]} for v in malformed]
+        bad_group += [{"filter_variants": v} for v in ([{}], [], [variants[1], variants[1]], [{"seed": 12}])]
+        bad_group += [variants[1], {"batch": 1, "filter_variants": variants}]
+        for spec, bad_edits in ((single, bad_single), (group, bad_group)):
+            for edits in bad_edits:
+                bad = deepcopy(spec)
+                bad["params"]["training"].update(edits)
+                with self.subTest(kind=spec["kind"], edits=edits), self.assertRaises(ClusterError):
+                    jobs.validate_spec(bad)
+        group["params"].update(methods=["c4"])
+        group["params"]["training"]["filter_variants"] = variants
+        with self.assertRaises(ClusterError):
+            jobs.validate_spec(group)
 
     def test_older_target(self):
-        base = PROJECT / ".tmp/base-6f1b968"
-        if not (base / "stage2_web/cluster/training_spec.py").is_file():
-            self.skipTest("기준 커밋의 사본이 필요합니다.")
         script = """
 import json, sys
 from pathlib import Path
 from stage2_web.cluster import jobs, training_exec
 from stage2_web.cluster.errors import ClusterError
 assert Path(jobs.__file__).resolve().is_relative_to(Path.cwd())
-for row in json.load(sys.stdin):
-    spec = row["spec"]
-    assert jobs.request_digest(jobs.validate_spec(spec)) == row["request_sha256"]
-    spec["params"]["training"]["seed"] = 12
+for probe in json.load(sys.stdin):
+    spec = probe["spec"]
+    if probe["accepted"]:
+        assert jobs.request_digest(jobs.validate_spec(spec)) == probe["digest"]
+        continue
     try:
         jobs.validate_spec(spec)
     except ClusterError as exc:
@@ -106,10 +162,35 @@ for row in json.load(sys.stdin):
     else:
         raise AssertionError("old executor accepted an unknown option")
 """
-        proc = subprocess.run([sys.executable, "-B", "-c", script], cwd=base,
-                              env={**os.environ, "PYTHONPATH": "", "PYTHONUTF8": "1"},
-                              input=FIXTURES.read_bytes(), capture_output=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        for commit in ("6f1b968", "0373150"):
+            base = PROJECT / f".tmp/base-{commit}"
+            if not (base / "stage2_web/cluster/training_spec.py").is_file():
+                self.skipTest(f"{commit} 기준 커밋의 사본이 필요합니다.")
+            probes = []
+            for row in json.loads(FIXTURES.read_bytes()):
+                spec = row["spec"]
+                probes.append(dict(spec=spec, accepted=True, digest=row["request_sha256"]))
+                sensor = deepcopy(spec)
+                sensor["params"]["training"]["seed"] = 12
+                probes.append(dict(spec=sensor, accepted=commit == "0373150", digest=jobs.request_digest(sensor)))
+                filters = deepcopy(spec)
+                cfg = filters["params"]["training"]
+                if spec["kind"] == "train_single":
+                    cfg.update(features=True, mode="joint", pretrain_updates=1, feature_sources=["physical"])
+                else:
+                    cfg.update(filter_variants=[{}, {"feature_sources": ["physical"]}])
+                jobs.validate_spec(filters)
+                probes.append(dict(spec=filters, accepted=False))
+                affine = deepcopy(filters)
+                cfg = affine["params"]["training"]
+                cfg.pop("feature_sources" if spec["kind"] == "train_single" else "filter_variants")
+                cfg["gyro_nn"] = "affine"
+                jobs.validate_spec(affine)
+                probes.append(dict(spec=affine, accepted=False))
+            proc = subprocess.run([sys.executable, "-B", "-c", script], cwd=base,
+                                  env={**os.environ, "PYTHONPATH": "", "PYTHONUTF8": "1"},
+                                  input=json.dumps(probes).encode(), capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
 
 
 class RemoteWorkers(unittest.TestCase):
@@ -145,13 +226,72 @@ class RemoteWorkers(unittest.TestCase):
         self.assertEqual(option_fields(json.loads(path.read_bytes())), OPTS)
 
     def test_group_worker_requests(self):
-        attempt = self.harness.attempt(group=["c3", "c4"])
-        attempt["spec"]["params"]["training"].update(OPTS)
+        attempt = self.harness.attempt(group=["c3", "c4", "c5", "c7"])
+        variants = [{}, {"feature_sources": ["oracle_vector"], "feature_norm": "spread"}]
+        attempt["spec"]["params"]["training"].update(filter_variants=variants, **OPTS)
         record = self.run_attempt(attempt)
-        self.assertEqual([child["method"] for child in record["jobs"]], ["c2", "c3", "c4"])
-        for child in record["jobs"]:
-            expected = {"seed": OPTS["seed"]} if child["method"] == "c3" else OPTS
-            self.assertEqual(self.worker_options(child["id"]), expected)
+        children = record["jobs"]
+        expected_methods = ["c2", "c3", "c4", "c5", "c5", "c7", "c7"]
+        self.assertEqual([child["method"] for child in children], expected_methods)
+        self.assertEqual(record["filter_variants"], variants)
+        parent = children[0]
+        checkpoint = self.harness.runtime.training.output / parent["id"] / "pretrain_selected.pt"
+        for child, variant in zip(children, [{}, {}, {}, *variants, *variants]):
+            worker = json.loads((self.harness.runtime.training.folder / child["id"] / "worker.json").read_bytes())
+            request = worker["request"]
+            expected = {"seed": OPTS["seed"]} if child["method"] == "c3" else dict(OPTS, **variant)
+            self.assertEqual(option_fields(request), expected)
+            if child["method"] in ("c4", "c5", "c7"):
+                self.assertEqual(child["depends_on"], parent["id"])
+                self.assertEqual(Path(worker["pretrained_path"]), checkpoint)
+                self.assertEqual(request["pretrained_sha256"], parent["result"]["checkpoint_sha256"])
+        progress = training_exec.progress(record)
+        training_spec.validate_progress("train_group", progress)
+        result = self.harness.published(attempt)
+        self.assertEqual([row["method"] for row in result["children"]], expected_methods)
+        self.assertEqual([row["local_id"] for row in result["children"]], [child["id"] for child in children])
+        self.assertEqual([row["local_id"] for row in progress["children"]], [child["id"] for child in children])
+        self.assertTrue(all(row["result_asset_id"] for row in result["children"]))
+        training_spec.validate_result("train_group", result, "succeeded")
+        for data, validate in ((progress, lambda value: training_spec.validate_progress("train_group", value)),
+                               (result, lambda value: training_spec.validate_result("train_group", value, "succeeded"))):
+            reordered = deepcopy(data)
+            reordered["children"].reverse()
+            with self.assertRaises(ClusterError):
+                validate(reordered)
+            duplicate = deepcopy(data)
+            duplicate["children"][-1]["local_id"] = duplicate["children"][-2]["local_id"]
+            with self.assertRaises(ClusterError):
+                validate(duplicate)
+            oversized = deepcopy(data)
+            for i in range(27):
+                oversized["children"].append(dict(data["children"][-1], local_id=f"{i:032x}"))
+            with self.assertRaises(ClusterError):
+                validate(oversized)
+
+    def test_single_filter_worker_request(self):
+        attempt = self.harness.attempt()
+        options = dict(gyro_nn="affine", feature_sources=["window", "physical"])
+        attempt["spec"]["params"]["training"].update(mode="frozen", features=True, pretrain_updates=1, **options)
+        record = self.run_attempt(attempt)
+        self.assertEqual(self.worker_options(record["id"]), options)
+
+    def test_batch_roll_checks_leased_source_before_launch(self):
+        for group in (None, ["c5"]):
+            attempt = self.harness.attempt(group=group)
+            cfg = attempt["spec"]["params"]["training"]
+            cfg.update(batch=2)
+            if group:
+                cfg.update(filter_variants=[{}, {"feature_control": "batch_roll"}])
+            else:
+                cfg.update(mode="joint", features=True, pretrain_updates=1, feature_control="batch_roll")
+            attempt["request_sha256"] = jobs.request_digest(jobs.validate_spec(attempt["spec"]))
+            with self.assertRaises(ClusterError) as caught:
+                training_exec.prepare(self.harness.runtime, attempt)
+            self.assertEqual(caught.exception.reason, "invalid_training")
+            self.assertIn("batch_roll", caught.exception.details["error"])
+            self.assertFalse(self.harness.starts)
+            self.assertFalse(self.harness.runtime.training.list())
 
     def test_leased_pretrained_options_mismatch(self):
         from stage2_web.stage9_sources import training_source

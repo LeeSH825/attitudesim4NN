@@ -16,7 +16,7 @@ from srcs.configs.ground_stations import (
     GROUND_STATION_CATALOG_PATH, DuplicateGroundStationError, add_ground_station_profile, load_ground_station_catalog,
 )
 from srcs.configs.paths import RUNTIME_DIR
-from srcs.training.options import resolve_options
+from srcs.training.options import FIELDS
 from srcs.configs.spacecraft import (
     SPACECRAFT_CATALOG_PATH, DuplicateSpacecraftError, add_spacecraft_profile, load_spacecraft_catalog,
 )
@@ -410,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
         manager = self.store.training
         read = self.command in ("GET", "HEAD")
         if read and path == "/api/stage9/options":
-            return self._json(200, {"defaults": resolve_options()})
+            return self._json(200, {"defaults": {key: default for key, (default, _) in FIELDS.items()}})
         if read and path == "/api/stage9":
             return self._json(200, {"sources": training_sources(self.store), "jobs": manager.list()})
         if read and path == "/api/stage9/sources":
@@ -434,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST" and path == "/api/stage9/jobs":
             return self._json(202, submit_training(self.store, self._json_object()))
         if path == "/api/stage9/groups/expand" and self.command == "POST":
-            return self._json(200, preview_group_payload(self.store, self._json_object()))
+            return self._json(200, preview_group_payload(self.store, self._json_object(), cluster=self.cluster))
         if path == "/api/stage9/groups":
             if read:
                 return self._json(200, {"groups": manager.list_groups(), "methods": GROUP_METHODS})

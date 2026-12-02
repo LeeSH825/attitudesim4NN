@@ -24,8 +24,9 @@ class Placement(unittest.TestCase):
             node = subprocess.check_output(command, cwd=PROJECT, text=True).strip()
         case = (PROJECT / "checks/stage6_placement_cases.js").read_text(encoding="utf-8")
         module = (PROJECT / "stage2_web/static/cluster-placement.js").read_text(encoding="utf-8")
-        if name == "open-result":
-            module = (PROJECT / "stage2_web/static/cluster-results.js").read_text(encoding="utf-8")
+        if name in ("open-result", "result-variants"):
+            module = "\n".join((PROJECT / "stage2_web/static" / file).read_text(encoding="utf-8")
+                                for file in ("stage9-training.js", "cluster-results.js"))
         source = case.replace("/* Load the placement module here. */", module)
         completed = subprocess.run([node, "--input-type=commonjs", "-", name], input=source,
                                    capture_output=True, cwd=PROJECT, text=True, encoding="utf-8")
@@ -45,6 +46,9 @@ class Placement(unittest.TestCase):
 
     def test_open_result_survives_supply_refresh_for_the_same_asset(self):
         self.run_case("open-result")
+
+    def test_result_rows_name_each_film_variant(self):
+        self.run_case("result-variants")
 
     def test_local_default_after_reopen(self):
         self.run_case("default")

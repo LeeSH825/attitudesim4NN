@@ -81,7 +81,8 @@ window.FilterTrainingGroups = (() => {
   }
 
   async function builder(v, methods, sources, mode, id) {
-    const {calibration, defaultSeed, validSeed, seedRange} = window.Stage9Training;
+    const {calibration, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
+      sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, batchRollError} = window.Stage9Training;
     const calibrationFields = Object.entries(calibration).map(([key, spec]) =>
       `<fieldset id="ft-${key}" class="ft-calibration"><legend>${spec.label}</legend>
         ${Object.entries(spec.choices).map(([value, label]) => `<label class="exp-choice">
@@ -95,7 +96,18 @@ window.FilterTrainingGroups = (() => {
       <div class="exp-fields">${calibrationFields}
         <label class="field"><span>난수 시드</span><input id="ft-seed" value="${defaultSeed}" required
           aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
-      <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에는 시드만 적용됩니다.</p></section>
+      <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에는 시드만 적용됩니다.</p>
+      <h3>필터 조합</h3>
+      <p class="hint">전달 특징·대조군·정규화는 같은 묶음 안의 FiLM 기법(C5, C7) 학습으로 들어가며 공통 센서를 함께 씁니다.</p>
+      <div id="ft-feature-rows"></div>
+      <button class="button secondary" type="button" id="ft-feature-add">조합 추가</button>
+      <div class="exp-fields">${Object.entries(featureSettings).map(([key, spec]) =>
+        `<fieldset id="ft-${key}" class="ft-calibration"><legend>${spec.label}</legend>
+          ${Object.entries(spec.choices).map(([value, [label]]) => `<label class="exp-choice">
+            <input type="checkbox" name="${key}" value="${value}" ${value === featureDefaults[key] ? "checked" : ""}>
+            <span>${label}</span></label>`).join("")}</fieldset>`).join("")}</div>
+      <p id="ft-affine-note" class="hint" hidden>${affineNote}</p>
+      <p id="ft-diagnostic-note" class="hint" hidden>${diagnosticNote}</p></section>
       <section class="card dc-card exp-section"><div class="section-bar"><h2>학습할 기법</h2>
         <div class="dc-actions"><button class="button secondary" type="button" id="ft-all">전체 선택</button>
         <button class="button secondary" type="button" id="ft-none">선택 해제</button></div></div>
@@ -113,6 +125,44 @@ window.FilterTrainingGroups = (() => {
     const choices = () => Array.from(el("methods").querySelectorAll(":checked"), node => node.value);
     const val = key => el(key).value === "" ? null : el(key).valueAsNumber;
     const setEnabled = (key, enabled) => { el(key).disabled = !enabled; };
+    function addRow(first = false) {
+      const row = document.createElement("fieldset");
+      row.className = "ft-calibration ft-feature-row";
+      row.dataset.role = "feature-row";
+      row.innerHTML = `<legend>전달 특징</legend>${sourceChecks(first)}
+        <button class="button secondary" type="button" data-action="remove-variant">삭제</button>`;
+      el("feature-rows").append(row);
+      row.querySelector("button").onclick = () => {
+        row.remove();
+        update();
+      };
+      return row;
+    }
+    addRow(true);
+    el("feature-add").onclick = () => {
+      addRow().querySelector("input").focus();
+      update();
+    };
+    function filterCombinations(chosen) {
+      const rows = Array.from(el("feature-rows").children, row => checked(row));
+      const controls = checked(el("feature_control")), norms = checked(el("feature_norm"));
+      const variants = [];
+      for (const sources of rows) for (const control of controls) for (const norm of norms) {
+        variants.push(sparseVariant(sources, control, norm));
+      }
+      const counts = filterCounts(chosen, variants), total = Object.values(counts).reduce((a, b) => a + b, 0);
+      const breakdown = Object.entries(counts).map(([method, count]) => method.toUpperCase() + " " + count).join(" + ");
+      const label = `묶음마다 필터 학습 ${total}개` + (breakdown ? " = " + breakdown : "");
+      const nondefault = variants.some(variant => Object.keys(variant).length);
+      let error = "";
+      if (!rows.length || rows.some(s => !s.length)) error = "각 줄에서 전달 특징을 하나 이상 선택하세요.";
+      else if (new Set(rows.map(s => s.join("+"))).size !== rows.length) error = "같은 전달 특징 조합이 중복되었습니다.";
+      else if (!controls.length || !norms.length) error = "대조군과 특징 정규화를 각각 하나 이상 선택하세요.";
+      else if (nondefault && !chosen.some(filmMethod)) error = "필터 조합을 적용하려면 FiLM 기법(C5, C7)을 선택하세요.";
+      else if (total > 32) error = "묶음마다 필터 학습은 최대 32개입니다.";
+      else if (controls.includes("batch_roll")) error = batchRollError(info, val("batch"));
+      return {error, label, variants, nondefault};
+    }
     function combination(chosen) {
       const sensor = chosen.some(key => key !== "c3");
       const selected = {};
@@ -130,14 +180,17 @@ window.FilterTrainingGroups = (() => {
       else if (new Set(seeds).size !== seeds.length) error = "난수 시드 목록에 같은 값이 있습니다.";
       else if (!count) error = "자이로와 자력계 보정 NN을 하나 이상 선택하세요.";
       else if (count > 64) error = "한 번에 만들 수 있는 묶음은 최대 64개입니다.";
-      else if (selected.gyro_nn.includes("affine") && chosen.some(key => key === "c5" || key === "c7"))
-        error = "척도·오프셋 보정에는 자이로 은닉 특징이 없어 FiLM 기법과 함께 쓸 수 없습니다.";
       const options = {};
       for (const [key, values] of Object.entries(selected)) {
         if (values.length > 1) options[key] = values;
         else if (values[0] !== (key === "seed" ? defaultSeed : "legacy")) options[key] = values[0];
       }
-      return {count, error, options, label:`묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length}`};
+      const filters = filterCombinations(chosen);
+      if (filters.nondefault) options.filter_variants = filters.variants;
+      el("affine-note").hidden = !(selected.gyro_nn.includes("affine") && chosen.some(filmMethod));
+      el("diagnostic-note").hidden = !filters.variants.some(diagnostic);
+      const label = `묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length}`;
+      return {count, error:error || filters.error, options, label:label + " · " + filters.label};
     }
     function update() {
       const chosen = choices(), combos = combination(chosen);
@@ -207,7 +260,8 @@ window.FilterTrainingGroups = (() => {
       if (combos.error) { update(); return; }
       const payload = {source_kind:info.kind, source_id:info.id, profile:el("profile").value,
         methods:selected, name:el("name").value.trim(), ...combos.options};
-      if (combos.count > 1 && !payload.name && info.asset_id) payload.name = (info.alias?.display_name || info.label).slice(0, 100);
+      const needsPreview = combos.count > 1 || Boolean(payload.filter_variants);
+      if (needsPreview && !payload.name && info.asset_id) payload.name = (info.alias?.display_name || info.label).slice(0, 100);
       for (const key of ["batch","threads","cache_mib","pretrain_updates","passes","rounds","warmup","validate_every"])
         if (!el(key).disabled) payload[key] = val(key);
       const signature = JSON.stringify([payload, placement.target?.value || ""]);
@@ -218,7 +272,7 @@ window.FilterTrainingGroups = (() => {
       el("create-error").textContent = "";
       try {
         const request = {...payload, request_id:lastSubmission.id};
-        const preview = combos.count > 1 ? await post(root + "/expand", request) : null;
+        const preview = needsPreview ? await post(root + "/expand", request) : null;
         if (v !== visit) return;
         const remote = window.ClusterPlacement.intercept(el("start"), payload, info, preview?.groups);
         if (remote) { await remote; sending = false; update(); return; }
@@ -252,11 +306,13 @@ window.FilterTrainingGroups = (() => {
         sourceLinks(group.source);
         const selected = new Set(group.methods), jobs = group.jobs;
         const pending = jobs.some(j => ["queued","running"].includes(j.status));
-        const done = jobs.filter(j => selected.has(j.method) && j.status === "done").length;
+        const requestedJobs = jobs.filter(j => selected.has(j.method));
+        const done = requestedJobs.filter(j => j.status === "done").length;
         el("run-name").textContent = group.name;
         const settings = window.Stage9Training.optionLabel(group, true, group.methods.some(method => method !== "c3"));
-        el("scope").textContent = `${group.source.label} · ${group.profile} · ${group.source.window_s}초 창 · ${settings}`;
-        el("progress").textContent = `선택한 기법 ${selected.size}개 중 ${done}개 완료`;
+        const variants = group.filter_variants ? ` · 필터 조합 ${group.filter_variants.length}개` : "";
+        el("scope").textContent = `${group.source.label} · ${group.profile} · ${group.source.window_s}초 창 · ${settings}${variants}`;
+        el("progress").textContent = `선택한 학습 작업 ${requestedJobs.length}개 중 ${done}개 완료`;
         el("jobs").innerHTML = jobs.map(job => {
           const p = job.progress || {}, r = job.result || {}, notes = [];
           if (p.round != null) notes.push(`이득 학습 ${p.round}/${job.request.rounds}라운드`);
@@ -266,11 +322,13 @@ window.FilterTrainingGroups = (() => {
           const rms = r.best_rms_deg ?? p.val_rms;
           if (Number.isFinite(rms)) notes.push(`VALID RMS ${rms.toFixed(4)}°`);
           if (job.error) notes.push(job.error);
-          const label = selected.has(job.method) ? labels.get(job.method) : "공유 센서 사전학습";
-          return `<tr><th scope="row">${esc(label || job.method)}</th><td>${esc(statusLabel[job.status] || job.status)}</td>
+          const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";
+          const label = window.Stage9Training.filmMethod(job.method)
+            ? method + " · " + window.Stage9Training.variantLabel(job.request) : method;
+          return `<tr><th scope="row">${esc(label)}</th><td>${esc(statusLabel[job.status] || job.status)}</td>
             <td>${esc(notes.join(" · ") || "—")}</td></tr>`;
         }).join("");
-        el("compare").hidden = done !== selected.size || !done;
+        el("compare").hidden = done !== requestedJobs.length || !done;
         el("compare").href = "#experiments/group/" + encodeURIComponent(group.id);
         if (!el("compare").hidden) el("experiments").href = el("compare").getAttribute("href");
         el("cancel").hidden = !pending;

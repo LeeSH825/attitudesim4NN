@@ -9,7 +9,7 @@ import numpy as np
 
 from srcs.attitude.quaternion import qnormalize
 from srcs.datasets.windows import profile_filename
-from srcs.training.options import resolve_options
+from srcs.training.options import FIELDS, resolve_options
 from .attitude_preview import attitude_rpy_deg
 from .collections import get_collection, verified_input_file, verify_member
 from .filter_data import open_dataset
@@ -189,8 +189,8 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
                         stage9_features=run["features"], stage9_warmup=run["warmup"],
                         stage9_pretrain_updates=run["pretrain_updates"], stage9_selected_step=run["selected_step"],
                         stage9_best_round=run["best_round"], stage9_checkpoint_sha256=run["checkpoint_sha256"])
-            for key, value in resolve_options(run.get("options")).items():
-                item[f"stage9_{key}"] = value
+            for key, value in resolve_options(run.get("options"), features=run["features"]).items():
+                item[f"stage9_{key}"] = "+".join(value) if key == "feature_sources" else value
         if kind == "windows":
             item.update(item.pop("metrics", None) or {})
             item["condition_config"] = condition["config"]
@@ -203,6 +203,7 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
     columns = dict.fromkeys([*identity, *fields])
     for row in rows:
         columns.update(dict.fromkeys(flat(row)))
+    columns.update(dict.fromkeys(f"stage9_{key}" for key in FIELDS))
     writer = csv.DictWriter(stream, fieldnames=list(columns))
     writer.writeheader()
     for row in rows:

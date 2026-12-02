@@ -6,6 +6,7 @@
     failed:"실패", cancelled:"취소", succeeded:"완료", unknown:"미확정", abandoned:"포기한 시도",
     waiting_claim:"대상 노드의 수령 대기", target_offline:"대상 오프라인", target_busy:"대상 작업 슬롯 사용 중", target_resources:"대상 계산 자원 부족",
     train_single:"단일 필터 학습", train_group:"여러 필터 학습", training_queue:"앞선 로컬 학습 대기",
+    unsupported_spec:"이 노드에서 실행할 수 없는 작업 명세입니다.",
     resource_wait:"계산 자원 대기", resource_exceeds_budget:"노드 자원 예산 초과", done:"완료",
     target_draining:"대상이 신규 작업 접수를 중지했습니다", target_not_permitted:"대상에 실행 권한 없음", target_incompatible:"대상 버전 또는 작업 종류 비호환",
     target_session_conflict:"대상 실행 세션 충돌", delivered:"수령 확인 대기", input_check:"입력 확인",
@@ -128,9 +129,10 @@
       ["error", "오류"],
     ];
     for (const [key, name] of columns) header.append(window.ClusterHelp.mark(el("th", name), key));
-    for (const r of rows) {
+    const titles = window.Stage9Training.trainingRowLabels(rows, settings, r => methods[r.method || method]);
+    for (const [index, r] of rows.entries()) {
       const row = body.insertRow();
-      for (const value of [methods[r.method || method], r.dependency_only ? "예" : "—",
+      for (const value of [titles[index], r.dependency_only ? "예" : "—",
                            r.depends_on, label(r.status || attempt.state), r.round ?? r.pretrain_step ?? r.rounds,
                            r.val_rms_deg ?? r.best_rms_deg, r.selected_round ?? r.selected_step,
                            r.checkpoint_sha256?.slice(0,16), r.result_asset_id, r.error]) {
@@ -156,6 +158,12 @@
       const {training, methods} = j.spec.params;
       const sensors = methods ? methods.some(method => method !== "c3") : training.mode !== "raw";
       line(part, "training-options", "학습 옵션", window.Stage9Training.optionLabel(training, true, sensors));
+      if (methods && training.filter_variants) {
+        part.append(el("h3", "같은 센서를 쓰는 필터 조합"));
+        const variants = el("ol");
+        for (const v of training.filter_variants) variants.append(el("li", window.Stage9Training.variantLabel(v)));
+        part.append(variants);
+      }
     }
     line(part,"job-state", "상태",j.cancel_requested ? "취소 확인 중" : label(j.status));
     for (const a of j.attempts) {

@@ -233,12 +233,26 @@ window.ClusterPlacement = (() => {
       dialog.append(info("confirm-method","p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
         info("confirm-budget","p","학습 예산 · " + Object.keys(budgets).filter(k => k in params).map(k => budgets[k] + " " + (params[k] ?? "자동")).join(" · ")));
       const showSensors = params.methods ? params.methods.some(method => method !== "c3") : params.mode !== "raw";
-      if (plans.length > 1) {
+      if (params.methods) {
         dialog.append(info("confirm-options", "h3", `제출할 학습 묶음 ${plans.length}개`));
         const list = element("ol");
-        for (const {body} of plans) list.append(element("li", body.params.name));
+        for (const {body, preview} of plans) {
+          const group = body.params;
+          const counts = preview?.method_counts || window.Stage9Training.filterCounts(group.methods, group.filter_variants);
+          const count = preview?.filter_count ?? Object.values(counts).reduce((a, b) => a + b, 0);
+          const detail = Object.entries(counts).map(([m, n]) => m.toUpperCase() + " " + n).join(" + ");
+          const name = group.name || window.Stage9Training.optionLabel(group, true, showSensors);
+          list.append(element("li", `${name} · 필터 학습 ${count}개` + (detail ? " · " + detail : "")));
+        }
         dialog.append(list);
-      } else if (window.Stage9Training) {
+        if (params.filter_variants) {
+          dialog.append(info("confirm-options", "h3", "묶음마다 함께 학습할 필터 조합"));
+          const variants = element("ol");
+          for (const value of params.filter_variants) variants.append(element("li", window.Stage9Training.variantLabel(value)));
+          dialog.append(variants);
+        }
+      }
+      if (plans.length === 1 && window.Stage9Training) {
         dialog.append(info("confirm-options", "p", "학습 옵션 · " + window.Stage9Training.optionLabel(params, true, showSensors)));
       }
     }
@@ -297,7 +311,7 @@ window.ClusterPlacement = (() => {
       const plan = await prepare(data, request, info, target);
       const plans = groups ? groups.map(group => {
         const {source_kind, source_id, request_id, ...settings} = group.payload;
-        return {...plan, body:{...plan.body, params:{...settings, source:plan.body.params.source}, request_id:group.request_id}};
+        return {...plan, preview:group, body:{...plan.body, params:{...settings, source:plan.body.params.source}, request_id:group.request_id}};
       }) : [plan];
       if (mounted.get(submit) === data && submit.isConnected && location.hash === route) confirmation(data, plans, reason);
     })().finally(() => { data.preparing = null; });

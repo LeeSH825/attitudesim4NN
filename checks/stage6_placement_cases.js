@@ -14,6 +14,11 @@ class Element {
   replaceChildren(...children) { this.children = []; this.append(...children); }
   before(node) { this.panel = node; }
   remove() { this.isConnected = false; }
+  child(tag) { const node = new Element(tag); this.append(node); return node; }
+  createTHead() { return this.child("thead"); }
+  createTBody() { return this.child("tbody"); }
+  insertRow() { return this.child("tr"); }
+  insertCell() { return this.child("td"); }
 }
 global.document = {createElement:tag => new Element(tag), body:new Element("body")};
 global.location = {hash:"#workspace"};
@@ -35,6 +40,25 @@ const node = (node_id,draining = false) => ({node_id,label:"노드",display_no:1
 
 async function run(name) {
   const submit = new Element("button");
+  if (name === "result-variants") {
+    const root = new Element("main"), controller = new AbortController();
+    const variants = [{}, {feature_sources:["oracle_vector"], feature_norm:"spread"}];
+    const children = ["c2", "c5", "c5", "c7", "c7"].map((method, index) => ({method, local_id:String(index)}));
+    const job = {kind:"train_group", job_id:"job", status:"succeeded", attempts:[{result:{children}}],
+      spec:{params:{training:{filter_variants:variants}}}};
+    global.fetch = async () => ({ok:true, json:async () => ({job, assets:[]})});
+    await window.ClusterResults.open(root, "job", controller.signal);
+    controller.abort();
+    const summary = root.children[2].firstElementChild;
+    const rows = summary.children.find(n => n.tag === "table").children[1].children;
+    assert.deepEqual(rows.map(r => r.children[1].textContent), ["0", "1", "2", "3", "4"]);
+    const titles = rows.map(r => r.children[0].textContent);
+    assert.deepEqual(titles, [
+      "C2", "C5 · 특징 은닉 · 대조군 없음 · 정규화 60~70초", "C5 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 진단용",
+      "C7 · 특징 은닉 · 대조군 없음 · 정규화 60~70초", "C7 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 진단용"
+    ]);
+    return;
+  }
   if (name === "open-result") {
     const root = new Element("main");
     const signal = new AbortController().signal;

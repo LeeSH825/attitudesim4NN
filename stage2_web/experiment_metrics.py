@@ -87,10 +87,10 @@ def build_matrix(options):
 
 
 def _group_runs(group):
-    jobs = {job["method"]: job for job in group["jobs"]}
     runs = []
-    for method in group["methods"]:
-        job = jobs[method]
+    for job in group["jobs"]:
+        if job["method"] not in group["methods"]:
+            continue
         digest = job.get("result", {}).get("checkpoint_sha256")
         if job["status"] != "done" or not digest:
             raise ValueError(f"{job['name']}의 학습이 완료되면 이 묶음을 비교할 수 있습니다.")
