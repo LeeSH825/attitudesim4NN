@@ -26,6 +26,7 @@ from stage2_web.stage9_jobs import TrainingJobs, _group_plan, _settings, expand_
 ROOT = Path(__file__).resolve().parents[1]
 BASE = ROOT / ".tmp" / "base-6f1b968"
 FEATURE_BASE = ROOT / ".tmp" / "base-0373150"
+INJECTION_BASE = ROOT / ".tmp" / "base-ee8906c"
 SOURCE = dict(kind="dataset", id="sample", label="자료", profiles=["profile"], window_s=80,
               train_windows=8, validation_windows=2, manifest_sha256="a" * 64, split_sha256="b" * 64)
 GROUP = dict(name="조건", source_kind="dataset", source_id="sample", profile="profile",
@@ -38,6 +39,10 @@ FILM_DEFAULTS = dict(feature_sources=["hidden"], feature_control="none", feature
 SIX_VARIANTS = [{**sources, **control} for sources, control in
                 product(({}, {"feature_sources": ["hidden", "calibrator"]}, {"feature_sources": ["oracle_vector"]}),
                         ({}, {"feature_control": "batch_roll"}))]
+INJECTION_MODES = ("film", "shift", "gain_scale", "attention")
+INJECTION_VARIANTS = [{**sources, **injection} for sources, injection in
+                      product(({}, {"feature_sources": ["oracle_vector"]}),
+                              ({}, {"injection": "shift"}, {"injection": "gain_scale"}, {"injection": "attention"}))]
 
 
 @contextmanager
@@ -96,8 +101,7 @@ print(json.dumps([_settings(single,source), [j['request'] for j in plan['jobs']]
             model.public.return_value = {}
             self.assertNotIn("gyro_nn", _settings(dict(request, gyro_nn="legacy", mag_nn="legacy"), SOURCE))
 
-    @unittest.skipUnless((FEATURE_BASE / "stage2_web/stage9_jobs.py").is_file(), "기준 커밋 사본이 필요합니다.")
-    def test_feature_defaults_against_calibration_base(self):
+    def _assert_default_requests_match(self, base, explicit):
         script = """import json, sys
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -108,20 +112,78 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
     clock.now.return_value.isoformat.return_value = 'timestamp'
     print(json.dumps([_group_plan(g, src), [_settings(dict(s, features=f), src) for f in (False,True)]]))
 """
-        baseline = subprocess.run([sys.executable, "-B", "-c", script], cwd=FEATURE_BASE,
+        baseline = subprocess.run([sys.executable, "-B", "-c", script], cwd=base,
                                   input=json.dumps([SINGLE, GROUP, SOURCE]).encode("ascii"),
                                   capture_output=True, check=True, env=dict(os.environ, PYTHONPATH=""))
         expected_group, singles = json.loads(baseline.stdout)
-        for extra in ({}, {"filter_variants": [{}]}, {"filter_variants": [FILM_DEFAULTS]}):
+        for extra in ({}, {"filter_variants": [{}]}, {"filter_variants": [explicit]}):
             with self.subTest(extra=extra), patch("stage2_web.stage9_jobs.datetime") as clock, patch(
                     "stage2_web.stage9_jobs.uuid4", side_effect=[SimpleNamespace(hex=str(i)*32) for i in range(7)]):
                 clock.now.return_value.isoformat.return_value = "timestamp"
-                self.assertEqual(_group_plan(dict(GROUP, **extra), SOURCE), expected_group)
+                self.assertEqual(json.dumps(_group_plan(dict(GROUP, **extra), SOURCE)), json.dumps(expected_group))
             self.assertEqual(expand_group_payload(dict(GROUP, **extra)), [GROUP])
         for features, expected in zip((False, True), singles):
-            defaults = dict(FILM_DEFAULTS, feature_sources=["hidden"] if features else [])
+            defaults = dict(explicit)
+            if not features and "feature_sources" in defaults:
+                defaults["feature_sources"] = []
             for extra in ({}, defaults):
-                self.assertEqual(_settings(dict(SINGLE, features=features, **extra), SOURCE), expected)
+                params = _settings(dict(SINGLE, features=features, **extra), SOURCE)
+                self.assertEqual(json.dumps(params), json.dumps(expected))
+
+    @unittest.skipUnless((FEATURE_BASE / "stage2_web/stage9_jobs.py").is_file(), "기준 커밋 사본이 필요합니다.")
+    def test_feature_defaults_against_calibration_base(self):
+        self._assert_default_requests_match(FEATURE_BASE, FILM_DEFAULTS)
+
+    @unittest.skipUnless((INJECTION_BASE / "stage2_web/stage9_jobs.py").is_file(), "기준 커밋 사본이 필요합니다.")
+    def test_injection_defaults_against_feature_base(self):
+        self._assert_default_requests_match(INJECTION_BASE, {"injection": "film"})
+
+    def test_single_injection_options(self):
+        for mode in ("frozen", "joint"):
+            request = dict(SINGLE, mode=mode, features=True, warmup=0)
+            default = _settings(request, SOURCE)
+            for value in INJECTION_MODES[1:]:
+                with self.subTest(mode=mode, value=value):
+                    self.assertEqual(_settings(dict(request, injection=value), SOURCE), dict(default, injection=value))
+                    with self.assertRaisesRegex(ValueError, "전달 방식"):
+                        _settings(dict(request, features=False, injection=value), SOURCE)
+        with self.assertRaisesRegex(ValueError, "injection"):
+            _settings(dict(SINGLE, features=True, injection="other"), SOURCE)
+
+    def test_injection_variants_share_sensor_across_methods(self):
+        supplied = [dict(feature_sources=[source], injection=mode)
+                    for source, mode in product(("hidden", "oracle_vector"), INJECTION_MODES)]
+        payload = dict(GROUP, methods=["c7", "c4", "c5"], filter_variants=supplied, seed=[11, 12, 13], name="긴" * 100)
+        entries = expand_group_payload(payload)
+        self.assertEqual(len(entries), 3)
+        for seed, entry in zip((11, 12, 13), entries, strict=True):
+            group = _group_plan(entry, SOURCE)
+            jobs = group["jobs"]
+            self.assertEqual(group["filter_variants"], INJECTION_VARIANTS)
+            self.assertEqual([j["method"] for j in jobs], ["c2", "c4"] + ["c5"] * 8 + ["c7"] * 8)
+            self.assertEqual([j["depends_on"] for j in jobs[1:]], [jobs[0]["id"]] * 17)
+            sensor_options = {} if seed == 11 else {"seed": seed}
+            for job in jobs[:2]:
+                self.assertEqual(option_fields(job["request"]), sensor_options)
+            for variant, job in zip(INJECTION_VARIANTS * 2, jobs[2:], strict=True):
+                self.assertEqual(option_fields(job["request"]), {**sensor_options, **variant})
+                self.assertLessEqual(len(job["name"]), 100)
+                labels = {"shift": "이동", "gain_scale": "이득 배율", "attention": "어텐션"}
+                if "injection" in variant:
+                    suffix = "전달 " + labels[variant["injection"]]
+                    if "feature_sources" in variant:
+                        suffix = "특징 참값 벡터 · " + suffix + " · 진단용"
+                    self.assertTrue(job["name"].endswith(suffix), job["name"])
+                else:
+                    self.assertNotIn("전달 ", job["name"])
+
+    def test_injection_filter_count_limit(self):
+        variants = [dict(v, feature_norm=norm) for v, norm in product(INJECTION_VARIANTS, ("legacy", "spread"))]
+        payload = dict(GROUP, methods=["c5", "c7"], filter_variants=variants)
+        jobs = _group_plan(payload, SOURCE)["jobs"]
+        self.assertEqual(len([j for j in jobs if j["method"] != "c2"]), 32)
+        with self.assertRaisesRegex(ValueError, "32개"):
+            _group_plan(dict(payload, methods=["c4", "c5", "c7"]), SOURCE)
 
     def test_single_features_and_batch_shape(self):
         options = {"feature_sources": ["physical", "hidden"], "feature_norm": "spread"}
@@ -242,6 +304,9 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
                     dict(filter_variants=[{"feature_sources": ["physical", "hidden"]},
                                           {"feature_sources": ["hidden", "physical"]}]),
                     dict(filter_variants=[{"seed": 12}]), dict(feature_sources=["hidden"]),
+                    dict(injection="film"), dict(injection="attention"), dict(filter_variants=[{}, {"injection": "film"}]),
+                    dict(methods=["c4"], filter_variants=[{"injection": "attention"}]),
+                    dict(filter_variants=[{"injection": "other"}]),
                     dict(methods=["c4"], filter_variants=SIX_VARIANTS),
                     dict(batch=1, filter_variants=SIX_VARIANTS),
                 ]
@@ -252,14 +317,16 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
                     error.exception.close()
                     self.assertFalse(store.training.groups)
                     self.assertFalse(store.training.records)
-                film = dict(GROUP, methods=["c4", "c5"], seed=[11, 12, 13], filter_variants=SIX_VARIANTS,
+                film = dict(GROUP, methods=["c4", "c5"], seed=[11, 12, 13], filter_variants=INJECTION_VARIANTS,
                             request_id="4" * 32)
+                filters = post("/expand", dict(film, methods=["c5"]))[1]["groups"]
+                self.assertEqual([(r["filter_count"], r["method_counts"]) for r in filters], [(8, {"c5": 8})] * 3)
                 proposed = post("/expand", film)[1]["groups"]
                 self.assertEqual(len(proposed), 3)
                 for row in proposed:
-                    self.assertEqual(row["filter_count"], 7)
-                    self.assertEqual(row["method_counts"], {"c4": 1, "c5": 6})
-                    self.assertEqual(row["filter_variants"], SIX_VARIANTS)
+                    self.assertEqual(row["filter_count"], 9)
+                    self.assertEqual(row["method_counts"], {"c4": 1, "c5": 8})
+                    self.assertEqual(row["filter_variants"], INJECTION_VARIANTS)
                 self.assertFalse(store.training.groups)
                 response = post("", film)[1]
                 self.assertEqual(response["count"], 3)

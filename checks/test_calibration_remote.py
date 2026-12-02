@@ -67,6 +67,9 @@ class RemoteOptions(unittest.TestCase):
                 params.update(methods=pinned["methods"], profile=pinned["profile"])
             body = dict(kind=spec["kind"], target_node_id=spec["target_node_id"], params=params)
             self.assertEqual(training_spec.snapshot(runtime, body), spec)
+            defaults = {"injection": "film"} if spec["kind"] == "train_single" else {
+                "filter_variants": [{"injection": "film"}]}
+            self.assertEqual(training_spec.snapshot(runtime, dict(body, params=dict(params, **defaults))), spec)
             params.update(DEFAULTS)
             self.assertEqual(training_spec.snapshot(runtime, body), spec)
             if spec["kind"] == "train_single":
@@ -83,10 +86,22 @@ class RemoteOptions(unittest.TestCase):
                 cfg = training_spec.snapshot(runtime, body)["params"]["training"]
                 self.assertEqual(cfg["feature_sources"], ["hidden", "physical"])
                 self.assertNotIn("feature_norm", cfg)
+                params["injection"] = "film"
+                self.assertEqual(training_spec.snapshot(runtime, body)["params"]["training"], cfg)
+                for injection in ("shift", "gain_scale", "attention"):
+                    params["injection"] = injection
+                    frozen = training_spec.snapshot(runtime, body)
+                    self.assertEqual(frozen["params"]["training"], dict(cfg, injection=injection))
+                params.pop("injection")
             else:
                 params["filter_variants"] = [{"feature_sources": ["hidden"]}, {"feature_sources": ["physical", "hidden"]}]
                 cfg = training_spec.snapshot(runtime, body)["params"]["training"]
                 self.assertEqual(cfg["filter_variants"], [{}, {"feature_sources": ["hidden", "physical"]}])
+                params["filter_variants"] = [{"injection": "film"},
+                                             {"feature_sources": ["physical", "hidden"], "injection": "gain_scale"}]
+                cfg = training_spec.snapshot(runtime, body)["params"]["training"]
+                self.assertEqual(cfg["filter_variants"], [{}, {"feature_sources": ["hidden", "physical"],
+                                                               "injection": "gain_scale"}])
                 params["filter_variants"] = [{"feature_sources": ["hidden"], "feature_norm": "legacy"}]
                 self.assertNotIn("filter_variants", training_spec.snapshot(runtime, body)["params"]["training"])
             roll = {"feature_control": "batch_roll"}
@@ -113,6 +128,13 @@ class RemoteOptions(unittest.TestCase):
         group["params"]["training"]["batch"] = 2
         variants = [{}, {"feature_sources": ["hidden", "physical"], "feature_control": "batch_roll"},
                     {"feature_sources": ["oracle_vector"], "feature_norm": "spread"}]
+        for injection in ("shift", "gain_scale", "attention"):
+            variant = {"injection": injection}
+            for spec, edits in ((single, variant), (group, {"filter_variants": [{}, variant]})):
+                valid = deepcopy(spec)
+                valid["params"]["training"].update(edits)
+                with self.subTest(injection=injection, kind=spec["kind"]):
+                    self.assertEqual(jobs.validate_spec(valid), valid)
         for spec, edits in ((single, variants[1]), (group, {"filter_variants": variants})):
             valid = deepcopy(spec)
             valid["params"]["training"].update(edits)
@@ -120,12 +142,15 @@ class RemoteOptions(unittest.TestCase):
         malformed = [{"feature_sources": ["hidden"]}, {"feature_control": "none"}, {"feature_norm": "legacy"},
                      {"feature_sources": []}, {"feature_sources": ["physical", "hidden"]},
                      {"feature_sources": ["window", "window"]}, {"feature_sources": [["window"]]},
-                     {"feature_control": ["batch_roll"]}, {"feature_norm": "other"}]
+                     {"feature_control": ["batch_roll"]}, {"feature_norm": "other"},
+                     {"injection": "film"}, {"injection": "unknown"}, {"injection": ["shift"]}]
         bad_single = [*malformed, {"filter_variants": variants}, {"features": False, **variants[1]},
                       {"batch": 1, "feature_control": "batch_roll"}]
         bad_group = [{"filter_variants": [v]} for v in malformed]
         bad_group += [{"filter_variants": v} for v in ([{}], [], [variants[1], variants[1]], [{"seed": 12}])]
-        bad_group += [variants[1], {"batch": 1, "filter_variants": variants}]
+        bad_single.append({"features": False, "injection": "attention"})
+        bad_group += [variants[1], {"batch": 1, "filter_variants": variants}, {"injection": "shift"},
+                      {"filter_variants": [{}, {"injection": "film"}]}]
         for spec, bad_edits in ((single, bad_single), (group, bad_group)):
             for edits in bad_edits:
                 bad = deepcopy(spec)
@@ -133,9 +158,10 @@ class RemoteOptions(unittest.TestCase):
                 with self.subTest(kind=spec["kind"], edits=edits), self.assertRaises(ClusterError):
                     jobs.validate_spec(bad)
         group["params"].update(methods=["c4"])
-        group["params"]["training"]["filter_variants"] = variants
-        with self.assertRaises(ClusterError):
-            jobs.validate_spec(group)
+        for options in (variants, [{"injection": "attention"}]):
+            group["params"]["training"]["filter_variants"] = options
+            with self.subTest(variants=options), self.assertRaises(ClusterError):
+                jobs.validate_spec(group)
 
     def test_older_target(self):
         script = """
@@ -162,7 +188,7 @@ for probe in json.load(sys.stdin):
     else:
         raise AssertionError("old executor accepted an unknown option")
 """
-        for commit in ("6f1b968", "0373150"):
+        for commit in ("6f1b968", "0373150", "ee8906c"):
             base = PROJECT / f".tmp/base-{commit}"
             if not (base / "stage2_web/cluster/training_spec.py").is_file():
                 self.skipTest(f"{commit} 기준 커밋의 사본이 필요합니다.")
@@ -172,7 +198,7 @@ for probe in json.load(sys.stdin):
                 probes.append(dict(spec=spec, accepted=True, digest=row["request_sha256"]))
                 sensor = deepcopy(spec)
                 sensor["params"]["training"]["seed"] = 12
-                probes.append(dict(spec=sensor, accepted=commit == "0373150", digest=jobs.request_digest(sensor)))
+                probes.append(dict(spec=sensor, accepted=commit != "6f1b968", digest=jobs.request_digest(sensor)))
                 filters = deepcopy(spec)
                 cfg = filters["params"]["training"]
                 if spec["kind"] == "train_single":
@@ -180,13 +206,23 @@ for probe in json.load(sys.stdin):
                 else:
                     cfg.update(filter_variants=[{}, {"feature_sources": ["physical"]}])
                 jobs.validate_spec(filters)
-                probes.append(dict(spec=filters, accepted=False))
+                probes.append(dict(spec=filters, accepted=commit == "ee8906c", digest=jobs.request_digest(filters)))
+                if commit == "ee8906c":
+                    for injection in ("shift", "gain_scale", "attention"):
+                        injected = deepcopy(filters)
+                        cfg = injected["params"]["training"]
+                        if spec["kind"] == "train_single":
+                            cfg["injection"] = injection
+                        else:
+                            cfg["filter_variants"] = [{}, {"injection": injection}]
+                        jobs.validate_spec(injected)
+                        probes.append(dict(spec=injected, accepted=False))
                 affine = deepcopy(filters)
                 cfg = affine["params"]["training"]
                 cfg.pop("feature_sources" if spec["kind"] == "train_single" else "filter_variants")
                 cfg["gyro_nn"] = "affine"
                 jobs.validate_spec(affine)
-                probes.append(dict(spec=affine, accepted=False))
+                probes.append(dict(spec=affine, accepted=commit == "ee8906c", digest=jobs.request_digest(affine)))
             proc = subprocess.run([sys.executable, "-B", "-c", script], cwd=base,
                                   env={**os.environ, "PYTHONPATH": "", "PYTHONUTF8": "1"},
                                   input=json.dumps(probes).encode(), capture_output=True)
@@ -227,20 +263,22 @@ class RemoteWorkers(unittest.TestCase):
 
     def test_group_worker_requests(self):
         attempt = self.harness.attempt(group=["c3", "c4", "c5", "c7"])
-        variants = [{}, {"feature_sources": ["oracle_vector"], "feature_norm": "spread"}]
+        variants = [{}, {"injection": "shift"}, {"injection": "gain_scale"},
+                    {"feature_sources": ["oracle_vector"], "feature_norm": "spread", "injection": "attention"}]
         attempt["spec"]["params"]["training"].update(filter_variants=variants, **OPTS)
         record = self.run_attempt(attempt)
         children = record["jobs"]
-        expected_methods = ["c2", "c3", "c4", "c5", "c5", "c7", "c7"]
+        expected_methods = ["c2", "c3", "c4"] + ["c5"] * len(variants) + ["c7"] * len(variants)
         self.assertEqual([child["method"] for child in children], expected_methods)
         self.assertEqual(record["filter_variants"], variants)
         parent = children[0]
         checkpoint = self.harness.runtime.training.output / parent["id"] / "pretrain_selected.pt"
-        for child, variant in zip(children, [{}, {}, {}, *variants, *variants]):
+        for child, variant in zip(children, [{}, {}, {}, *variants, *variants], strict=True):
             worker = json.loads((self.harness.runtime.training.folder / child["id"] / "worker.json").read_bytes())
             request = worker["request"]
             expected = {"seed": OPTS["seed"]} if child["method"] == "c3" else dict(OPTS, **variant)
             self.assertEqual(option_fields(request), expected)
+            self.assertEqual("injection" in request, "injection" in variant)
             if child["method"] in ("c4", "c5", "c7"):
                 self.assertEqual(child["depends_on"], parent["id"])
                 self.assertEqual(Path(worker["pretrained_path"]), checkpoint)
@@ -271,7 +309,7 @@ class RemoteWorkers(unittest.TestCase):
 
     def test_single_filter_worker_request(self):
         attempt = self.harness.attempt()
-        options = dict(gyro_nn="affine", feature_sources=["window", "physical"])
+        options = dict(gyro_nn="affine", feature_sources=["window", "physical"], injection="attention")
         attempt["spec"]["params"]["training"].update(mode="frozen", features=True, pretrain_updates=1, **options)
         record = self.run_attempt(attempt)
         self.assertEqual(self.worker_options(record["id"]), options)

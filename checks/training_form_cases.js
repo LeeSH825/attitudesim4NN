@@ -16,7 +16,7 @@ async function test(page) {
   const expanded = [], jobs = [], singles = [], postedGroups = [];
   const peerJob = {job_id:"e".repeat(32), kind:"train_group", issuer_node_id:"self", target_node_id:"peer",
     spec:{params:{name:"공유 센서 비교", methods:["c5"], training:{filter_variants:[
-      {}, {feature_sources:["hidden","oracle_vector"], feature_control:"batch_roll", feature_norm:"spread"}]}}},
+      {}, {feature_sources:["hidden","oracle_vector"], feature_control:"batch_roll", feature_norm:"spread", injection:"attention"}]}}},
     request_sha256:"f".repeat(64), status:"failed", current_attempt:1, events:[],
     attempts:[{number:1, attempt_id:"1".repeat(32), node_id:"peer", fence:1, state:"failed", reason:"unsupported_spec"}]};
   let groupDone = false;
@@ -30,7 +30,7 @@ async function test(page) {
       body:'<div id="fw-training"></div><div id="filter-training-groups"></div><div id="cluster-nodes"></div>'});
     if (url === "/api/stage9") data = {sources:[source], jobs:[]};
     else if (url === "/api/stage9/options") data = {defaults:{
-      gyro_nn:"legacy", mag_nn:"legacy", seed:11, feature_sources:null, feature_control:"none", feature_norm:"legacy"}};
+      gyro_nn:"legacy", mag_nn:"legacy", seed:11, feature_sources:null, feature_control:"none", feature_norm:"legacy", injection:"film"}};
     else if (url === "/api/stage9/sources") data = {sources:[source]};
     else if (url === "/api/stage9/source") data = source;
     else if (url === "/api/stage9/jobs" && payload) {
@@ -55,7 +55,7 @@ async function test(page) {
       postedGroups.push(payload);
       data = Array.isArray(payload.seed) ? {count:2, groups:[{id:"one"},{id:"two"}]} : {id:"one"};
     } else if (url === "/api/stage9/groups/view") {
-      const variant = {feature_sources:["oracle_vector"], feature_control:"batch_roll"};
+      const variant = {feature_sources:["oracle_vector"], feature_control:"batch_roll", injection:"shift"};
       data = {id:"view", name:"공유 센서", methods:["c4","c5"], source, profile:"p", filter_variants:[{}, variant], jobs:[
         {method:"c2", request:{}, status:"done"}, {method:"c4", request:{}, status:"done"},
         {method:"c5", request:{features:true}, status:"done"},
@@ -123,6 +123,15 @@ async function test(page) {
   assert.equal(singles[2].seed, 12);
   assert.equal(singles[2].gyro_nn, "affine");
   assert.equal(singles[2].pretrained_sha256, old.checkpoint_sha256);
+  const injections = ["film", "shift", "gain_scale", "attention"];
+  assert.deepEqual(await input("injection").locator("option").allTextContents(),
+    ["FiLM: 배율과 이동 (기존)", "이동만", "이득 배율", "어텐션: 최근 32초 특징"]);
+  assert.equal(await input("injection").inputValue(), "film");
+  for (const injection of injections.slice(1)) {
+    await input("injection").selectOption(injection);
+    await sendSingle();
+    assert.deepEqual(singles.at(-1), {...singles[2], injection});
+  }
   const feature = value => form.locator(`[name=feature_sources][value=${value}]`);
   await feature("hidden").uncheck();
   assert(await form.locator("[type=submit]").isDisabled());
@@ -140,19 +149,20 @@ async function test(page) {
   await input("batch").fill("4");
   await sendSingle();
   assert.deepEqual(singles.at(-1), {...singles[2], batch:4, feature_sources:["physical","oracle_vector"],
-    feature_norm:"spread", feature_control:"batch_roll"});
+    feature_norm:"spread", feature_control:"batch_roll", injection:"attention"});
   const [filterLabel, reportName, reportOptions] = await page.evaluate(request => {
     const run = {kind:"gain", sensor_nn:true, features:true, options:request};
     return [Stage9Training.methodLabel(run), Stage9Training.methodLabel(run, false), Stage9Training.optionLabel(run, true)];
   }, singles.at(-1));
   for (const label of [filterLabel, reportOptions]) {
-    assert.match(label, /특징 물리량\+참값 벡터.*대조군 다른 창.*정규화 창 전체.*진단용/);
+    assert.match(label, /특징 물리량\+참값 벡터.*대조군 다른 창.*정규화 창 전체.*전달 어텐션.*진단용/);
   }
   assert.match(reportName, /FiLM · 진단용/);
-  assert.match(await page.locator('#fw-training [data-role="progress"]').innerText(), /진단용/);
-  assert.match(await page.locator('#fw-training [name="job"] option:checked').innerText(), /진단용/);
+  assert.match(await page.locator('#fw-training [data-role="progress"]').innerText(), /전달 어텐션.*진단용/);
+  assert.match(await page.locator('#fw-training [name="job"] option:checked').innerText(), /전달 어텐션.*진단용/);
   await input("features").selectOption("off");
   assert(await feature("physical").isHidden());
+  assert(await input("injection").isHidden() && await input("injection").isDisabled());
   await sendSingle();
   assert.deepEqual(singles.at(-1), {...singles[2], batch:4, features:false});
   await input("mode").selectOption("raw");
@@ -210,6 +220,16 @@ async function test(page) {
     assert(await start.isDisabled());
     assert.match(await plan.innerText(), reason);
   }
+  const injectionBox = key => page.locator(`#ft-injection input[value=${key}]`);
+  assert.deepEqual(await page.locator("#ft-injection input:checked").evaluateAll(nodes => nodes.map(n => n.value)), ["film"]);
+  await injectionBox("film").uncheck();
+  await blocked(/전달 방식을 하나 이상 선택하세요/);
+  await injectionBox("shift").check();
+  await method("c5").uncheck();
+  await blocked(/FiLM/);
+  await method("c5").check();
+  await injectionBox("shift").uncheck();
+  await injectionBox("film").check();
   await removeRow(0);
   await blocked(/전달 특징/);
   await addRow();
@@ -247,8 +267,12 @@ async function test(page) {
   await method("c7").check();
   await blocked(/최대 32개/);
   assert.match(await plan.innerText(), /필터 학습 33개/);
-  await removeRow(3);
   await normBox("spread").uncheck();
+  await injectionBox("attention").check();
+  await blocked(/최대 32개/);
+  assert.match(await plan.innerText(), /필터 학습 33개/);
+  await injectionBox("attention").uncheck();
+  await removeRow(3);
   await method("c7").uncheck();
   await seeds.fill("11, 12, 13");
   assert.match(await plan.innerText(), /묶음 3개.*묶음마다 필터 학습 7개 = C4 1 \+ C5 6/);
@@ -263,7 +287,7 @@ async function test(page) {
   assert.deepEqual(local.seed, [11,12,13]);
   assert.deepEqual(expanded.at(-1), local);
   await openGroup();
-  await seeds.fill("12, 13");
+  await seeds.fill("11, 12, 13");
   await page.locator("#ft-none").click();
   await method("c5").check();
   await addRow();
@@ -277,6 +301,8 @@ async function test(page) {
   await page.locator("#ft-batch").fill("5");
   assert(await start.isEnabled());
   await controlBox("batch_roll").uncheck();
+  for (const injection of injections.slice(1)) await injectionBox(injection).check();
+  assert.match(await plan.innerText(), /묶음 3개.*묶음마다 필터 학습 8개 = C5 8/);
   await page.locator('#ft-form [name="cluster_target"]').selectOption("peer");
   await start.click();
   const dialog = page.locator("dialog[open]");
@@ -285,21 +311,27 @@ async function test(page) {
   const confirmation = await dialog.innerText();
   assert.match(confirmation, /묶음 · 시드 12/);
   assert.match(confirmation, /묶음 · 시드 13/);
-  assert.match(confirmation, /필터 학습 2개/);
+  assert.match(confirmation, /필터 학습 8개/);
+  for (const name of ["FiLM", "이동", "이득 배율", "어텐션"]) assert(confirmation.includes("전달 " + name));
   assert.match(confirmation, /참값 벡터.*진단용/);
   assert.equal(jobs.length, 0);
   await dialog.locator('[data-help-key="confirm-submit"]').click();
   await page.waitForFunction(() => location.hash === "#cluster/jobs/remote1");
   assert.deepEqual(expanded[0].seed, [12,13]);
-  assert.deepEqual(jobs.map(j => j.params.seed), [12,13]);
-  assert.deepEqual(jobs.map(j => j.params.source.asset_id), [remoteAsset, remoteAsset]);
-  assert.deepEqual(jobs.map(j => j.params.filter_variants), [
-    [{}, {feature_sources:["oracle_vector"]}], [{}, {feature_sources:["oracle_vector"]}]]);
-  assert.deepEqual(jobs.map(j => j.request_id), ["1".repeat(32), "2".repeat(32)]);
+  assert.deepEqual(jobs.map(j => j.params.seed ?? 11), [11,12,13]);
+  assert.deepEqual(jobs.map(j => j.request_id), ["1".repeat(32), "2".repeat(32), "3".repeat(32)]);
+  const remoteVariants = [{}, {injection:"shift"}, {injection:"gain_scale"}, {injection:"attention"},
+    ...injections.map(value => ({feature_sources:["oracle_vector"], ...(value === "film" ? {} : {injection:value})}))];
+  assert.deepEqual(expanded.at(-1).filter_variants, remoteVariants);
+  for (const job of jobs) {
+    assert.equal(job.params.source.asset_id, remoteAsset);
+    assert(!("injection" in job.params));
+    assert.deepEqual(job.params.filter_variants, remoteVariants);
+  }
   await page.evaluate(() => FilterTrainingGroups.open("group","view"));
   assert.equal(await page.locator("#ft-jobs tr").count(), 4);
   assert.match(await page.locator("#ft-jobs tr").nth(2).innerText(), /c5.*특징 은닉/);
-  assert.match(await page.locator("#ft-jobs tr").nth(3).innerText(), /c5.*참값 벡터.*다른 창.*진단용/);
+  assert.match(await page.locator("#ft-jobs tr").nth(3).innerText(), /c5.*참값 벡터.*다른 창.*전달 이동.*진단용/);
   assert.match(await page.locator("#ft-progress").innerText(), /작업 3개 중 2개 완료/);
   assert(await page.locator("#ft-compare").isHidden());
   groupDone = true;
@@ -310,8 +342,8 @@ async function test(page) {
   await openPeerJob();
   const detail = page.locator("#cluster-nodes section").filter({has:page.getByRole("heading", {name:"공유 센서 비교"})});
   const variantLabels = await detail.locator("ol li").allTextContents();
-  assert.deepEqual(variantLabels, ["특징 은닉 · 대조군 없음 · 정규화 60~70초",
-    "특징 은닉+참값 벡터 · 대조군 다른 창 · 정규화 창 전체 · 진단용"]);
+  assert.deepEqual(variantLabels, ["특징 은닉 · 대조군 없음 · 정규화 60~70초 · 전달 FiLM",
+    "특징 은닉+참값 벡터 · 대조군 다른 창 · 정규화 창 전체 · 전달 어텐션 · 진단용"]);
   assert.match(await detail.locator('[data-help-key="job-state"]').innerText(), /실패/);
   assert.match(await detail.locator('[data-help-key="progress"]').innerText(), /이 노드에서 실행할 수 없는 작업 명세입니다\./);
   peerJob.current_attempt = 2;

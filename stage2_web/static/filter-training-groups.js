@@ -98,7 +98,7 @@ window.FilterTrainingGroups = (() => {
           aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
       <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에는 시드만 적용됩니다.</p>
       <h3>필터 조합</h3>
-      <p class="hint">전달 특징·대조군·정규화는 같은 묶음 안의 FiLM 기법(C5, C7) 학습으로 들어가며 공통 센서를 함께 씁니다.</p>
+      <p class="hint">전달 특징·대조군·정규화·전달 방식은 같은 묶음 안의 FiLM 기법(C5, C7) 학습으로 들어가며 공통 센서를 함께 씁니다.</p>
       <div id="ft-feature-rows"></div>
       <button class="button secondary" type="button" id="ft-feature-add">조합 추가</button>
       <div class="exp-fields">${Object.entries(featureSettings).map(([key, spec]) =>
@@ -146,9 +146,10 @@ window.FilterTrainingGroups = (() => {
     function filterCombinations(chosen) {
       const rows = Array.from(el("feature-rows").children, row => checked(row));
       const controls = checked(el("feature_control")), norms = checked(el("feature_norm"));
+      const injections = checked(el("injection"));
       const variants = [];
       for (const sources of rows) for (const control of controls) for (const norm of norms) {
-        variants.push(sparseVariant(sources, control, norm));
+        for (const injection of injections) variants.push(sparseVariant(sources, control, norm, injection));
       }
       const counts = filterCounts(chosen, variants), total = Object.values(counts).reduce((a, b) => a + b, 0);
       const breakdown = Object.entries(counts).map(([method, count]) => method.toUpperCase() + " " + count).join(" + ");
@@ -158,6 +159,7 @@ window.FilterTrainingGroups = (() => {
       if (!rows.length || rows.some(s => !s.length)) error = "각 줄에서 전달 특징을 하나 이상 선택하세요.";
       else if (new Set(rows.map(s => s.join("+"))).size !== rows.length) error = "같은 전달 특징 조합이 중복되었습니다.";
       else if (!controls.length || !norms.length) error = "대조군과 특징 정규화를 각각 하나 이상 선택하세요.";
+      else if (!injections.length) error = "전달 방식을 하나 이상 선택하세요.";
       else if (nondefault && !chosen.some(filmMethod)) error = "필터 조합을 적용하려면 FiLM 기법(C5, C7)을 선택하세요.";
       else if (total > 32) error = "묶음마다 필터 학습은 최대 32개입니다.";
       else if (controls.includes("batch_roll")) error = batchRollError(info, val("batch"));

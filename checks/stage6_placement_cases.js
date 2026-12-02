@@ -42,7 +42,7 @@ async function run(name) {
   const submit = new Element("button");
   if (name === "result-variants") {
     const root = new Element("main"), controller = new AbortController();
-    const variants = [{}, {feature_sources:["oracle_vector"], feature_norm:"spread"}];
+    const variants = [{}, {feature_sources:["oracle_vector"], feature_norm:"spread", injection:"attention"}];
     const children = ["c2", "c5", "c5", "c7", "c7"].map((method, index) => ({method, local_id:String(index)}));
     const job = {kind:"train_group", job_id:"job", status:"succeeded", attempts:[{result:{children}}],
       spec:{params:{training:{filter_variants:variants}}}};
@@ -54,8 +54,8 @@ async function run(name) {
     assert.deepEqual(rows.map(r => r.children[1].textContent), ["0", "1", "2", "3", "4"]);
     const titles = rows.map(r => r.children[0].textContent);
     assert.deepEqual(titles, [
-      "C2", "C5 · 특징 은닉 · 대조군 없음 · 정규화 60~70초", "C5 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 진단용",
-      "C7 · 특징 은닉 · 대조군 없음 · 정규화 60~70초", "C7 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 진단용"
+      "C2", "C5 · 특징 은닉 · 대조군 없음 · 정규화 60~70초 · 전달 FiLM", "C5 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 전달 어텐션 · 진단용",
+      "C7 · 특징 은닉 · 대조군 없음 · 정규화 60~70초 · 전달 FiLM", "C7 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 전달 어텐션 · 진단용"
     ]);
     return;
   }

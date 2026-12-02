@@ -23,9 +23,12 @@ window.Stage9Training = (() => {
     feature_control:{label:"대조군", short:"대조군", choices:{
       none:["없음", "없음"], batch_roll:["다른 창의 특징으로 바꿔 넣기", "다른 창"]}},
     feature_norm:{label:"특징 정규화", short:"정규화", choices:{
-      legacy:["60~70초 구간 (기존)", "60~70초"], spread:["창 전체 8개 구간", "창 전체"]}}
+      legacy:["60~70초 구간 (기존)", "60~70초"], spread:["창 전체 8개 구간", "창 전체"]}},
+    injection:{label:"전달 방식", short:"전달", choices:{
+      film:["FiLM: 배율과 이동 (기존)", "FiLM"], shift:["이동만", "이동"],
+      gain_scale:["이득 배율", "이득 배율"], attention:["어텐션: 최근 32초 특징", "어텐션"]}}
   };
-  const featureDefaults = {feature_sources:null, feature_control:"none", feature_norm:"legacy"};
+  const featureDefaults = {feature_sources:null, feature_control:"none", feature_norm:"legacy", injection:"film"};
   const oracle = source => source === "oracle_vector" || source === "oracle_magnitude";
   const diagnostic = options => options.feature_control === "batch_roll" || options.feature_sources?.some(oracle);
   const diagnosticNote = "이 모델은 필터 화면에서 쓸 수 없고 평가 도구로 평가합니다.";
@@ -41,11 +44,12 @@ window.Stage9Training = (() => {
       <fieldset class="ft-calibration"><legend>진단용 (참값 사용)</legend>${choices(true)}
         <p class="hint">참값을 쓰므로 평가 도구로만 평가할 수 있습니다.</p></fieldset></div>`;
   }
-  function sparseVariant(selected, control, norm) {
+  function sparseVariant(selected, control, norm, injection = featureDefaults.injection) {
     const options = {};
     if (selected.length !== 1 || selected[0] !== "hidden") options.feature_sources = selected;
     if (control !== featureDefaults.feature_control) options.feature_control = control;
     if (norm !== featureDefaults.feature_norm) options.feature_norm = norm;
+    if (injection !== featureDefaults.injection) options.injection = injection;
     return options;
   }
   function variantLabel(options = {}, defaults = true) {
@@ -162,6 +166,7 @@ window.Stage9Training = (() => {
           <div class="field-grid">${Object.entries(featureSettings).map(([key, spec]) =>
             select(key, spec.label, Object.entries(spec.choices).map(([value, [label]]) =>
               `<option value="${value}">${label}</option>`).join(""))).join("")}</div>
+          <p class="hint">이득 배율은 특징에 따라 이득 행렬의 행과 열을 키우거나 줄입니다. 어텐션은 최근 32초의 특징을 함께 봅니다.</p>
           <p class="hint" data-role="diagnostic-note" hidden>${diagnosticNote}</p>
           <p class="hint" data-role="feature-error" role="status" hidden></p>
         </fieldset>
@@ -202,7 +207,7 @@ window.Stage9Training = (() => {
     }
     function selectedVariant() {
       return sparseVariant(checked(role("feature-settings"), '[name="feature_sources"]:checked'),
-        input("feature_control").value, input("feature_norm").value);
+        input("feature_control").value, input("feature_norm").value, input("injection").value);
     }
     function state() {
       const mode = input("mode").value;
