@@ -105,7 +105,8 @@ def dataset_oracle(node, job_id):
 
 
 FRAME = re.compile(r'File "(?:[^"\r\n]*[\\/])?([^"\\/\r\n]+)", line (\d+), in ([^\s\r\n]+)')
-OS_ERROR = re.compile(r"\b([A-Za-z_]+(?:Error|Exception)): \[(?:WinError|Errno) (\d+)\]([^\r\n]*)")
+# A job or batch record keeps str(exc), which has no class name: "[WinError 5] ...: 'a' -> 'b'".
+OS_ERROR = re.compile(r"(?:\b([A-Za-z_]+(?:Error|Exception)): )?\[(?:WinError|Errno) (\d+)\]([^\r\n]*)")
 
 
 def failure_evidence(error, log_text):
@@ -114,7 +115,7 @@ def failure_evidence(error, log_text):
     os_errors = []
     for kind, number, rest in OS_ERROR.findall(error + "\n" + log_text):
         names = [re.split(r"[\\/]+", quoted.rstrip("\\/"))[-1] for quoted in re.findall(r"'([^'\r\n]*)'", rest)]
-        entry = f"{kind} WinError {number}" + (" " + " -> ".join(n for n in names if n) if names else "")
+        entry = f"{kind or 'OSError'} WinError {number}" + (" " + " -> ".join(n for n in names if n) if names else "")
         if entry not in os_errors:
             os_errors.append(entry)
     evidence = "; ".join(os_errors) + (" | frames " + " < ".join(reversed(frames[-12:])) if frames else "")
@@ -130,10 +131,14 @@ def completed(node, path):
             key = path.rsplit("/", 1)[-1]
             folder = node.state / "runtime" / ("stage9" if path.startswith("/api/stage9/") else "jobs") / key
             log = folder / "worker.log"
+            if path.startswith("/api/batches/") and not log.is_file():
+                # A batch runs its members as jobs; the newest member log holds the failing frames.
+                logs = sorted((node.state / "runtime" / "jobs").glob("*/worker.log"), key=lambda f: f.stat().st_mtime)
+                log = logs[-1] if logs else log
             tail = log.read_bytes()[-16384:].decode("utf-8", "replace") if log.is_file() else ""
             # Retain exception types and OS return codes only, including worker startup failures.
             diagnostic = str(record.get("error", "")) + "\n" + tail
-            causes = re.findall(r"\b[A-Za-z_]+(?:Error|Exception)\b|WinError \d+|코드 -?\d+", diagnostic)
+            causes = re.findall(r"WinError \d+|\b[A-Za-z_]+(?:Error|Exception)\b|코드 -?\d+", diagnostic)
             evidence = failure_evidence(str(record.get("error", "")), tail)
             raise AssertionError(f"{node.number}번 로컬 작업 상태 {record['status']} ({', '.join(causes)})"
                                  + (f" [{evidence}]" if evidence else ""))
