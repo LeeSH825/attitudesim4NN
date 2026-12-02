@@ -174,21 +174,36 @@ def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=Tru
 class _GyroAffineFit:
     """창별 회귀 모멘트와 보정 척도 계산에 필요한 축약 표본을 보관한다."""
 
+    block_s = 100
+
     def __init__(self):
         self.design = []
         self.response = []
+        self.raw_sums = []
+        self.true_sums = []
+        self.counts = []
         self.raw_subset = []
         self.raw_blocks = []
         self.true_blocks = []
-        self.diff_sum = np.zeros(3)
-        self.count = 0
 
     def add(self, gyro, truth):
-        x = np.column_stack((truth, np.ones(len(truth))))
-        self.design.append(x.T @ x)
-        self.response.append(x.T @ gyro)
-        self.diff_sum += (gyro - truth).sum(axis=0)
-        self.count += len(gyro)
+        design = np.zeros((3, 3))
+        response = np.zeros((3, 3))
+        block_samples = min(self.block_s * SENSOR_NN_GYRO_HZ, len(gyro))
+        for start in range(0, len(gyro) - block_samples + 1, block_samples):
+            block = slice(start, start + block_samples)
+            # 첫 표본을 먼저 빼면 일정한 구간의 중심화 결과가 정확히 0이다.
+            x = truth[block] - truth[start]
+            y = gyro[block] - gyro[start]
+            x -= x.mean(axis=0)
+            y -= y.mean(axis=0)
+            design += x.T @ x
+            response += x.T @ y
+        self.design.append(design)
+        self.response.append(response)
+        self.raw_sums.append(gyro.sum(axis=0))
+        self.true_sums.append(truth.sum(axis=0))
+        self.counts.append(len(gyro))
         self.raw_subset.append(gyro[::10].copy())
         n = len(gyro) // 600 * 600
         self.raw_blocks.append(gyro[:n].reshape(-1, 600, 3).mean(axis=1))
@@ -198,23 +213,32 @@ class _GyroAffineFit:
         G = len(self.design)
         design, response = np.stack(self.design), np.stack(self.response)
         A = design.sum(axis=0)
+        raw_sums, true_sums = np.stack(self.raw_sums), np.stack(self.true_sums)
+        counts = np.asarray(self.counts)
+        total = counts.sum()
         # 축 단위의 차이로 회전 부족을 오판하지 않도록 열의 길이를 맞춰 계수를 센다.
         lengths = np.sqrt(np.maximum(A.diagonal(), 0))
         lengths[lengths == 0] = 1
         rank = np.linalg.matrix_rank(A / lengths[:, None] / lengths)
-        fallback = G < 2 or rank < 4
+        fallback = G < 2 or rank < 3
         S_se, b_se = [[None] * 3 for _ in range(3)], [None] * 3
         if not fallback:
             beta = np.linalg.solve(A, response.sum(axis=0))
-            S, b = beta[:3].T, beta[3]
+            S = beta.T
+            offsets = raw_sums - true_sums @ beta
             scores = response - design @ beta
-            # 창의 점수에 A의 역행렬을 적용한 뒤 대각 분산만 합한다.
-            influence = np.linalg.solve(A, scores.transpose(1, 0, 2).reshape(4, -1))
-            se = np.sqrt((influence.reshape(4, G, 3)**2).sum(axis=1) * G / (G - 1))
-            S_se, b_se = se[:3].T.tolist(), se[3].tolist()
-            fallback = bool(np.any(np.diag(se[:3]) > 0.001))
+            influence = np.linalg.solve(A, scores.transpose(1, 0, 2).reshape(3, -1))
+            correction = G / (G - 1)
+            se = np.sqrt((influence.reshape(3, G, 3)**2).sum(axis=1) * correction).T
+            # 대체 여부와 별개로 시도한 회귀의 표준오차를 기록한다.
+            residual_sums = offsets - counts[:, None] * (offsets.sum(axis=0) / total)
+            S_se = se.tolist()
+            b_se = (np.sqrt((residual_sums**2).sum(axis=0) * correction) / total).tolist()
+            fallback = bool(np.any(np.diag(se) > 0.001))
         if fallback:
-            S, b = np.eye(3), self.diff_sum / self.count
+            S = np.eye(3)
+            offsets = raw_sums - true_sums
+        b = offsets.sum(axis=0) / total
         inverse = np.linalg.inv(S)
         u = (np.concatenate(self.raw_subset) - b) @ inverse.T
         scale = 1.4826 * np.median(np.abs(u - np.median(u, axis=0)), axis=0)
@@ -226,7 +250,8 @@ class _GyroAffineFit:
         return {"gyro_nn": gyro_nn, "gyro_S": S.tolist(), "gyro_b": b.tolist(),
                 "gyro_S_inv": inverse.tolist(), "gyro_S_se": S_se, "gyro_b_se": b_se,
                 "gyro_affine_fallback": fallback, "gyro_u_scale": scale.clip(1e-6).tolist(),
-                "gyro_u_cap": cap.clip(1e-9).tolist(), "gyro_affine_windows": G}
+                "gyro_u_cap": cap.clip(1e-9).tolist(), "gyro_affine_windows": G,
+                "gyro_affine_block_s": self.block_s}
 
 
 def fit_norm(ds, *, gyro_nn="legacy"):

@@ -14,7 +14,7 @@ from srcs.filters.sensor_nn_mekf import sensor_chunk
 from srcs.filters.split_filter import run_split
 from srcs.filters.split_gain import build_gain
 from srcs.sensors.calibration import build_sensor
-from srcs.training.data import TrainingData, fit_norm, make_batch
+from srcs.training.data import TrainingData, _GyroAffineFit, fit_norm, make_batch
 from srcs.training.gain import make_optimizers, train_round, training_schedule
 from srcs.training.sensors import direction_loss, loss_scales, pretrain_sensor, refit_context, sensor_outputs
 
@@ -38,36 +38,97 @@ class CalibrationMath(unittest.TestCase):
         return build_sensor(norm)
 
     def test_regression_and_scales(self):
-        ds = self.ds
+        for duration in (80, 120, 220):
+            with self.subTest(window_s=duration):
+                ds = self.ds
+                if duration != ds.window_s:
+                    path = make_dataset(Path(self.directory.name) / f"window-{duration}", duration=duration)
+                    ds = TrainingData(path, PROFILE)
+                self.check_regression_and_scales(ds)
+
+    def check_regression_and_scales(self, ds):
         with patch.object(ds, "window", wraps=ds.window) as read:
             fitted = fit_norm(ds, gyro_nn="affine_cnn")
         self.assertEqual([args.args[0] for args in read.call_args_list], ds.ids("TRAIN"))
-        self.assertEqual(fitted, {**self.affine, "gyro_nn": "affine_cnn"})
+        if ds is self.ds:
+            self.assertEqual(fitted, {**self.affine, "gyro_nn": "affine_cnn"})
         self.assertFalse(fitted["gyro_affine_fallback"])
         self.assertEqual(fitted["gyro_affine_windows"], 4)
+        self.assertEqual(fitted["gyro_affine_block_s"], 100)
+        self.assertNotIn("gyro_affine_block_s", self.norm)
         np.testing.assert_allclose(fitted["gyro_S"], GYRO_S, atol=2e-5)
         np.testing.assert_allclose(fitted["gyro_b"], GYRO_B, atol=2e-7)
         windows = [ds.window(i) for i in ds.ids("TRAIN")]
         true = [w["gyro_true_rad_s"] for w in windows]
         raw = [w["gyro_raw_rad_s"] for w in windows]
-        design = [np.column_stack((w, np.ones(len(w)))) for w in true]
+
+        def centered(values):
+            length = min(1000, len(values))
+            blocks = values[:len(values) // length * length].reshape(-1, length, 3)
+            return (blocks - blocks.mean(axis=1, keepdims=True)).reshape(-1, 3)
+
+        design = [centered(w) for w in true]
+        response = [centered(g) for g in raw]
         x = np.concatenate(design)
-        beta = np.linalg.lstsq(x, np.concatenate(raw), rcond=None)[0]
+        beta = np.linalg.lstsq(x, np.concatenate(response), rcond=None)[0]
+        np.testing.assert_allclose(fitted["gyro_S"], beta.T, atol=1e-12, rtol=0)
         inverse = np.linalg.inv(x.T @ x)
-        score = np.stack([a.T @ (b - a @ beta) for a, b in zip(design, raw)])
+        score = np.stack([a.T @ (y - a @ beta) for a, y in zip(design, response)])
         for axis in range(3):
             h = score[:, :, axis]
             cov = inverse @ (h.T @ h) @ inverse.T * len(h) / (len(h) - 1)
-            se = np.sqrt(np.diag(cov))
-            np.testing.assert_allclose(fitted["gyro_S_se"][axis], se[:3], atol=1e-12)
-            self.assertAlmostEqual(fitted["gyro_b_se"][axis], se[3], places=12)
-        u = [np.linalg.solve(beta[:3].T, (g - beta[3]).T).T for g in raw]
+            np.testing.assert_allclose(fitted["gyro_S_se"][axis], np.sqrt(np.diag(cov)), atol=1e-12, rtol=0)
+        residuals = [g - w @ beta for g, w in zip(raw, true)]
+        b = np.concatenate(residuals).mean(axis=0)
+        cluster_sums = np.stack([(r - b).sum(axis=0) for r in residuals])
+        count = sum(map(len, raw))
+        groups = len(raw)
+        b_se = np.sqrt((cluster_sums**2).sum(axis=0) * groups / (groups - 1)) / count
+        np.testing.assert_allclose(fitted["gyro_b"], b, atol=1e-14, rtol=0)
+        np.testing.assert_allclose(fitted["gyro_b_se"], b_se, atol=1e-14, rtol=0)
+        u = [np.linalg.solve(beta.T, (g - b).T).T for g in raw]
         sample = np.concatenate([g[::10] for g in u])
         mad = np.median(abs(sample - np.median(sample, axis=0)), axis=0)
-        errors = np.concatenate([(g - w).reshape(-1, 600, 3).mean(axis=1) for g, w in zip(u, true)])
+        errors = np.concatenate([(g - w)[:len(w) // 600 * 600].reshape(-1, 600, 3).mean(axis=1)
+                                 for g, w in zip(u, true)])
         np.testing.assert_allclose(fitted["gyro_u_scale"], np.maximum(1.4826 * mad, 1e-6))
         np.testing.assert_allclose(fitted["gyro_u_cap"], np.maximum(3 * errors.std(axis=0), 1e-9))
-        np.testing.assert_allclose(fitted["gyro_S_inv"], np.linalg.inv(beta[:3].T), atol=1e-12)
+        np.testing.assert_allclose(fitted["gyro_S_inv"], np.linalg.inv(beta.T), atol=1e-12)
+
+    def test_slow_bias_during_maneuvers(self):
+        t = (np.arange(3000) + 0.5) / 10
+        maneuvers = 0.02 * np.cos(2 * np.pi * t[:, None] / [20., 25., 10.])
+        fit = _GyroAffineFit()
+        true, raw = [], []
+        for window in range(4):
+            drift = window - 1.5 + (t - 150.) / 300.
+            w = maneuvers.copy()
+            w[:, 0] += 0.04 * drift
+            bias = GYRO_B + drift[:, None] * [0.0006, -0.0003, 0.0001]
+            g = w @ GYRO_S.T + bias
+            fit.add(g, w)
+            true.append(w)
+            raw.append(g)
+        fitted = fit.result("affine")
+        self.assertFalse(fitted["gyro_affine_fallback"])
+        w = np.concatenate(true)
+        intercept_design = np.column_stack((w, np.ones(len(w))))
+        old_beta = np.linalg.lstsq(intercept_design, np.concatenate(raw), rcond=None)[0]
+        tolerance = 0.002
+        self.assertLessEqual(np.max(np.abs(fitted["gyro_S"] - GYRO_S)), tolerance)
+        self.assertGreater(np.max(np.abs(old_beta[:3].T - GYRO_S)), tolerance)
+
+    def test_constant_rotation_within_blocks(self):
+        # 구간 사이에는 세 축의 변화가 있지만 각 구간 안에는 변화가 없다.
+        levels = np.diag([0.013, -0.023, 0.032])
+        fit = _GyroAffineFit()
+        for i in range(3):
+            w = np.repeat(levels[[i, (i + 1) % 3]], 1000, axis=0)
+            fit.add(w @ GYRO_S.T + GYRO_B, w)
+        fitted = fit.result("affine")
+        self.assertTrue(fitted["gyro_affine_fallback"])
+        np.testing.assert_array_equal(fitted["gyro_S"], np.eye(3))
+        self.assertEqual(fitted["gyro_S_se"], [[None] * 3 for _ in range(3)])
 
     def test_low_rotation_fallback(self):
         ds = TrainingData(make_dataset(Path(self.directory.name) / "still", rotating=False), PROFILE)
