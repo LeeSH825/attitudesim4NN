@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sys
 
-from .options import (FEATURE_CONTROLS, FEATURE_NORMS, FEATURE_SOURCES, FIELDS, GYRO_MODES,
+from .options import (FEATURE_CONTROLS, FEATURE_NORMS, FEATURE_SOURCES, FIELDS, GYRO_MODES, INJECTIONS,
                       MAG_MODES, canonical_feature_sources, option_fields)
 
 
@@ -45,13 +45,15 @@ def main():
         sub.add_argument("--mag-nn", choices=MAG_MODES, default=FIELDS["mag_nn"][0], help="자력계 손실 방식")
         if name == "train":
             sub.add_argument("--sensor-nn", action="store_true", help="센서 보정 사용")
-            sub.add_argument("--features", action="store_true", help="센서 특징으로 FiLM 적용")
+            sub.add_argument("--features", action="store_true", help="이득망에 센서 특징 전달")
             sub.add_argument("--feature-sources", type=_parse_sources, default=argparse.SUPPRESS,
                              help=f"전달할 특징을 쉼표로 구분 ({', '.join(FEATURE_SOURCES)})")
             sub.add_argument("--feature-control", choices=FEATURE_CONTROLS, default=argparse.SUPPRESS,
                              help="같은 시각에 특징을 제공할 창 선택")
             sub.add_argument("--feature-norm", choices=FEATURE_NORMS, default=argparse.SUPPRESS,
                              help="특징 정규화 통계를 구할 구간 선택")
+            sub.add_argument("--injection", choices=INJECTIONS, default=argparse.SUPPRESS,
+                             help="투영한 센서 특징을 이득망에 전달하는 방식 (기본 film)")
             sub.add_argument("--joint", action="store_true", help="warmup 이후 센서도 교대 갱신")
             sub.add_argument("--pretrained", type=Path, help="같은 프로파일의 pretrain_selected.pt")
             sub.add_argument("--passes", type=int, default=1, help="전체 TRAIN 반복 수 (기본 %(default)s)")

@@ -18,6 +18,7 @@ from .filter_data import PROJECT_DATASETS, SAMPLES
 
 
 RUNS = STATE_ROOT / "runs"
+INJECTION_LABELS = {"film": "FiLM", "shift": "이동만", "gain_scale": "이득 배율", "attention": "어텐션"}
 
 
 @dataclass(frozen=True)
@@ -171,7 +172,9 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         if recover_width and sensor_nn and selected is None:
             selected = _archived_selection(folder, digest)
         mode = "연계 학습" if joint else ("센서 고정" if sensor_nn else "원시 센서")
-        label = f"Split · {mode}" + (" · FiLM" if features else "")
+        label = f"Split · {mode}"
+        if features:
+            label += " · " + INJECTION_LABELS[options["injection"]]
     else:
         if (saved.get("kind") != "stage9_pretrained_sensor" or not isinstance(saved["sensor"], dict)
                 or saved["config"]["dataset"] != cfg["dataset"]):

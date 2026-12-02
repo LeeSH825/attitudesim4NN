@@ -19,6 +19,7 @@ FEATURE_SOURCES = ("hidden", "calibrator", "window", "physical", "oracle_vector"
 DIAGNOSTIC_SOURCES = frozenset(("oracle_vector", "oracle_magnitude"))
 FEATURE_CONTROLS = ("none", "batch_roll")
 FEATURE_NORMS = ("legacy", "spread")
+INJECTIONS = ("film", "shift", "gain_scale", "attention")
 
 
 def canonical_feature_sources(sources):
@@ -40,9 +41,10 @@ FIELDS = {
     "feature_sources": (None, _sources_valid),
     "feature_control": ("none", _choice(*FEATURE_CONTROLS)),
     "feature_norm": ("legacy", _choice(*FEATURE_NORMS)),
+    "injection": ("film", _choice(*INJECTIONS)),
 }
 
-FEATURE_FIELDS = ("feature_sources", "feature_control", "feature_norm")
+FEATURE_FIELDS = ("feature_sources", "feature_control", "feature_norm", "injection")
 
 
 def _default(name, features):
@@ -96,7 +98,7 @@ def validate_feature_options(options, *, features):
     if features and not values["feature_sources"]:
         raise ValueError("특징을 켜면 feature_sources에 한 종류 이상 필요합니다.")
     if not features and any(not is_default_option(k, values[k], features=False) for k in FEATURE_FIELDS):
-        raise ValueError("특징을 끈 기법에는 전달 특징, 대조군 또는 정규화 옵션을 적용할 수 없습니다.")
+        raise ValueError("특징을 끈 기법에는 전달 특징, 대조군, 정규화 또는 전달 방식 옵션을 적용할 수 없습니다.")
     return values
 
 

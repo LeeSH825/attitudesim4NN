@@ -10,7 +10,7 @@ import numpy as np
 from checks.compare_options_segments import SEGMENTS, current_bounds, partner_ids, roll_lanes, segment_bounds, selection_digest
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
-from srcs.training.options import resolve_options, validate_feature_options
+from srcs.training.options import FEATURE_FIELDS, resolve_options, validate_feature_options
 
 
 METRICS = {
@@ -39,12 +39,14 @@ def _condition(options, features):
             fields.append("feature_control=" + opts["feature_control"])
         if opts["feature_norm"] != "legacy":
             fields.append("feature_norm=" + opts["feature_norm"])
+        if opts["injection"] != "film":
+            fields.append("injection=" + opts["injection"])
     return ", ".join(fields)
 
 
 def _run_condition(run):
     mode = run["method"]
-    features = None if mode in ("sensor", "baseline") else mode.endswith("+FiLM")
+    features = None if mode in ("sensor", "baseline") else "+" in mode
     return _condition(run["options"], features)
 
 
@@ -73,7 +75,7 @@ def _reference_name(reference, method, series):
         return _condition(opts, None)
     if "features" in reference:
         return _condition(opts, reference["features"])
-    if any(k.startswith("feature_") for k in opts):
+    if any(k in FEATURE_FIELDS for k in opts):
         return _condition(opts, True)
     disabled = _condition(opts, False)
     return disabled if disabled in series else _condition(opts, True)
@@ -289,7 +291,7 @@ def make_report(eval_root, reference):
     for group_key, cohort in sorted(cohorts.items()):
         unique = defaultdict(list)
         for run in cohort:
-            unique[(run["method"].removesuffix("+FiLM"), _run_condition(run), run["options"].get("seed"))].append(run)
+            unique[(run["method"].partition("+")[0], _run_condition(run), run["options"].get("seed"))].append(run)
         methods = defaultdict(list)
         baseline = None
         for (method, _, _), runs in unique.items():

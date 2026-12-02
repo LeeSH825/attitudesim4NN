@@ -225,7 +225,7 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
                 group = {**GROUP, **CHOICES}
                 with urlopen(f"http://127.0.0.1:{server.server_port}/api/stage9/options", timeout=15) as response:
                     self.assertEqual(json.load(response), {"defaults": {**config_options({}), **FILM_DEFAULTS,
-                                                                        "feature_sources": None}})
+                                                                        "feature_sources": None, "injection": "film"}})
                 for issue in (dict(seed=list(range(65))), dict(methods=["c3"])):
                     for endpoint in ("", "/expand"):
                         with self.assertRaises(HTTPError) as error:

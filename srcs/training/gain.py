@@ -35,7 +35,7 @@ def training_schedule(train_ids, batch, passes, window_s, *, seed=11):
 
 
 def make_optimizers(gain, sensor=None):
-    """두 가지와 FiLM이 하나의 Adam을 공유한다. 센서는 별도의 Adam을 쓴다."""
+    """두 가지와 특징 경로가 Adam을 공유한다. 센서는 별도의 Adam을 쓴다."""
     opt_gain = torch.optim.Adam(gain.parameters(), lr=1e-3)
     opt_sensor = torch.optim.Adam(sensor.parameters(), lr=1e-4) if sensor is not None else None
     return opt_gain, opt_sensor
@@ -48,7 +48,12 @@ def _gain_parameters(gain, branch):
         if net.gmean.numel():
             layers.append(net.project_g)
         layers.extend((net.project_m, net.mod_g, net.mod_m))
-    return [parameter for layer in layers for parameter in layer.parameters()]
+        if net.injection == "attention":
+            layers.extend((net.query_g, net.key_g, net.value_g, net.query_m, net.key_m, net.value_m))
+    parameters = [parameter for layer in layers for parameter in layer.parameters()]
+    if net.use_context and net.injection == "attention":
+        parameters.extend((net.lag_g, net.lag_m))
+    return parameters
 
 
 def _sensor_outputs(gain, sensor, inputs):
@@ -87,13 +92,13 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
     if joint and (sensor is None or opt_sensor is None):
         raise ValueError("연계 학습에는 센서 모델과 센서 옵티마이저가 필요합니다.")
     if gain.split.use_context and sensor is None:
-        raise ValueError("FiLM에는 특징을 제공하는 센서 모델이 필요합니다.")
+        raise ValueError("특징을 쓰는 이득망에는 센서 모델이 필요합니다.")
     if round_index < 0 or warmup < 0:
         raise ValueError("round_index와 warmup은 음수일 수 없습니다.")
     if state is None:
         initial = gain.initial_state(inputs["qinit"])
     else:
-        initial = restore_split_state(tuple(value.detach() for value in state))
+        initial = restore_split_state(tuple(value.detach() for value in state), gain)
     branch = round_index % 2
     check_loss_scales(scales, mag_nn)
     s0, s1, s2 = scales[:3]

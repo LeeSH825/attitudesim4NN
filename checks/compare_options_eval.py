@@ -231,7 +231,10 @@ def _method(cfg):
     if "sensor_nn" not in cfg:
         return "sensor"
     name = "raw" if not cfg["sensor_nn"] else "joint" if cfg["joint"] else "frozen"
-    return name + ("+FiLM" if cfg["features"] else "")
+    if not cfg["features"]:
+        return name
+    injection = cfg.get("injection", "film")
+    return name + "+" + ("FiLM" if injection == "film" else injection)
 
 
 def _incomplete(out, run):

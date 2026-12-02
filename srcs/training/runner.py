@@ -23,10 +23,12 @@ from .sensors import ATTITUDE_LOSS_SCALE, loss_scales, pretrain_sensor, refit_co
 
 if "." in __package__:
     from ..filters.acquisition import RAW60_SECONDS
+    from ..filters.split_filter import restore_split_state
     from ..filters.split_gain import build_gain
     from ..sensors.calibration import build_sensor
 else:
     from filters.acquisition import RAW60_SECONDS
+    from filters.split_filter import restore_split_state
     from filters.split_gain import build_gain
     from sensors.calibration import build_sensor
 
@@ -273,6 +275,7 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
         state = saved["state"]
         if state is None:
             raise ValueError("재개 체크포인트에 직전 라운드의 필터 상태가 없습니다.")
+        state = restore_split_state(state, gain)
         best_value, best_round = saved["best_value"], saved["best_round"]
         train_pos, val_pos = saved["log_sizes"]
         for opt, weights in zip(optimizers, saved["optimizers"], strict=True):

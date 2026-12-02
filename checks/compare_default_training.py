@@ -26,7 +26,8 @@ def train_copy(dataset, profile, output, shared, explicit_defaults=False):
         train(ds, output / name, True, features, joint, **common, warmup=0, pretrained=shared)
     if explicit_defaults:
         train(ds, output / "explicit_frozen_film", True, True, False, **common, warmup=0, pretrained=shared,
-              options={"feature_sources": ["hidden"], "feature_control": "none", "feature_norm": "legacy"})
+              options={"feature_sources": ["hidden"], "feature_control": "none", "feature_norm": "legacy",
+                       "injection": "film"})
 
 
 def compare_values(left, right, name):

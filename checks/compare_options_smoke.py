@@ -15,7 +15,7 @@ from time import monotonic
 
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.training.artifacts import code_sha256
-from srcs.training.options import FEATURE_SOURCES, GYRO_MODES, MAG_MODES, diagnostic_reason, nondefault_options
+from srcs.training.options import FEATURE_SOURCES, GYRO_MODES, INJECTIONS, MAG_MODES, diagnostic_reason, nondefault_options
 from .compare_options_source import evaluation_source
 
 
@@ -81,8 +81,9 @@ def _verify_models(folder, threads):
         else:
             raise ValueError("웹에서 진단용 실행을 일반 모델로 열었습니다.")
     sensor, gain = stage9_models(run, allow_diagnostic=bool(reason))
-    gyro = torch.linspace(-0.002, 0.004, 480, dtype=torch.float64).reshape(2, 80, 3)
-    mag = torch.linspace(-20., 30., 48, dtype=torch.float64).reshape(2, 8, 3)
+    seconds = 33 if run.options.get("injection") == "attention" else 8
+    gyro = torch.linspace(-0.002, 0.004, 2 * seconds * 10 * 3, dtype=torch.float64).reshape(2, seconds * 10, 3)
+    mag = torch.linspace(-20., 30., 2 * seconds * 3, dtype=torch.float64).reshape(2, seconds, 3)
     with torch.no_grad():
         direct = load_sensor(run.path)
         packet = {"g": gyro, "m": mag}
@@ -184,8 +185,8 @@ def smoke(runtime, collection, profile, out, *, train_windows=8, valid_windows=4
         raise ValueError("스레드, 동시 실행 수, 학습 예산은 양의 정수여야 합니다.")
     if type(valid_windows) is not int or valid_windows < 2:
         raise ValueError("웹 추론 일치 확인을 위해 VALID 창을 두 개 이상 지정하세요.")
-    if suite not in ("calibration", "features"):
-        raise ValueError("실행 확인 묶음은 calibration 또는 features여야 합니다.")
+    if suite not in ("calibration", "features", "injection"):
+        raise ValueError("실행 확인 묶음은 calibration, features 또는 injection이어야 합니다.")
     prepared = evaluation_source(runtime, out, collection=collection,
                                  smoke_subset=dict(train_windows=train_windows, valid_windows=valid_windows))
     source = prepared[3]
@@ -256,21 +257,29 @@ def smoke(runtime, collection, profile, out, *, train_windows=8, valid_windows=4
             rows = list(pool.map(calibration, modes))
         else:
             rows, parents = [], {}
-            for gyro in ("legacy", "affine"):
+            for gyro in (("legacy", "affine") if suite == "features" else ("legacy",)):
                 name = f"{gyro}__sensor"
                 row = dict(case=name, gyro_nn=gyro, mag_nn="legacy", tasks={})
                 parents[gyro] = run_job(out / name, row, "sensor", dict(gyro_nn=gyro))
                 rows.append(row)
 
             def feature_case(case):
-                gyro, sources, control, norm = case
+                gyro, sources, control, norm, injection = case
                 name = "__".join((gyro, "+".join(sources), control, norm))
                 options = dict(gyro_nn=gyro, feature_sources=sources, feature_control=control, feature_norm=norm)
+                if suite == "injection":
+                    name += "__" + injection
+                    options["injection"] = injection
                 row = dict(options, case=name, mag_nn="legacy", tasks={})
                 run_job(out / name, row, "split", options, parent=parents[gyro], features=True)
                 return row
 
-            rows.extend(pool.map(feature_case, FEATURE_CASES))
+            if suite == "features":
+                cases = ((*case, "film") for case in FEATURE_CASES)
+            else:
+                cases = (("legacy", [source], "none", "legacy", injection)
+                         for injection in INJECTIONS for source in ("hidden", "oracle_vector"))
+            rows.extend(pool.map(feature_case, cases))
 
     report = dict(profile=profile, suite=suite, code_sha256=code_sha256(), input_sha256=identity,
                   valid_windows=source["validation_windows"], results=rows)
@@ -293,8 +302,8 @@ def main():
         runpy.run_module("checks.compare_options_eval", run_name="__main__")
         return
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("calibration", "features"), default="calibration",
-                        help="보정 모델 또는 전달 특징의 학습·복원·평가를 확인합니다.")
+    parser.add_argument("--suite", choices=("calibration", "features", "injection"), default="calibration",
+                        help="보정 모델, 전달 특징 또는 전달 방식의 학습·복원·평가를 확인합니다.")
     for name in ("runtime", "collection", "profile", "out"):
         parser.add_argument(f"--{name}", required=True)
     for name, n in (("train-windows", 8), ("valid-windows", 4), ("threads", 2), ("parallel", 1)):

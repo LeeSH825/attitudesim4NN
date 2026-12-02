@@ -16,6 +16,9 @@ else:
     from training.options import checkpoint_features, checkpoint_options, diagnostic_reason, validate_feature_options
 
 
+CONTEXT_SECONDS = 32
+
+
 class SplitGain(NamedTuple):
     g1: torch.Tensor
     g2: torch.Tensor
@@ -50,6 +53,7 @@ class SplitGainNet(nn.Module):
         self.feature_sources = tuple(options["feature_sources"])
         self.feature_norm = options["feature_norm"]
         self.feature_control = options["feature_control"]
+        self.injection = options["injection"]
         self.gyro_nn = options["gyro_nn"]
         self.diagnostic_reason = diagnostic_reason(options)
         if context:
@@ -76,8 +80,18 @@ class SplitGainNet(nn.Module):
                 torch.default_generator.manual_seed(seed + 10000)
                 self.project_g = nn.Linear(ng, 8, **factory_kwargs) if ng else None
                 self.project_m = nn.Linear(nm, 8, **factory_kwargs)
-                self.mod_g = nn.Linear(8, 960, **factory_kwargs)
-                self.mod_m = nn.Linear(16, 960, **factory_kwargs)
+                width = {"film": 960, "shift": 480, "gain_scale": 3, "attention": 960}[self.injection]
+                self.mod_g = nn.Linear(16 if self.injection == "attention" else 8, width, **factory_kwargs)
+                self.mod_m = nn.Linear(8 if self.injection == "gain_scale" else 16, width, **factory_kwargs)
+                if self.injection == "attention":
+                    self.query_g = nn.Linear(36, 16, **factory_kwargs)
+                    self.key_g = nn.Linear(8, 16, **factory_kwargs)
+                    self.value_g = nn.Linear(8, 16, **factory_kwargs)
+                    self.query_m = nn.Linear(36, 16, **factory_kwargs)
+                    self.key_m = nn.Linear(16, 16, **factory_kwargs)
+                    self.value_m = nn.Linear(16, 16, **factory_kwargs)
+                    self.lag_g = nn.Parameter(torch.zeros(CONTEXT_SECONDS, 16, **factory_kwargs))
+                    self.lag_m = nn.Parameter(torch.zeros(CONTEXT_SECONDS, 16, **factory_kwargs))
 
         self.double()
         double_cpu = {"dtype": torch.float64, "device": "cpu"}
@@ -129,8 +143,20 @@ class SplitGainNet(nn.Module):
         zg = _bounded_feature(gyro) if gyro is not None else hm.new_zeros((hm.shape[0], 8))
         return zg, _bounded_feature(mag)
 
-    def inject_context(self, a1, a2, zg, zm):
+    def inject_context(self, a1, a2, zg, zm, *, h1=None, h2=None, context_history=None, context_count=None):
         """두 가지의 첫 선형층 출력에 투영한 센서 특징을 반영한다."""
+        if self.injection == "gain_scale":
+            return a1, a2
+        if self.injection == "attention":
+            if context_history is None or context_count is None:
+                raise ValueError("어텐션에는 현재 초를 포함한 특징 이력과 채워진 칸 수가 필요합니다.")
+            slots = torch.arange(CONTEXT_SECONDS, device=context_history.device)
+            padding = slots < CONTEXT_SECONDS - context_count
+            cg = _attend(context_history[:, :, :8], self.query_g(h1[-1]), self.key_g, self.value_g, self.lag_g, padding)
+            cm = _attend(context_history, self.query_m(h2[-1]), self.key_m, self.value_m, self.lag_m, padding)
+            return _film(a1, self.mod_g(cg)), _film(a2, self.mod_m(cm))
+        if self.injection == "shift":
+            return a1 + self.mod_g(zg), a2 + self.mod_m(torch.cat((zg, zm), dim=-1))
         return _film(a1, self.mod_g(zg)), _film(a2, self.mod_m(torch.cat((zg, zm), dim=-1)))
 
     def initial_hidden(self, batch_size):
@@ -139,7 +165,7 @@ class SplitGainNet(nn.Module):
         h2 = self.hidden2_initial.expand(-1, batch_size, -1).clone()
         return h1, h2
 
-    def forward(self, f1, f2, jacobian, h1=None, h2=None, projected=None):
+    def forward(self, f1, f2, jacobian, h1=None, h2=None, projected=None, *, context_history=None, context_count=None):
         """측정 1회의 (B, 18) 특징 두 개와 (B, 3, 3) Jacobian을 받는다."""
         if f1.ndim != 2 or f1.shape[-1] != 18 or f2.shape != f1.shape:
             raise ValueError("두 가지의 특징은 모두 (B, 18)이어야 합니다.")
@@ -153,18 +179,23 @@ class SplitGainNet(nn.Module):
         a1, a2 = self.l1[0](f1), self.l3[0](f2)
         if self.use_context:
             if projected is None:
-                raise ValueError("FiLM 이득에는 투영한 자이로·자력계 특징이 필요합니다.")
+                raise ValueError("특징을 쓰는 이득망에는 투영한 자이로·자력계 특징이 필요합니다.")
             zg, zm = projected
             if zg.shape != (f1.shape[0], 8) or zm.shape != zg.shape:
                 raise ValueError("투영한 센서 특징은 각각 (B, 8)이어야 합니다.")
-            a1, a2 = self.inject_context(a1, a2, zg, zm)
+            a1, a2 = self.inject_context(a1, a2, zg, zm, h1=h1, h2=h2,
+                                         context_history=context_history, context_count=context_count)
 
-        # FiLM은 첫 Linear와 ReLU 사이에 적용한다. GRU의 시퀀스 길이는 1이다.
+        # 각 가지의 GRU를 한 시각만큼 갱신한다.
         y1, h1 = self.GRU1(self.l1[1](a1).unsqueeze(0), h1)
         y2, h2 = self.GRU2(self.l3[1](a2).unsqueeze(0), h2)
         g1 = self.l2(y1[0]).reshape(-1, 3, 3)
         g2 = self.l4(y2[0]).reshape(-1, 3, 3)
         gain = g1 @ jacobian.transpose(-1, -2) @ g2
+        if self.use_context and self.injection == "gain_scale":
+            row_scale = (3 * torch.tanh(self.mod_g(zg) / 3)).exp()
+            col_scale = (3 * torch.tanh(self.mod_m(zm) / 3)).exp()
+            gain = row_scale.unsqueeze(-1) * gain * col_scale.unsqueeze(-2)
         return SplitGain(g1, g2, gain, h1, h2)
 
 
@@ -175,6 +206,14 @@ def _bounded_feature(projected):
 def _film(activation, modulation):
     scale, shift = modulation.chunk(2, dim=-1)
     return (1 + scale) * activation + shift
+
+
+def _attend(history, query, key, value, lag, padding):
+    # 마지막 칸이 현재 초이므로 시차 표를 역순으로 맞춘다.
+    keys = key(history) + lag.flip((0,))
+    scores = (query.unsqueeze(1) * keys).sum(dim=-1) / 4
+    weights = scores.masked_fill(padding, -torch.inf).softmax(dim=1)
+    return (weights.unsqueeze(-1) * value(history)).sum(dim=1)
 
 
 def build_gain(norm, context=False, *, initial_gain_scale=None, seed=11, options=None):
