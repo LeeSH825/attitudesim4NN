@@ -1,7 +1,7 @@
 """프로젝트 runs 아래에서 학습에서 선택한 센서와 Split 가중치를 찾는다."""
 
 from contextlib import contextmanager
-from dataclasses import InitVar, asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass, field
 from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
@@ -12,11 +12,13 @@ from pickle import UnpicklingError
 
 from srcs.datasets.windows import profile_filename
 from srcs.configs.paths import STATE_ROOT
+from srcs.training.options import checkpoint_options, diagnostic_reason, nondefault_options
 
 from .filter_data import PROJECT_DATASETS, SAMPLES
 
 
 RUNS = STATE_ROOT / "runs"
+INJECTION_LABELS = {"film": "FiLM", "shift": "이동만", "gain_scale": "이득 배율", "attention": "어텐션"}
 
 
 @dataclass(frozen=True)
@@ -39,12 +41,16 @@ class Stage9Run:
     split_sha256: str
     training_source: dict | None
     verified_folder: InitVar[Path | None] = None
+    options: dict = field(default_factory=dict)
 
     def __post_init__(self, verified_folder):
         object.__setattr__(self, "_folder", verified_folder)
 
     def public(self):
-        return asdict(self)
+        record = asdict(self)
+        if not self.options:
+            del record["options"]
+        return record
 
     @property
     def path(self):
@@ -151,14 +157,13 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
     data = (folder / filename).read_bytes()
     digest = sha256(data).hexdigest()
     saved = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
+    options = checkpoint_options(saved, config=cfg)
     kind = "split" if filename == "best.pt" else "sensor"
     if kind == "split":
         sensor_nn, features, joint = (cfg[k] for k in ("sensor_nn", "features", "joint"))
         if not all(type(v) is bool for v in (sensor_nn, features, joint)) or ((features or joint) and not sensor_nn):
             raise ValueError("학습 실행의 센서·FiLM·연계 설정이 올바르지 않습니다.")
-        if (not isinstance(saved["gain"], dict) or
-                ("split.project_g.weight" in saved["gain"]) != features or
-                isinstance(saved["sensor"], dict) != sensor_nn):
+        if not isinstance(saved["gain"], dict) or isinstance(saved["sensor"], dict) != sensor_nn:
             raise ValueError("센서·이득 가중치가 기록된 학습 구성과 다릅니다.")
         best_round = saved["round"]
         if type(best_round) is not int or not 1 <= best_round <= cfg["rounds"]:
@@ -167,7 +172,9 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         if recover_width and sensor_nn and selected is None:
             selected = _archived_selection(folder, digest)
         mode = "연계 학습" if joint else ("센서 고정" if sensor_nn else "원시 센서")
-        label = f"Split · {mode}" + (" · FiLM" if features else "")
+        label = f"Split · {mode}"
+        if features:
+            label += " · " + INJECTION_LABELS[options["injection"]]
     else:
         if (saved.get("kind") != "stage9_pretrained_sensor" or not isinstance(saved["sensor"], dict)
                 or saved["config"]["dataset"] != cfg["dataset"]):
@@ -180,11 +187,14 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
     result = _read_json(folder / "web_result.json", marker_sig) if marker_sig else None
     name = (result or {}).get("name") or identifier
     return Stage9Run(
-        identifier, f"{label} ({name})", filename, profile, kind, sensor_nn, features, joint,
-        cfg["warmup"] if joint else 0, _training_width(cfg, folder) if recover_width or "window_s" in cfg else None,
-        cfg["pretrain_updates"] if sensor_nn else 0,
-        selected, best_round, digest, cfg["dataset"]["manifest_sha256"], cfg["dataset"]["split_sha256"],
-        cfg.get("training_source"), None if folder == RUNS / identifier else folder,
+        id=identifier, label=f"{label} ({name})", filename=filename, profile=profile, kind=kind,
+        sensor_nn=sensor_nn, features=features, joint=joint, warmup=cfg["warmup"] if joint else 0,
+        window_s=_training_width(cfg, folder) if recover_width or "window_s" in cfg else None,
+        pretrain_updates=cfg["pretrain_updates"] if sensor_nn else 0, selected_step=selected,
+        best_round=best_round, checkpoint_sha256=digest, manifest_sha256=cfg["dataset"]["manifest_sha256"],
+        split_sha256=cfg["dataset"]["split_sha256"], training_source=cfg.get("training_source"),
+        verified_folder=None if folder == RUNS / identifier else folder,
+        options=nondefault_options(options, features=features),
     )
 
 
@@ -246,13 +256,13 @@ def stage9_catalog():
     return runs, errors
 
 
-def stage9_models(run):
+def stage9_models(run, *, allow_diagnostic=False):
     """동일 SHA의 센서·이득을 한 파일에서 함께 읽는다. 모델 실행 상태는 각 창에서 새로 만든다."""
-    return _models(run.path, run.checkpoint_sha256, run.kind, run.features, run.sensor_nn)
+    return _models(run.path, run.checkpoint_sha256, run.kind, run.features, run.sensor_nn, allow_diagnostic)
 
 
 @lru_cache(maxsize=12)
-def _models(path, digest, kind, features, sensor_nn):
+def _models(path, digest, kind, features, sensor_nn, allow_diagnostic=False):
     import torch
     from srcs.filters.split_gain import build_gain
     from srcs.sensors.calibration import build_sensor
@@ -261,10 +271,16 @@ def _models(path, digest, kind, features, sensor_nn):
     if sha256(data).hexdigest() != digest:
         raise ValueError("학습 가중치가 변경됐습니다. 실행 목록을 새로고침하세요.")
     saved = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
+    options = checkpoint_options(saved, path=path)
+    if kind == "split" and not allow_diagnostic:
+        reason = diagnostic_reason(options)
+        if reason:
+            raise ValueError(reason)
     try:
         gain = sensor = None
         if kind == "split":
-            gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"])
+            gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"],
+                              seed=options["seed"], options=options)
             gain.load_state_dict(saved["gain"], strict=True)
             gain.eval().requires_grad_(False)
         if sensor_nn:

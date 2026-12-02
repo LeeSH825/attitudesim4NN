@@ -1,10 +1,26 @@
 """학습된 자이로·자력계 보정 모델과 체크포인트 로더."""
 
+from typing import NamedTuple
+
 import torch
 from torch import nn
 
-from .gyro_nn import GyroNet
+from .gyro_nn import AffineGyro, AffineGyroCNN, GyroNet
 from .mag_nn import MagHNN
+
+
+class SensorOutputs(NamedTuple):
+    """활성 구간의 보정값, 은닉값과 보정기 내부 출력."""
+
+    gyro: torch.Tensor
+    hg: torch.Tensor | None
+    mag: torch.Tensor
+    hm: torch.Tensor | None
+    affine: torch.Tensor
+    mu: torch.Tensor
+    log_variance: torch.Tensor
+    gyro_correction: torch.Tensor | None = None
+    gyro_ratio: torch.Tensor | None = None
 
 
 class JointSensors(nn.Module):
@@ -12,7 +28,11 @@ class JointSensors(nn.Module):
 
     def __init__(self, norm):
         super().__init__()
-        self.gyro = GyroNet(norm)
+        gyro_type = norm.get("gyro_nn", "legacy")
+        modules = {"legacy": GyroNet, "affine": AffineGyro, "affine_cnn": AffineGyroCNN}
+        if not isinstance(gyro_type, str) or gyro_type not in modules:
+            raise ValueError(f"알 수 없는 자이로 보정 방식: {gyro_type}")
+        self.gyro = modules[gyro_type](norm)
         self.mag = MagHNN()
         for name in ("mmean", "mstd", "affine_C", "affine_d"):
             value = torch.as_tensor(norm[name], dtype=torch.float64, device="cpu")
@@ -26,6 +46,13 @@ class JointSensors(nn.Module):
         residual, log_variance, hidden = self.mag(normalized_mag, return_hidden=return_hidden)
         affine = mag @ self.affine_C.T + self.affine_d
         return affine, residual, log_variance, hidden
+
+    def outputs(self, g, m, *, active_start=0, return_hidden=True, details=False):
+        """두 센서를 한 번씩 계산해 필터와 손실이 공유할 출력을 만든다."""
+        gyro_result = self.gyro(g, active_start=active_start, return_hidden=return_hidden, details=details)
+        gyro, hg = gyro_result[:2]
+        affine, mu, log_variance, hm = self.mag_distribution(m, return_hidden=return_hidden)
+        return SensorOutputs(gyro, hg, affine + mu, hm, affine, mu, log_variance, *gyro_result[2:])
 
     def correct_mag(self, mag, *, return_hidden=True):
         """이 체크포인트의 정규화·아핀 변환·MLP를 함께 사용해 자력계만 보정한다."""
@@ -47,6 +74,11 @@ def build_sensor(norm):
 def load_sensor(path):
     """센서가 포함된 추론 체크포인트에서 파라미터와 버퍼 전체를 복원한다."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if "." in __package__:
+        from ..training.options import checkpoint_options
+    else:
+        from training.options import checkpoint_options
+    checkpoint_options(checkpoint, path=path)
     if checkpoint.get("sensor") is None:
         raise ValueError("이 체크포인트에는 센서 보정 가중치가 없습니다.")
     sensor = build_sensor(checkpoint["norm"])

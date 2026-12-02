@@ -12,39 +12,27 @@ _DILATIONS = (1, 4, 16, 64)
 GYRO_HISTORY_SAMPLES = (_KERNEL_SIZE - 1) * sum(_DILATIONS)
 
 
-class GyroNet(nn.Module):
-    """(배치, 표본, 3) 각속도에서 보정 각속도와 같은 시점의 240개 특징을 구한다."""
+def _make_cnn():
+    # 학습 시드는 CPU에서 float32로 초기화한 뒤 double로 올리는 순서를 사용한다.
+    factory = {"device": "cpu", "dtype": torch.float32}
+    layers = [nn.ReplicationPad1d((GYRO_HISTORY_SAMPLES, 0))]
+    in_channels = 3
+    for out_channels, dilation in zip((16, 32, 64, 128), _DILATIONS):
+        layers.extend([
+            nn.Conv1d(in_channels, out_channels, _KERNEL_SIZE, dilation=dilation, **factory),
+            nn.BatchNorm1d(out_channels, **factory),
+            nn.GELU(),
+            nn.Dropout(0.1),
+        ])
+        in_channels = out_channels
+    output = nn.Conv1d(in_channels, 3, kernel_size=1, **factory)
+    nn.init.zeros_(output.weight)
+    nn.init.zeros_(output.bias)
+    return nn.Sequential(*layers, output)
 
-    def __init__(self, norm):
-        super().__init__()
-        # 학습 시드는 CPU에서 float32로 초기화한 뒤 double로 올리는 순서를 사용한다.
-        factory = {"device": "cpu", "dtype": torch.float32}
-        layers = [nn.ReplicationPad1d((GYRO_HISTORY_SAMPLES, 0))]
-        in_channels = 3
-        for out_channels, dilation in zip((16, 32, 64, 128), _DILATIONS):
-            layers.extend([
-                nn.Conv1d(in_channels, out_channels, _KERNEL_SIZE, dilation=dilation, **factory),
-                nn.BatchNorm1d(out_channels, **factory),
-                nn.GELU(),
-                nn.Dropout(0.1),
-            ])
-            in_channels = out_channels
-        output = nn.Conv1d(in_channels, 3, kernel_size=1, **factory)
-        nn.init.zeros_(output.weight)
-        nn.init.zeros_(output.bias)
-        self.cnn = nn.Sequential(*layers, output)
 
-        for name, key in (("mean_u", "gmean"), ("std_u", "gstd")):
-            value = torch.as_tensor(norm[key], dtype=torch.float64, device="cpu")
-            self.register_buffer(name, value.detach().clone())
-        self.register_buffer("residual_cap", torch.tensor(float(norm["gyro_cap_rad_s"]), dtype=torch.float64, device="cpu"))
-        self.register_buffer("gyro_Rot", torch.zeros(3, 3, **factory))
-        # 원본의 축별 스케일은 float32에서 rad/s로 환산한 뒤 float64로 보관한다.
-        self.register_buffer("gyro_std", torch.tensor([1, 2, 5], **factory) * math.pi / 180)
-        self.double()
-        self.eval()
-
-    def forward(self, g, *, active_start=0, return_hidden=True):
+class _GyroCNN(nn.Module):
+    def forward(self, g, *, active_start=0, return_hidden=True, details=False):
         """선행 이력 뒤의 보정값과 선택한 은닉 특징을 반환한다.
 
         eval에서는 첫 활성 표본의 수용영역보다 앞선 입력을 생략한다. train에서는
@@ -55,7 +43,8 @@ class GyroNet(nn.Module):
         sample_count = g.shape[1] - active_start
         start = 0 if self.training else active_start
         left = max(0, start - GYRO_HISTORY_SAMPLES)
-        x = ((g[:, left:] - self.mean_u) / self.std_u).transpose(1, 2)
+        base, normalized = self._prepare(g[:, left:])
+        x = normalized.transpose(1, 2)
         layers = iter(self.cnn)
         pad_layer = next(layers)
         missing = max(0, GYRO_HISTORY_SAMPLES - start)
@@ -70,5 +59,69 @@ class GyroNet(nn.Module):
                 # 왼쪽 패딩이 남은 중간층도 마지막 표본을 기준으로 입력 시각에 맞춘다.
                 hidden.append(x[..., -sample_count:].transpose(1, 2))
         delta = self.gyro_std * x[..., -sample_count:].transpose(1, 2)
-        corrected = g[:, active_start:] + self.residual_cap * torch.tanh(delta / self.residual_cap)
-        return corrected, torch.cat(hidden, dim=-1) if return_hidden else None
+        ratio = torch.tanh(delta / self.residual_cap)
+        correction = self.residual_cap * ratio
+        corrected = base[:, -sample_count:] + correction
+        features = torch.cat(hidden, dim=-1) if return_hidden else None
+        if details:
+            return corrected, features, correction.detach(), ratio.detach().abs()
+        return corrected, features
+
+
+class GyroNet(_GyroCNN):
+    """(배치, 표본, 3) 각속도에서 보정 각속도와 같은 시점의 240개 특징을 구한다."""
+
+    def __init__(self, norm):
+        super().__init__()
+        factory = {"device": "cpu", "dtype": torch.float32}
+        self.cnn = _make_cnn()
+
+        for name, key in (("mean_u", "gmean"), ("std_u", "gstd")):
+            value = torch.as_tensor(norm[key], dtype=torch.float64, device="cpu")
+            self.register_buffer(name, value.detach().clone())
+        self.register_buffer("residual_cap", torch.tensor(float(norm["gyro_cap_rad_s"]), dtype=torch.float64, device="cpu"))
+        self.register_buffer("gyro_Rot", torch.zeros(3, 3, **factory))
+        # 원본의 축별 스케일은 float32에서 rad/s로 환산한 뒤 float64로 보관한다.
+        self.register_buffer("gyro_std", torch.tensor([1, 2, 5], **factory) * math.pi / 180)
+        self.double()
+        self.eval()
+
+    def _prepare(self, g):
+        return g, (g - self.mean_u) / self.std_u
+
+
+class AffineGyro(nn.Module):
+    """고정 아핀 역변환으로 원시 각속도를 보정한다."""
+
+    def __init__(self, norm):
+        super().__init__()
+        # 다른 자이로 방식과 자력계 초기 가중치를 맞추기 위해 CNN 난수를 소비한다.
+        _make_cnn()
+        self.register_buffer("S_inv", torch.tensor(norm["gyro_S_inv"], dtype=torch.float64, device="cpu"))
+        self.register_buffer("bias", torch.tensor(norm["gyro_b"], dtype=torch.float64, device="cpu"))
+
+    def forward(self, g, *, active_start=0, return_hidden=True, details=False):
+        if not 0 <= active_start < g.shape[1]:
+            raise ValueError("active_start는 자이로 입력 안의 활성 구간 시작 표본이어야 합니다.")
+        corrected = (g[:, active_start:] - self.bias) @ self.S_inv.T
+        if details:
+            return corrected, None, None, None
+        return corrected, None
+
+
+class AffineGyroCNN(_GyroCNN):
+    """고정 아핀 보정 뒤 CNN이 추정한 잔차를 더한다."""
+
+    def __init__(self, norm):
+        super().__init__()
+        self.cnn = _make_cnn()
+        for name, key in (("S_inv", "gyro_S_inv"), ("bias", "gyro_b"),
+                          ("u_scale", "gyro_u_scale"), ("residual_cap", "gyro_u_cap")):
+            self.register_buffer(name, torch.tensor(norm[key], dtype=torch.float64, device="cpu"))
+        self.register_buffer("gyro_std", torch.tensor([1, 2, 5], dtype=torch.float32, device="cpu") * math.pi / 180)
+        self.double()
+        self.eval()
+
+    def _prepare(self, g):
+        u = (g - self.bias) @ self.S_inv.T
+        return u, u / self.u_scale

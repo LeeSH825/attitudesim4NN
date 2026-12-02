@@ -682,9 +682,11 @@ window.FilterWorkbench = (() => {
     const pairs = [];
     const run = s.stage9_run;
     if (run) {
+      const gyro = run.options?.gyro_nn || "legacy";
+      const correction = gyro === "legacy" ? "CNN" : window.Stage9Training.calibration.gyro_nn.choices[gyro] || gyro;
       pairs.push(["학습된 모델", window.Stage9Training.methodLabel(run)], ["학습 방식", trainingMode(run)], ["학습 프로파일", run.profile],
         ["평가 자이로 프로파일", s.config.gyro.profile], ["평가 자력계 프로파일", s.config.mag.profile],
-        ["센서 보정", run.sensor_nn ? "자이로 CNN · 자력계 아핀 + MLP" : "원시 측정값"]);
+        ["센서 보정", run.sensor_nn ? `자이로 ${correction} · 자력계 아핀 + MLP` : "원시 측정값"]);
       if (run.window_s != null) pairs.push(["학습 창 길이", number(run.window_s) + " s"]);
       if (run.pretrain_updates != null && run.sensor_nn) pairs.push(["센서 사전학습", number(run.pretrain_updates) + "회"]);
       if (run.selected_step != null) pairs.push(["사전학습 선택 step", number(run.selected_step)]);

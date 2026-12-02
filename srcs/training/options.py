@@ -1,0 +1,170 @@
+"""학습 요청과 저장된 모델에 공통으로 쓰는 옵션."""
+
+from collections.abc import Mapping
+import json
+from pathlib import Path
+
+
+def _seed(value):
+    return type(value) is int and 0 <= value <= 2**31 - 1
+
+
+def _choice(*values):
+    return lambda value: isinstance(value, str) and value in values
+
+
+GYRO_MODES = ("legacy", "affine", "affine_cnn")
+MAG_MODES = ("legacy", "direction")
+FEATURE_SOURCES = ("hidden", "calibrator", "window", "physical", "oracle_vector", "oracle_magnitude")
+DIAGNOSTIC_SOURCES = frozenset(("oracle_vector", "oracle_magnitude"))
+FEATURE_CONTROLS = ("none", "batch_roll")
+FEATURE_NORMS = ("legacy", "spread")
+INJECTIONS = ("film", "shift", "gain_scale", "attention")
+
+
+def canonical_feature_sources(sources):
+    """사용자가 고른 특징을 블록 순서의 중복 없는 목록으로 반환한다."""
+    if not isinstance(sources, list) or any(s not in FEATURE_SOURCES for s in sources):
+        raise ValueError(f"feature_sources에는 알려진 특징 이름의 목록이 필요합니다: {sources!r}")
+    return [s for s in FEATURE_SOURCES if s in sources]
+
+
+def _sources_valid(value):
+    return (isinstance(value, list) and all(s in FEATURE_SOURCES for s in value)
+            and value == canonical_feature_sources(value))
+
+
+FIELDS = {
+    "seed": (11, _seed),
+    "gyro_nn": ("legacy", _choice(*GYRO_MODES)),
+    "mag_nn": ("legacy", _choice(*MAG_MODES)),
+    "feature_sources": (None, _sources_valid),
+    "feature_control": ("none", _choice(*FEATURE_CONTROLS)),
+    "feature_norm": ("legacy", _choice(*FEATURE_NORMS)),
+    "injection": ("film", _choice(*INJECTIONS)),
+}
+
+FEATURE_FIELDS = ("feature_sources", "feature_control", "feature_norm", "injection")
+
+
+def _default(name, features):
+    if name == "feature_sources":
+        return ["hidden"] if features else []
+    return FIELDS[name][0]
+
+
+def is_default_option(name, value, *, features):
+    """해당 기법에서 생략한 값과 같은지 판정한다."""
+    return value == _default(name, features)
+
+
+def option_fields(record):
+    values = {name: record[name] for name in FIELDS if name in record}
+    if type(record.get("features")) is bool:
+        for name in FEATURE_FIELDS:
+            if name in values and is_default_option(name, values[name], features=record["features"]):
+                del values[name]
+    return values
+
+
+def resolve_options(options=None, *, features=None):
+    if options is None:
+        options = {}
+    if not isinstance(options, Mapping):
+        raise ValueError("학습 옵션은 필드 이름과 값의 매핑이어야 합니다.")
+    unknown = options.keys() - FIELDS.keys()
+    if unknown:
+        raise ValueError(f"알 수 없는 학습 옵션: {sorted(map(str, unknown))}")
+    result = {}
+    # 기법을 받지 않는 기존 보정 옵션 호출은 기존 요청 필드를 유지한다.
+    include_features = features is not None or any(k in options for k in FEATURE_FIELDS)
+    for name, (_, valid) in FIELDS.items():
+        if name in FEATURE_FIELDS and not include_features:
+            continue
+        value = options.get(name, _default(name, features))
+        if not valid(value):
+            raise ValueError(f"학습 옵션 {name} 값이 올바르지 않습니다: {value!r}")
+        result[name] = list(value) if name == "feature_sources" else value
+    return result
+
+
+def nondefault_options(options=None, *, features=False):
+    return {k: v for k, v in resolve_options(options, features=features).items()
+            if not is_default_option(k, v, features=features)}
+
+
+def validate_feature_options(options, *, features):
+    values = resolve_options(options, features=features)
+    if features and not values["feature_sources"]:
+        raise ValueError("특징을 켜면 feature_sources에 한 종류 이상 필요합니다.")
+    if not features and any(not is_default_option(k, values[k], features=False) for k in FEATURE_FIELDS):
+        raise ValueError("특징을 끈 기법에는 전달 특징, 대조군, 정규화 또는 전달 방식 옵션을 적용할 수 없습니다.")
+    return values
+
+
+def diagnostic_reason(options):
+    """일반 추론을 할 수 없는 이유를 반환한다."""
+    oracle = [s for s in options.get("feature_sources", ()) if s in DIAGNOSTIC_SOURCES]
+    reasons = []
+    if oracle:
+        reasons.append(f"참값을 쓰는 진단용 특징({', '.join(oracle)})으로 학습한 모델이라 일반 추론에 쓸 수 없습니다.")
+    if options.get("feature_control") == "batch_roll":
+        reasons.append("다른 창의 특징을 받는 대조군(batch_roll)으로 학습한 모델이라 창 하나의 추론에 쓸 수 없습니다.")
+    return " ".join([*reasons, "평가 도구로 평가하세요."]) if reasons else None
+
+
+def config_options(config):
+    return resolve_options(option_fields(config), features=config.get("features"))
+
+
+def _sibling_config(path):
+    if isinstance(path, (str, Path)):
+        sibling = Path(path).with_name("config.json")
+        if sibling.is_file():
+            return json.loads(sibling.read_bytes())
+    return None
+
+
+def checkpoint_features(checkpoint, path=None, *, config=None):
+    """설정의 특징 사용 여부와 저장된 FiLM 층을 대조한다."""
+    if config is None:
+        config = _sibling_config(path)
+    gain = checkpoint.get("gain")
+    if gain is not None and not isinstance(gain, Mapping):
+        raise ValueError("체크포인트의 Split 이득 가중치 형식이 올바르지 않습니다.")
+    enabled = "split.mod_g.weight" in gain if gain is not None else None
+    for cfg in (config, checkpoint.get("config")):
+        if cfg is None:
+            continue
+        if gain is None and "features" not in cfg:
+            continue
+        value = cfg.get("features")
+        if type(value) is not bool or (enabled is not None and value != enabled):
+            raise ValueError("체크포인트의 FiLM 층과 설정의 features 값이 다릅니다.")
+        enabled = value
+    return bool(enabled)
+
+
+def checkpoint_options(checkpoint, path=None, *, config=None):
+    """체크포인트와 정규화, 저장 당시 설정에 기록된 옵션을 대조한다."""
+    recorded_options = checkpoint.get("options", {})
+    if not isinstance(recorded_options, Mapping):
+        raise ValueError("체크포인트의 options는 매핑이어야 합니다.")
+    if config is None:
+        config = _sibling_config(path)
+    features = checkpoint_features(checkpoint, config=config)
+    if not features and any(k in recorded_options for k in FEATURE_FIELDS):
+        raise ValueError("특징을 끈 체크포인트에 특징 옵션이 기록되어 있습니다.")
+    options = validate_feature_options(recorded_options, features=features)
+    norm_mode = checkpoint.get("norm", {}).get("gyro_nn", FIELDS["gyro_nn"][0])
+    if options["gyro_nn"] != norm_mode:
+        raise ValueError(f"체크포인트의 gyro_nn={options['gyro_nn']}과 norm의 gyro_nn={norm_mode}이 다릅니다.")
+    for label, cfg in (("저장 당시 설정", checkpoint.get("config")), ("config.json", config)):
+        if cfg is not None:
+            if not features and any(k in cfg for k in FEATURE_FIELDS):
+                raise ValueError(f"{label}에서 특징을 껐지만 특징 옵션이 기록되어 있습니다.")
+            recorded = resolve_options(option_fields(cfg), features=features)
+            differences = [key for key in FIELDS if options[key] != recorded[key]]
+            if differences:
+                raise ValueError(f"{label}과 체크포인트의 학습 옵션이 다릅니다: {', '.join(differences)}")
+    return options

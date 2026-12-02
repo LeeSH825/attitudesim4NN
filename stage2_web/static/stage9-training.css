@@ -28,6 +28,15 @@
   gap: 4px 18px;
   margin: 14px 0;
 }
+.ft-calibration { min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; }
+.ft-calibration legend { font-weight: 600; padding: 0 4px; }
+.s9-source-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr));
+  gap: 10px 16px;
+}
+.ft-feature-row { margin: 10px 0; }
+.ft-feature-row > button { margin-top: 8px; }
 .ft-actions { margin-top: 16px; }
 #ft-jobs :is(th, td) { text-align: left; white-space: normal; overflow-wrap: anywhere; }
 #ft-jobs td:nth-child(2) { white-space: nowrap; }

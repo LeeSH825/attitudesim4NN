@@ -6,6 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 
+from srcs.training.options import option_fields, resolve_options
+
 from . import db, jobs
 from .errors import ClusterError
 
@@ -75,9 +77,13 @@ def _validate_data(source, root, roots, profile):
     return data
 
 
-def _check_model(run, source, data, profile):
+def _check_model(run, source, data, profile, training):
     recorded = run.training_source or {}
     if run.kind != "sensor" or run.profile != profile:
+        raise ClusterError("pretrained_mismatch")
+    selected = resolve_options(run.options)
+    requested = resolve_options(option_fields(training))
+    if any(selected[key] != requested[key] for key in ("gyro_nn", "mag_nn")):
         raise ClusterError("pretrained_mismatch")
     if recorded.get("asset_id") is not None:
         matches = source["asset_id"] == recorded["asset_id"]
@@ -156,7 +162,7 @@ def prepare(runtime, attempt):
                     if isinstance(cause, PermissionError) and getattr(cause, "winerror", None) in (5, 32, 33):
                         raise cause
                     raise ClusterError("pretrained_mismatch") from None
-                _check_model(leased.run, source, data, payload["profile"])
+                _check_model(leased.run, source, data, payload["profile"], params["training"])
             with runtime.training.lock:
                 if group:
                     runtime.training.create_group(payload, cluster=cluster)

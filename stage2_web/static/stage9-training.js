@@ -9,10 +9,132 @@ window.Stage9Training = (() => {
   const select = (key, title, choices = "") => field(key, title, `<select name="${key}">${choices}</select>`);
   const num = (key, title, value, min) => field(key, title,
     `<input type="number" name="${key}" min="${min}" step="1" value="${value}" ${value === "" ? 'placeholder="전체 일정"' : "required"}>`);
-  function methodLabel(run) {
-    if (run.kind === "sensor") return "MEKF 센서 사전학습";
+  const calibration = {
+    gyro_nn: {label:"자이로 보정 NN", choices:{
+      legacy:"잔차 CNN (기존)", affine:"척도·오프셋 보정 (학습 없음)", affine_cnn:"척도·오프셋 + 잔차 CNN"}},
+    mag_nn: {label:"자력계 보정 NN", choices:{legacy:"축별 잔차 손실 (기존)", direction:"방향 오차 손실 추가"}}
+  };
+  const sources = {
+    hidden:["보정 NN 은닉값 (기존)", "은닉"], calibrator:["보정량·불확실도", "보정량"],
+    window:["최근 변동 통계", "변동"], physical:["회전량·자기장 신뢰도", "물리량"],
+    oracle_vector:["참값 오차 벡터", "참값 벡터"], oracle_magnitude:["참값 오차 크기", "참값 크기"]
+  };
+  const featureSettings = {
+    feature_control:{label:"대조군", short:"대조군", choices:{
+      none:["없음", "없음"], batch_roll:["다른 창의 특징으로 바꿔 넣기", "다른 창"]}},
+    feature_norm:{label:"특징 정규화", short:"정규화", choices:{
+      legacy:["60~70초 구간 (기존)", "60~70초"], spread:["창 전체 8개 구간", "창 전체"]}},
+    injection:{label:"전달 방식", short:"전달", choices:{
+      film:["FiLM: 배율과 이동 (기존)", "FiLM"], shift:["이동만", "이동"],
+      gain_scale:["이득 배율", "이득 배율"], attention:["어텐션: 최근 32초 특징", "어텐션"]}}
+  };
+  const featureDefaults = {feature_sources:null, feature_control:"none", feature_norm:"legacy", injection:"film"};
+  const oracle = source => source === "oracle_vector" || source === "oracle_magnitude";
+  const diagnostic = options => options.feature_control === "batch_roll" || options.feature_sources?.some(oracle);
+  const diagnosticNote = "이 모델은 필터 화면에서 쓸 수 없고 평가 도구로 평가합니다.";
+  const affineNote = "척도·오프셋 보정에는 자이로 은닉값과 보정량이 없어 그 부분은 비워 둡니다.";
+  const checked = (container, selector = "input:checked") => Array.from(container.querySelectorAll(selector), n => n.value);
+  function sourceChecks(hiddenChecked) {
+    function choices(isOracle) {
+      return Object.entries(sources).filter(([key]) => oracle(key) === isOracle).map(([key, [label]]) =>
+        `<label class="exp-choice"><input type="checkbox" name="feature_sources" value="${key}"
+          ${hiddenChecked && key === "hidden" ? "checked" : ""}><span>${label}</span></label>`).join("");
+    }
+    return `<div class="s9-source-groups"><fieldset class="ft-calibration"><legend>일반</legend>${choices(false)}</fieldset>
+      <fieldset class="ft-calibration"><legend>진단용 (참값 사용)</legend>${choices(true)}
+        <p class="hint">참값을 쓰므로 평가 도구로만 평가할 수 있습니다.</p></fieldset></div>`;
+  }
+  function sparseVariant(selected, control, norm, injection = featureDefaults.injection) {
+    const options = {};
+    if (selected.length !== 1 || selected[0] !== "hidden") options.feature_sources = selected;
+    if (control !== featureDefaults.feature_control) options.feature_control = control;
+    if (norm !== featureDefaults.feature_norm) options.feature_norm = norm;
+    if (injection !== featureDefaults.injection) options.injection = injection;
+    return options;
+  }
+  function variantLabel(options = {}, defaults = true) {
+    const parts = [];
+    if (defaults || Object.hasOwn(options, "feature_sources")) {
+      const selected = options.feature_sources ?? ["hidden"];
+      parts.push("특징 " + selected.map(key => sources[key]?.[1] || key).join("+"));
+    }
+    for (const [key, field] of Object.entries(featureSettings)) {
+      if (!defaults && !Object.hasOwn(options, key)) continue;
+      const value = options[key] ?? featureDefaults[key];
+      parts.push(field.short + " " + (field.choices[value]?.[1] ?? value));
+    }
+    if (diagnostic(options)) parts.push("진단용");
+    return parts.join(" · ");
+  }
+  const filmMethod = method => method === "c5" || method === "c7";
+  function trainingRowLabels(rows, settings, title) {
+    const nextVariant = {};
+    return rows.map(row => {
+      let options;
+      if (settings.filter_variants && filmMethod(row.method)) {
+        const index = nextVariant[row.method] || 0;
+        options = settings.filter_variants[index];
+        nextVariant[row.method] = index + 1;
+      }
+      const method = title(row);
+      if (options) return [method, variantLabel(options)].filter(Boolean).join(" · ");
+      const label = settings.features && variantLabel(settings, false);
+      return label ? [method, label].filter(Boolean).join(" · ") : method;
+    });
+  }
+  const filterCounts = (methods, variants = [{}]) => Object.fromEntries(methods.filter(m => m !== "c2")
+    .map(m => [m, filmMethod(m) ? variants.length : 1]));
+  function batchRollError(info, batch) {
+    if (info && (!(batch >= 2) || info.train_windows % batch === 1 || info.validation_windows < 2 ||
+        info.validation_windows % batch === 1)) {
+      return "다른 창의 특징을 쓰려면 TRAIN과 선택 VALID의 모든 배치에 창이 2개 이상 있어야 합니다.";
+    }
+    return "";
+  }
+  const defaultSeed = 11, maxSeed = 2 ** 31 - 1;
+  const validSeed = seed => Number.isInteger(seed) && seed >= 0 && seed <= maxSeed;
+  const seedRange = `0 이상 ${maxSeed} 이하의 정수`;
+  const optionDefaults = {gyro_nn:"legacy", mag_nn:"legacy", seed:defaultSeed, ...featureDefaults};
+  let defaultsRequest;
+  function loadOptionDefaults() {
+    defaultsRequest ??= Promise.resolve().then(() => api("/api/stage9/options")).then(({defaults}) => {
+      if (defaults && typeof defaults === "object" && !Array.isArray(defaults)) Object.assign(optionDefaults, defaults);
+    }).catch(() => {}); // 예전 서버에서는 기본 세 항목과 저장된 options를 표시한다.
+    return defaultsRequest;
+  }
+  function optionLabel(record = {}, defaults = false, sensor = true) {
+    const options = record.options || record;
+    const parts = [];
+    if (sensor) for (const [key, field] of Object.entries(calibration)) {
+      const value = options[key] ?? optionDefaults[key];
+      if (defaults || value !== optionDefaults[key]) parts.push(field.choices[value] || value);
+    }
+    const seed = options.seed ?? optionDefaults.seed;
+    if (defaults || seed !== optionDefaults.seed) parts.push("시드 " + seed);
+    if (record.features || Object.keys(featureDefaults).some(k => Object.hasOwn(options, k))) {
+      const features = variantLabel(options, defaults);
+      if (features) parts.push(features);
+    }
+    for (const key of new Set([...Object.keys(optionDefaults), ...Object.keys(record.options || {})])) {
+      if (key === "seed" || Object.hasOwn(calibration, key) || Object.hasOwn(featureDefaults, key) ||
+          (!sensor && !Object.hasOwn(options, key))) continue;
+      const value = Object.hasOwn(options, key) ? options[key] : optionDefaults[key];
+      if (defaults || JSON.stringify(value) !== JSON.stringify(optionDefaults[key])) {
+        const label = typeof value === "string" ? value : JSON.stringify(value);
+        parts.push(key + " " + label);
+      }
+    }
+    return parts.join(" · ");
+  }
+  function methodLabel(run, withOptions = true) {
     const mode = run.joint ? "연계 학습" : run.sensor_nn ? "센서 고정" : "원시 센서";
-    return "Split " + mode + (run.features ? " · FiLM" : "");
+    const name = run.kind === "sensor" ? "MEKF 센서 사전학습" : "Split " + mode + (run.features ? " · FiLM" : "");
+    if (!withOptions) return diagnostic(run.options || run) ? name + " · 진단용" : name;
+    return [name, optionLabel(run)].filter(Boolean).join(" · ");
+  }
+  function jobLabel(job) {
+    const variant = !job.method && job.request?.features ? variantLabel(job.request, false) : "";
+    return [job.name, variant, names[job.status] || job.status].filter(Boolean).join(" · ");
   }
 
   function unmount(host) { instances.get(host)?.(); instances.delete(host); }
@@ -33,8 +155,22 @@ window.Stage9Training = (() => {
           ${select("mode","학습 방식",'<option value="joint">연계 학습 · 센서와 이득망</option><option value="frozen">센서 고정 · 이득망 학습</option><option value="raw">원시 센서 · 이득망 학습</option><option value="sensor">센서 사전학습만</option>')}
           ${select("features","센서 특징 전달",'<option value="on">FiLM 켬</option><option value="off">FiLM 끔</option>')}
           ${select("pretrained","사전학습 센서")}
+          ${Object.entries(calibration).map(([key, spec]) => select(key, spec.label,
+            Object.entries(spec.choices).map(([value, label]) => `<option value="${value}">${label}</option>`).join(""))).join("")}
+          ${num("seed","난수 시드",defaultSeed,0)}
           ${field("name","학습 이름",'<input name="name" maxlength="100" placeholder="선택 입력">')}
         </div>
+        <p class="hint" data-role="seed-note" role="status" hidden>난수 시드는 ${seedRange}로 입력하세요.</p>
+        <fieldset class="ft-calibration" data-role="feature-settings">
+          <legend>전달 특징</legend>${sourceChecks(true)}
+          <div class="field-grid">${Object.entries(featureSettings).map(([key, spec]) =>
+            select(key, spec.label, Object.entries(spec.choices).map(([value, [label]]) =>
+              `<option value="${value}">${label}</option>`).join(""))).join("")}</div>
+          <p class="hint">이득 배율은 특징에 따라 이득 행렬의 행과 열을 키우거나 줄입니다. 어텐션은 최근 32초의 특징을 함께 봅니다.</p>
+          <p class="hint" data-role="diagnostic-note" hidden>${diagnosticNote}</p>
+          <p class="hint" data-role="feature-error" role="status" hidden></p>
+        </fieldset>
+        <p class="hint" data-role="feature-note" hidden>${affineNote}</p>
         <p class="hint" data-role="mode"></p>
         <details class="s9-budget" open><summary>학습 예산</summary><div class="field-grid">
           ${num("pretrain_updates","사전학습 갱신 횟수",300,0)}${num("batch","배치 크기",128,1)}
@@ -59,6 +195,7 @@ window.Stage9Training = (() => {
     const role = key => q(`[data-role="${key}"]`);
     const button = key => q(`[data-action="${key}"]`);
     const setField = (key, show) => { q(`[data-field="${key}"]`).hidden = !show; input(key).disabled = !show; };
+    input("seed").max = maxSeed;
     let info, timer, generation = 0, jobRequest = 0, reloadRequest = 0, stopped = false, sending = false;
     let sources = [], jobs = [], loaded = false;
     const notified = new Set();
@@ -68,11 +205,31 @@ window.Stage9Training = (() => {
       const current = getSource?.() || {};
       return current.collection_id ? "collection:" + current.collection_id : "dataset:" + (current.dataset || "");
     }
+    function selectedVariant() {
+      return sparseVariant(checked(role("feature-settings"), '[name="feature_sources"]:checked'),
+        input("feature_control").value, input("feature_norm").value, input("injection").value);
+    }
     function state() {
       const mode = input("mode").value;
       const gain = mode !== "sensor", sensor = mode !== "raw", both = gain && sensor;
       const reuse = both && Boolean(input("pretrained").value);
       setField("features", both); setField("pretrained", both); setField("pretrain_updates", sensor && !reuse);
+      const saved = reuse && info?.pretrained?.find(run => run.id === input("pretrained").value);
+      for (const key of Object.keys(calibration)) {
+        setField(key, sensor);
+        if (saved) input(key).value = saved.options?.[key] ?? "legacy";
+        input(key).disabled = !sensor || reuse;
+      }
+      const film = both && input("features").value === "on", variant = selectedVariant();
+      role("feature-settings").disabled = !film;
+      role("feature-settings").hidden = !film;
+      role("feature-note").hidden = !(both && input("gyro_nn").value === "affine");
+      role("diagnostic-note").hidden = !film || !diagnostic(variant);
+      let featureError = "";
+      if (film && variant.feature_sources?.length === 0) featureError = "전달 특징을 하나 이상 선택하세요.";
+      else if (film && variant.feature_control === "batch_roll") featureError = batchRollError(info, input("batch").valueAsNumber);
+      role("feature-error").textContent = featureError;
+      role("feature-error").hidden = !featureError;
       input("pretrain_updates").min = gain ? 0 : 1;
       for (const key of ["rounds","passes","validate_every"]) setField(key, gain);
       setField("warmup", mode === "joint");
@@ -87,8 +244,11 @@ window.Stage9Training = (() => {
       role("plan").textContent = !info ? "" : !gain ? "센서 사전학습 후 종료" :
         (invalid ? `실행 라운드는 전체 ${total} 이하이고 연계 학습에서는 warmup보다 커야 합니다.` :
           `10초 구간 · 전체 ${total}라운드 중 ${rounds}라운드 실행`);
+      const seedOK = validSeed(input("seed").valueAsNumber);
+      role("seed-note").hidden = seedOK;
       submit.disabled = sending || !info || !info.profiles.includes(input("profile").value) ||
-        Boolean(invalid) || (reuse && input("pretrained").value === "unavailable");
+        Boolean(invalid) || !seedOK || Boolean(featureError) ||
+        (reuse && input("pretrained").value === "unavailable");
     }
     function unavailable(control, label) {
       const option = new Option(label, "unavailable", false, true);
@@ -140,9 +300,11 @@ window.Stage9Training = (() => {
         if (r.best_round != null) parts.push(`선택 라운드 ${r.best_round}`);
         if (r.selected_step != null) parts.push(`사전학습 선택 step ${r.selected_step}`);
         if (r.best_rms_deg != null || p.val_rms != null) parts.push(`VALID RMS ${(r.best_rms_deg ?? p.val_rms).toFixed(4)}°`);
+        const options = optionLabel(job.request);
+        if (options) parts.push(options);
         if (job.error) parts.push(job.error);
         role("progress").textContent = parts.join(" · ");
-        input("job").selectedOptions[0].textContent = job.name + " · " + parts[0];
+        input("job").selectedOptions[0].textContent = jobLabel(job);
         const pending = ["queued","running"].includes(job.status);
         button("cancel").hidden = !pending;
         if (pending && active()) timer = setTimeout(() => inspect(true), 1800);
@@ -156,7 +318,7 @@ window.Stage9Training = (() => {
     async function reload(follow = false) {
       const seq = ++reloadRequest;
       try {
-        const data = await api("/api/stage9");
+        const [data] = await Promise.all([api("/api/stage9"), loadOptionDefaults()]);
         if (seq !== reloadRequest || stopped) return;
         const old = input("source").value, job = input("job").value;
         sources = await window.ClusterPlacement.sources(placement, data.sources); jobs = data.jobs;
@@ -167,7 +329,7 @@ window.Stage9Training = (() => {
         if (all.includes(preferredKey)) input("source").value = preferredKey;
         else if (old || (follow && loaded)) unavailable(input("source"), "선택한 데이터가 없습니다 · 다시 선택");
         else if (all.includes("dataset:project-600s")) input("source").value = "dataset:project-600s";
-        input("job").replaceChildren(...jobs.map(j => new Option(j.name + " · " + names[j.status], j.id)));
+        input("job").replaceChildren(...jobs.map(j => new Option(jobLabel(j), j.id)));
         if (jobs.some(j => j.id === job)) input("job").value = job;
         loaded = true;
         await Promise.all([loadSource(), inspect(true)]);
@@ -194,6 +356,11 @@ window.Stage9Training = (() => {
       const selected = info.pretrained.find(r => r.id === v("pretrained"));
       const payload = {source_kind:info.kind, source_id:info.id, profile:v("profile"), mode:v("mode"), name:v("name"),
         features:!input("features").disabled && v("features") === "on", batch:n("batch"), threads:n("threads"), cache_mib:n("cache_mib")};
+      if (payload.features) Object.assign(payload, selectedVariant());
+      if (n("seed") !== defaultSeed) payload.seed = n("seed");
+      if (payload.mode !== "raw") for (const key of Object.keys(calibration)) {
+        if (v(key) !== "legacy") payload[key] = v(key);
+      }
       for (const key of ["pretrain_updates","passes","rounds","warmup","validate_every"]) {
         if (!input(key).disabled) payload[key] = v(key) === "" ? null : n(key);
       }
@@ -225,5 +392,8 @@ window.Stage9Training = (() => {
     instances.set(host, () => { stopped = true; observer.disconnect(); clearTimeout(timer); });
     state();
   }
-  return {mount, unmount, methodLabel};
+  return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
+    sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
+    trainingRowLabels,
+    checked, diagnostic, diagnosticNote, affineNote};
 })();

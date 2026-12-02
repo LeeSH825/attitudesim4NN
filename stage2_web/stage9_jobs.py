@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from itertools import product
 import json
 import math
 import os
@@ -16,6 +17,10 @@ from uuid import uuid4
 from srcs.configs.paths import STATE_ROOT
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
+from srcs.training.options import (
+    FEATURE_FIELDS, FIELDS, GYRO_MODES, MAG_MODES, canonical_feature_sources, diagnostic_reason,
+    nondefault_options, option_fields, resolve_options, validate_feature_options,
+)
 
 from .collections import CollectionConflictError
 from .runs import IDENTIFIER, PROJECT, inventory_changed, read_json, write_json
@@ -31,12 +36,84 @@ GROUP_METHODS = [
     {"id": "c7", "label": "C7 · 센서 연계 + Split FiLM", "mode": "joint", "features": True},
 ]
 
+FILTER_FIELDS = FEATURE_FIELDS
+SENSOR_FIELDS = tuple(key for key in FIELDS if key not in FILTER_FIELDS)
+MAX_FILTER_JOBS = 32
+SOURCE_LABELS = dict(hidden="은닉", calibrator="보정량", window="변동", physical="물리량",
+                     oracle_vector="참값 벡터", oracle_magnitude="참값 크기")
+INJECTION_LABELS = dict(shift="이동", gain_scale="이득 배율", attention="어텐션")
+
 
 def _integer(params, key, minimum):
     value = params.get(key)
     if type(value) is not int or value < minimum:
         raise ValueError(f"{key}에는 {minimum} 이상의 정수가 필요합니다.")
     return value
+
+
+def validate_mode_options(options, *, mode, features):
+    values = validate_feature_options(options, features=features)
+    if mode == "raw" and any(values[k] != FIELDS[k][0] for k in ("gyro_nn", "mag_nn")):
+        raise ValueError("원시 센서 기법에는 자이로·자력계 보정 옵션을 적용할 수 없습니다.")
+
+
+def validate_group_options(options, methods):
+    features = any(m["features"] for m in GROUP_METHODS if m["id"] in methods)
+    raw_only = bool(methods) and all(method == "c3" for method in methods)
+    validate_mode_options(options, mode="raw" if raw_only else "frozen", features=features)
+
+
+def _web_options(options, *, features, mode="frozen"):
+    if "feature_sources" in options:
+        sources = options["feature_sources"]
+        canonical = canonical_feature_sources(sources)
+        if len(sources) != len(canonical):
+            raise ValueError("전달 특징 목록에 중복이 있습니다.")
+        options = dict(options, feature_sources=canonical)
+    validate_mode_options(options, mode=mode, features=features)
+    return nondefault_options(options, features=features)
+
+
+def filter_method_counts(methods, variants):
+    return {m["id"]: len(variants) if m["features"] else 1 for m in GROUP_METHODS
+            if m["id"] in methods and m["mode"] != "sensor"}
+
+
+def group_filter_variants(payload, methods):
+    if any(key in payload for key in FILTER_FIELDS):
+        raise ValueError("묶음의 필터 옵션은 filter_variants 목록에 넣으세요.")
+    rows = payload.get("filter_variants", [{}])
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("filter_variants에는 필터 조합이 하나 이상 필요합니다.")
+    if sum(filter_method_counts(methods, rows).values()) > MAX_FILTER_JOBS:
+        raise ValueError(f"묶음마다 필터 학습 작업은 {MAX_FILTER_JOBS}개 이하로 선택하세요.")
+    film = any(m["features"] for m in GROUP_METHODS if m["id"] in methods)
+    variants = []
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() - FILTER_FIELDS:
+            raise ValueError("필터 조합에는 알려진 필터 옵션만 지정하세요.")
+        variant = _web_options(row, features=True)
+        if variant in variants:
+            raise ValueError("필터 조합 목록에 같은 조합이 있습니다.")
+        variants.append(variant)
+    if variants != [{}] and not film:
+        raise ValueError("필터 조합을 적용할 FiLM 기법을 선택하세요.")
+    return variants
+
+
+def _variant_label(variant):
+    parts = []
+    if "feature_sources" in variant:
+        parts.append("특징 " + "+".join(SOURCE_LABELS[s] for s in variant["feature_sources"]))
+    if variant.get("feature_control") == "batch_roll":
+        parts.append("대조군 다른 창")
+    if variant.get("feature_norm") == "spread":
+        parts.append("정규화 창 전체")
+    if variant.get("injection", "film") != "film":
+        parts.append("전달 " + INJECTION_LABELS[variant["injection"]])
+    if diagnostic_reason(variant):
+        parts.append("진단용")
+    return " · ".join(parts)
 
 
 def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
@@ -49,10 +126,18 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
     features = payload.get("features")
     if type(features) is not bool or features and mode not in ("frozen", "joint"):
         raise ValueError("센서 NN과 Split 이득망을 함께 쓸 때 FiLM을 선택할 수 있습니다.")
+    if "filter_variants" in payload:
+        raise ValueError("단일 학습의 필터 옵션은 요청에 직접 지정하세요.")
+    options = _web_options(option_fields(payload), features=features, mode=mode)
     params = dict(name=name.strip() or f"{source['label']} · {profile}", mode=mode, profile=profile,
                   features=features, source_kind=source["kind"], source_id=source["id"],
                   batch=_integer(payload, "batch", 1), threads=_integer(payload, "threads", 1),
-                  cache_mib=_integer(payload, "cache_mib", 0))
+                  cache_mib=_integer(payload, "cache_mib", 0), **options)
+    if options.get("feature_control") == "batch_roll":
+        batch = params["batch"]
+        valid = source["validation_windows"]
+        if batch < 2 or source["train_windows"] % batch == 1 or valid < 2 or valid % batch == 1:
+            raise ValueError("batch_roll에는 모든 학습·검증 묶음마다 두 개 이상의 창이 필요합니다.")
     pretrained = payload.get("pretrained")
     if pretrained is not None:
         from .stage9_checkpoints import get_stage9_run
@@ -68,6 +153,10 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
             run = get_stage9_run(pretrained, expected)
             if run.kind != "sensor" or run.profile != profile:
                 raise ValueError("같은 프로파일의 사전학습 센서를 선택하세요.")
+            sensor_options = resolve_options(run.public().get("options"))
+            requested = resolve_options(options)
+            if any(requested[k] != sensor_options[k] for k in ("gyro_nn", "mag_nn")):
+                raise ValueError("사전학습 센서와 요청의 자이로·자력계 보정 옵션이 다릅니다.")
             if source["kind"] == "dataset":
                 matched = (source["manifest_sha256"], source["split_sha256"]) == (run.manifest_sha256, run.split_sha256)
             else:
@@ -97,7 +186,7 @@ def _job(params, source, key=None):
                 source=source, created_at=datetime.now(timezone.utc).isoformat())
 
 
-def _group_plan(payload, source):
+def _group_methods(payload):
     selected = payload.get("methods")
     valid = {method["id"] for method in GROUP_METHODS}
     if (not isinstance(selected, list) or not selected or
@@ -106,31 +195,133 @@ def _group_plan(payload, source):
         raise ValueError("비교 학습할 기법을 하나 이상 중복 없이 선택하세요.")
     if payload.get("pretrained") is not None:
         raise ValueError("여러 필터 학습은 선택한 데이터로 공통 센서를 한 번 사전학습합니다.")
+    return [m["id"] for m in GROUP_METHODS if m["id"] in selected]
+
+
+def _option_lists(payload):
+    return {key for key in SENSOR_FIELDS if isinstance(payload.get(key), list)}
+
+
+def expand_group_payload(payload):
+    """옵션 표 순서대로 하나의 요청을 단일 조합 요청들로 펼친다."""
+    methods = _group_methods(payload) if "methods" in payload else []
+    variants = group_filter_variants(payload, methods)
+    if "filter_variants" in payload:
+        payload = {k: v for k, v in payload.items() if k != "filter_variants"}
+        if variants != [{}]:
+            payload["filter_variants"] = variants
+    fields = option_fields(payload)
+    axes = _option_lists(payload)
+    if not axes:
+        options = resolve_options(fields)
+        validate_group_options(options, methods)
+        return [payload]
+    choices = {}
+    orders = {"gyro_nn": GYRO_MODES, "mag_nn": MAG_MODES}
+    count = 1
+    for key, value in fields.items():
+        values = value if key in axes else [value]
+        if not values:
+            raise ValueError(f"{key}에서 한 가지 이상 선택하세요.")
+        for candidate in values:
+            resolve_options({key: candidate})
+        if len({fingerprint(v) for v in values}) != len(values):
+            raise ValueError(f"{key} 선택 목록에 중복이 있습니다.")
+        count *= len(values)
+        if count > 64:
+            raise ValueError("한 번에 만들 수 있는 학습 묶음은 64개 이하입니다.")
+        choices[key] = sorted(values, key=orders[key].index) if key in orders else values
+    base = {k: v for k, v in payload.items() if k not in fields}
+    request_id = base.get("request_id", fingerprint(base)[:32])
+    if not isinstance(request_id, str) or not IDENTIFIER.fullmatch(request_id):
+        raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")
+    name = base.get("name", "")
+    if not isinstance(name, str):
+        raise ValueError("학습 묶음 이름은 문자열이어야 합니다.")
+    name = name.strip() or str(base.get("profile", "학습 묶음"))
+    labels = {"gyro_nn": "자이로", "mag_nn": "자력계", "seed": "시드"}
+    result = []
+    for selection in product(*choices.values()):
+        options = resolve_options(dict(zip(choices, selection)))
+        validate_group_options(options, methods)
+        fields_text = [f"{labels.get(k, k)} {options[k]}" for k in dict.fromkeys([*labels, *options])]
+        suffix = " · " + " · ".join(fields_text)
+        title = (name[:max(0, 100 - len(suffix))] + suffix)[:100]
+        sparse = nondefault_options(options)
+        result.append(dict(base, **sparse, name=title, request_id=fingerprint([request_id, sparse])[:32]))
+    return result
+
+
+def preview_group_payload(store, payload, *, cluster=None):
+    entries = expand_group_payload(payload)
+    kind, key = payload.get("source_kind"), payload.get("source_id")
+    groups = []
+    with ExitStack() as inputs:
+        if cluster is not None and isinstance(key, str) and key.startswith("asset:"):
+            from .cluster.training_spec import catalog_training_source
+            source, _ = catalog_training_source(cluster, {"kind": kind, "asset_id": key[6:]})
+        else:
+            source, _, _ = inputs.enter_context(training_source(store, kind, key))
+        for entry in entries:
+            request = dict(entry, request_id=entry.get("request_id", fingerprint(entry)[:32]))
+            plan = _group_plan(request, source)
+            variants = plan.get("filter_variants", [{}])
+            counts = filter_method_counts(plan["methods"], variants)
+            row = dict(name=plan["name"], request_id=plan["id"], options=plan.get("options", {}),
+                       filter_count=sum(counts.values()), method_counts=counts, payload=request)
+            if "filter_variants" in plan:
+                row["filter_variants"] = variants
+            groups.append(row)
+    return dict(count=len(groups), groups=groups)
+
+
+def _group_name(name, source, payload):
+    return name.strip() or f"{source['label']} · {payload.get('profile', '')}"
+
+
+def _group_plan(payload, source):
+    methods = _group_methods(payload)
+    variants = group_filter_variants(payload, methods)
+    options = nondefault_options(option_fields(payload))
+    validate_group_options(options, methods)
     name = payload.get("name", "")
     if not isinstance(name, str) or len(name) > 100:
         raise ValueError("학습 묶음 이름은 100자 이내로 지정하세요.")
-    name = name.strip() or f"{source['label']} · {payload.get('profile', '')}"
+    name = _group_name(name, source, payload)
     key = payload.get("request_id", uuid4().hex)
     if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
         raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")
     jobs, parent = [], None
-    methods = [m["id"] for m in GROUP_METHODS if m["id"] in selected]
+    common = {k: v for k, v in payload.items() if k not in FIELDS and k != "filter_variants"}
     for method in GROUP_METHODS:
         tag, mode, label = method["id"], method["mode"], method["label"]
         shared_sensor = tag == "c2" and any(m != "c3" for m in methods)
         if tag not in methods and not shared_sensor:
             continue
-        params = _settings({**payload, "mode": mode, "features": method["features"],
-                            "name": f"{name[:97 - len(label)]} · {label}"}, source, auto_warmup=True)
-        job = _job(params, source)
-        job.update(group_id=key, method=tag, dependency_only=tag not in methods,
-                   depends_on=parent if mode in ("joint", "frozen") else None)
-        jobs.append(job)
-        if shared_sensor:
-            parent = job["id"]
-    digest = fingerprint([name, source, methods, [job["request"] for job in jobs]])
+        applied = {k: v for k, v in options.items() if mode != "raw" or k == "seed"}
+        for variant in variants if method["features"] else [{}]:
+            suffix = f" · {label}"
+            if variant:
+                suffix += " · " + _variant_label(variant)
+            params = _settings({**common, **applied, **variant, "mode": mode, "features": method["features"],
+                                "name": name[:100 - len(suffix)] + suffix}, source, auto_warmup=True)
+            job = _job(params, source)
+            job.update(group_id=key, method=tag, dependency_only=tag not in methods,
+                       depends_on=parent if mode in ("joint", "frozen") else None)
+            jobs.append(job)
+            if shared_sensor:
+                parent = job["id"]
+    identity = [name, source, methods, [job["request"] for job in jobs]]
+    if options:
+        identity.append(options)
+    extra = {}
+    if variants != [{}]:
+        extra["filter_variants"] = variants
+        identity.append(extra)
+    digest = fingerprint(identity)
     return dict(id=key, name=name, source=source, profile=payload["profile"], methods=methods,
-                jobs=jobs, created_at=jobs[0]["created_at"], request_sha256=digest)
+                jobs=jobs, created_at=jobs[0]["created_at"], request_sha256=digest,
+                **({"options": options} if options else {}), **extra)
 
 
 def _group_summary(group):
@@ -228,7 +419,8 @@ class TrainingJobs:
     def _queue_order(self, job):
         group = self.groups.get(job.get("group_id"))
         if group:
-            return group["created_at"], group["id"], job["method"]
+            index = next(i for i, child in enumerate(group["jobs"]) if child["id"] == job["id"])
+            return group["created_at"], group["id"], index
         return job["created_at"], job["id"], ""
 
     def _recover_input_leases(self, owner, resolver):
@@ -336,30 +528,38 @@ class TrainingJobs:
             inventory_changed(self.store, "training", key)
 
     def create_group(self, payload, *, cluster=None):
+        multiple = bool(_option_lists(payload))
+        if multiple and cluster is not None:
+            raise ValueError("원격 학습 요청 하나에는 조합 하나만 지정하세요.")
+        entries = expand_group_payload(payload)
         with training_source(self.store, payload.get("source_kind"), payload.get("source_id")) as (source, _, _):
-            group = _group_plan(payload, source)
+            plans = [_group_plan(entry, source) for entry in entries]
         with self.lock:
-            if cluster is not None:
-                if group["id"] in self.records:
-                    from .cluster.errors import ClusterError
-                    raise ClusterError("local_id_mismatch")
-                group["cluster"] = dict(cluster)
-                for job in group["jobs"]:
-                    job["cluster"] = dict(cluster)
-            existing = self.groups.get(group["id"])
-            if existing:
+            # 조합·예산·기존 ID 충돌을 모두 확인한 뒤 대기열에 등록한다.
+            for group in plans:
                 if cluster is not None:
-                    self._check_attempt(existing, cluster)
-                if existing["request_sha256"] != group["request_sha256"]:
-                    raise CollectionConflictError("이미 저장한 학습 요청 ID의 기법, 설정 또는 입력이 다릅니다.")
-                return self.get_group(group["id"])
-            if self.closing:
-                raise ValueError("서버 종료 중에는 새 학습을 시작할 수 없습니다.")
-            self._save_group(group)
-            if self.pool is not None:
-                for job in group["jobs"]:
-                    self.pool.submit(self._run, job["id"])
-            return self.get_group(group["id"])
+                    if group["id"] in self.records:
+                        from .cluster.errors import ClusterError
+                        raise ClusterError("local_id_mismatch")
+                    group["cluster"] = dict(cluster)
+                    for job in group["jobs"]:
+                        job["cluster"] = dict(cluster)
+                existing = self.groups.get(group["id"])
+                if existing:
+                    if cluster is not None:
+                        self._check_attempt(existing, cluster)
+                    if existing["request_sha256"] != group["request_sha256"]:
+                        raise CollectionConflictError("이미 저장한 학습 요청 ID의 기법, 설정 또는 입력이 다릅니다.")
+                elif self.closing:
+                    raise ValueError("서버 종료 중에는 새 학습을 시작할 수 없습니다.")
+            for group in plans:
+                if group["id"] not in self.groups:
+                    self._save_group(group)
+                    if self.pool is not None:
+                        for job in group["jobs"]:
+                            self.pool.submit(self._run, job["id"])
+            results = [self.get_group(group["id"]) for group in plans]
+            return {"groups": results, "count": len(results)} if multiple else results[0]
 
     def list_groups(self):
         with self.lock:

@@ -4,22 +4,22 @@ import numpy as np
 import torch
 
 from .data import make_batch
-from .sensors import SensorOutputs, clip_gradients, losses_from_outputs, sensor_outputs
+from .sensors import SensorOutputs, check_loss_scales, clip_gradients, direction_loss, losses_from_outputs, sensor_outputs
 
 if "." in __package__:
     from ..filters.acquisition import RAW60_SECONDS
     from ..filters.split_dynamics import qconj, qlog, qmul
-    from ..filters.split_filter import SplitState
+    from ..filters.split_filter import restore_split_state
 else:
     from filters.acquisition import RAW60_SECONDS
     from filters.split_dynamics import qconj, qlog, qmul
-    from filters.split_filter import SplitState
+    from filters.split_filter import restore_split_state
 
 
 SEGMENT_SECONDS = 10
 
 
-def training_schedule(train_ids, batch, passes, window_s):
+def training_schedule(train_ids, batch, passes, window_s, *, seed=11):
     """각 pass의 창을 한 번 섞고, 같은 창 묶음의 10초 구간을 시간순으로 낸다."""
     if batch < 1 or passes < 1:
         raise ValueError("batch와 passes는 양수여야 합니다.")
@@ -27,7 +27,7 @@ def training_schedule(train_ids, batch, passes, window_s):
     if tracking_s <= 0 or tracking_s % SEGMENT_SECONDS:
         raise ValueError("raw60 뒤에 10초 단위의 학습 구간이 필요합니다.")
     for epoch in range(passes):
-        order = np.random.default_rng(11 + epoch).permutation(train_ids)
+        order = np.random.default_rng(seed + epoch).permutation(train_ids)
         for start in range(0, len(order), batch):
             lane = order[start:start + batch].tolist()
             for off_s in range(RAW60_SECONDS, window_s, SEGMENT_SECONDS):
@@ -35,7 +35,7 @@ def training_schedule(train_ids, batch, passes, window_s):
 
 
 def make_optimizers(gain, sensor=None):
-    """두 가지와 FiLM이 하나의 Adam을 공유한다. 센서는 별도의 Adam을 쓴다."""
+    """두 가지와 특징 경로가 Adam을 공유한다. 센서는 별도의 Adam을 쓴다."""
     opt_gain = torch.optim.Adam(gain.parameters(), lr=1e-3)
     opt_sensor = torch.optim.Adam(sensor.parameters(), lr=1e-4) if sensor is not None else None
     return opt_gain, opt_sensor
@@ -45,14 +45,30 @@ def _gain_parameters(gain, branch):
     net = gain.split
     layers = [net.l1, net.GRU1, net.l2] if branch == 0 else [net.l3, net.GRU2, net.l4]
     if net.use_context:
-        layers.extend((net.project_g, net.project_m, net.mod_g, net.mod_m))
-    return [parameter for layer in layers for parameter in layer.parameters()]
+        if net.gmean.numel():
+            layers.append(net.project_g)
+        layers.extend((net.project_m, net.mod_g, net.mod_m))
+        if net.injection == "attention":
+            layers.extend((net.query_g, net.key_g, net.value_g, net.query_m, net.key_m, net.value_m))
+    parameters = [parameter for layer in layers for parameter in layer.parameters()]
+    if net.use_context and net.injection == "attention":
+        parameters.extend((net.lag_g, net.lag_m))
+    return parameters
 
 
-def _advance(gain, state, inputs, outputs):
+def _sensor_outputs(gain, sensor, inputs):
+    if sensor is None:
+        return None
+    net = gain.split
+    return sensor_outputs(sensor, inputs, return_hidden=net.use_context and "hidden" in net.feature_sources,
+                          details=net.needs_details)
+
+
+def _advance(gain, state, inputs, outputs, labels=None, *, trace=False):
     if outputs is None:
-        return gain(state, inputs["g"][:, inputs["active_start"]:], inputs["m"], inputs["BI"])
-    return gain(state, outputs.gyro, outputs.mag, inputs["BI"], outputs.hg, outputs.hm)
+        return gain(state, inputs["g"][:, inputs["active_start"]:], inputs["m"], inputs["BI"], trace=trace)
+    return gain(state, outputs.gyro, outputs.mag, inputs["BI"], outputs.hg, outputs.hm,
+                outputs=outputs, labels=labels, trace=trace)
 
 
 def _attitude_loss(posterior, truth):
@@ -69,21 +85,23 @@ def _step(optimizer, parameters, objective):
     return norm, coef
 
 
-def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, joint, warmup, scales):
+def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, joint, warmup, scales,
+                *, mag_nn="legacy"):
     """한 round의 (갱신한 모델로 재계산한 SplitState, 단계별 학습 기록)을 반환한다."""
     opt_gain, opt_sensor = optimizers
     if joint and (sensor is None or opt_sensor is None):
         raise ValueError("연계 학습에는 센서 모델과 센서 옵티마이저가 필요합니다.")
     if gain.split.use_context and sensor is None:
-        raise ValueError("FiLM에는 센서 은닉 특징이 필요합니다.")
+        raise ValueError("특징을 쓰는 이득망에는 센서 모델이 필요합니다.")
     if round_index < 0 or warmup < 0:
         raise ValueError("round_index와 warmup은 음수일 수 없습니다.")
     if state is None:
         initial = gain.initial_state(inputs["qinit"])
     else:
-        initial = SplitState(*(value.detach() for value in state))
+        initial = restore_split_state(tuple(value.detach() for value in state), gain)
     branch = round_index % 2
-    s0, s1, s2 = scales
+    check_loss_scales(scales, mag_nn)
+    s0, s1, s2 = scales[:3]
     update_sensor = joint and round_index >= warmup
     gain.eval().requires_grad_(False)
     if sensor is not None:
@@ -95,14 +113,14 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
     for parameter in active_gain:
         parameter.requires_grad_(True)
     with torch.set_grad_enabled(update_sensor):
-        outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context) if sensor is not None else None
+        outputs = _sensor_outputs(gain, sensor, inputs)
     if update_sensor:
         # 이득 단계는 센서 가중치를 바꾸지 않는다. 같은 센서 전진의 값을 분리해
         # 이득만 미분한 뒤, 보관한 그래프로 센서 단계를 미분한다.
         sensor_graph = outputs
         outputs = SensorOutputs(*(value.detach() if value is not None else None for value in sensor_graph))
         sensor.requires_grad_(False)
-    _, posterior = _advance(gain, initial, inputs, outputs)
+    _, posterior = _advance(gain, initial, inputs, outputs, labels)
     att = _attitude_loss(posterior, labels["q"][:, 1:])
     objective = att / s0
     norm, coef = _step(opt_gain, active_gain, objective)
@@ -114,19 +132,24 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
         sensor.requires_grad_(True)
         opt_gain.zero_grad(set_to_none=True)
         opt_sensor.zero_grad(set_to_none=True)
-        _, posterior = _advance(gain, initial, inputs, sensor_graph)
+        _, posterior = _advance(gain, initial, inputs, sensor_graph, labels)
         att = _attitude_loss(posterior, labels["q"][:, 1:])
         lg, lm = losses_from_outputs(sensor_graph, labels)
         objective = att / s0 + 0.1 * lg / s1 + 0.1 * lm / s2
+        if len(scales) == 4:
+            ld = direction_loss(sensor_graph.mag, labels["mag"])
+            objective = objective + 0.1 * ld / scales[3]
         norm, coef = _step(opt_sensor, sensor.parameters(), objective)
         records.append(dict(phase="sensor", att=att.item(), lg=lg.item(), lm=lm.item(),
                             objective=objective.item(), gradient_norm=norm, clip=coef))
+        if len(scales) == 4:
+            records[-1]["ld"] = ld.item()
         del outputs, sensor_graph
         with torch.no_grad():
-            outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context)
+            outputs = _sensor_outputs(gain, sensor, inputs)
     # 센서가 고정된 round에는 이득 갱신 전후의 센서 출력이 같다.
     with torch.no_grad():
-        next_state, _ = _advance(gain, initial, inputs, outputs)
+        next_state, _ = _advance(gain, initial, inputs, outputs, labels)
     return next_state, records
 
 
@@ -157,8 +180,8 @@ def validate(gain, sensor, ds, ids=None, batch=128):
         state = gain.initial_state(prefix[:, -1])
         for off_s in range(RAW60_SECONDS, ds.window_s, 30):
             inputs, labels = make_batch(ds, lane, off_s, min(30, ds.window_s - off_s), include_qinit=False)
-            outputs = sensor_outputs(sensor, inputs, return_hidden=gain.split.use_context) if sensor is not None else None
-            state, posterior = _advance(gain, state, inputs, outputs)
+            outputs = _sensor_outputs(gain, sensor, inputs)
+            state, posterior = _advance(gain, state, inputs, outputs, labels)
             squared += _squared_angle_deg(posterior, labels["q"][:, 1:]).sum(dim=1)
         scores.extend((squared / ds.window_s).sqrt().tolist())
     value = float(np.mean(scores))

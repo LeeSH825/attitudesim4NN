@@ -1,6 +1,7 @@
-"""Split KalmanNet으로 매초 자세를 보정하고, 선택적으로 센서 은닉 특징으로 이득을 조절한다."""
+"""Split KalmanNet으로 매초 자세를 보정하고, 투영한 센서 특징으로 이득을 조절한다."""
 
 import math
+from collections import namedtuple
 from collections.abc import Mapping
 from typing import NamedTuple
 
@@ -10,9 +11,10 @@ from torch import nn
 
 from .acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
 from .sensor_nn_mekf import SENSOR_NN_GYRO_HZ, sensor_chunk, validate_chunk_seconds
+from .split_context import raw_context
 from .split_dynamics import inject_correction, qexp, qmul, qnormalize
 from .split_features import split_features
-from .split_gain import SplitGainNet
+from .split_gain import CONTEXT_SECONDS, SplitGainNet
 
 if "." in __package__:
     from ..sensors.common import on_grid
@@ -38,16 +40,48 @@ class SplitState(NamedTuple):
     update_count: torch.Tensor      # 초기화 이후의 측정 갱신 횟수 (B, 1)
 
 
+SplitWindowState = namedtuple("SplitWindowState", (*SplitState._fields, "ema_gyro", "ema_mag", "recent_y"))
+_HISTORY_FIELDS = ("context_history", "context_count")
+SplitAttentionState = namedtuple("SplitAttentionState", (*SplitState._fields, *_HISTORY_FIELDS))
+SplitWindowAttentionState = namedtuple("SplitWindowAttentionState", (*SplitWindowState._fields, *_HISTORY_FIELDS))
+
+
+def split_state_type(gain):
+    """이득망의 이동 통계와 특징 이력 구성에 맞는 상태 형식을 고른다."""
+    net = getattr(gain, "split", gain)
+    if not net.use_context:
+        return SplitState
+    window = "window" in net.feature_sources
+    if net.injection == "attention":
+        return SplitWindowAttentionState if window else SplitAttentionState
+    return SplitWindowState if window else SplitState
+
+
+def restore_split_state(values, gain=None):
+    """저장된 텐서들을 이득망 구성에 맞는 필터 상태로 복원한다."""
+    if gain is not None:
+        state_type = split_state_type(gain)
+        if len(values) != len(state_type._fields):
+            raise ValueError("저장된 필터 상태의 항목 수가 이득망 구성과 다릅니다.")
+        return state_type(*values)
+    if len(values) == len(SplitState._fields):
+        return SplitState(*values)
+    if len(values) == len(SplitWindowState._fields):
+        return SplitWindowState(*values)
+    raise ValueError("이 항목 수의 필터 상태를 복원하려면 이득망을 지정하세요.")
+
+
 class SplitKalmanNet(nn.Module):
     """mag_scale_uT는 학습 데이터의 |B_I| 중앙값, initial_gain_scale은 초기 이득의 α."""
 
     _version = 2
 
-    def __init__(self, mag_scale_uT, *, initial_gain_scale=1.0, context=False):
+    def __init__(self, mag_scale_uT, *, initial_gain_scale=1.0, context=False, seed=11, options=None):
         super().__init__()
         if not math.isfinite(mag_scale_uT) or mag_scale_uT <= 0:
             raise ValueError("mag_scale_uT에는 µT 단위의 유한한 양수가 필요합니다.")
-        self.split = SplitGainNet(initial_gain_scale, context=context, mag_scale_uT=mag_scale_uT)
+        self.split = SplitGainNet(initial_gain_scale, context=context, mag_scale_uT=mag_scale_uT,
+                                  seed=seed, options=options)
         self.eval()
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
@@ -83,24 +117,41 @@ class SplitKalmanNet(nn.Module):
         h1, h2 = self.gain_net.initial_hidden(q.shape[0])
         previous_mag = q.new_zeros(q.shape[0], 3)
         count = q.new_zeros((q.shape[0], 1))
-        return SplitState(q, h1, h2, q, q, q, previous_mag, count)
+        state_type = split_state_type(self)
+        extra = ()
+        if "ema_gyro" in state_type._fields:
+            empty = q.new_empty((q.shape[0], 0))
+            extra = (empty, empty, empty)
+        if "context_history" in state_type._fields:
+            extra += (q.new_zeros((q.shape[0], CONTEXT_SECONDS, 16)), q.new_zeros((q.shape[0], 1)))
+        return state_type(q, h1, h2, q, q, q, previous_mag, count, *extra)
 
-    def update(self, state, q_prior, mag, field_inertial, hg=None, hm=None, *, trace=False):
+    def update(self, state, q_prior, mag, field_inertial, hg=None, hm=None, *, trace=False, window=None):
         """전파 직후의 자세에 같은 시각의 자력계 관측 한 개를 반영한다."""
+        if getattr(state, "_fields", None) != split_state_type(self)._fields:
+            raise ValueError("필터 상태의 필드가 이득망 구성과 다릅니다.")
+        if hasattr(state, "ema_gyro") != (window is not None):
+            raise ValueError("측정 갱신에 전달한 이동 통계가 필터 상태 구성과 다릅니다.")
         f1, f2, jacobian, innovation = split_features(
             q_prior, state.previous_prior_q, state.previous_post_q, state.older_post_q,
             state.previous_mag, state.update_count, mag, field_inertial, self.mag_scale_uT, self.split.D,
         )
         projected = self.split.project_context(hg, hm) if self.split.use_context else None
-        factors = self.split(f1, f2, jacobian, state.h1, state.h2, projected)
+        history_fields = ()
+        if hasattr(state, "context_history"):
+            current = torch.cat(projected, dim=-1).unsqueeze(1)
+            history = torch.cat((state.context_history[:, 1:], current), dim=1)
+            count = (state.context_count + 1).clamp_max(CONTEXT_SECONDS)
+            history_fields = (history, count)
+            factors = self.split(f1, f2, jacobian, state.h1, state.h2, projected,
+                                 context_history=history, context_count=count)
+        else:
+            factors = self.split(f1, f2, jacobian, state.h1, state.h2, projected)
         # Kν의 각 성분은 2° 단위다. 회전벡터를 rad로 바꿔 현재 자세에 주입한다.
         correction_rad = (factors.gain @ innovation.unsqueeze(-1)).squeeze(-1) * self.split.D
         q_post = inject_correction(q_prior, correction_rad)
-        next_state = SplitState(
-            q=q_post, h1=factors.h1, h2=factors.h2,
-            previous_prior_q=q_prior, previous_post_q=q_post, older_post_q=state.previous_post_q,
-            previous_mag=mag, update_count=state.update_count + 1,
-        )
+        next_state = type(state)(q_post, factors.h1, factors.h2, q_prior, q_post, state.previous_post_q,
+                                 mag, state.update_count + 1, *(window or ()), *history_fields)
         if not trace:
             return next_state
         if projected is None:
@@ -113,25 +164,30 @@ class SplitKalmanNet(nn.Module):
             "correction_rad": correction_rad, "projected_gyro": projected[0], "projected_mag": projected[1],
         }
 
-    def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, trace=False):
+    def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, trace=False, outputs=None, labels=None):
         """연속한 T초를 처리하여 마지막 상태와 매초의 사후 자세 (B, T, 4)를 반환한다.
 
         gyro는 (B, 10T, 3) rad/s, mag와 field_inertial은 (B, T, 3) µT다.
-        특징 사용 시 hg와 hm은 (B, 10T, 240), (B, T, 192)이다.
+        은닉 특징은 hg와 hm으로 받고, 추가 특징은 같은 구간의 센서 outputs에서 계산한다.
         trace=True이면 세 번째 반환값에 매초의 기록을 담는다.
         입력 텐서는 모델과 같은 dtype·device를 쓴다. 구간 사이의 기울기도 전달된다.
         """
+        if getattr(state, "_fields", None) != split_state_type(self)._fields:
+            raise ValueError("필터 상태의 필드가 이득망 구성과 다릅니다.")
         batch = state.q.shape[0]
         if mag.ndim != 3 or mag.shape[0] != batch or mag.shape[-1] != 3 or field_inertial.shape != mag.shape:
             raise ValueError("자력계와 기준장은 모두 (B, T, 3)이어야 합니다.")
         seconds = mag.shape[1]
         if gyro.shape != (batch, SPLIT_GYRO_HZ * seconds, 3):
             raise ValueError("자력계 한 표본마다 자이로 표본 10개가 필요합니다.")
-        if self.split.use_context and (
-            hg is None or hg.shape != (batch, SPLIT_GYRO_HZ * seconds, 240)
-            or hm is None or hm.shape != (batch, seconds, 192)
-        ):
-            raise ValueError("FiLM에는 자이로 특징 (B, 10T, 240)과 자력계 특징 (B, T, 192)가 필요합니다.")
+        if self.split.needs_details and outputs is None:
+            raise ValueError("선택한 특징에는 센서 보정기의 상세 출력이 필요합니다.")
+        if self.split.use_context and "hidden" in self.split.feature_sources:
+            if self.split.gyro_nn != "affine" and (hg is None or hg.shape != (batch, 10 * seconds, 240)):
+                raise ValueError("자이로 은닉 특징은 (B, 10T, 240)이어야 합니다.")
+            if hm is None or hm.shape != (batch, seconds, 192):
+                raise ValueError("자력계 은닉 특징은 (B, T, 192)이어야 합니다.")
+        window = (state.ema_gyro, state.ema_mag, state.recent_y) if hasattr(state, "ema_gyro") else None
         # 표본별 회전 증분은 이전 자세에 무관하므로 한 번에 구한다.
         increments = qexp(gyro * (1 / SPLIT_GYRO_HZ)).reshape(batch, seconds, SPLIT_GYRO_HZ, 4)
         posteriors, records = [], []
@@ -139,11 +195,14 @@ class SplitKalmanNet(nn.Module):
             q_prior = state.q
             for increment in increments[:, j].unbind(dim=1):
                 q_prior = qnormalize(qmul(q_prior, increment))
-            # 자력계와 시각이 같은 자이로 구간의 끝에서 두 센서 특징을 읽는다.
-            gyro_end = (j + 1) * SPLIT_GYRO_HZ - 1
-            gyro_feature = hg[:, gyro_end] if self.split.use_context else None
-            mag_feature = hm[:, j] if self.split.use_context else None
-            result = self.update(state, q_prior, mag[:, j], field_inertial[:, j], gyro_feature, mag_feature, trace=trace)
+            gyro_feature = mag_feature = None
+            if self.split.use_context:
+                gyro_feature, mag_feature, window = raw_context(
+                    self.split.feature_sources, outputs, field_inertial[:, j], q_prior, j,
+                    labels=labels, window=window, hg=hg, hm=hm,
+                )
+            result = self.update(state, q_prior, mag[:, j], field_inertial[:, j], gyro_feature, mag_feature,
+                                 trace=trace, window=window)
             if trace:
                 state, record = result
                 records.append(record)
@@ -161,20 +220,21 @@ def split_initial_state(gain, q0=None, *, q60=None):
     return gain.initial_state(q0 if q0 is not None else q60)
 
 
-def split_update(gain, state, m, B_I, hg=None, hm=None, *, trace=True):
+def split_update(gain, state, m, B_I, hg=None, hm=None, *, trace=True, window=None):
     """전파된 자세 state[0]에 대해 한 번 측정 갱신한다."""
-    state = SplitState(*state)
-    return gain.update(state, state.q, m, B_I, hg, hm, trace=trace)
+    state = restore_split_state(state, gain)
+    return gain.update(state, state.q, m, B_I, hg, hm, trace=trace, window=window)
 
 
-def split_advance(gain, state, gyro, mag, B_I, hg=None, hm=None):
+def split_advance(gain, state, gyro, mag, B_I, hg=None, hm=None, *, outputs=None, labels=None):
     """활성 구간의 (B, T, 4) 사후 자세와 다음 구간으로 넘길 상태를 반환한다."""
-    state, attitudes = gain(SplitState(*state), gyro, mag, B_I, hg, hm)
+    state, attitudes = gain(restore_split_state(state, gain), gyro, mag, B_I, hg, hm, outputs=outputs, labels=labels)
     return attitudes, state
 
 
 @torch.no_grad()
-def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initial="direct", q0=None):
+def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initial="direct", q0=None,
+              allow_diagnostic=False):
     """직접 시작하면 0초의 q0(wxyz)에서 전파하고 1초에 처음 갱신한다.
 
     q0를 생략하면 MEKF 워크벤치와 같은 [1, 0, 0, 0]을 쓴다. initial="raw60"은
@@ -184,6 +244,9 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     sensor 보정과 trace 기록은 선택한 시작 시각 이후의 첫 표본부터 적용한다.
     """
     validate_chunk_seconds(chunk_s)
+    reason = gain.split.diagnostic_reason
+    if reason and (not allow_diagnostic or gain.split.feature_control == "batch_roll"):
+        raise ValueError(reason)
     saved_initial = None
     if isinstance(initial, Mapping):
         if not {"q_prefix", "q60"}.issubset(initial):
@@ -195,7 +258,7 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     if initial == "raw60" and q0 is not None:
         raise ValueError("q0로 시작하려면 initial='direct'를 사용하세요. raw60은 센서로 자세를 구합니다.")
     if gain.split.use_context and sensor is None:
-        raise ValueError("FiLM으로 자세를 추정하려면 은닉 특징을 제공하는 센서 모델이 필요합니다.")
+        raise ValueError("특징을 사용해 자세를 추정하려면 센서 모델이 필요합니다.")
     gyro_t = np.asarray(data["gyro_t_s"], dtype=np.float64)
     mag_t = np.asarray(data["mag_t_s"], dtype=np.float64)
     gyro = np.asarray(data["gyro_raw_rad_s"], dtype=np.float64)
@@ -246,15 +309,27 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     for start_s in range(start_time_s, seconds, chunk_s):
         stop_s = min(start_s + chunk_s, seconds)
         start, stop = SPLIT_GYRO_HZ * start_s, SPLIT_GYRO_HZ * stop_s
+        outputs = labels = None
         if sensor is None:
             g, m, hg, hm = raw_g[:, start:stop], raw_m[:, start_s:stop_s], None, None
         else:
-            g, hg, m, hm = sensor_chunk(sensor, raw_g, raw_m, start_s, stop_s, return_hidden=gain.split.use_context)
+            hidden = gain.split.use_context and "hidden" in gain.split.feature_sources
+            corrected = sensor_chunk(sensor, raw_g, raw_m, start_s, stop_s, return_hidden=hidden,
+                                     details=gain.split.needs_details)
+            if gain.split.needs_details:
+                outputs = type(corrected)(*(v.to(state.q) if v is not None else None for v in corrected))
+            g, hg, m, hm = corrected[:4]
             gyro_used[start:stop] = g[0].cpu().numpy()
             mag_used[start_s:stop_s] = m[0].cpu().numpy()
-        if gain.split.use_context and hg is not None and hm is not None:
-            hg, hm = hg.to(state.q), hm.to(state.q)
-        result = gain(state, g.to(state.q), m.to(state.q), fields[:, start_s:stop_s].to(state.q), hg, hm, trace=trace)
+        if reason and allow_diagnostic:
+            if "gyro_true_rad_s" not in data or "mag_true_B_uT" not in data:
+                raise ValueError("진단용 특징 평가에는 창의 자이로와 자력계 참값이 필요합니다.")
+            labels = {name: torch.as_tensor(np.array(data[key][lo:hi])).unsqueeze(0).to(state.q)
+                      for name, key, lo, hi in (("gyro", "gyro_true_rad_s", start, stop),
+                                                ("mag", "mag_true_B_uT", start_s, stop_s))}
+        result = gain(state, g.to(state.q), m.to(state.q), fields[:, start_s:stop_s].to(state.q),
+                      hg.to(state.q) if hg is not None else None, hm.to(state.q) if hm is not None else None,
+                      trace=trace, outputs=outputs, labels=labels)
         if trace:
             state, tracked, records = result
             chunk = {key: torch.stack([row[key][0] for row in records]).cpu().numpy() for key in records[0]}

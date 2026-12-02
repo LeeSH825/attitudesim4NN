@@ -53,9 +53,11 @@ window.ClusterResults = (() => {
       ["result-sha", "가중치 SHA-256"], ["result-id", "결과 자산 ID"], ["result-step", "최근 스텝 / 라운드"],
     ];
     for (const [key, title] of columns) head.append(window.ClusterHelp.mark(el("th", title), key));
-    for (const row of rows) {
+    const settings = job.spec?.params?.training || {};
+    const titles = window.Stage9Training.trainingRowLabels(rows, settings, row => row.method?.toUpperCase() || settings.mode);
+    for (const [index, row] of rows.entries()) {
       const tr = body.insertRow();
-      for (const text of [row.method?.toUpperCase() || job.spec?.params.training?.mode,row.local_id || latest?.local_id,
+      for (const text of [titles[index],row.local_id || latest?.local_id,
         states[row.status || job.status],row.selected_step,row.selected_round,row.best_rms_deg ?? row.val_rms_deg,
         row.checkpoint_sha256,row.result_asset_id,row.round ?? row.pretrain_step ?? row.rounds]) tr.insertCell().textContent = text ?? "—";
     }

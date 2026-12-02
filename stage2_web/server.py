@@ -16,6 +16,7 @@ from srcs.configs.ground_stations import (
     GROUND_STATION_CATALOG_PATH, DuplicateGroundStationError, add_ground_station_profile, load_ground_station_catalog,
 )
 from srcs.configs.paths import RUNTIME_DIR
+from srcs.training.options import FIELDS
 from srcs.configs.spacecraft import (
     SPACECRAFT_CATALOG_PATH, DuplicateSpacecraftError, add_spacecraft_profile, load_spacecraft_catalog,
 )
@@ -41,7 +42,7 @@ from .filter_data import dataset_details, list_datasets, open_dataset, prepare_w
 from .filter_options import filter_options, parse_filter_config
 from .runs import IDENTIFIER, RunBusyError, RunStore, own_storage, saved_settings
 from .release_updates import ReleaseUpdates
-from .stage9_jobs import GROUP_METHODS
+from .stage9_jobs import GROUP_METHODS, preview_group_payload
 from .training_index import write_training_index
 from .stage9_sources import training_source, training_sources
 from .submissions import create_training_group, submit_generation, submit_training
@@ -408,6 +409,8 @@ class Handler(BaseHTTPRequestHandler):
     def _stage9_request(self, path, query):
         manager = self.store.training
         read = self.command in ("GET", "HEAD")
+        if read and path == "/api/stage9/options":
+            return self._json(200, {"defaults": {key: default for key, (default, _) in FIELDS.items()}})
         if read and path == "/api/stage9":
             return self._json(200, {"sources": training_sources(self.store), "jobs": manager.list()})
         if read and path == "/api/stage9/sources":
@@ -430,6 +433,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, dict(source, pretrained=reusable))
         if self.command == "POST" and path == "/api/stage9/jobs":
             return self._json(202, submit_training(self.store, self._json_object()))
+        if path == "/api/stage9/groups/expand" and self.command == "POST":
+            return self._json(200, preview_group_payload(self.store, self._json_object(), cluster=self.cluster))
         if path == "/api/stage9/groups":
             if read:
                 return self._json(200, {"groups": manager.list_groups(), "methods": GROUP_METHODS})

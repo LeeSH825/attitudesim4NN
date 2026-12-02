@@ -20,6 +20,7 @@ def run(directory):
     from srcs.datasets.metadata import sha256_file, write_json
     from srcs.training import TrainingData
     from srcs.training.data import fit_norm
+    from srcs.training.options import option_fields
     import torch
 
     directory = safe_state(directory)
@@ -62,12 +63,18 @@ def run(directory):
     else:
         config.update(sensor_nn=mode != "raw", features=request["features"], joint=mode == "joint",
                       rounds=request["rounds"], warmup=request["warmup"])
-        gain = {"split.project_g.weight": torch.ones(1)} if request["features"] else {}
+        gain = {"split.project_g.weight": torch.ones(1), "split.mod_g.weight": torch.zeros(1)} if request["features"] else {}
         checkpoint = dict(sensor={} if config["sensor_nn"] else None, gain=gain, round=1)
         filename = "best.pt"
         result.update(best_round=1, best_rms_deg=0.25, rounds=request["rounds"])
         (output / "validation.jsonl").write_text('{"round":1,"mean_rms_deg":0.25}\n', encoding="ascii")
         (output / "training.jsonl").write_text('{"round":1}\n', encoding="ascii")
+    options = option_fields(request)
+    if options:
+        config.update(options)
+        checkpoint["options"] = options
+        if "gyro_nn" in options:
+            checkpoint["norm"] = {"gyro_nn": options["gyro_nn"]}
     write_json(output / "config.json", config)
     torch.save(checkpoint, output / filename)
     if doc.get("record_checkpoint_sha256"):

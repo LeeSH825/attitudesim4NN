@@ -2,7 +2,10 @@
 import re
 from urllib.parse import urlencode
 
+from srcs.training.options import FIELDS, nondefault_options
+
 from . import grants
+from .errors import ClusterError
 
 BUDGET = ("batch", "threads", "cache_mib", "pretrain_updates", "passes", "rounds", "warmup", "validate_every")
 SCHEDULE = ("passes", "rounds", "warmup", "validate_every")
@@ -17,6 +20,7 @@ def _identifier(value):
 
 def validate(kind, inputs, params):
     from .jobs import _fields, _require, _uint
+    from ..stage9_jobs import SENSOR_FIELDS, group_filter_variants, validate_group_options, validate_mode_options
 
     single = kind == "train_single"
     _fields(inputs, ("source",), ("pretrained",) if single else ())
@@ -37,7 +41,7 @@ def validate(kind, inputs, params):
         mode = cfg.get("mode")
         _require(mode in ("raw", "sensor", "frozen", "joint"))
         keys = ("mode", "profile", "features", "batch", "threads", "cache_mib", "pretrain_updates")
-        _fields(cfg, keys if mode == "sensor" else (*keys, *SCHEDULE))
+        _fields(cfg, keys if mode == "sensor" else (*keys, *SCHEDULE), FIELDS)
         _require(_identifier(cfg["profile"]) and type(cfg["features"]) is bool
                  and (not cfg["features"] or mode in ("joint", "frozen")))
         _require(("pretrained" in inputs) == ("pretrained" in params))
@@ -53,7 +57,20 @@ def validate(kind, inputs, params):
             required.add("pretrain_updates")
         if any(m != "c2" for m in methods):
             required.update(("passes", "validate_every"))
-        _fields(cfg, required, BUDGET)
+        _fields(cfg, required, (*BUDGET, *SENSOR_FIELDS, "filter_variants"))
+    options = {key: cfg[key] for key in FIELDS if key in cfg}
+    try:
+        if single:
+            validate_mode_options(options, mode=mode, features=cfg["features"])
+            variants = [options]
+        else:
+            validate_group_options(options, methods)
+            variants = group_filter_variants(cfg, methods)
+            if "filter_variants" in cfg:
+                _require(variants != [{}] and cfg["filter_variants"] == variants)
+        _require(nondefault_options(options, features=cfg["features"] if single else False) == options)
+    except ValueError as exc:
+        raise ClusterError("invalid_request") from exc
     for key in BUDGET:
         if key not in cfg:
             continue
@@ -65,6 +82,26 @@ def validate(kind, inputs, params):
             _require(_uint(cfg[key]) and cfg[key] >= minimum)
     if single and mode != "sensor":
         _require(cfg["warmup"] < cfg["rounds"] and (mode == "joint" or cfg["warmup"] == 0))
+    if any(variant.get("feature_control") == "batch_roll" for variant in variants):
+        _require(cfg["batch"] >= 2)
+
+
+def _validate_children(rows):
+    from .jobs import _require
+    from ..stage9_jobs import GROUP_METHODS, MAX_FILTER_JOBS
+
+    methods = [row["method"] for row in rows]
+    expected = []
+    for method in GROUP_METHODS:
+        tag = method["id"]
+        count = methods.count(tag)
+        _require(method["features"] or count <= 1)
+        expected.extend([tag] * count)
+    _require(methods == expected and len(methods) - methods.count("c2") <= MAX_FILTER_JOBS)
+    ids = {row["local_id"] for row in rows}
+    _require(len(ids) == len(rows))
+    for row in rows:
+        _require(row["depends_on"] is None or row["depends_on"] in ids)
 
 
 def validate_progress(kind, summary):
@@ -73,13 +110,11 @@ def validate_progress(kind, summary):
     group = kind == "train_group"
     _fields(summary, ("children",) if group else ("training",))
     rows = summary["children"] if group else [summary["training"]]
-    _require(isinstance(rows, list) and 0 < len(rows) <= len(METHODS))
-    methods = []
+    _require(isinstance(rows, list) and rows)
     for row in rows:
         fields = ("local_id", "method", "dependency_only", "depends_on", "status") if group else ()
         _fields(row, fields, ("round", "pretrain_step", "val_rms_deg"))
         if group:
-            methods.append(row["method"])
             _require(_id(row["local_id"]) and type(row["dependency_only"]) is bool and
                      (row["depends_on"] is None or _id(row["depends_on"])) and
                      row["status"] in ("queued", "running", "done", "failed", "cancelled"))
@@ -88,7 +123,8 @@ def validate_progress(kind, summary):
                 _require(_uint(row[key]))
         if "val_rms_deg" in row:
             _require(type(row["val_rms_deg"]) in (int, float) and row["val_rms_deg"] >= 0)
-    _require(methods == [m for m in METHODS if m in methods])
+    if group:
+        _validate_children(rows)
 
 
 def validate_result(kind, result, state):
@@ -102,14 +138,12 @@ def validate_result(kind, result, state):
     if "assets_reason" in result:
         _require(result["assets_reason"] == "inventory_pending")
     entries = result[section] if group else [result[section]]
-    _require(isinstance(entries, list) and 1 <= len(entries) <= len(METHODS))
-    methods = []
+    _require(isinstance(entries, list) and entries)
     for record in entries:
         keys = ("method", "status", "selected_step", "selected_round", "best_rms_deg", "rounds",
                 "checkpoint_sha256", "result_asset_id", "error")
         _fields(record, (*keys, "local_id", "dependency_only", "depends_on") if group else keys)
         if group:
-            methods.append(record["method"])
             _require(_id(record["local_id"]) and type(record["dependency_only"]) is bool
                      and (record["depends_on"] is None or _id(record["depends_on"])))
         else:
@@ -121,14 +155,11 @@ def validate_result(kind, result, state):
             _require(record[key] is None or grants.is_digest(record[key]))
         _require(record["best_rms_deg"] is None or type(record["best_rms_deg"]) in (int, float))
         _require(record["error"] is None or isinstance(record["error"], str))
-    _require(methods == [m for m in METHODS if m in methods])
+    if group:
+        _validate_children(entries)
     statuses = {row["status"] for row in entries}
     expected = "failed" if "failed" in statuses else "cancelled" if "cancelled" in statuses else "succeeded"
     _require(state == expected)
-    if group:
-        ids = {row["local_id"] for row in entries}
-        _require(len(ids) == len(entries) and all(row["depends_on"] is None or row["depends_on"] in ids
-                                                   for row in entries))
 
 
 def _asset(runtime, kind, aid):
@@ -145,15 +176,9 @@ def _asset(runtime, kind, aid):
         query["cursor"] = page["next_cursor"]
 
 
-def snapshot(runtime, body):
-    from ..stage9_jobs import _group_plan, _settings
+def catalog_training_source(runtime, ref):
     from . import jobs
 
-    kind, params = body["kind"], body["params"]
-    single = kind == "train_single"
-    optional = ("mode", "features", "pretrained") if single else ("methods", "pretrained")
-    jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional))
-    ref = params["source"]
     jobs._fields(ref, ("kind", "asset_id"))
     if ref["kind"] not in ("dataset", "collection"):
         raise ValueError(INPUT)
@@ -167,10 +192,23 @@ def snapshot(runtime, body):
     if any(k not in info for k in ("profiles", "window_s", "train_windows", "validation_windows")):
         raise ValueError(INPUT)
     source = dict(info, kind=ref["kind"], id="asset:" + asset["asset_id"], label=alias["display_name"])
-    inputs = {"source": asset["asset_id"]}
+    return source, alias
+
+
+def snapshot(runtime, body):
+    from ..stage9_jobs import _group_plan, _settings
+    from . import jobs
+
+    kind, params = body["kind"], body["params"]
+    single = kind == "train_single"
+    optional = ("mode", "features", "pretrained") if single else ("methods", "pretrained", "filter_variants")
+    jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional, *FIELDS))
+    ref = params["source"]
+    source, alias = catalog_training_source(runtime, ref)
+    inputs = {"source": ref["asset_id"]}
     frozen = dict(name=params.get("name", ""), source=dict(kind=source["kind"], origin_node_id=alias["origin_node_id"],
-                  origin_local_id=alias["local_id"], fingerprint=info["fingerprint"],
-                  manifest_sha256=info.get("manifest_sha256"), split_sha256=info.get("split_sha256")))
+                  origin_local_id=alias["local_id"], fingerprint=source["fingerprint"],
+                  manifest_sha256=source.get("manifest_sha256"), split_sha256=source.get("split_sha256")))
     if single:
         payload = dict(params)
         model = params.get("pretrained")
@@ -192,10 +230,15 @@ def snapshot(runtime, body):
             kwargs["pretrained_asset"] = model["asset_id"]
             frozen["pretrained"] = {"sha256": model["sha256"]}
         settings = _settings(payload, source, **kwargs)
-        frozen["training"] = {k: settings[k] for k in ("mode", "features", "profile", *BUDGET) if k in settings}
+        frozen["training"] = {k: settings[k] for k in ("mode", "features", "profile", *BUDGET, *FIELDS)
+                              if k in settings}
     else:
         plan = _group_plan(params, source)
+        training = {k: params[k] for k in BUDGET if params.get(k) is not None}
+        training.update(plan.get("options", {}))
+        if "filter_variants" in plan:
+            training["filter_variants"] = plan["filter_variants"]
         frozen.update(methods=plan["methods"], profile=plan["profile"],
-                      training={k: params[k] for k in BUDGET if params.get(k) is not None})
+                      training=training)
     return jobs.validate_spec(dict(format=jobs.FORMAT, kind=kind, target_node_id=body["target_node_id"],
                                    inputs=inputs, params=frozen))
