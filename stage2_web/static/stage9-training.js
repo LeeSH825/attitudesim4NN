@@ -9,10 +9,45 @@ window.Stage9Training = (() => {
   const select = (key, title, choices = "") => field(key, title, `<select name="${key}">${choices}</select>`);
   const num = (key, title, value, min) => field(key, title,
     `<input type="number" name="${key}" min="${min}" step="1" value="${value}" ${value === "" ? 'placeholder="전체 일정"' : "required"}>`);
-  function methodLabel(run) {
-    if (run.kind === "sensor") return "MEKF 센서 사전학습";
+  const calibration = {
+    gyro_nn: {label:"자이로 보정 NN", choices:{
+      legacy:"잔차 CNN (기존)", affine:"척도·오프셋 보정 (학습 없음)", affine_cnn:"척도·오프셋 + 잔차 CNN"}},
+    mag_nn: {label:"자력계 보정 NN", choices:{legacy:"축별 잔차 손실 (기존)", direction:"방향 오차 손실 추가"}}
+  };
+  const defaultSeed = 11, maxSeed = 2 ** 31 - 1;
+  const validSeed = seed => Number.isInteger(seed) && seed >= 0 && seed <= maxSeed;
+  const seedRange = `0 이상 ${maxSeed} 이하의 정수`;
+  const optionDefaults = {gyro_nn:"legacy", mag_nn:"legacy", seed:defaultSeed};
+  let defaultsRequest;
+  function loadOptionDefaults() {
+    defaultsRequest ??= Promise.resolve().then(() => api("/api/stage9/options")).then(({defaults}) => {
+      if (defaults && typeof defaults === "object" && !Array.isArray(defaults)) Object.assign(optionDefaults, defaults);
+    }).catch(() => {}); // 예전 서버에서는 기본 세 항목과 저장된 options를 표시한다.
+    return defaultsRequest;
+  }
+  function optionLabel(record = {}, defaults = false, sensor = true) {
+    const options = record.options || record;
+    const parts = [];
+    if (sensor) for (const [key, field] of Object.entries(calibration)) {
+      const value = options[key] ?? optionDefaults[key];
+      if (defaults || value !== optionDefaults[key]) parts.push(field.choices[value] || value);
+    }
+    const seed = options.seed ?? optionDefaults.seed;
+    if (defaults || seed !== optionDefaults.seed) parts.push("시드 " + seed);
+    for (const key of new Set([...Object.keys(optionDefaults), ...Object.keys(record.options || {})])) {
+      if (key === "seed" || Object.hasOwn(calibration, key) || (!sensor && !Object.hasOwn(options, key))) continue;
+      const value = Object.hasOwn(options, key) ? options[key] : optionDefaults[key];
+      if (defaults || JSON.stringify(value) !== JSON.stringify(optionDefaults[key])) {
+        const label = typeof value === "string" ? value : JSON.stringify(value);
+        parts.push(key + " " + label);
+      }
+    }
+    return parts.join(" · ");
+  }
+  function methodLabel(run, withOptions = true) {
     const mode = run.joint ? "연계 학습" : run.sensor_nn ? "센서 고정" : "원시 센서";
-    return "Split " + mode + (run.features ? " · FiLM" : "");
+    const name = run.kind === "sensor" ? "MEKF 센서 사전학습" : "Split " + mode + (run.features ? " · FiLM" : "");
+    return withOptions ? [name, optionLabel(run)].filter(Boolean).join(" · ") : name;
   }
 
   function unmount(host) { instances.get(host)?.(); instances.delete(host); }
@@ -33,8 +68,13 @@ window.Stage9Training = (() => {
           ${select("mode","학습 방식",'<option value="joint">연계 학습 · 센서와 이득망</option><option value="frozen">센서 고정 · 이득망 학습</option><option value="raw">원시 센서 · 이득망 학습</option><option value="sensor">센서 사전학습만</option>')}
           ${select("features","센서 특징 전달",'<option value="on">FiLM 켬</option><option value="off">FiLM 끔</option>')}
           ${select("pretrained","사전학습 센서")}
+          ${Object.entries(calibration).map(([key, spec]) => select(key, spec.label,
+            Object.entries(spec.choices).map(([value, label]) => `<option value="${value}">${label}</option>`).join(""))).join("")}
+          ${num("seed","난수 시드",defaultSeed,0)}
           ${field("name","학습 이름",'<input name="name" maxlength="100" placeholder="선택 입력">')}
         </div>
+        <p class="hint" data-role="seed-note" role="status" hidden>난수 시드는 ${seedRange}로 입력하세요.</p>
+        <p class="hint" data-role="feature-note" hidden>척도·오프셋 보정에는 자이로 은닉 특징이 없어 FiLM을 켤 수 없습니다.</p>
         <p class="hint" data-role="mode"></p>
         <details class="s9-budget" open><summary>학습 예산</summary><div class="field-grid">
           ${num("pretrain_updates","사전학습 갱신 횟수",300,0)}${num("batch","배치 크기",128,1)}
@@ -59,6 +99,7 @@ window.Stage9Training = (() => {
     const role = key => q(`[data-role="${key}"]`);
     const button = key => q(`[data-action="${key}"]`);
     const setField = (key, show) => { q(`[data-field="${key}"]`).hidden = !show; input(key).disabled = !show; };
+    input("seed").max = maxSeed;
     let info, timer, generation = 0, jobRequest = 0, reloadRequest = 0, stopped = false, sending = false;
     let sources = [], jobs = [], loaded = false;
     const notified = new Set();
@@ -73,6 +114,16 @@ window.Stage9Training = (() => {
       const gain = mode !== "sensor", sensor = mode !== "raw", both = gain && sensor;
       const reuse = both && Boolean(input("pretrained").value);
       setField("features", both); setField("pretrained", both); setField("pretrain_updates", sensor && !reuse);
+      const saved = reuse && info?.pretrained?.find(run => run.id === input("pretrained").value);
+      for (const key of Object.keys(calibration)) {
+        setField(key, sensor);
+        if (saved) input(key).value = saved.options?.[key] ?? "legacy";
+        input(key).disabled = !sensor || reuse;
+      }
+      const noHidden = sensor && input("gyro_nn").value === "affine";
+      input("features").querySelector('option[value="on"]').disabled = noHidden;
+      if (noHidden) input("features").value = "off";
+      role("feature-note").hidden = !(both && noHidden);
       input("pretrain_updates").min = gain ? 0 : 1;
       for (const key of ["rounds","passes","validate_every"]) setField(key, gain);
       setField("warmup", mode === "joint");
@@ -87,8 +138,11 @@ window.Stage9Training = (() => {
       role("plan").textContent = !info ? "" : !gain ? "센서 사전학습 후 종료" :
         (invalid ? `실행 라운드는 전체 ${total} 이하이고 연계 학습에서는 warmup보다 커야 합니다.` :
           `10초 구간 · 전체 ${total}라운드 중 ${rounds}라운드 실행`);
+      const seedOK = validSeed(input("seed").valueAsNumber);
+      role("seed-note").hidden = seedOK;
       submit.disabled = sending || !info || !info.profiles.includes(input("profile").value) ||
-        Boolean(invalid) || (reuse && input("pretrained").value === "unavailable");
+        Boolean(invalid) || !seedOK ||
+        (reuse && input("pretrained").value === "unavailable");
     }
     function unavailable(control, label) {
       const option = new Option(label, "unavailable", false, true);
@@ -140,6 +194,8 @@ window.Stage9Training = (() => {
         if (r.best_round != null) parts.push(`선택 라운드 ${r.best_round}`);
         if (r.selected_step != null) parts.push(`사전학습 선택 step ${r.selected_step}`);
         if (r.best_rms_deg != null || p.val_rms != null) parts.push(`VALID RMS ${(r.best_rms_deg ?? p.val_rms).toFixed(4)}°`);
+        const options = optionLabel(job.request);
+        if (options) parts.push(options);
         if (job.error) parts.push(job.error);
         role("progress").textContent = parts.join(" · ");
         input("job").selectedOptions[0].textContent = job.name + " · " + parts[0];
@@ -156,7 +212,7 @@ window.Stage9Training = (() => {
     async function reload(follow = false) {
       const seq = ++reloadRequest;
       try {
-        const data = await api("/api/stage9");
+        const [data] = await Promise.all([api("/api/stage9"), loadOptionDefaults()]);
         if (seq !== reloadRequest || stopped) return;
         const old = input("source").value, job = input("job").value;
         sources = await window.ClusterPlacement.sources(placement, data.sources); jobs = data.jobs;
@@ -194,6 +250,10 @@ window.Stage9Training = (() => {
       const selected = info.pretrained.find(r => r.id === v("pretrained"));
       const payload = {source_kind:info.kind, source_id:info.id, profile:v("profile"), mode:v("mode"), name:v("name"),
         features:!input("features").disabled && v("features") === "on", batch:n("batch"), threads:n("threads"), cache_mib:n("cache_mib")};
+      if (n("seed") !== defaultSeed) payload.seed = n("seed");
+      if (payload.mode !== "raw") for (const key of Object.keys(calibration)) {
+        if (v(key) !== "legacy") payload[key] = v(key);
+      }
       for (const key of ["pretrain_updates","passes","rounds","warmup","validate_every"]) {
         if (!input(key).disabled) payload[key] = v(key) === "" ? null : n(key);
       }
@@ -225,5 +285,5 @@ window.Stage9Training = (() => {
     instances.set(host, () => { stopped = true; observer.disconnect(); clearTimeout(timer); });
     state();
   }
-  return {mount, unmount, methodLabel};
+  return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange};
 })();

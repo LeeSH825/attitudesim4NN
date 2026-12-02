@@ -24,7 +24,8 @@ window.ExperimentReport = (() => {
     try {
       const [result, col] = await Promise.all([
         api(base() + "/results?" + new URLSearchParams({reference_id:reference})),
-        api("/api/collections/" + encodeURIComponent(r.collection_id))]);
+        api("/api/collections/" + encodeURIComponent(r.collection_id)),
+        r.conditions.some(c => c.stage9) && window.Stage9Training.loadOptionDefaults()]);
       if (v !== revision) return;
       report = result; scope = null; page = 0;
       condition = r.conditions.find(c => c.id === condition && c.id !== reference)?.id ||
@@ -56,9 +57,10 @@ window.ExperimentReport = (() => {
         ${trained.length ? `<details class="exp-settings"><summary>모델 학습 기록</summary>
           <p class="hint">평가 입력 · Gyro ${esc(r.gyro_profile)} · Mag ${esc(r.mag_profile)}</p>
           <div class="exp-table-scroll"><table class="dc-counts exp-table"><thead><tr>
-          <th>학습된 모델</th><th>학습 프로파일</th><th>센서</th><th>FiLM</th><th>Warmup (round)</th>
+          <th>학습된 모델</th><th>학습 프로파일</th><th>학습 옵션</th><th>센서</th><th>FiLM</th><th>Warmup (round)</th>
           <th>사전학습 선택 / 전체 step</th><th>이득 선택 round</th></tr></thead>
-          <tbody>${trained.map(run => `<tr><th scope="row">${esc(window.Stage9Training.methodLabel(run))}</th><td>${esc(run.profile)}</td>
+          <tbody>${trained.map(run => `<tr><th scope="row">${esc(window.Stage9Training.methodLabel(run, false))}</th><td>${esc(run.profile)}</td>
+          <td>${esc(window.Stage9Training.optionLabel(run, true, run.kind === "sensor" || run.sensor_nn))}</td>
           <td>${run.kind === "sensor" ? "사전학습" : run.joint ? "연계 학습" : run.sensor_nn ? "고정" : "원시값"}</td>
           <td>${run.features ? "켬" : "끔"}</td><td>${run.joint ? fmt(run.warmup) : "—"}</td>
           <td>${fmt(run.selected_step)} / ${fmt(run.pretrain_updates)}</td><td>${fmt(run.best_round)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}</section>

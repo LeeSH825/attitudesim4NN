@@ -28,6 +28,8 @@
   gap: 4px 18px;
   margin: 14px 0;
 }
+.ft-calibration { min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; }
+.ft-calibration legend { font-weight: 600; padding: 0 4px; }
 .ft-actions { margin-top: 16px; }
 #ft-jobs :is(th, td) { text-align: left; white-space: normal; overflow-wrap: anywhere; }
 #ft-jobs td:nth-child(2) { white-space: nowrap; }

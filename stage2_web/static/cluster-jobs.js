@@ -152,6 +152,11 @@
       line(part,"batch-runs", "실행 수",`${Number(j.spec.params.total_runs).toLocaleString("ko-KR")}개 (시나리오 ${r.count}개 × 반복 ${r.replicas}회)`
         + (done ? ` · 완료 ${done.done.toLocaleString("ko-KR")} · 실패 ${done.failed.toLocaleString("ko-KR")}` : ""));
     }
+    if (j.kind === "train_single" || j.kind === "train_group") {
+      const {training, methods} = j.spec.params;
+      const sensors = methods ? methods.some(method => method !== "c3") : training.mode !== "raw";
+      line(part, "training-options", "학습 옵션", window.Stage9Training.optionLabel(training, true, sensors));
+    }
     line(part,"job-state", "상태",j.cancel_requested ? "취소 확인 중" : label(j.status));
     for (const a of j.attempts) {
       const row = el("article",null,"cluster-row");
@@ -213,6 +218,7 @@
       jobs.push(...page.jobs); cursor = page.next_cursor;
     } while (cursor);
     const job = v.id && await api(v,"jobs/" + v.id);
+    if (current() && job?.kind?.startsWith("train_")) await window.Stage9Training.loadOptionDefaults();
     if (!current()) return;
     window.ClusterHelp.refreshContents(v.list, listing(jobs));
     if (job && !window.ClusterHelp.reading(v.detail) && JSON.stringify(job) !== v.lastJob) {

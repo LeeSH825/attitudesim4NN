@@ -2,7 +2,10 @@
 import re
 from urllib.parse import urlencode
 
+from srcs.training.options import FIELDS, nondefault_options, option_fields
+
 from . import grants
+from .errors import ClusterError
 
 BUDGET = ("batch", "threads", "cache_mib", "pretrain_updates", "passes", "rounds", "warmup", "validate_every")
 SCHEDULE = ("passes", "rounds", "warmup", "validate_every")
@@ -17,6 +20,7 @@ def _identifier(value):
 
 def validate(kind, inputs, params):
     from .jobs import _fields, _require, _uint
+    from ..stage9_jobs import validate_group_options, validate_mode_options
 
     single = kind == "train_single"
     _fields(inputs, ("source",), ("pretrained",) if single else ())
@@ -37,7 +41,7 @@ def validate(kind, inputs, params):
         mode = cfg.get("mode")
         _require(mode in ("raw", "sensor", "frozen", "joint"))
         keys = ("mode", "profile", "features", "batch", "threads", "cache_mib", "pretrain_updates")
-        _fields(cfg, keys if mode == "sensor" else (*keys, *SCHEDULE))
+        _fields(cfg, keys if mode == "sensor" else (*keys, *SCHEDULE), FIELDS)
         _require(_identifier(cfg["profile"]) and type(cfg["features"]) is bool
                  and (not cfg["features"] or mode in ("joint", "frozen")))
         _require(("pretrained" in inputs) == ("pretrained" in params))
@@ -53,7 +57,16 @@ def validate(kind, inputs, params):
             required.add("pretrain_updates")
         if any(m != "c2" for m in methods):
             required.update(("passes", "validate_every"))
-        _fields(cfg, required, BUDGET)
+        _fields(cfg, required, (*BUDGET, *FIELDS))
+    options = option_fields(cfg)
+    try:
+        _require(nondefault_options(options) == options)
+        if single:
+            validate_mode_options(options, mode=mode, features=cfg["features"])
+        else:
+            validate_group_options(options, methods)
+    except ValueError as exc:
+        raise ClusterError("invalid_request") from exc
     for key in BUDGET:
         if key not in cfg:
             continue
@@ -152,7 +165,8 @@ def snapshot(runtime, body):
     kind, params = body["kind"], body["params"]
     single = kind == "train_single"
     optional = ("mode", "features", "pretrained") if single else ("methods", "pretrained")
-    jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional))
+    jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional, *FIELDS))
+    options = nondefault_options(option_fields(params))
     ref = params["source"]
     jobs._fields(ref, ("kind", "asset_id"))
     if ref["kind"] not in ("dataset", "collection"):
@@ -192,10 +206,11 @@ def snapshot(runtime, body):
             kwargs["pretrained_asset"] = model["asset_id"]
             frozen["pretrained"] = {"sha256": model["sha256"]}
         settings = _settings(payload, source, **kwargs)
-        frozen["training"] = {k: settings[k] for k in ("mode", "features", "profile", *BUDGET) if k in settings}
+        frozen["training"] = {k: settings[k] for k in ("mode", "features", "profile", *BUDGET, *FIELDS)
+                              if k in settings}
     else:
         plan = _group_plan(params, source)
         frozen.update(methods=plan["methods"], profile=plan["profile"],
-                      training={k: params[k] for k in BUDGET if params.get(k) is not None})
+                      training={**{k: params[k] for k in BUDGET if params.get(k) is not None}, **options})
     return jobs.validate_spec(dict(format=jobs.FORMAT, kind=kind, target_node_id=body["target_node_id"],
                                    inputs=inputs, params=frozen))

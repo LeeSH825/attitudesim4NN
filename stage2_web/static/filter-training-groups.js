@@ -44,7 +44,7 @@ window.FilterTrainingGroups = (() => {
       location.hash = el("saved").value ? "#filters/group/" + encodeURIComponent(el("saved").value) : "#filters";
     };
     async function catalog() {
-      const data = await api(root);
+      const [data] = await Promise.all([api(root), window.Stage9Training.loadOptionDefaults()]);
       if (v !== visit) return;
       el("saved").replaceChildren(new Option("새 학습", ""), ...data.groups.map(group =>
         new Option([group.name, statusLabel[group.status], new Date(group.created_at).toLocaleString("ko-KR")]
@@ -81,12 +81,21 @@ window.FilterTrainingGroups = (() => {
   }
 
   async function builder(v, methods, sources, mode, id) {
+    const {calibration, defaultSeed, validSeed, seedRange} = window.Stage9Training;
+    const calibrationFields = Object.entries(calibration).map(([key, spec]) =>
+      `<fieldset id="ft-${key}" class="ft-calibration"><legend>${spec.label}</legend>
+        ${Object.entries(spec.choices).map(([value, label]) => `<label class="exp-choice">
+          <input type="checkbox" name="${key}" value="${value}" ${value === "legacy" ? "checked" : ""}><span>${label}</span></label>`).join("")}</fieldset>`).join("");
     el("content").innerHTML = `<form id="ft-form"><section class="card dc-card exp-section">
       <h2>공통 학습 설정</h2><div class="exp-fields">
         <label class="field"><span>학습 데이터 · 고정 분할</span><select id="ft-source" required></select></label>
         <label class="field"><span>센서 프로파일</span><select id="ft-profile" required></select></label>
         <label class="field"><span>학습 이름</span><input id="ft-name" maxlength="100" placeholder="선택 입력"></label></div>
-      <p id="ft-source-note" class="hint" role="status"></p></section>
+      <p id="ft-source-note" class="hint" role="status"></p>
+      <div class="exp-fields">${calibrationFields}
+        <label class="field"><span>난수 시드</span><input id="ft-seed" value="${defaultSeed}" required
+          aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
+      <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에는 시드만 적용됩니다.</p></section>
       <section class="card dc-card exp-section"><div class="section-bar"><h2>학습할 기법</h2>
         <div class="dc-actions"><button class="button secondary" type="button" id="ft-all">전체 선택</button>
         <button class="button secondary" type="button" id="ft-none">선택 해제</button></div></div>
@@ -104,8 +113,34 @@ window.FilterTrainingGroups = (() => {
     const choices = () => Array.from(el("methods").querySelectorAll(":checked"), node => node.value);
     const val = key => el(key).value === "" ? null : el(key).valueAsNumber;
     const setEnabled = (key, enabled) => { el(key).disabled = !enabled; };
+    function combination(chosen) {
+      const sensor = chosen.some(key => key !== "c3");
+      const selected = {};
+      for (const key of Object.keys(calibration)) {
+        el(key).disabled = !sensor;
+        selected[key] = sensor ? Array.from(el(key).querySelectorAll(":checked"), node => node.value) : ["legacy"];
+      }
+      const tokens = el("seed").value.split(",").map(value => value.trim());
+      const seeds = tokens.map(Number);
+      selected.seed = seeds;
+      const count = Object.values(selected).reduce((n, values) => n * values.length, 1);
+      let error = "";
+      if (tokens.some((token, i) => !/^\d+$/.test(token) || !validSeed(seeds[i])))
+        error = `난수 시드를 ${seedRange}로 적고 쉼표로 구분하세요.`;
+      else if (new Set(seeds).size !== seeds.length) error = "난수 시드 목록에 같은 값이 있습니다.";
+      else if (!count) error = "자이로와 자력계 보정 NN을 하나 이상 선택하세요.";
+      else if (count > 64) error = "한 번에 만들 수 있는 묶음은 최대 64개입니다.";
+      else if (selected.gyro_nn.includes("affine") && chosen.some(key => key === "c5" || key === "c7"))
+        error = "척도·오프셋 보정에는 자이로 은닉 특징이 없어 FiLM 기법과 함께 쓸 수 없습니다.";
+      const options = {};
+      for (const [key, values] of Object.entries(selected)) {
+        if (values.length > 1) options[key] = values;
+        else if (values[0] !== (key === "seed" ? defaultSeed : "legacy")) options[key] = values[0];
+      }
+      return {count, error, options, label:`묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length}`};
+    }
     function update() {
-      const chosen = choices();
+      const chosen = choices(), combos = combination(chosen);
       const gain = chosen.some(key => key !== "c2"), sensor = chosen.some(key => key !== "c3");
       const joint = chosen.includes("c6") || chosen.includes("c7");
       setEnabled("pretrain_updates", sensor);
@@ -116,13 +151,14 @@ window.FilterTrainingGroups = (() => {
       const rounds = val("rounds") ?? total;
       const warmup = val("warmup") ?? Math.min(100, rounds - 1);
       const invalid = gain && info && (rounds > total || (joint && rounds <= warmup));
-      const parts = [`${chosen.length}개 기법 선택`];
-      if (sensor) parts.push("센서 사전학습 1회 공유");
+      const parts = [combos.label, `${chosen.length}개 기법 선택`];
+      if (sensor) parts.push(combos.count > 1 ? "묶음마다 센서 사전학습 1회 공유" : "센서 사전학습 1회 공유");
       if (gain && total) parts.push(`이득망당 ${rounds} / ${total}라운드`);
       if (joint && total) parts.push(`warmup ${warmup}라운드`);
       if (invalid) parts.push(rounds > total ? "전체 일정 이하로 라운드를 설정하세요." : "warmup을 실행 라운드보다 작게 설정하세요.");
+      if (combos.error) parts.push(combos.error);
       el("plan").textContent = parts.join(" · ");
-      el("start").disabled = sending || !info || !chosen.length || !el("profile").value || invalid;
+      el("start").disabled = sending || !info || !chosen.length || !el("profile").value || invalid || Boolean(combos.error);
       el("start").textContent = sending ? "학습 등록 중…" : "선택한 필터 일괄 학습";
     }
     async function loadSource() {
@@ -167,21 +203,28 @@ window.FilterTrainingGroups = (() => {
     el("form").onsubmit = async event => {
       event.preventDefault();
       if (el("start").disabled || !el("form").reportValidity()) return;
+      const selected = choices(), combos = combination(selected);
+      if (combos.error) { update(); return; }
       const payload = {source_kind:info.kind, source_id:info.id, profile:el("profile").value,
-        methods:choices(), name:el("name").value.trim()};
+        methods:selected, name:el("name").value.trim(), ...combos.options};
+      if (combos.count > 1 && !payload.name && info.asset_id) payload.name = (info.alias?.display_name || info.label).slice(0, 100);
       for (const key of ["batch","threads","cache_mib","pretrain_updates","passes","rounds","warmup","validate_every"])
         if (!el(key).disabled) payload[key] = val(key);
-      const signature = JSON.stringify(payload);
+      const signature = JSON.stringify([payload, placement.target?.value || ""]);
       if (lastSubmission?.signature !== signature) lastSubmission = {signature, id:Array.from(
         crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2,"0")).join("")};
       sending = true;
       update();
       el("create-error").textContent = "";
       try {
-        const remote = window.ClusterPlacement.intercept(el("start"), payload, info);
+        const request = {...payload, request_id:lastSubmission.id};
+        const preview = combos.count > 1 ? await post(root + "/expand", request) : null;
+        if (v !== visit) return;
+        const remote = window.ClusterPlacement.intercept(el("start"), payload, info, preview?.groups);
         if (remote) { await remote; sending = false; update(); return; }
-        const group = await post(root, {...payload, request_id:lastSubmission.id});
-        if (v === visit) location.hash = "#filters/group/" + encodeURIComponent(group.id);
+        const result = await post(root, request);
+        const first = result.groups ? result.groups[0] : result;
+        if (v === visit) location.hash = "#filters/group/" + encodeURIComponent(first.id);
       } catch (error) {
         if (v === visit) { sending = false; update(); el("create-error").textContent = error.message; }
       }
@@ -211,7 +254,8 @@ window.FilterTrainingGroups = (() => {
         const pending = jobs.some(j => ["queued","running"].includes(j.status));
         const done = jobs.filter(j => selected.has(j.method) && j.status === "done").length;
         el("run-name").textContent = group.name;
-        el("scope").textContent = `${group.source.label} · ${group.profile} · ${group.source.window_s}초 창`;
+        const settings = window.Stage9Training.optionLabel(group, true, group.methods.some(method => method !== "c3"));
+        el("scope").textContent = `${group.source.label} · ${group.profile} · ${group.source.window_s}초 창 · ${settings}`;
         el("progress").textContent = `선택한 기법 ${selected.size}개 중 ${done}개 완료`;
         el("jobs").innerHTML = jobs.map(job => {
           const p = job.progress || {}, r = job.result || {}, notes = [];

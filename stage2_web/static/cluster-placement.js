@@ -193,7 +193,8 @@ window.ClusterPlacement = (() => {
     }
     return {body:{kind, target_node_id:target, params}, refs, bytes:estimatedBytes(data.assets, refs.map(r => r.asset.asset_id), target, verified)};
   }
-  function confirmation(data, plan, reason) {
+  function confirmation(data, plans, reason) {
+    const plan = plans[0];
     const dialog = element("dialog");
     data.dialog?.remove(); data.dialog = dialog;
     const {params, target_node_id:target} = plan.body;
@@ -231,28 +232,46 @@ window.ClusterPlacement = (() => {
       const modeLabel = {joint:"연계 학습", frozen:"센서 고정", raw:"원시 센서", sensor:"센서 사전학습"};
       dialog.append(info("confirm-method","p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
         info("confirm-budget","p","학습 예산 · " + Object.keys(budgets).filter(k => k in params).map(k => budgets[k] + " " + (params[k] ?? "자동")).join(" · ")));
+      const showSensors = params.methods ? params.methods.some(method => method !== "c3") : params.mode !== "raw";
+      if (plans.length > 1) {
+        dialog.append(info("confirm-options", "h3", `제출할 학습 묶음 ${plans.length}개`));
+        const list = element("ol");
+        for (const {body} of plans) list.append(element("li", body.params.name));
+        dialog.append(list);
+      } else if (window.Stage9Training) {
+        dialog.append(info("confirm-options", "p", "학습 옵션 · " + window.Stage9Training.optionLabel(params, true, showSensors)));
+      }
     }
     const feedback = element("p");
     feedback.setAttribute("role","alert");
     const cancel = action("confirm-cancel", "취소",() => dialog.close());
+    const accepted = [];
     const send = action("confirm-submit", "제출",async () => {
       send.disabled = cancel.disabled = true;
       try {
         const {csrf} = await api("session");
-        plan.body.request_id ||= crypto.randomUUID().replaceAll("-","");
-        const job = await api("jobs",{method:"POST",headers:{"Content-Type":"application/json","X-Orbit-CSRF":csrf},body:JSON.stringify(plan.body)});
+        while (accepted.length < plans.length) {
+          const {body} = plans[accepted.length];
+          body.request_id ||= crypto.randomUUID().replaceAll("-","");
+          const job = await api("jobs",{method:"POST",headers:{"Content-Type":"application/json","X-Orbit-CSRF":csrf},body:JSON.stringify(body)});
+          accepted.push(job.job_id);
+          if (plans.length > 1) feedback.textContent = `${plans.length}개 중 ${accepted.length}개 접수`;
+        }
         dialog.close();
-        location.hash = "#cluster/jobs/" + job.job_id;
+        location.hash = "#cluster/jobs/" + accepted[0];
       } catch (error) {
-        feedback.textContent = error.message;
+        const pending = plans[accepted.length].body;
+        feedback.textContent = plans.length === 1 ? error.message :
+          `${plans.length}개 중 ${accepted.length}개 접수 · ${pending.params.name} · ${error.message}`;
         if (error.reason === "submission_unconfirmed" || error.reason === "operator_session_required") {
-          const link = element("a",error.reason === "submission_unconfirmed" ? "기존 요청 확인 · " + plan.body.request_id : "노드 네트워크에서 로그인하세요");
+          const link = element("a",error.reason === "submission_unconfirmed" ? "기존 요청 확인 · " + pending.request_id : "노드 네트워크에서 로그인하세요");
           link.href = error.reason === "submission_unconfirmed" ? "#cluster/jobs" : "#cluster";
           feedback.append(" ", link);
           link.onclick = () => dialog.close();
         }
       } finally {send.disabled = cancel.disabled = false;}
     });
+    dialog.oncancel = event => { if (send.disabled) event.preventDefault(); };
     send.className = "button";
     dialog.append(feedback,cancel,send);
     const leave = () => { if (dialog.open) dialog.close(); };
@@ -261,7 +280,7 @@ window.ClusterPlacement = (() => {
     document.body.append(dialog);
     dialog.showModal();
   }
-  function intercept(submit, request, info) {
+  function intercept(submit, request, info, groups) {
     const data = mounted.get(submit);
     if (!data?.target || (!data.target.value && !info?.asset_id)) return null;
     if (data.preparing) return data.preparing;
@@ -269,13 +288,18 @@ window.ClusterPlacement = (() => {
     data.preparing = (async () => {
       if (!data.session) throw new Error("노드 네트워크에서 로그인하세요.");
       const target = data.target.value || data.self;
-      const [{nodes}, assets] = await Promise.all([api("nodes"),catalog()]);
+      const [{nodes}, assets] = await Promise.all([api("nodes"), catalog(),
+        data.kind.startsWith("train_") && window.Stage9Training?.loadOptionDefaults?.()]);
       data.assets = assets;
       data.nodes = new Map(nodes.map(n => [n.node_id,n]));
       const reason = waitReason(data.nodes.get(target), data.kind);
       if (blocked.has(reason)) throw new Error(reasons[reason]);
       const plan = await prepare(data, request, info, target);
-      if (mounted.get(submit) === data && submit.isConnected && location.hash === route) confirmation(data, plan, reason);
+      const plans = groups ? groups.map(group => {
+        const {source_kind, source_id, request_id, ...settings} = group.payload;
+        return {...plan, body:{...plan.body, params:{...settings, source:plan.body.params.source}, request_id:group.request_id}};
+      }) : [plan];
+      if (mounted.get(submit) === data && submit.isConnected && location.hash === route) confirmation(data, plans, reason);
     })().finally(() => { data.preparing = null; });
     return data.preparing;
   }
