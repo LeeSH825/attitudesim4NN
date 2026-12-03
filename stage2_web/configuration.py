@@ -299,12 +299,14 @@ def _stage3_output(requested, cfg):
     """센서 설정을 실행 기록에 고정하고, 출력을 요청한 경우 생성 조건도 확인한다."""
     defaults = _stage3_defaults([])
     output = {**defaults, **_fields(requested, {*defaults, "sensor_model", "sensors", "include_in_zip",
-                                              "window_policy"}, "센서 데이터셋 출력")}
+                                              "window_policy", "disturbances"}, "센서 데이터셋 출력")}
     if output.get("window_policy", "beacon") not in ("beacon", "scenario_group"):
         raise ValueError("센서 창 배정 방식은 beacon 또는 scenario_group이어야 합니다.")
     enabled = output["enabled"]
     if type(enabled) is not bool:
         raise ValueError("센서 데이터셋 출력의 enabled에는 true 또는 false를 지정하세요.")
+    if not enabled and "disturbances" in requested:
+        raise ValueError("센서 교란을 넣으려면 센서 데이터셋 생성을 켜세요.")
     # ZIP 선택을 따로 보내지 않았던 요청은 생성한 데이터셋을 항상 ZIP에도 담았다.
     include_in_zip = requested.get("include_in_zip", enabled)
     if type(include_in_zip) is not bool:
@@ -371,7 +373,11 @@ def _stage3_output(requested, cfg):
                     raise ValueError(f"sensor_model.profiles.{name}: {exc}") from exc
     if selection is not None:
         output["sensors"] = selection
-    return {**output, "profiles": list(names), "sensor_model": selected}
+    output = {**output, "profiles": list(names), "sensor_model": selected}
+    if "disturbances" in requested:
+        from .disturbance_views import sensor_disturbances
+        output["disturbances"] = sensor_disturbances(output, cfg, normalize_only=True)
+    return output
 
 
 def _choice(value, group):
@@ -697,6 +703,9 @@ def _build_config(payload, catalog_path, ground_station_catalog_path, memory_cap
     resolve_attitude_repeat(cfg)
     if "actuator" in cfg:
         _validate_wheels(cfg["actuator"], cfg["spacecraft"])
+    if isinstance(payload.get("stage3"), dict) and "disturbances" in payload["stage3"]:
+        # 창 목록을 펼치기 전에 같은 임무의 필수 배열이 메모리에 들어가는지 확인한다.
+        _check_sample_sizes(cfg, memory_capacity)
     if "stage3" in payload:
         cfg["stage3"] = _stage3_output(payload["stage3"], cfg)
     _check_sample_sizes(cfg, memory_capacity)

@@ -254,6 +254,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ClientError(409, str(exc)) from None
                 self._json(201, vehicle)
                 return
+            if path == "/api/disturbances/preview":
+                from .disturbance_views import preview
+                return self._json(200, preview(self.store, self._json_object(), self.catalog_path,
+                                               self.ground_station_catalog_path))
             if path == "/api/jobs":
                 self._submit()
                 return
@@ -710,6 +714,11 @@ class Handler(BaseHTTPRequestHandler):
             if settings["configuration"] is None and settings["request"] is None:
                 raise ClientError(404, "이 실행에 저장된 생성 설정이 없습니다.")
             self._json(200, settings)
+        elif kind in ("disturbances.json", "disturbances.csv", "disturbance-window"):
+            if job["status"] != "done":
+                raise ClientError(409, "생성이 끝난 후 센서 교란을 조회할 수 있습니다.")
+            from .disturbance_views import result_response
+            result_response(self, self.store.jobs / job_id, kind, query)
         elif kind == "attitude-preview":
             if job["status"] != "done":
                 raise ClientError(409, "자세 생성이 끝난 후 구간을 조회할 수 있습니다.")

@@ -507,6 +507,7 @@ function renderForms() {
     .map(([key, value]) => [key.slice(0, -"_rate_hz".length), String(value)]));
   get("panel-truth").innerHTML =
     sensorControls(d.stage3) +
+    (d.stage3 && !state.options.choices.stage3_error ? Disturbances.html() : "") +
     section("참값 생성", "signal", grid(number("chunk", "참값 청크 길이 (s)", truth.chunk_duration_s, 1, 1))) +
     section(
       "실행 결과",
@@ -538,6 +539,7 @@ function renderForms() {
   state.transitions = [];
   state.commandRows = [];
   resetSensorModel();
+  Disturbances.mount(d.stage3?.disturbances);
   state.siteName = stationName;
   state.uploadVersion++;
   state.external = null;
@@ -1079,6 +1081,7 @@ function payload(batchTiming) {
   validateSpacecraftInertia(cfg);
   validateForceSurfaces(cfg);
   validateStage3(cfg);
+  Disturbances.attach(cfg);
   if (cfg.stage3 && get("sensor-model-editor")) {
     const names = cfg.stage3.sensors ? channelProfileNames(cfg.stage3.sensors) : cfg.stage3.profiles;
     cfg.stage3.profiles = names;
@@ -1155,6 +1158,11 @@ async function submitJob() {
   setError("submit-error", "");
   try {
     const request = payload();
+    if (request.stage3?.disturbances) {
+      state.posting = true;
+      sync();
+      if (!await Disturbances.confirmRequest({config:request})) return;
+    }
     const remote = window.ClusterPlacement?.intercept(get("run"), request);
     if (remote) return await remote;
     state.posting = true;
@@ -1172,6 +1180,7 @@ async function submitJob() {
     state.selected = job.id;
     location.hash = "history/" + encodeURIComponent(job.id);
   } catch (err) {
+    Disturbances.notice(err.message);
     setError("submit-error", err.message);
   } finally {
     state.posting = false;
@@ -1448,6 +1457,7 @@ function result(job) {
       .map(([k, v]) => `<div class="metric"><small>${k}</small><b>${esc(v)}</b></div>`)
       .join("")}</div>`
   );
+  Disturbances.result(card, job);
   if (summary.stage3?.saved_windows > 0) {
     const analyze = document.createElement("a");
     analyze.href = "#filter/" + encodeURIComponent(job.id);

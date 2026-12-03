@@ -201,10 +201,16 @@ window.DatasetBatches = (function datasetBatches() {
       const plan = await post("/api/batches/preview", spec);
       if (ticket !== generation) return;
       renderPlan(plan);
+      if (spec.base_config.stage3?.disturbances) {
+        const detail = document.createElement("div");
+        el("plan").append(detail);
+        await Disturbances.preview(detail, {batch:spec});
+        if (ticket !== generation) return;
+      }
       frozen = {spec, token: plan.preview_token, requestId: crypto.randomUUID().replaceAll("-", "")};
       notice("notice", "");
     } catch (error) {
-      if (ticket === generation) notice("notice", error.message, true);
+      if (ticket === generation) { Disturbances.notice(error.message); notice("notice", error.message, true); }
     } finally {
       if (ticket === generation) el("preview").disabled = false;
     }
@@ -235,6 +241,7 @@ window.DatasetBatches = (function datasetBatches() {
     for (const control of el("form").elements) control.disabled = true;
     notice("notice", "생성 계획을 확정하고 작업을 등록하는 중입니다.");
     try {
+      if (request.spec.base_config.stage3?.disturbances && !await Disturbances.confirmRequest({batch:request.spec})) return;
       const record = await post("/api/batches", {...request.spec, preview_token: request.token, request_id: request.requestId});
       invalidate();
       notice("notice", `${record.name} 일괄 생성을 등록했습니다.`);
@@ -245,6 +252,7 @@ window.DatasetBatches = (function datasetBatches() {
         el("progress").scrollIntoView({block: "nearest"});
       }
     } catch (error) {
+      Disturbances.notice(error.message);
       if (error.status === 409) invalidate();
       notice("notice", error.message, true);
     } finally {
@@ -330,6 +338,6 @@ window.DatasetBatches = (function datasetBatches() {
     refresh(wanted);
   }
 
-  return {open, leave, active, scenarioChanged};
+  return {open, leave, active, scenarioChanged, specification};
 })();
 

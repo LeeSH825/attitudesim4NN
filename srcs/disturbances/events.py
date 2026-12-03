@@ -1,0 +1,221 @@
+"""입력 검증, 독립 난수열의 사건 실현, 표본 격자에서의 초기화 마스크를 공유한다."""
+
+from bisect import bisect_left, bisect_right
+import math
+
+import numpy as np
+
+from ..configs import stage3
+from ..filters.acquisition import RAW60_SECONDS
+from ..sensors.common import make_rng
+from .settings import MAX_EVENTS, VALUE_KEYS, canonical
+
+
+DISTURBANCE_EVENT_ID = 35001
+DISTURBANCE_NOISE_ID = 35002
+IDS_ENCODING = "int32 (N,K), K=max(1, maximum simultaneous IDs); sorted ascending, zero padded."
+RNG_RULE = (
+    f"PCG64 SeedSequence([seed,{DISTURBANCE_EVENT_ID},generator_index]): Poisson count, sorted uniform "
+    "starts, then duration, magnitude, axis/direction, spike length for each event. "
+    f"Independent noise: SeedSequence([seed,{DISTURBANCE_NOISE_ID},disturbance_id,rng_id,sensor_id,window_id]), "
+    "standard normal (number of active samples,3), in sample order."
+)
+_AXES = {"x": [1., 0., 0.], "y": [0., 1., 0.], "z": [0., 0., 1.], "xyz": [1., 1., 1.]}
+
+
+def axis_vector(axis):
+    return np.array(_AXES[axis] if isinstance(axis, str) else axis, dtype=np.float64)
+
+
+def _unit(vector):
+    scaled = vector / np.abs(vector).max()
+    return scaled / np.linalg.norm(scaled)
+
+
+def _sample_axis(axis, rng):
+    if isinstance(axis, list):
+        return _unit(np.asarray(axis)).tolist()
+    if axis == "random_axis":
+        return ("x", "y", "z")[rng.integers(3)]
+    if axis == "random_direction":
+        return _unit(rng.standard_normal(3)).tolist()
+    return axis
+
+
+def _sample_value(bounds, rng):
+    lo, hi = bounds
+    u = rng.random()
+    if math.isfinite(hi - lo):
+        return min(hi, lo + u * (hi - lo))
+    # Opposite-sign finite endpoints can have a non-representable span.
+    return min(hi, max(lo, (1. - u) * lo + u * hi))
+
+
+def _sample_length(bounds, rng):
+    lo, hi = bounds
+    if hi < 2**63 - 1:
+        return int(rng.integers(lo, hi + 1))
+    width = hi - lo
+    size = (width.bit_length() + 7) // 8
+    while True:
+        draw = int.from_bytes(rng.bytes(size), "little") & ((1 << width.bit_length()) - 1)
+        if draw <= width:
+            return lo + draw
+
+
+def _first_tick(t, hz):
+    """First positive sample index whose stored time (index / Hz) reaches t."""
+    tick = math.floor(t * hz)
+    return max(1, tick + (tick / hz < t))
+
+
+def _allowed_ranges(duration, starts, width):
+    ranges = []
+    left = 0.
+    for s in starts:
+        if s > left:
+            ranges.append((left, s))
+        left = max(left, s + min(width, RAW60_SECONDS))
+    if left < duration:
+        ranges.append((left, duration))
+    return ranges
+
+
+def _random_starts(rng, count, duration, allowed):
+    if not count:
+        return []
+    if allowed is None:
+        return np.sort(rng.uniform(0., duration, count))
+    if not allowed:
+        raise ValueError("초기화 구간 밖에 무작위 교란을 시작할 시간이 없습니다.")
+    lengths = np.array([b - a for a, b in allowed])
+    cumulative = np.r_[0., np.cumsum(lengths)]
+    offsets = np.sort(rng.uniform(0., cumulative[-1], count))
+    indices = np.minimum(np.searchsorted(cumulative[1:], offsets, side="right"), len(allowed)-1)
+    left = np.array([a for a, b in allowed])[indices]
+    right = np.array([b for a, b in allowed])[indices]
+    values = left + (offsets - cumulative[indices])
+    return np.minimum(np.maximum(values, np.nextafter(left, right)), np.nextafter(right, left))
+
+
+def _intervals(first, last, hz, starts, mask_width):
+    left = first
+    intervals = []
+    lo = bisect_left(starts, first / hz - mask_width)
+    hi = bisect_right(starts, last / hz)
+    for s in starts[lo:hi]:
+        a, b = int(s * hz) + 1, int((s + mask_width) * hz)
+        if left < a:
+            intervals.append((left, min(a - 1, last)))
+        left = max(left, b + 1)
+        if left > last:
+            break
+    if left <= last:
+        intervals.append((left, last))
+    return [{"start_s": a / hz, "end_s": b / hz} for a, b in intervals if a <= b]
+
+
+def _event(row, source, source_index, event_index, start, duration, channels, rng, starts, mask_width):
+    kind, sensor = row["kind"], row["sensor"]
+    random = source == "random"
+    profiles = sorted(p for p, kinds in channels.items() if sensor in kinds and row["profile"] in (p, "*"))
+    event = dict(kind=kind, sensor=sensor, profiles=profiles, source=source, source_index=source_index,
+                 event_index=event_index, start_s=float(start), until_end=False, clipped=False,
+                 samples=dict.fromkeys(profiles, 0), affected=dict.fromkeys(profiles, 0))
+    hz = stage3.GYRO_HZ if sensor == "gyro" else stage3.MAG_HZ
+    max_tick = int(duration * hz)
+    first = _first_tick(start, hz)
+    if kind != "spike":
+        length = _sample_value(row["duration_s"], rng) if random else row["duration_s"]
+        end = duration if length is None else start + length
+        event.update(duration_s=length, until_end=length is None, clipped=end > duration, end_s=min(duration, end))
+    if kind in VALUE_KEYS:
+        key = VALUE_KEYS[kind]
+        value = _sample_value(row[key], rng) if random else row[key]
+        unit = row["unit"]
+        event.update({key: value, "unit": unit, "file_unit": unit.replace("deg", "rad"),
+                      "file_value": math.radians(value) if unit.startswith("deg") else value})
+    if kind == "external_field":
+        if "vector" in row:
+            vector = row["vector"][:]
+        else:
+            magnitude = _sample_value(row["magnitude_uT"], rng)
+            direction = _unit(axis_vector(_sample_axis(row["direction"], rng)))
+            vector = (magnitude * direction).tolist()
+            event.update(magnitude_uT=magnitude, direction=direction.tolist())
+        event.update(vector=vector, file_value=vector, file_unit="uT", unit="uT")
+        if "period_s" in row:
+            event.update(period_s=row["period_s"], duty=row["duty"])
+    if "axis" in row:
+        event["axis"] = _sample_axis(row["axis"], rng)
+    if kind == "spike":
+        n = _sample_length(row["length_samples"], rng) if random else row["length_samples"]
+        last = first + n - 1
+        if last > max_tick and not random:
+            raise ValueError("스파이크 길이에 필요한 표본이 임무 끝까지 남아 있지 않습니다.")
+        event.update(time_s=float(start), length_samples=n, clipped=last > max_tick, end_s=min(last, max_tick)/hz)
+        last = min(last, max_tick)
+    else:
+        last = max_tick if event["clipped"] or event["until_end"] else _first_tick(event["end_s"], hz) - 1
+        if kind == "bias_drift":
+            event["after"] = row["after"]
+            event["ramp_end_s"] = event["end_s"]
+            if row["after"] == "hold" and event["end_s"] <= duration and not (event["clipped"] or event["until_end"]):
+                event.update(hold_start_s=event["end_s"], hold_end_s=duration, end_s=duration)
+                last = max_tick
+    applied = event["applied_intervals"] = _intervals(first, last, hz, starts, mask_width)
+    actual = sum(round((r["end_s"] - r["start_s"]) * hz) + 1 for r in applied)
+    event["masked_samples"] = max(0, last - first + 1) - actual
+    return event
+
+
+def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, native):
+    """검증과 실현을 함께 수행한다. 저장 창 시작은 실제 분할에서 GUARD를 제외한 값이다."""
+    cfg = canonical(settings, duration_s, channels, native)
+    clear = cfg["init_window"] == "clear"
+    starts = sorted(saved_starts) if clear else []
+    allowed = _allowed_ranges(duration_s, starts, window_s) if clear else None
+    events = []
+    mask_width = min(RAW60_SECONDS, window_s)
+    for i, row in enumerate(cfg.get("manual", [])):
+        start = row["time_s" if row["kind"] == "spike" else "start_s"]
+        events.append(_event(row, "manual", i, 0, start, duration_s, channels, None, starts, mask_width))
+    for i, row in enumerate(cfg.get("random", [])):
+        rng = make_rng(seed, DISTURBANCE_EVENT_ID, i)
+        try:
+            count = int(rng.poisson(row["rate_per_hour"] * (duration_s / 3600)))
+        except ValueError:
+            raise ValueError("교란 수가 너무 많습니다.") from None
+        if count + len(events) > MAX_EVENTS:
+            raise ValueError("교란 수가 너무 많습니다.")
+        for j, start in enumerate(_random_starts(rng, count, duration_s, allowed)):
+            events.append(_event(row, "random", i, j, float(start), duration_s, channels, rng, starts, mask_width))
+    events.sort(key=lambda e: tuple(e[k] for k in ("start_s", "sensor", "kind", "source", "source_index", "event_index")))
+    warnings = []
+    for i, event in enumerate(events, 1):
+        event["id"] = i
+        if event["clipped"]:
+            warnings.append(f"교란 {i}: 임무 끝에서 잘렸습니다.")
+        if not event["applied_intervals"]:
+            warnings.append(f"교란 {i}: 적용되는 표본이 없습니다.")
+        elif event["masked_samples"]:
+            warnings.append(f"교란 {i}: 초기화 구간의 {event['masked_samples']}개 표본을 비웠습니다.")
+    order = ["additive", "stuck", "saturation"]
+    record = dict(schema="orbit-studio-disturbances/1", settings=cfg, seed=int(seed),
+                  mission_duration_s=duration_s, window_s=window_s, init_window=cfg["init_window"],
+                  initialization_rule=f"Stored windows only: start_s < t <= start_s + {RAW60_SECONDS}s, within window.",
+                  intervals_rule="applied_intervals endpoints are inclusive times of the first and last active samples.",
+                  rng_rule=RNG_RULE, order=order, overlap_rule="Overlaps allowed. Add in ID order, then stuck, then saturation in ID order.",
+                  ids_encoding=IDS_ENCODING, units={"gyro": "rad/s", "mag": "uT", "time": "s"},
+                  disturbances=events, windows={}, warnings=warnings)
+    if "field_injection" in cfg:
+        record["field_injection"] = cfg["field_injection"]
+        if cfg["field_injection"] == "before_response":
+            order.insert(0, "before_response")
+    return record
+
+
+def normalize(settings, seed, duration_s, channels, *, saved_starts, window_s, native):
+    """설정 단계에서도 같은 사건 수 상한, 스파이크 길이와 마스크 가능 여부를 검사한다."""
+    return realize(settings, seed, duration_s, channels, saved_starts=saved_starts,
+                   window_s=window_s, native=native)["settings"]

@@ -1,0 +1,195 @@
+"""사용자가 고른 값만 보존한다. 행 순서와 입력 벡터를 유지하고 키는 정렬한다."""
+
+import math
+from collections.abc import Mapping
+
+KINDS = ("bias_step", "bias_drift", "external_field", "spike", "noise_burst", "stuck", "saturation")
+VALUE_KEYS = {"bias_step": "magnitude", "bias_drift": "rate", "spike": "magnitude",
+              "noise_burst": "factor", "saturation": "limit"}
+MAX_FACTOR = 100.0
+MAX_EVENTS = 10_000
+
+
+def _number(value):
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        raise ValueError("유한한 수를 입력하세요.")
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
+        raise ValueError("유한한 수를 입력하세요.")
+    return number
+
+
+def _length(value):
+    if type(value) is not int or value < 1:
+        raise ValueError("스파이크 길이는 1 이상의 정수 표본 수여야 합니다.")
+    return value
+
+
+def _positive(value):
+    value = _number(value)
+    if value <= 0:
+        raise ValueError("0보다 큰 값을 입력하세요.")
+    return value
+
+
+def _value(key, value):
+    if key == "length_samples":
+        return _length(value)
+    if key in ("duration_s", "limit"):
+        return _positive(value)
+    value = _number(value)
+    if key == "factor" and not 1 < value <= MAX_FACTOR:
+        raise ValueError(f"잡음 배율은 1 초과 {MAX_FACTOR:g} 이하여야 합니다.")
+    return value
+
+
+def _parameter(row, key, random):
+    value = row[key]
+    if not random:
+        return _value(key, value)
+    if not isinstance(value, list) or len(value) != 2:
+        raise ValueError(f"{key} 범위에 최솟값과 최댓값을 입력하세요.")
+    lo, hi = (_value(key, v) for v in value)
+    if lo > hi:
+        raise ValueError(f"{key}의 최솟값이 최댓값보다 큽니다.")
+    return [lo, hi]
+
+
+def _vector(value, direction):
+    if not isinstance(value, list) or len(value) != 3:
+        raise ValueError("벡터에는 세 축의 유한한 수를 넣으세요.")
+    vector = [_number(v) for v in value]
+    if direction and not any(vector):
+        raise ValueError("방향 벡터는 0이 아니어야 합니다.")
+    return vector
+
+
+def _axis(value, random, direction=False):
+    if not isinstance(value, str):
+        return _vector(value, True)
+    options = ["x", "y", "z", "xyz"]
+    if random:
+        options.append("random_direction")
+        if not direction:
+            options.append("random_axis")
+    if value not in options:
+        raise ValueError("축 또는 본체 좌표의 방향 벡터를 고르세요.")
+    return value
+
+
+def unit_for(kind, sensor):
+    if kind == "stuck":
+        return None
+    if kind == "noise_burst":
+        return "ratio"
+    unit = "deg/s" if sensor == "gyro" else "uT"
+    return unit + "/h" if kind == "bias_drift" else unit
+
+
+def _row(row, random, duration, channels, field_injection, native):
+    if not isinstance(row, dict):
+        raise ValueError("교란 행은 객체여야 합니다.")
+    kind, sensor, profile = (row.get(k) for k in ("kind", "sensor", "profile"))
+    if kind not in KINDS or sensor not in ("gyro", "mag"):
+        raise ValueError("교란 종류와 센서를 고르세요.")
+    if kind == "external_field" and sensor != "mag":
+        raise ValueError("외부 자기장은 자력계에만 넣을 수 있습니다.")
+    targets = [p for p, selected in channels.items() if sensor in selected and profile in ("*", p)]
+    if not targets:
+        raise ValueError("해당 센서 채널을 생성하는 프로파일을 고르세요.")
+    if kind == "external_field" and field_injection == "before_response":
+        if not all(native[p] if isinstance(native, Mapping) else native for p in targets):
+            raise ValueError("잡음만 쓰는 프로파일에는 센서 응답이 없어 출력에 직접 더함만 고를 수 있습니다.")
+    out = {"kind": kind, "sensor": sensor, "profile": profile}
+    unit = unit_for(kind, sensor)
+    if unit is not None:
+        if row.get("unit") != unit:
+            raise ValueError(f"이 교란의 단위는 {unit}입니다.")
+        out["unit"] = unit
+    if random:
+        out["rate_per_hour"] = _positive(row["rate_per_hour"])
+    else:
+        time_key = "time_s" if kind == "spike" else "start_s"
+        start = out[time_key] = _number(row[time_key])
+        if not 0 <= start < duration:
+            raise ValueError("시작 시각은 0 이상이고 임무 길이 미만이어야 합니다.")
+    if kind == "spike":
+        out["length_samples"] = _parameter(row, "length_samples", random)
+    elif not random and row["duration_s"] is None:
+        out["duration_s"] = None
+    else:
+        length = out["duration_s"] = _parameter(row, "duration_s", random)
+        if not random and start + length > duration:
+            raise ValueError("임무 끝까지는 지속을 비우세요.")
+    if kind in VALUE_KEYS:
+        key = VALUE_KEYS[kind]
+        out[key] = _parameter(row, key, random)
+    if kind == "bias_drift":
+        if row.get("after") not in ("hold", "zero"):
+            raise ValueError("드리프트가 끝난 뒤 유지 또는 0으로 복귀를 고르세요.")
+        out["after"] = row["after"]
+    if kind == "external_field":
+        if random and "vector" not in row:
+            out["direction"] = _axis(row["direction"], True, direction=True)
+            out["magnitude_uT"] = _parameter(row, "magnitude_uT", True)
+        else:
+            out["vector"] = _vector(row["vector"], False)
+        if "period_s" in row or "duty" in row:
+            out["period_s"] = _positive(row["period_s"])
+            out["duty"] = _positive(row["duty"])
+            if out["duty"] > 1:
+                raise ValueError("켜짐 비율은 0 초과 1 이하여야 합니다.")
+    elif kind != "noise_burst":
+        out["axis"] = _axis(row["axis"], random)
+    extra = row.keys() - out.keys()
+    if extra:
+        raise ValueError(f"지원하지 않는 교란 항목입니다: {', '.join(sorted(extra))}")
+    return dict(sorted(out.items()))
+
+
+def canonical(settings, duration, channels, native):
+    if not isinstance(settings, dict):
+        raise ValueError("센서 교란 설정은 객체여야 합니다.")
+    if not settings:
+        raise ValueError("교란을 하나 이상 넣거나 센서 교란을 끄세요.")
+    if type(settings.get("version")) is not int or settings["version"] != 1:
+        raise ValueError("센서 교란 설정 버전은 1이어야 합니다.")
+    if settings.keys() - {"version", "manual", "random", "init_window", "field_injection"}:
+        raise ValueError("지원하지 않는 센서 교란 설정 항목입니다.")
+    if any(p.casefold().startswith("disturbance_") for p in channels):
+        raise ValueError("교란 기록 파일 이름과 겹치는 프로파일 이름입니다.")
+    rows = [settings.get(key, []) for key in ("manual", "random")]
+    if not all(isinstance(group, list) for group in rows):
+        raise ValueError("직접 지정과 무작위는 행 목록이어야 합니다.")
+    if not any(rows):
+        raise ValueError("교란을 하나 이상 넣거나 센서 교란을 끄세요.")
+    if len(rows[0]) > MAX_EVENTS:
+        raise ValueError("교란 수가 너무 많습니다.")
+    if settings.get("init_window") not in ("allow", "clear"):
+        raise ValueError("초기화 구간 정책을 고르세요.")
+    out = {"version": 1, "init_window": settings["init_window"]}
+    external = any(isinstance(row, dict) and row.get("kind") == "external_field" for group in rows for row in group)
+    injection = settings.get("field_injection")
+    if external:
+        if injection not in ("before_response", "output"):
+            raise ValueError("외부 자기장 주입 위치를 고르세요.")
+        out["field_injection"] = injection
+    elif "field_injection" in settings:
+        raise ValueError("외부 자기장이 있을 때만 주입 위치를 고르세요.")
+    for key, group in zip(("manual", "random"), rows):
+        if key not in settings:
+            continue
+        out[key] = []
+        for index, row in enumerate(group, 1):
+            label = "직접 지정" if key == "manual" else "무작위"
+            try:
+                item = _row(row, key == "random", duration, channels, injection, native)
+            except KeyError as exc:
+                raise ValueError(f"{label} {index}행: {exc.args[0]} 값을 입력하세요.") from None
+            except ValueError as exc:
+                raise ValueError(f"{label} {index}행: {exc}") from None
+            out[key].append(item)
+    return dict(sorted(out.items()))

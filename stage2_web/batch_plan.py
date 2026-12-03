@@ -63,7 +63,7 @@ def edge_digests(store, payload, **catalog_paths):
     return build_batch_plan(store, payload, edges_only=True, **catalog_paths)["edge_digests"]
 
 
-def build_batch_plan(store, payload, *, directory=None, edges_only=False, **catalog_paths):
+def build_batch_plan(store, payload, *, directory=None, edges_only=False, disturbance_preview=False, **catalog_paths):
     if not isinstance(payload, dict):
         raise ValueError("일괄 생성 설정을 입력하세요.")
     fields = {"name", "base_config", "count", "replicas", "duration_s", "window_s", "start_utc",
@@ -101,6 +101,8 @@ def build_batch_plan(store, payload, *, directory=None, edges_only=False, **cata
         raise ValueError("분할 순서는 seeded 또는 chronological 중에서 선택하세요.")
     last = start + timedelta(seconds=(count - 1) * spacing)
     end = last + timedelta(seconds=duration)
+    if "disturbances" in stage3 and stage3.get("enabled") is False:
+        raise ValueError("센서 교란을 넣으려면 센서 데이터셋 생성을 켜세요.")
     sensors = stage3.get("sensors")
     if sensors is not None and (not isinstance(sensors, dict) or not sensors):
         raise ValueError("일괄 생성에 사용할 센서를 기준 시나리오에 하나 이상 추가하세요.")
@@ -128,6 +130,8 @@ def build_batch_plan(store, payload, *, directory=None, edges_only=False, **cata
     repeat = None
     station_visibility = None
     edges = {}
+    disturbance_counts = []
+    disturbance_runs = []
     for index in ((0, count - 1) if edges_only else range(count)):
         epoch = _iso(start + timedelta(seconds=index * spacing))
         try:
@@ -145,6 +149,14 @@ def build_batch_plan(store, payload, *, directory=None, edges_only=False, **cata
             edges[index] = sha256(encoded).hexdigest()
         if edges_only:
             continue
+        if "disturbances" in stage3:
+            from .disturbance_views import preview_run, sensor_disturbances
+            for replica in range(replicas):
+                run_index = index * replicas + replica
+                record = sensor_disturbances(cfg["stage3"], cfg, seed=sensor_seed + run_index)
+                disturbance_counts.append(len(record["disturbances"]))
+                if disturbance_preview and run_index in (0, total - 1):
+                    disturbance_runs.append(preview_run(run_index, record))
         estimated_bytes += replicas * _disk_estimate(cfg, window_count)
         if index == 0:
             repeat = cfg["attitude"].get("repeat")
@@ -183,11 +195,15 @@ def build_batch_plan(store, payload, *, directory=None, edges_only=False, **cata
               "estimated_split_groups": {k: split_counts[k] for k in SPLITS},
               "estimated_bytes": estimated_bytes, "attitude_repeat": repeat,
               "external_sha256": external_hash, "upload_id": upload_id}
+    if disturbance_counts:
+        result["disturbance_counts"] = disturbance_counts
     if station_visibility is not None:
         result["station_visibility"] = station_visibility
     # The upload ID is local to each PC. Leave it out so another node that receives the same
     # trajectory reaches the same token.
     token = fingerprint([{k: v for k, v in result.items() if k != "upload_id"}, digest.hexdigest(), base])
+    if disturbance_preview:
+        result["disturbance_runs"] = disturbance_runs
     if upload_id is not None:
         base["upload_id"] = upload_id
     if directory is not None:

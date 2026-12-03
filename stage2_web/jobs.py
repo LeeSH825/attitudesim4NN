@@ -194,17 +194,32 @@ def run_job(directory: Path, cfg: dict, external_states: tuple[np.ndarray, np.nd
                 sensor_profiles = {}
                 for kind, choice in sensor_choices(selection):
                     sensor_profiles.setdefault(kind, []).append(choice["profile"])
-            dataset = write_stage2_dataset(
-                data, data / "stage3", window_s=sensor_settings["window_s"], seed=sensor_settings["seed"],
-                noise_scale=sensor_settings["noise_scale"], profiles=sensor_settings["sensor_model"],
-                sensor_profiles=sensor_profiles, window_policy=sensor_settings.get("window_policy", "beacon"),
-            )
+            if "disturbances" in sensor_settings:
+                from srcs.disturbances.dataset import write_stage2_dataset as write_disturbed
+                dataset = write_disturbed(
+                    data, data / "stage3", window_s=sensor_settings["window_s"], seed=sensor_settings["seed"],
+                    noise_scale=sensor_settings["noise_scale"], profiles=sensor_settings["sensor_model"],
+                    sensor_profiles=sensor_profiles, window_policy=sensor_settings.get("window_policy", "beacon"),
+                    disturbances=sensor_settings["disturbances"],
+                )
+            else:
+                dataset = write_stage2_dataset(
+                    data, data / "stage3", window_s=sensor_settings["window_s"], seed=sensor_settings["seed"],
+                    noise_scale=sensor_settings["noise_scale"], profiles=sensor_settings["sensor_model"],
+                    sensor_profiles=sensor_profiles, window_policy=sensor_settings.get("window_policy", "beacon"),
+                )
             summary["stage3"] = {
                 "window_s": dataset["window_s"], "saved_windows": len(dataset["records"]),
                 "profiles": list(dataset["profile_sigmas"]),
             }
             if selection is not None:
                 summary["stage3"]["sensors"] = selection
+            if "disturbances" in dataset:
+                details = dataset["disturbances"]
+                summary["stage3"]["disturbances"] = {
+                    key: details[key] for key in ("count", "by_kind", "windows", "init_window", "field_injection")
+                    if key in details
+                }
             del dataset
         report("archive", 91)
         files = _archive_files(data, archive_manifest, include_sensors)

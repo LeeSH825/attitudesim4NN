@@ -1,0 +1,201 @@
+"""보관한 기준 커밋 및 두 쓰기 경로의 실제 출력 바이트를 비교한다."""
+
+from contextlib import ExitStack, closing
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from zipfile import ZipFile
+
+import numpy as np
+
+from checks.stage0_runtime import safe_state
+from srcs.datasets import write_dataset
+from srcs.sensors.profiles import load_sensor_config
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+PROFILE = "MTI2_COMMON_SPEC"
+HASHES = {
+    "srcs/datasets/writer.py": "5131af5376ee54abd4cdd52a9bdbcc078e9032b36406ef8bf68d5e62dd345a5e",
+    "srcs/datasets/stage2.py": "1cbf2f630050aa4e6784426908dfeefb2e6c602a30fb1f287ce9a689a55744cf",
+    "srcs/datasets/metadata.py": "952069e604431fad4468aab46db2b318688471854ee169d1a4f415bb6dab506e",
+    "srcs/sensors/simulation.py": "f3012ea3439e3bf9b1eb90afbc17b23f3a3cfd226ce45ef9d73a2b784ed315e8",
+}
+
+
+def truth(left, right):
+    edges = np.arange(left * 10, right * 10 + 1) / 10
+    t = np.arange(left + 1, right + 1, dtype=float)
+    field = np.column_stack((24 + 8 * np.cos(t / 12), 19 * np.sin(t / 17), -14 + 8 * np.sin(t / 7)))
+    return dict(t_gyro_edges_s=edges, q_true_wxyz=np.tile([1., 0., 0., 0.], (len(edges), 1)),
+                omega_true_BI_B=np.zeros((len(edges) - 1, 3)), t_mag_s=t,
+                mag_true_B_uT=field.copy(), B_I_uT=field, r_I_m=np.tile([7e6, 0., 0.], (len(t), 1)))
+
+
+def fixture(root, model, policy, kinds, settings=None, *, duration=12, width=2, seed=17):
+    if model:
+        config = load_sensor_config()
+        config = {**config, "profiles": {PROFILE: config["profiles"][PROFILE]}}
+    else:
+        config = {"profiles": {PROFILE: {"rng_id": 8, "gyro_asd_deg_s_sqrt_hz": 0.09, "mag_output_rms_uT": 0.75}}}
+    env = {"t_s": np.arange(duration + 1), "r_I_m": np.tile([7e6, 0., 0.], (duration + 1, 1)),
+           "sun_I_m": np.tile([1.5e11, 0., 0.], (duration + 1, 1))}
+    kwargs = dict(window_s=width, seed=seed, profiles=config, env=env, epoch_utc="2026-01-01T00:00:00Z",
+                  window_policy=policy, sensor_profiles={kind: [PROFILE] for kind in kinds})
+    if policy == "beacon":
+        kwargs["receipt_s"] = [width + 0.5]
+    if settings is None:
+        return write_dataset(root, truth, duration, **kwargs)
+    from srcs.disturbances.dataset import write_dataset as disturbed
+    return disturbed(root, truth, duration, disturbances=settings, **kwargs)
+
+
+def web_probe(output):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from uuid import UUID
+
+    from checks.batch_fixtures import serve
+    from checks.stage2_artifact_cases import test_context as scanner_context
+    from checks.stage0_runtime import generation_payload
+    from srcs.configs.paths import RUNTIME_DIR
+    from stage2_web.batch_plan import build_batch_plan
+    from stage2_web.cluster import artifacts, jobs, submitter
+    from stage2_web.collections import create_collection
+    from stage2_web.runs import RunStore
+
+    doc = generation_payload(sample=True)
+    doc.update(duration_s=8)
+    doc["stage3"].update(window_s=4, include_in_zip=True)
+    with closing(RunStore(RUNTIME_DIR)) as store:
+        with serve(store) as api:
+            # Local IDs and the collection publication clock are also part of a collection asset.
+            with patch("stage2_web.runs.uuid4", return_value=UUID(int=17)):
+                status, job = api.request("POST", "/api/jobs", doc)
+            if status != 202:
+                raise AssertionError(f"생성 요청이 거부되었습니다 ({status}): {job.get('error')}")
+            api.wait("/api/jobs/" + job["id"], timeout=240)
+        folder = store.jobs / job["id"]
+        for filename in ("configuration.json", "request.json"):
+            (output / filename).write_bytes((folder / filename).read_bytes())
+        with ZipFile(folder / "results.zip") as archive:
+            for entry in archive.namelist():
+                if entry.startswith("stage3/"):
+                    dest = output / entry
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(archive.read(entry))
+        with patch("srcs.datasets.collection_store.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            collection = create_collection(store, {"name": "동일성", "dataset_ids": [job["id"]],
+                                                  "ratios": {"TRAIN": 0, "VALID": 100, "TEST": 0}})
+        ctx = scanner_context(RUNTIME_DIR.parent)
+        ctx.store = store
+        items = artifacts.scan_item(ctx, "collection", collection["id"])
+        identities = {i["kind"]: i["asset"]["asset_id"] for i in items}
+        assert set(identities) == {"dataset", "collection"}
+        spec = submitter._snapshot(SimpleNamespace(store=store), {
+            "kind": "generate", "target_node_id": str(UUID(int=31)), "params": {"name": "동일성", "document": doc}})
+        identities.update(split=collection["preview_token"], request_digest=jobs.request_digest(spec))
+        (output / "identity.json").write_text(json.dumps(identities, sort_keys=True), encoding="ascii")
+        plan = build_batch_plan(store, dict(base_config=doc, count=2, sensor_seed=17), directory=output)
+        (output / "plan-token").write_text(plan["preview_token"], encoding="ascii")
+
+
+def probe(output, target):
+    import srcs.datasets.writer
+    assert Path(srcs.datasets.writer.__file__).resolve().is_relative_to(Path.cwd())
+    if target == "web":
+        web_probe(output)
+    else:
+        fixture(output / "native", True, "beacon", ("gyro", "mag"))
+        if target == "both":
+            fixture(output / "flat", False, "scenario_group", ("mag",))
+
+
+class WriterIdentity(unittest.TestCase):
+    def setUp(self):
+        safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.temp = Path(self.stack.enter_context(TemporaryDirectory(dir=os.environ["TEMP"])))
+
+    def test_original_source_hashes(self):
+        for file, expected in HASHES.items():
+            with self.subTest(file=file):
+                self.assertEqual(sha256((PROJECT / file).read_bytes()).hexdigest(), expected,
+                                 f"{file} 원본이 바뀌었습니다. srcs/disturbances의 대응 경로를 맞추고 해시를 갱신하세요.")
+
+    def compare_trees(self, old, new):
+        def files(root):
+            return {p.relative_to(root) for p in root.rglob("*") if p.is_file()}
+        self.assertEqual(files(old), files(new))
+        for key in sorted(files(old)):
+            self.assertTrue((old / key).read_bytes() == (new / key).read_bytes(), str(key))
+
+    def compare_commit(self, commit, target):
+        base = PROJECT / ".tmp" / f"base-{commit}"
+        if not (base / "srcs/datasets/writer.py").is_file():
+            self.skipTest(f"{commit} 기준 사본이 필요합니다.")
+        outputs = []
+        script = ("import runpy,sys; from pathlib import Path; "
+                  "runpy.run_path(sys.argv[1])['probe'](Path(sys.argv[2]), sys.argv[3])")
+        for cwd in (base, PROJECT):
+            scratch = cwd / ".tmp"
+            scratch.mkdir(exist_ok=True)
+            tmp = Path(self.stack.enter_context(TemporaryDirectory(dir=scratch)))
+            output = tmp / "output"
+            output.mkdir()
+            env = {**os.environ, "TEMP": str(tmp), "TMP": str(tmp), "TMPDIR": str(tmp),
+                   "PYTHONPATH": "", "ORBIT_STUDIO_STATE_DIR": str(tmp / "state")}
+            result = subprocess.run([sys.executable, "-B", "-c", script, __file__, str(output), target],
+                                    cwd=cwd, env=env, capture_output=True, timeout=360)
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-3500:])
+            outputs.append(output)
+        self.compare_trees(*outputs)
+
+    def test_develop_writer(self):
+        self.compare_commit("0e1f2d8", "both")
+
+    def test_earlier_writer(self):
+        self.compare_commit("584ecf2", "native")
+
+    def test_web_generation_and_batch_token(self):
+        self.compare_commit("0e1f2d8", "web")
+
+    def test_enabled_empty_realization(self):
+        for model in (True, False):
+            for kinds in (("gyro",), ("mag",), ("gyro", "mag")):
+                for policy in ("beacon", "scenario_group"):
+                    with self.subTest(model=model, kinds=kinds, policy=policy), TemporaryDirectory(dir=self.temp) as temp:
+                        old, new = Path(temp) / "plain", Path(temp) / "changed"
+                        sensor = kinds[0]
+                        generator = dict(kind="bias_step", sensor=sensor, profile="*", axis="x",
+                                         unit="deg/s" if sensor == "gyro" else "uT", magnitude=[1, 2],
+                                         rate_per_hour=1e-8, duration_s=[1, 2])
+                        settings = dict(version=1, init_window="allow", random=[generator])
+                        a = fixture(old, model, policy, kinds)
+                        b = fixture(new, model, policy, kinds, settings)
+                        self.assertEqual(b.pop("disturbances")["count"], 0)
+                        self.assertEqual(b.pop("source_prepare"), "dataset.py")
+                        self.assertEqual(b.pop("prepare_sha256"), sha256((PROJECT / "srcs/disturbances/dataset.py").read_bytes()).hexdigest())
+                        for key in ("source_prepare", "prepare_sha256"):
+                            a.pop(key)
+                        for r in b["records"]:
+                            self.assertEqual(r.pop("disturbance"), {"ids": [], "files": {}})
+                        self.assertEqual(a, b)
+                        paths = {p.relative_to(old) for p in old.rglob("*") if p.is_file()}
+                        self.assertEqual({p.relative_to(new) for p in new.rglob("*") if p.is_file()},
+                                         paths | {Path("disturbances.json")})
+                        for p in paths:
+                            if p.name == "receipt.json":
+                                receipt = json.loads((new / p).read_bytes())
+                                self.assertEqual(receipt.pop("disturbance"), {"ids": [], "files": {}})
+                                self.assertEqual(receipt, json.loads((old / p).read_bytes()))
+                            elif p.name != "manifest.json":
+                                self.assertTrue((old / p).read_bytes() == (new / p).read_bytes(), str(p))

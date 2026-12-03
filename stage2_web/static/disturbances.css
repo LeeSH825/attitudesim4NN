@@ -1,0 +1,31 @@
+.dist [hidden] { display: none !important; }
+.dist h4 { margin: 1.25rem 0 .5rem; }
+.dist fieldset { margin: 1rem 0; border: 1px solid var(--border, #8395a655); border-radius: .5rem; padding: .65rem 1rem; }
+.dist fieldset label { display: inline-flex; align-items: center; gap: .35rem; margin-right: 1rem; }
+.dist-row-fields, .dist-tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .65rem; align-items: end; }
+.dist-edit-table { width: 100%; border-collapse: collapse; }
+.dist-edit-table td { padding: .6rem .2rem; vertical-align: top; border-bottom: 1px solid var(--border, #8395a655); }
+.dist-edit-table td:last-child { width: 3.5rem; }
+.dist-row-fields .field { min-width: 0; }
+.dist-row-fields input, .dist-row-fields select { width: 100%; min-width: 0; }
+.dist [data-error]:not(:empty) { padding: .5rem; }
+.dist-table-scroll, .dist-timeline { max-width: 100%; overflow: auto; }
+.dist-table-scroll { max-height: 23rem; }
+.dist-table-scroll table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.dist-table-scroll th, .dist-table-scroll td { padding: .4rem .65rem; text-align: left; border-bottom: 1px solid var(--border, #8395a655); }
+.dist-timeline { max-height: 30rem; }
+.dist-svg { display: block; width: 100%; }
+.dist-timeline .dist-svg { min-width: 32rem; }
+.dist-axis { stroke: currentColor; opacity: .22; }
+.dist-tick { fill: currentColor; font-size: 12px; }
+.dist-unsaved { fill: #87949f; opacity: .2; }
+.dist-svg [role=button] { cursor: pointer; }
+.dist-svg [role=button]:focus { outline: 2px solid currentColor; }
+.dist-actions { display: flex; flex-wrap: wrap; gap: .6rem; margin: .75rem 0; }
+.dist-confirm { max-width: min(32rem, 92vw); max-height: 85vh; overflow: auto; padding: 1.5rem; }
+.dist-confirm::backdrop { background: #0f192a88; }
+.dist-result pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.dist-legend span { padding-right: .4rem; font-weight: 700; }
+.dist-legend span:nth-child(1) { color: #3681ba; }
+.dist-legend span:nth-child(2) { color: #ce702d; }
+.dist-legend span:nth-child(3) { color: #2e9678; }
