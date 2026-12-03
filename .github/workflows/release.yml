@@ -42,6 +42,11 @@ jobs:
         run: |
           python scripts/build_release.py --repo "$GITHUB_REPOSITORY" --tag "$TAG"
           python dist/Install-OrbitStudio.pyz --help
+          # Launcher tests refuse to run unless temp and state folders sit under RUNNER_TEMP.
+          tmp="$RUNNER_TEMP/orbit-tmp"
+          state="$RUNNER_TEMP/orbit-release-state"
+          python -c "import os, sys; [os.makedirs(p, exist_ok=True) for p in sys.argv[1:]]" "$tmp" "$state"
+          export TEMP="$tmp" TMP="$tmp" ORBIT_STUDIO_STATE_DIR="$state"
           python -m unittest discover -s checks -p test_update_client.py
           python -m unittest discover -s checks -p test_release_launcher.py
       - name: Publish verified assets
