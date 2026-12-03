@@ -75,14 +75,25 @@ def _scenario(root, dataset):
     return {"id": f"parent:{parent}", "label": f"{epoch or '생성 환경'} · {tag[:10]}"}
 
 
+def dataset_candidates(store):
+    """Snapshot finished runs without opening every result or reading live progress."""
+    if hasattr(store, "_records"):
+        with store._lock:
+            rows = sorted((r for r in store._records.values()
+                           if r["status"] == "done" and r["id"] not in store.deleting_runs),
+                          key=lambda r: r["created_at"], reverse=True)
+    else:
+        rows = [r for r in store.list() if r["status"] == "done"]
+    for job in rows:
+        info = {"id": job["id"], "label": job["name"], "source": "workbench"}
+        yield store.jobs / job["id"] / "data" / "stage3", info, job.get("batch_id")
+    for key, root in local_datasets(store).items():
+        yield root, _local_dataset_info(key), None
+
+
 def list_datasets(store):
-    candidates = [
-        (store.jobs / job["id"] / "data" / "stage3", {"id": job["id"], "label": job["name"], "source": "workbench"})
-        for job in store.list() if job["status"] == "done"
-    ]
-    candidates.extend((root, _local_dataset_info(key)) for key, root in local_datasets(store).items())
     datasets = []
-    for root, dataset in candidates:
+    for root, dataset, _ in dataset_candidates(store):
         if _readable_manifest(root):
             datasets.append({**dataset, "scenario": _scenario(root, dataset)})
     return datasets

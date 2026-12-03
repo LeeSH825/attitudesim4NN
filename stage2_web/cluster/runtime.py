@@ -31,6 +31,7 @@ class Runtime:
         self.collect = lambda: capabilities.collect(store, training)
         self.clock = clock
         self.store = store
+        store.cluster_runtime = self
         self.training = training
         self.inventory = None
         self.cache = None
@@ -142,6 +143,10 @@ class Runtime:
             inventory.start()
             self.store.inventory_hook = inventory.enqueue
             cleanup.callback(setattr, self.store, "inventory_hook", None)
+            self.store.inventory_many_hook = inventory.withdraw_many
+            cleanup.callback(setattr, self.store, "inventory_many_hook", None)
+            self.store.inventory = inventory
+            cleanup.callback(setattr, self.store, "inventory", None)
             cache = VerifiedCache(self.store, self.agent, inventory, self.keys)
             cleanup.callback(cache.close)
             cache.start()
@@ -299,6 +304,8 @@ class Runtime:
             self.cache.close()
         if self.inventory is not None:
             self.store.inventory_hook = None
+            self.store.inventory_many_hook = None
+            self.store.inventory = None
             self.inventory.close()
         with self.lock:
             if self.listener is not None:

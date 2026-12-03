@@ -1,6 +1,7 @@
 """Persist local job history and run one isolated Basilisk process at a time."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import json
@@ -11,7 +12,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread, local
 from time import sleep
 import traceback
 from uuid import uuid4
@@ -182,6 +183,15 @@ def inventory_changed(store, scope, local_id):
             pass  # The local write succeeded. The periodic scan will reconcile it.
 
 
+def inventory_changed_many(store, items):
+    hook = getattr(store, "inventory_many_hook", None)
+    if hook is not None:
+        try:
+            hook(items)
+        except Exception:
+            pass  # A periodic inventory scan also reconciles committed changes.
+
+
 class RunStore:
     def __init__(self, folder, *, start=True, resources=None, layout=None):
         from .batches import BatchManager
@@ -196,6 +206,20 @@ class RunStore:
         self.jobs.mkdir(parents=True, exist_ok=True)
         self._records = {}
         self.inventory_hook = None
+        self.inventory_many_hook = None
+        self.deleting_runs = set()
+        self.deleting_versions = set()
+        self.recovering_deletions = False
+        self.active_deletions = set()
+        self.failed_deletions = set()
+        self._collection_readers = Counter()
+        self._registration_condition = Condition()
+        self._registration_local = local()
+        self._registrations = 0
+        self._checking_deletion = False
+        self._cleanup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="batch-cleanup")
+        self._batch_cleanup = 0
+        self._pending_cleanup = False
         self.asset_resolver = None
         self.resources = resources
         self._readers = Counter()
@@ -208,8 +232,6 @@ class RunStore:
         self._queues_open = start
         self._withheld = set()
         self.startup = None
-        if start:
-            self._purge_removed()
         for path in self.jobs.glob("*/job.json"):
             if not IDENTIFIER.fullmatch(path.parent.name) or path.resolve() != path:
                 continue
@@ -218,18 +240,54 @@ class RunStore:
             self._records[path.parent.name] = record
             if start:
                 self._recover_record(record)
-        if start:
-            self._enqueue_waiting()
         self._thread = Thread(target=self._consume, name="stage2-jobs", daemon=True)
         self.batches = BatchManager(self)
+        from .batch_delete import load_markers
+        load_markers(self)
+        if start:
+            self._purge_removed()
+            self._enqueue_waiting()
         self.experiments = ExperimentManager(self)
         self.training = TrainingJobs(self, self.layout.runs / "web_stage9", start=start)
         if start:
             self._start_consumers()
 
     def _purge_removed(self):
-        for removed in self.jobs.glob(".deleting-*"):
-            self._purge(removed)
+        from .batch_delete import recover_deletions
+        recover_deletions(self)
+
+    @contextmanager
+    def registration(self):
+        """Keep a source check and its durable registration together across nested calls."""
+        if getattr(self._registration_local, "active", False):
+            yield
+            return
+        with self._registration_condition:
+            self._registration_condition.wait_for(lambda: not self._checking_deletion)
+            self._registrations += 1
+        self._registration_local.active = True
+        try:
+            yield
+        finally:
+            self._registration_local.active = False
+            with self._registration_condition:
+                self._registrations -= 1
+                self._registration_condition.notify_all()
+
+    @contextmanager
+    def deletion_check(self):
+        with self._registration_condition:
+            ready = self._registration_condition.wait_for(
+                lambda: not self._registrations and not self._checking_deletion, timeout=4)
+            if ready:
+                self._checking_deletion = True
+        try:
+            yield ready
+        finally:
+            if ready:
+                with self._registration_condition:
+                    self._checking_deletion = False
+                    self._registration_condition.notify_all()
 
     def _enqueue_waiting(self, cluster_ids=None):
         # A member of a batch made for a remote job waits with its batch until the node confirms it.
@@ -237,7 +295,7 @@ class RunStore:
         held = set() if cluster_ids is None or batches is None else {
             key for key, record in batches.records.items() if "cluster" in record and key not in cluster_ids}
         for record in sorted(self._records.values(), key=lambda item: item["created_at"]):
-            if record["status"] == "queued":
+            if record["status"] == "queued" and record["id"] not in self.deleting_runs:
                 key = record["id"]
                 if cluster_ids is not None and (("cluster" in record and key not in cluster_ids)
                                                 or record.get("batch_id") in held):
@@ -273,9 +331,14 @@ class RunStore:
                     lock.release()
 
         with inspect(self._lock, "생성 작업") as ready:
+            if ready and (self._batch_cleanup or self._pending_cleanup or self.deleting_runs or self.deleting_versions):
+                busy.append("일괄 생성 데이터 삭제")
             if ready and any(job["status"] in active for job in self._records.values()):
                 busy.append("생성 작업")
         with inspect(self.batches.lock, "일괄 생성") as ready:
+            if ready and "일괄 생성 데이터 삭제" not in busy and any(
+                    "deleting" in b for b in self.batches.records.values()):
+                busy.append("일괄 생성 데이터 삭제")
             if ready and any(batch["status"] in active for batch in self.batches.records.values()):
                 busy.append("일괄 생성")
         with inspect(self.training.lock, "학습") as ready:
@@ -323,7 +386,8 @@ class RunStore:
         self._purge_removed()
         with self._lock:
             for record in self._records.values():
-                self._recover_record(record)
+                if record["id"] not in self.deleting_runs:
+                    self._recover_record(record)
         self.training.reconcile()
         # The evaluation manager commits every window in its own database. Reuse
         # that connection and lock to distinguish a fully committed run from an
@@ -360,6 +424,7 @@ class RunStore:
             self.resources.close()
         self.training.close()
         self.batches.close()
+        self._cleanup_pool.shutdown()
         self.experiments.close()
         with self._process_lock:
             self._closing = True
@@ -441,7 +506,7 @@ class RunStore:
     def inventory_candidates(self):
         with self._lock:
             return [{key: row.get(key) for key in ("id", "name", "status")}
-                    for row in self._records.values()]
+                    for row in self._records.values() if row["id"] not in self.deleting_runs]
 
     def batch_job_states(self, job_ids):
         with self._lock:
@@ -452,13 +517,15 @@ class RunStore:
             return len(self._records)
 
     def list(self, limit=None):
+        from .collections import CollectionConflictError
         with self._lock:
-            ids = sorted(self._records, key=lambda key: self._records[key]["created_at"], reverse=True)
+            ids = sorted((key for key in self._records if key not in self.deleting_runs),
+                         key=lambda key: self._records[key]["created_at"], reverse=True)
         records = []
         for key in ids[:limit]:
             try:
                 records.append(self.get(key, summary=False))
-            except KeyError:
+            except (KeyError, CollectionConflictError):
                 # A simultaneous deletion may finish after the snapshot.
                 continue
         return records
@@ -467,6 +534,9 @@ class RunStore:
     def read_record(self, job_id):
         """Keep this run's files available until the reader closes them."""
         with self._lock:
+            if job_id in self.deleting_runs:
+                from .collections import CollectionConflictError
+                raise CollectionConflictError("삭제 중인 묶음입니다")
             record = self._records[job_id].copy()
             self._readers[job_id] += 1
         try:
@@ -478,30 +548,44 @@ class RunStore:
                     del self._readers[job_id]
 
     def _purge(self, removed):
-        # Only a renamed run directory immediately below our own jobs root is eligible.
+        # Only directly owned quarantine directories are eligible, including after a restart.
         try:
-            if (removed.parent != self.jobs or not re.fullmatch(r"\.deleting-[0-9a-f]{32}", removed.name)
-                    or removed.resolve() != removed or not removed.is_dir()):
+            if (removed.parent not in (self.jobs, self.layout.collections, self.layout.batches)
+                    or not re.fullmatch(r"\.deleting-[0-9a-f]{32}", removed.name)
+                    or removed.resolve() != removed or removed.is_symlink()
+                    or not removed.is_dir()):
                 return False
             shutil.rmtree(removed)
         except OSError:
             return False
         return True
 
-    def delete(self, job_id):
+    def _rename_run(self, job_id, *, batch_id=None):
         for delay in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 3.2, None):
-            with self._lock:
+            with self.batches.lock, self._lock:
                 if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
                     raise KeyError(job_id)
-                record = self._records[job_id]
-                if record["status"] not in ("done", "failed"):
-                    raise RunBusyError("대기 중이거나 실행 중인 기록은 작업이 끝난 뒤 삭제할 수 있습니다.")
+                if batch_id is None:
+                    record = self._records[job_id]
+                    if record.get("batch_id") in self.batches.records:
+                        raise RunBusyError("일괄 생성 묶음의 실행은 묶음 단위로 지웁니다.")
+                    if record["status"] not in ("done", "failed"):
+                        raise RunBusyError("대기 중이거나 실행 중인 기록은 작업이 끝난 뒤 삭제할 수 있습니다.")
+                elif job_id in self._records and self._records[job_id].get("batch_id") != batch_id:
+                    raise ValueError("일괄 생성의 실행 식별자를 확인하세요.")
                 if self._readers[job_id]:
                     raise RunBusyError("실행 결과를 읽거나 다운로드하고 있습니다. 잠시 후 다시 시도하세요.")
                 directory = self.jobs / job_id
                 removed = self.jobs / (".deleting-" + job_id)
                 if directory.resolve() != directory or removed.resolve() != removed:
                     raise ValueError("실행 기록 폴더의 경로를 확인하세요.")
+                if batch_id is not None:
+                    if not directory.exists():
+                        self._records.pop(job_id, None)
+                        return removed
+                    manifest = directory / "job.json"
+                    if job_id not in self._records or manifest.resolve() != manifest:
+                        raise ValueError("삭제 기록과 일괄 생성의 실행이 다릅니다.")
                 if removed.exists():
                     raise RunBusyError("이 기록의 이전 삭제 작업이 남아 있습니다. 서버를 다시 시작한 뒤 다시 시도하세요.")
                 # The rename commits the deletion atomically, including across a server restart.
@@ -512,11 +596,16 @@ class RunStore:
                             or removed.exists() or not directory.is_dir()):
                         raise RunBusyError("실행 파일이 사용 중입니다. 잠시 후 다시 시도하세요.") from exc
                 else:
-                    del self._records[job_id]
-                    break
+                    self._records.pop(job_id, None)
+                    return removed
             sleep(delay)
+
+    def delete(self, job_id):
+        removed = self._rename_run(job_id)
         result = {"id": job_id}
         if not self._purge(removed):
+            with self._lock:
+                self._pending_cleanup = True
             result.update(cleanup_pending=True,
                           message="기록을 삭제했습니다. 남은 결과 파일은 서버를 다시 시작할 때 정리합니다.")
         inventory_changed(self, "generation", job_id)

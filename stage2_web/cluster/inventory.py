@@ -144,6 +144,95 @@ def _directories(root):
     return names
 
 
+def _batch_assets(conn, runs, versions):
+    """Match the catalog's retained digest even if an alias has been unshared."""
+    assets = {}
+    shared = 0
+    rows = conn.execute("SELECT kind,local_id,last_asset_id,item IS NOT NULL FROM inventory_items "
+                        "WHERE kind IN ('dataset','generation','collection')")
+    for kind, key, digest, published in rows:
+        if key in (versions if kind == "collection" else runs):
+            shared += published
+            if digest:
+                assets[digest] = (kind, key)
+    return assets, shared
+
+
+def _inventory_path(store):
+    inventory = getattr(store, "inventory", None)
+    if inventory is not None:
+        return Path(inventory.path)
+    runtime = getattr(store, "cluster_runtime", None)
+    if runtime is not None:
+        from .membership import in_network
+        if runtime.in_network() or in_network(store.folder):
+            return runtime.folder / "agent.sqlite3"
+    return None
+
+
+def batch_references(store, run_ids, version_ids):
+    from contextlib import closing
+    import sqlite3
+
+    path = _inventory_path(store)
+    if path is None:
+        return 0, []
+    blockers = []
+    runs, versions = set(run_ids), set(version_ids)
+    # A running agent uses WAL locks. Before its services open, a checkpointed ledger
+    # can be inspected without leaving SQLite sidecars beside the database.
+    live = bool(getattr(getattr(store, "inventory", None), "threads", None))
+    checkpointed = not live and all(not path.with_name(path.name + suffix).exists()
+                                    for suffix in ("-wal", "-journal"))
+    try:
+        connection = db.read_only(path, backup=checkpointed)
+    except ValueError:
+        # A background connection opened the WAL after the existence check.
+        connection = db.read_only(path)
+    with closing(connection) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        assets, shared = _batch_assets(conn, runs, versions)
+        for row in conn.execute("SELECT request_id, job_id, spec FROM submissions "
+                                "WHERE kind IN ('train_single','train_group')"):
+            spec = json.loads(row["spec"])
+            if assets.keys().isdisjoint(spec["inputs"].values()):
+                continue
+            job = row["job_id"]
+            key = job or row["request_id"]
+            blockers.append(dict(kind="training", id=key, name=spec["params"].get("name") or key,
+                                 link="#cluster/jobs/" + job if job else "#cluster/jobs"))
+    training = store.training
+    with training.lock:
+        for group, records in ((True, training.groups), (False, training.records)):
+            for key, record in records.items():
+                if record.get("group_id"):
+                    continue
+                source = (record.get("source") or {}).get("id", "")
+                if not source.startswith("asset:") or source[6:] not in assets:
+                    continue
+                kind, local = assets[source[6:]]
+                link = "#filters/group/" + key if group else (
+                    "#filter/collection/" if kind == "collection" else "#filter/") + local
+                blockers.append(dict(kind="training", id=key, name=record.get("name") or key, link=link))
+    return shared, blockers
+
+
+def check_submission_inputs(store, inputs):
+    """An outgoing catalog request may use a local alias without opening its files."""
+    path = _inventory_path(store)
+    if path is None:
+        return
+    with store._lock:
+        runs, versions = set(store.deleting_runs), set(store.deleting_versions)
+    if runs or versions:
+        with db.transaction(path, write=False) as conn:
+            assets, _ = _batch_assets(conn, runs, versions)
+        if not assets.keys().isdisjoint(inputs.values()):
+            from ..collections import CollectionConflictError
+            raise CollectionConflictError("삭제 중인 묶음입니다")
+
+
 class Inventory:
     def __init__(self, agent, store, training, *, clock=time.time, state_root=None):
         from dataclasses import replace
@@ -198,10 +287,34 @@ class Inventory:
         self.agent.inventory = None
 
     def enqueue(self, scope, local_id):
-        if scope in SCOPES and isinstance(local_id, str):
+        self.enqueue_many(((scope, local_id),))
+
+    def enqueue_many(self, items):
+        changes = {(scope, key) for scope, key in items if scope in SCOPES and isinstance(key, str)}
+        if changes:
             with self.cond:
-                self.dirty.add((scope, local_id))
+                self.dirty.update(changes)
                 self.cond.notify_all()
+
+    def withdraw_many(self, items):
+        # A new version with the same name can reuse the local ID of a deleted version.
+        # Discard the old explicit selection and publish withdrawals in one transaction.
+        items = set(items)
+        touched = set()
+        with db.transaction(self.path) as conn:
+            for scope in ("generation", "collection"):
+                ids = [key for selected, key in items if selected == scope]
+                if not ids:
+                    continue
+                params = (scope, json.dumps(ids))
+                ids_query = "(SELECT value FROM json_each(?))"
+                owned = " WHERE scope=? AND owner IN " + ids_query
+                touched.update(tuple(row) for row in conn.execute(
+                    "SELECT kind,local_id FROM inventory_observations" + owned, params))
+                conn.execute("DELETE FROM inventory_observations" + owned, params)
+                conn.execute("DELETE FROM inventory_shares WHERE scope=? AND local_id IN " + ids_query, params)
+            self._materialize(conn, touched)
+        self.enqueue_many(items)
 
     def rescan(self):
         with self.cond:
@@ -488,7 +601,25 @@ class Inventory:
                 candidates[key] = {}
         return candidates
 
+    def _scan_reader(self, scope, key):
+        from contextlib import nullcontext
+        from ..collections import collection_lease
+
+        if scope == "collection":
+            return collection_lease(self.store, key)
+        if scope == "generation" and hasattr(self.store, "_records"):
+            with self.store._lock:
+                indexed = key in self.store._records
+            if indexed:
+                return self.store.read_record(key)
+        return nullcontext()
+
     def _present(self, scope, key, labels):
+        if scope in {"generation", "collection"} and hasattr(self.store, "deleting_runs"):
+            with self.store._lock:
+                excluded = self.store.deleting_runs if scope == "generation" else self.store.deleting_versions
+                if key in excluded:
+                    return False
         if scope == "job_input" and key not in labels:
             return False
         metadata = labels.get(key, {})
@@ -667,6 +798,7 @@ class Inventory:
             self._materialize(conn, touched, scanned)
 
     def scan(self, changes=None):
+        from ..collections import CollectionConflictError
         from .artifacts import scan_item
 
         with self.scan_lock:
@@ -705,17 +837,18 @@ class Inventory:
                         if not self._present(scope, owner, candidates):
                             self._replace_owner(scope, owner, [])
                         else:
-                            rows = list(scan_item(self, scope, owner))
-                            if scope == "job_input":
-                                with db.transaction(self.path, write=False) as conn:
-                                    pinned = conn.execute("SELECT 1 FROM job_inputs WHERE local_id=? AND asset_id=?",
-                                                          (owner, rows[0]["asset"]["asset_id"])).fetchone()
-                                if not pinned:
-                                    raise ValueError("input_changed")
-                            self._replace_owner(scope, owner, rows)
+                            with self._scan_reader(scope, owner):
+                                rows = list(scan_item(self, scope, owner))
+                                if scope == "job_input":
+                                    with db.transaction(self.path, write=False) as conn:
+                                        pinned = conn.execute("SELECT 1 FROM job_inputs WHERE local_id=? AND asset_id=?",
+                                                              (owner, rows[0]["asset"]["asset_id"])).fetchone()
+                                    if not pinned:
+                                        raise ValueError("input_changed")
+                                self._replace_owner(scope, owner, rows)
                     except ChangedDuringScan:
                         self.enqueue(scope, owner)
-                    except (FileNotFoundError, KeyError):
+                    except (FileNotFoundError, KeyError, CollectionConflictError):
                         # A missing required file inside an existing record is never a record deletion.
                         try:
                             present = self._present(scope, owner, candidates)

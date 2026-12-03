@@ -26,13 +26,14 @@ from srcs.configs.spacecraft import (
 )
 
 from .attitude_preview import saved_attitude_preview
+from .batch_delete import BatchDeleteConflict, check_delete
 from .batches import (cancel_batch, create_batch, get_batch, list_batches, pause_batch, preview_batch, resume_batch,
                       retry_batch)
 from .cluster.config import read_cluster_settings
 from .cluster.resources import ResourceUnavailable
 from .collections import (
     CollectionConflictError, create_collection, get_collection, list_collections,
-    list_sources, preview_collection, verify_member, verify_window_inputs,
+    list_sources, preview_collection, read_collection, verify_member, verify_window_inputs,
 )
 from .configuration import options
 from .experiment_limits import worker_limits
@@ -255,12 +256,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/spacecraft":
             self._json(200, load_spacecraft_catalog(self.catalog_path))
             return
-        elif path == "/api/jobs":
+        elif path in ("/api/jobs", "/api/history"):
             limit = parse_qs(url.query, max_num_fields=2).get("limit", [None])[0]
             if limit is not None and (not limit.isdigit() or not 0 < int(limit) <= 100000):
                 raise ClientError(400, "목록 개수를 확인하세요.")
-            # The history page asks for the newest runs only; a batch can add many thousands.
-            if limit is None:
+            if path == "/api/history":
+                self._json(200, self.store.batches.history(int(limit) if limit else None))
+            elif limit is None:
                 self._json(200, {"jobs": self.store.list()})
             else:
                 self._json(200, {"jobs": self.store.list(int(limit)), "total": self.store.count()})
@@ -270,7 +272,14 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) in (4, 5) and IDENTIFIER.fullmatch(parts[3]):
                 try:
                     if len(parts) == 4:
-                        self._json(200, self.store.get(parts[3]))
+                        job = self.store.get(parts[3])
+                        if job.get("batch_id"):
+                            batches = self.store.batches
+                            with batches.lock:
+                                batch = batches.records.get(job["batch_id"])
+                                if batch and "deleting" not in batch:
+                                    job["batch_name"] = batch["name"]
+                        self._json(200, job)
                         return
                     with self.store.read_record(parts[3]) as job:
                         self._job_file(parts[3], job, parts[4], url.query)
@@ -300,6 +309,11 @@ class Handler(BaseHTTPRequestHandler):
     @contextmanager
     def _submitting(self):
         label = None
+        if self.storage and self.command == "DELETE":
+            parts = urlsplit(self.path).path.split("/")
+            if len(parts) == 4 and parts[:3] == ["", "api", "batches"] and IDENTIFIER.fullmatch(parts[3]):
+                label = "일괄 생성 데이터 삭제"
+                path = self.path
         if self.storage and self.command == "POST":
             path = urlsplit(self.path).path
             for prefix, name in (("/api/cluster/transfers", "자료 전송"), ("/api/cluster/jobs", "원격 작업"),
@@ -393,10 +407,24 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2:
                 return self._json(200, {"batches": list_batches(self.store)})
             if len(parts) == 3 and IDENTIFIER.fullmatch(parts[2]):
+                params = parse_qs(query, keep_blank_values=True, max_num_fields=2)
+                if "member" in params:
+                    member = params["member"]
+                    if "page" in params or len(member) != 1 or not IDENTIFIER.fullmatch(member[0]):
+                        raise ClientError(400, "실행 ID 하나 또는 목록 쪽 번호를 지정하세요.")
+                    return self._json(200, self.store.batches.get(parts[2], member=member[0]))
                 page = parse_qs(query, max_num_fields=2).get("page", ["0"])[0]
                 if not page.isdigit() or len(page) > 9:
                     raise ClientError(400, "목록 쪽 번호를 확인하세요.")
                 return self._json(200, get_batch(self.store, parts[2], int(page)))
+            if len(parts) == 4 and IDENTIFIER.fullmatch(parts[2]) and parts[3] == "delete-check":
+                return self._json(200, check_delete(self.store, parts[2]))
+        elif self.command == "DELETE" and len(parts) == 3 and IDENTIFIER.fullmatch(parts[2]):
+            try:
+                result = check_delete(self.store, parts[2], delete=True)
+            except BatchDeleteConflict as exc:
+                return self._json(409, {**exc.result, "error": str(exc)})
+            return self._json(200, result)
         elif self.command == "POST":
             catalogs = {"catalog_path": self.catalog_path, "ground_station_catalog_path": self.ground_station_catalog_path}
             if path == "/api/batches/preview":
@@ -409,8 +437,8 @@ class Handler(BaseHTTPRequestHandler):
         raise ClientError(404, "요청한 일괄 생성 주소를 찾을 수 없습니다.")
 
     def _training_index(self, collection_id):
-        collection = get_collection(self.store, collection_id)
-        self._csv(f"training-index-{collection_id}.csv", write_training_index, self.store, collection)
+        with read_collection(self.store, collection_id) as collection:
+            self._csv(f"training-index-{collection_id}.csv", write_training_index, self.store, collection)
 
     def _csv(self, filename, write, *args):
         with TemporaryFile("w+b") as buffer:
@@ -441,7 +469,10 @@ class Handler(BaseHTTPRequestHandler):
             if read:
                 return self._json(200, {"experiments": manager.list()})
             if self.command == "POST":
-                return self._json(202, manager.create(self._json_object()))
+                payload = self._json_object()
+                with self.store.registration():
+                    experiment = manager.create(payload)
+                return self._json(202, experiment)
         if read and path == "/api/experiments/matrix":
             group = self.store.training.get_group(params["group_id"]) if "group_id" in params else None
             return self._json(200, {**matrix_response(params, training_group=group), "worker_limits": worker_limits()})

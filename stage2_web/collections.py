@@ -1,6 +1,7 @@
 """생성이 완료된 센서 데이터셋에서 시나리오 분할을 미리보고 고정 버전을 발행한다."""
 
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from math import isfinite
 import re
@@ -14,7 +15,7 @@ from srcs.datasets.metadata import sha256_file
 from srcs.datasets.split import as_utc
 from srcs.datasets.windows import profile_filename
 
-from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, saved_file, validate_input_profiles
+from .filter_data import dataset_candidates, open_dataset, recorded_sensor_profiles, saved_file, validate_input_profiles
 from .runs import inventory_changed, read_json, saved_settings
 
 
@@ -147,16 +148,27 @@ def _read_member(root, manifest, info):
 
 
 def list_sources(store):
-    sources = []
-    for candidate in list_datasets(store):
+    batch_members = store.batches.source_members() if hasattr(store, "batches") else {}
+
+    def read_source(item):
+        _, candidate, batch_id = item
         try:
             with open_dataset(store, candidate["id"]) as opened:
                 member = _read_member(*opened)
         except (OSError, KeyError, ValueError):
-            # 하나의 이전/불완전한 실행 때문에 나머지 완료된 실행까지 목록에서 사라지면 안 된다.
-            continue
-        sources.append({key: value for key, value in member.items() if not key.startswith("_") and key != "windows"})
-    return sources
+            return None
+        row = {key: value for key, value in member.items() if not key.startswith("_") and key != "windows"}
+        if batch_id in batch_members:
+            name, indices = batch_members[batch_id]
+            row.update(batch_id=batch_id, batch_name=name, batch_index=indices.get(candidate["id"]))
+        return row
+
+    candidates = list(dataset_candidates(store))
+    if len(candidates) < 50:
+        return list(filter(None, map(read_source, candidates)))
+    # Open independent manifests concurrently, preserving source order and each run's read lease.
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="collection-sources") as readers:
+        return list(filter(None, readers.map(read_source, candidates)))
 
 
 def _preview(store, payload, stack):
@@ -211,12 +223,12 @@ def _preview(store, payload, stack):
 
 
 def preview_collection(store, payload):
-    with ExitStack() as stack:
+    with getattr(store, "registration", nullcontext)(), ExitStack() as stack:
         return _preview(store, payload, stack)
 
 
 def create_collection(store, payload, *, source_batch_id=None):
-    with ExitStack() as stack:
+    with getattr(store, "registration", nullcontext)(), ExitStack() as stack:
         preview = _preview(store, payload, stack)
         if not preview["name"]:
             raise ValueError("확정할 데이터셋 묶음의 이름을 입력하세요.")
@@ -224,7 +236,22 @@ def create_collection(store, payload, *, source_batch_id=None):
             raise CollectionConflictError("원본 데이터 또는 분할 설정이 바뀌었습니다. 다시 미리보세요.")
         if not preview["can_save"]:
             raise ValueError(preview["warnings"][-1])
-        version = publish_version(layout_for(store), preview, source_batch_id=source_batch_id)
+        layout = layout_for(store)
+        if getattr(store, "deleting_versions", None):
+            with store._lock:
+                reserved = tuple(store.deleting_versions)
+            for key in reserved:
+                # The publisher can reuse a name/version as soon as its directory has been renamed.
+                # Keep that name reserved until recovery no longer owns its ID.
+                for dirname in (key, ".deleting-" + key):
+                    path = saved_file(layout.collections / dirname / "manifest.json")
+                    try:
+                        old = read_json(path)
+                    except FileNotFoundError:
+                        continue
+                    if old.get("name") == preview["name"]:
+                        raise CollectionConflictError("삭제 중인 묶음입니다")
+        version = publish_version(layout, preview, source_batch_id=source_batch_id)
     inventory_changed(store, "collection", version["id"])
     return version
 
@@ -247,21 +274,53 @@ def list_collections(store):
         manifest = path / "manifest.json"
         if not _VERSION_ID.fullmatch(path.name) or not manifest.is_file():
             continue
-        stat = manifest.stat()
-        signature = (stat.st_mtime_ns, stat.st_size)
-        with _LISTED_LOCK:
-            cached = _LISTED.get(manifest)
-        if cached is None or cached[0] != signature:
-            version = read_version(layout, path.name)
-            cached = (signature, {key: version[key] for key in ("id", "name", "version", "created_at", "counts")})
-            with _LISTED_LOCK:
-                _LISTED[manifest] = cached
-        items.append(cached[1])
+        try:
+            with collection_lease(store, path.name):
+                stat = manifest.stat()
+                signature = (stat.st_mtime_ns, stat.st_size)
+                with _LISTED_LOCK:
+                    cached = _LISTED.get(manifest)
+                if cached is None or cached[0] != signature:
+                    version = read_version(layout, path.name)
+                    item = {key: version[key] for key in ("id", "name", "version", "created_at", "counts")}
+                    item["source_batch_id"] = version.get("source_batch_id")
+                    cached = signature, item
+                    with _LISTED_LOCK:
+                        _LISTED[manifest] = cached
+                items.append(cached[1])
+        except (FileNotFoundError, CollectionConflictError):
+            continue
     return sorted(items, key=lambda item: item["created_at"], reverse=True)
 
 
+@contextmanager
+def collection_lease(store, collection_id):
+    readers = getattr(store, "_collection_readers", None)
+    if readers is None or not isinstance(collection_id, str):
+        yield
+        return
+    with store._lock:
+        if collection_id in store.deleting_versions:
+            raise CollectionConflictError("삭제 중인 묶음입니다")
+        readers[collection_id] += 1
+    try:
+        yield
+    finally:
+        with store._lock:
+            readers[collection_id] -= 1
+            if not readers[collection_id]:
+                del readers[collection_id]
+
+
+@contextmanager
+def read_collection(store, collection_id):
+    with collection_lease(store, collection_id):
+        yield read_version(layout_for(store), collection_id)
+
+
 def get_collection(store, collection_id):
-    return read_version(layout_for(store), collection_id)
+    with read_collection(store, collection_id) as version:
+        return version
 
 
 def verify_member(collection, dataset_id, manifest, root, window_id=None, split=None):

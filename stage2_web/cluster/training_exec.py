@@ -1,5 +1,5 @@
 """Prepare pinned training inputs and publish local training results."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 import math
 from pathlib import Path
@@ -163,7 +163,7 @@ def prepare(runtime, attempt):
                         raise cause
                     raise ClusterError("pretrained_mismatch") from None
                 _check_model(leased.run, source, data, payload["profile"], params["training"])
-            with runtime.training.lock:
+            with getattr(runtime.store, "registration", nullcontext)(), runtime.training.lock:
                 if group:
                     runtime.training.create_group(payload, cluster=cluster)
                 else:

@@ -291,12 +291,6 @@ class VerifiedCache:
                 self._register(asset_id, manifest, origin, signatures, restriction)
         _clean(partial)
 
-    def _origin(self, key):
-        if self.inventory is None:
-            return None
-        from .provider import verified_origin
-        return verified_origin(self.inventory, key)
-
     @contextmanager
     def lease(self, asset_id, kind=None, *, members=True):
         """members=False leases only a collection's own files; its members stay unleased."""
@@ -352,7 +346,12 @@ class VerifiedCache:
                 if row["kind"] == "training_result":
                     info["origin"] = origin
                 return root, info, json.loads(row["dependencies"])
-        origin = self._origin(key)
+        from ..collections import CollectionConflictError
+        from .provider import verified_origin
+        try:
+            origin = verified_origin(self.inventory, key, leases=stack) if self.inventory is not None else None
+        except CollectionConflictError:
+            origin = None
         if not origin:
             raise FileNotFoundError
         root, item = origin
@@ -362,13 +361,6 @@ class VerifiedCache:
                     asset_id=key, kind=item["kind"])
         if item["kind"] == "training_result":
             info["origin"] = item["origin"]
-        if item["kind"] in ("dataset", "generation_result") and root.is_relative_to(self.store.jobs):
-            try:
-                stack.enter_context(self.store.read_record(item["local_id"]))
-            except KeyError:
-                raise FileNotFoundError from None
-            if self._origin(key) is None:
-                raise FileNotFoundError
         return root, info, item["dependencies"]
 
     def _release(self, token):

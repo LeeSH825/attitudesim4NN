@@ -6,6 +6,13 @@ window.DatasetCollections = (() => {
   const selected = new Set();
   let sources = [];
   let versions = [];
+  let batches = [];
+  const groups = new Map();
+  const sourcePages = new Map();
+  const records = BatchRecords.list({onRefresh: () => open(), onSplit: selectBatch, onDelete: id => {
+    if (location.hash === BatchRecords.managementLink(id)) window.history.replaceState(null, "", "#collections");
+    return open();
+  }});
   let preview = null;
   let listRequest = 0;
   let detailRequest = 0;
@@ -21,6 +28,10 @@ window.DatasetCollections = (() => {
           <p class="dc-lede">생성한 센서 데이터를 시나리오 단위로 분할하고 저장된 버전을 확인하세요.</p></div>
         <button class="button secondary" type="button" id="dc-refresh">${ico("reset")}목록 새로고침</button>
       </div>
+      <section id="dc-batches" class="card dc-card">
+        <div class="section-bar"><h2>일괄 생성 데이터</h2></div>
+        <div id="dc-batch-list"></div>
+      </section>
       <fieldset id="dc-builder" class="dc-builder" aria-label="데이터셋 분할 설정">
         <section class="card dc-card">
           <div class="section-bar"><h2>원본 실행</h2><span id="dc-selected" class="dc-total"></span></div>
@@ -29,7 +40,7 @@ window.DatasetCollections = (() => {
           </div>
           <div id="dc-sources" class="dc-sources"></div>
         </section>
-        <section class="card dc-card">
+        <section class="card dc-card" id="dc-split-settings">
           <div class="section-bar"><h2>분할 설정</h2></div>
           <p class="dc-description">같은 참값 시나리오의 실행과 시간창을 한 그룹으로 배정합니다. 원본 GUARD는 제외하며, 원본 TEST 시간창도 이 버전에서는 TRAIN에 배정될 수 있습니다.</p>
           <span class="field-caption">그룹 수 기준 목표 비율</span>
@@ -61,16 +72,34 @@ window.DatasetCollections = (() => {
     el("refresh").addEventListener("click", () => open());
     el("sources").addEventListener("change", (event) => {
       const box = event.target;
-      if (!box.matches("input[data-source]")) return;
-      if (box.checked) selected.add(box.value);
-      else selected.delete(box.value);
+      if (box.matches("input[data-group]")) {
+        for (const source of groups.get(box.dataset.group)) {
+          if (box.checked) selected.add(source.id);
+          else selected.delete(source.id);
+        }
+      } else if (box.matches("input[data-source]")) {
+        if (box.checked) selected.add(box.value);
+        else selected.delete(box.value);
+      } else return;
       invalidate();
+    });
+    el("sources").addEventListener("click", event => {
+      const group = event.target.closest("[data-source-group]");
+      if (!group) return;
+      const id = group.dataset.sourceGroup;
+      const button = event.target.closest("button");
+      if (!button) return;
+      if (button.hasAttribute("data-page")) sourcePages.set(id, Number(button.dataset.page));
+      else if (sourcePages.has(id)) sourcePages.delete(id);
+      else sourcePages.set(id, 0);
+      renderSources();
+      const replacement = el("sources").querySelector(`[data-source-group="${CSS.escape(id)}"] [aria-expanded]`);
+      replacement?.focus({preventScroll: true});
     });
     el("all").addEventListener("change", () => {
       const checked = el("all").checked;
       selected.clear();
-      if (checked) sources.forEach((source) => selected.add(source.id));
-      for (const box of el("sources").querySelectorAll("input[data-source]")) box.checked = checked;
+      if (checked) sources.forEach(source => selected.add(source.id));
       invalidate();
     });
     for (const key of [...splits, "seed", "overlap"]) el(key).addEventListener("input", invalidate);
@@ -87,6 +116,13 @@ window.DatasetCollections = (() => {
   }
 
   function sync() {
+    for (const box of el("sources").querySelectorAll("[data-source]")) box.checked = selected.has(box.value);
+    for (const box of el("sources").querySelectorAll("[data-group]")) {
+      const members = groups.get(box.dataset.group);
+      const chosen = members.reduce((sum, source) => sum + Number(selected.has(source.id)), 0);
+      box.checked = chosen === members.length;
+      box.indeterminate = chosen > 0 && !box.checked;
+    }
     el("selected").textContent = fmt(selected.size) + "개 선택";
     el("all").checked = sources.length > 0 && selected.size === sources.length;
     el("all").indeterminate = selected.size > 0 && selected.size < sources.length;
@@ -115,23 +151,54 @@ window.DatasetCollections = (() => {
     return date.toISOString().slice(0, 19).replace("T", " ") + " UTC";
   }
 
+  function sourceRow(source) {
+    const sensors = source.sensor_profiles || {};
+    const runId = /^[\da-f]{32}$/i.test(source.id) ? source.id.slice(0, 8) : source.id;
+    const metadata = [runId, displayTag(source.spacecraft), labelFor(source.attitude_model), utc(source.epoch_utc), durationText(source.duration_s)].filter((part) => part && part !== "—");
+    const profiles = [["자이로", sensors.gyro], ["자력계", sensors.mag]]
+      .filter(([, values]) => values?.length).map(([label, values]) => label + " " + values.join(", "));
+    return `<label class="dc-source"><input type="checkbox" data-source value="${esc(source.id)}" ${selected.has(source.id) ? "checked" : ""}>
+      <span><strong>${esc(source.label || source.id)}</strong>
+        <small>${esc(metadata.join(" · "))}</small>
+        ${profiles.length ? `<small>${esc(profiles.join(" · "))}</small>` : ""}
+      </span><span class="dc-windows">시간창 ${fmt(source.window_count)}개
+        ${source.window_s != null ? `<small>창당 ${esc(durationText(source.window_s))}</small>` : ""}</span></label>`;
+  }
+
   function renderSources() {
     el("source-tools").hidden = !sources.length;
     el("source-count").textContent = "실행 " + fmt(sources.length) + "개";
-    el("sources").innerHTML = sources.map((source) => {
-      const sensors = source.sensor_profiles || {};
-      const runId = /^[\da-f]{32}$/i.test(source.id) ? source.id.slice(0, 8) : source.id;
-      const metadata = [runId, displayTag(source.spacecraft), labelFor(source.attitude_model), utc(source.epoch_utc), durationText(source.duration_s)].filter((part) => part && part !== "—");
-      const profiles = [["자이로", sensors.gyro], ["자력계", sensors.mag]]
-        .filter(([, values]) => values?.length).map(([label, values]) => label + " " + values.join(", "));
-      return `<label class="dc-source"><input type="checkbox" data-source value="${esc(source.id)}" ${selected.has(source.id) ? "checked" : ""}>
-        <span><strong>${esc(source.label || source.id)}</strong>
-          <small>${esc(metadata.join(" · "))}</small>
-          ${profiles.length ? `<small>${esc(profiles.join(" · "))}</small>` : ""}
-        </span><span class="dc-windows">시간창 ${fmt(source.window_count)}개
-          ${source.window_s != null ? `<small>창당 ${esc(durationText(source.window_s))}</small>` : ""}</span></label>`;
-    }).join("") || '<p class="dc-empty">선택할 데이터셋이 없습니다. <a href="#workspace/truth">데이터 생성에서 센서를 선택해 실행하세요.</a></p>';
+    const sections = [];
+    if (groups.size) {
+      const grouped = [...groups.entries()].map(([id, members]) => {
+        const page = sourcePages.has(id) ? Math.min(sourcePages.get(id), Math.ceil(members.length / 50) - 1) : null;
+        const name = members[0].batch_name;
+        const windows = members.reduce((sum, source) => sum + source.window_count, 0);
+        return `<div data-source-group="${esc(id)}">
+          <div class="dc-source-heading"><input type="checkbox" data-group="${esc(id)}" aria-label="${esc(name)} 완료된 실행 전부 선택">
+            <button type="button" class="mini-button" aria-expanded="${page !== null}">${esc(name)} · 실행 ${fmt(members.length)}개 · 시간창 ${fmt(windows)}개</button></div>
+          ${page === null ? "" : members.slice(page * 50, (page + 1) * 50).map(sourceRow).join("") + BatchRecords.pager(page, Math.ceil(members.length / 50))}
+          </div>`;
+      }).join("");
+      sections.push("<h3>일괄 생성 데이터</h3>" + grouped);
+    }
+    for (const [heading, rows] of [
+      ["단일 생성", sources.filter(s => !s.batch_id && s.source === "workbench")],
+      ["프로젝트·예제 데이터", sources.filter(s => !s.batch_id && s.source !== "workbench")]
+    ]) {
+      if (rows.length) sections.push(`<h3>${heading}</h3>` + rows.map(sourceRow).join(""));
+    }
+    el("sources").innerHTML = sections.join("") || '<p class="dc-empty">선택할 데이터셋이 없습니다. <a href="#workspace/truth">데이터 생성에서 센서를 선택해 실행하세요.</a></p>';
     sync();
+  }
+
+  function selectBatch(id) {
+    if (saving) return;
+    selected.clear();
+    for (const source of groups.get(id) || []) selected.add(source.id);
+    invalidate();
+    el("split-settings").scrollIntoView({block: "start"});
+    el("TRAIN").focus({preventScroll: true});
   }
 
   function distributions(members) {
@@ -222,18 +289,26 @@ window.DatasetCollections = (() => {
 
   function renderVersions(id) {
     el("versions-field").hidden = !versions.length;
-    el("versions").innerHTML = versions.map((version) => `<option value="${esc(version.id)}">${esc(version.name)} · v${esc(version.version)}</option>`).join("");
+    el("versions").innerHTML = versions.map((version) => `<option value="${esc(version.id)}">${esc(version.name)} · v${esc(version.version)}${version.source_batch_id ? " · 일괄 생성" : ""}</option>`).join("");
     if (versions.some((version) => version.id === id)) el("versions").value = id;
   }
 
   function renderVersion(version) {
     const order = version.split_order === "chronological" ? "UTC 시간순" : `시드로 섞기 · 시드 ${esc(version.seed)}`;
+    const origin = batches.find(batch => batch.id === version.source_batch_id);
     el("detail").innerHTML = `
+      ${version.source_batch_id ? (origin ? `<a href="${BatchRecords.managementLink(origin.id)}">원본: 일괄 생성 ${esc(origin.name)}</a>` : "<p>원본: 일괄 생성 (삭제됨)</p>") : ""}
       <div class="dc-saved-meta"><p>${esc(utc(version.created_at))} · ${order} · UTC 구간 겹침 ${version.group_overlaps ? "묶음" : "허용"}</p>
         <div class="dc-actions"><a class="button secondary" href="/api/collections/${encodeURIComponent(version.id)}/training-index.csv" download>학습 인덱스 CSV</a>
         <a class="button secondary" href="#filter/collection/${encodeURIComponent(version.id)}">${ico("signal")}필터 분석에서 열기</a>
         <a class="button secondary" href="#experiments/collection/${encodeURIComponent(version.id)}">실험 비교</a></div></div>
       ${manifestSummary(version)}`;
+    const link = el("detail").querySelector('a[href^="#collections/batch/"]');
+    if (link) link.onclick = event => {
+      if (location.hash !== link.hash) return;
+      event.preventDefault();
+      open(version.id, version.source_batch_id);
+    };
     paintIcons(el("detail"));
   }
 
@@ -274,7 +349,7 @@ window.DatasetCollections = (() => {
     }
   }
 
-  async function open(wantedVersion) {
+  async function open(wantedVersion, wantedBatch) {
     if (!el("builder")) mount();
     if (saving) return;
     const previousId = wantedVersion || el("versions").value;
@@ -287,12 +362,34 @@ window.DatasetCollections = (() => {
     el("versions-field").hidden = true;
     el("detail").textContent = "버전 목록을 불러오는 중…";
     sync();
-    const [sourceResult, versionResult] = await Promise.allSettled([
-      api("/api/collections/sources"), api("/api/collections"),
+    // A returning view can still contain controls for the previous snapshot. The
+    // source request also holds read leases until it has assembled the new list.
+    const batchList = el("batch-list");
+    batchList.inert = true;
+    batchList.setAttribute("aria-busy", "true");
+    const [sourceResult, versionResult, batchResult] = await Promise.allSettled([
+      api("/api/collections/sources"), api("/api/collections"), api("/api/batches"),
     ]);
     if (ticket !== listRequest) return;
+    batchList.inert = false;
+    batchList.removeAttribute("aria-busy");
+    batches = batchResult.status === "fulfilled" ? batchResult.value.batches : [];
+    if (wantedBatch) records.expand(wantedBatch);
+    if (batchResult.status === "rejected") el("batch-list").textContent = batchResult.reason.message;
+    else records.render(el("batch-list"), batches.map(records.row).join("") || '<p class="dc-empty">아직 일괄 생성한 작업이 없습니다.</p>');
+    if (wantedBatch !== undefined) {
+      const target = el("batch-list").querySelector(`[data-batch="${CSS.escape(wantedBatch)}"]`);
+      (target || el("batches")).scrollIntoView({block: "start"});
+    }
+    groups.clear();
     if (sourceResult.status === "fulfilled") {
       sources = sourceResult.value.sources;
+      for (const source of sources) {
+        if (!source.batch_id) continue;
+        if (!groups.has(source.batch_id)) groups.set(source.batch_id, []);
+        groups.get(source.batch_id).push(source);
+      }
+      for (const members of groups.values()) members.sort((a, b) => a.batch_index - b.batch_index);
       const valid = new Set(sources.map((source) => source.id));
       for (const id of selected) if (!valid.has(id)) selected.delete(id);
       renderSources();

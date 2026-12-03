@@ -1,4 +1,5 @@
 """Freeze locally validated generation settings and retain a durable submission receipt."""
+from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import json
@@ -219,7 +220,10 @@ def submit(runtime, body):
         raise ClusterError("invalid_request")
     digest = jobs.request_digest({**body, "request_id": key})
     path = runtime.agent.store.path
-    with _submission_lock:
+    registering = body.get("kind") in ("train_single", "train_group")
+    store = getattr(runtime, "store", None)
+    guard = getattr(store, "registration", nullcontext)() if registering else nullcontext()
+    with guard, _submission_lock:
         with db.transaction(path, write=False) as conn:
             row = conn.execute("SELECT body_sha256 FROM submissions WHERE request_id=?", (key,)).fetchone()
         if row:
@@ -242,6 +246,9 @@ def submit(runtime, body):
                 raise err from None
             except (OSError, KeyError, TypeError, OverflowError, RecursionError):
                 raise ClusterError("invalid_request", 400) from None
+            if registering:
+                from .inventory import check_submission_inputs
+                check_submission_inputs(store, spec["inputs"])
             stamp = time.time()
             # A batch carries its scenario, external trajectory included, as the request's base_config.
             scenario = (body["params"]["document"] if spec["kind"] == "generate"

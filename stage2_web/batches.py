@@ -1,6 +1,8 @@
 """검증한 시나리오를 기존 실행 큐에 공급하고 완료된 배치를 묶음 버전으로 확정한다."""
 
+from collections import defaultdict
 from datetime import datetime, timezone
+from itertools import chain
 import math
 import re
 import shutil
@@ -39,18 +41,49 @@ def _identifier(value):
     return isinstance(value, str) and IDENTIFIER.fullmatch(value)
 
 
-def _job_id(record, index):
+def _job_id(record, index, attempt=None):
     """Members run in order, so each run ID follows from the batch, the index and the attempt."""
-    override = record.get("ids", {}).get(str(index))
-    if override:
-        return override
-    attempt = record["attempts"].get(str(index), 0)
+    if attempt is None:
+        override = record.get("ids", {}).get(str(index))
+        if override:
+            return override
+        attempt = record["attempts"].get(str(index), 0)
     return uuid5(NAMESPACE_URL, f"stage2-batch:{record['id']}:{index}:{attempt}").hex
 
 
 def _member_name(record, index):
     scenario, replica = divmod(index, record["plan"]["replicas"])
     return f"{record['name']} · {scenario + 1:03d}-{replica + 1:02d}"
+
+
+def _member_indices(record, runs):
+    """Resolve current, retried and upgraded members once per batch."""
+    if not runs:
+        return {}
+    indices = {}
+    # An upgraded children list can end in an empty slot after a retry. The
+    # previous attempt still belongs to that slot, even beyond the current cursor.
+    cursor = record["next"]
+    retried = {int(k) for field in ("attempts", "ids") for k in record.get(field, {}) if int(k) >= cursor}
+    slots = range(cursor)
+    for index in chain(slots, retried):
+        indices[_job_id(record, index)] = index
+        for attempt in range(record["attempts"].get(str(index), 0)):
+            indices[_job_id(record, index, attempt)] = index
+    # Retrying an upgraded batch discarded its former explicit ID. Its run still
+    # carries the original scenario/replica name, assigned by _submit_member.
+    missing = runs.keys() - indices.keys()
+    if missing:
+        names = {_member_name(record, i): i for i in chain(slots, retried)}
+        indices.update((key, names[runs[key]]) for key in missing if runs[key] in names)
+    return {key: indices[key] for key in runs if key in indices}
+
+
+def _order(row):
+    instant = datetime.fromisoformat(row["created_at"])
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    return instant.astimezone(timezone.utc), row["id"]
 
 
 def _upgrade(record, states):
@@ -101,6 +134,9 @@ class BatchManager:
             raise ValueError("일괄 생성 저장 폴더의 경로를 확인하세요.")
         self.lock = Lock()
         self.records = {}
+        self._sizes = {}
+        self._pending_sizes = {}
+        self._size_thread = None
         self.withheld = set()
         self.closing = False
         self.thread = Thread(target=self._consume, name="scenario-batches", daemon=True)
@@ -120,6 +156,9 @@ class BatchManager:
         self.store.jobs_changed.set()
         if self.thread.is_alive():
             self.thread.join()
+        size_thread = self._size_thread
+        if size_thread:
+            size_thread.join()
 
     def _record(self, batch_id):
         if not _identifier(batch_id) or batch_id not in self.records:
@@ -167,6 +206,10 @@ class BatchManager:
         summary = {k: record[k] for k in ("id", "name", "status", "error", "created_at", "collection_id")}
         summary.update(counts=self._counts(record), estimated_split_groups=record["plan"]["estimated_split_groups"],
                        remote="cluster" in record, withheld=record["id"] in self.withheld)
+        summary.update(cluster="cluster" in record, plan_summary={
+            k: record["plan"].get(k) for k in ("count", "replicas", "total_runs", "duration_s", "window_s")})
+        if "deleting" in record:
+            summary["deleting"] = True
         if detail:
             total = record["plan"]["total_runs"]
             pages = max(1, math.ceil(total / PAGE_SIZE))
@@ -176,14 +219,92 @@ class BatchManager:
                            page={"index": page, "size": PAGE_SIZE, "pages": pages})
         return summary
 
+    def _members(self):
+        members = defaultdict(dict)
+        with self.store._lock:
+            for key, row in self.store._records.items():
+                batch_id = row.get("batch_id")
+                if batch_id in self.records:
+                    members[batch_id][key] = row["name"]
+        return members
+
+    def source_members(self):
+        with self.lock:
+            members = self._members()
+            return {key: (row["name"], _member_indices(row, members[key]))
+                    for key, row in self.records.items() if "deleting" not in row}
+
+    def history(self, limit=None):
+        with self.lock:
+            rows = [(row, "batch") for key, row in self.records.items()
+                    if "deleting" not in row or key in self.store.failed_deletions]
+            with self.store._lock:
+                rows.extend((row, "job") for row in self.store._records.values()
+                            if row.get("batch_id") not in self.records)
+            rows.sort(key=lambda pair: _order(pair[0]), reverse=True)
+            page = [(kind, self._view(row, detail=False) if kind == "batch" else row["id"])
+                    for row, kind in rows[:limit]]
+        entries = []
+        for kind, value in page:
+            if kind == "job":
+                try:
+                    value = self.store.get(value, summary=False)
+                except (KeyError, CollectionConflictError):
+                    continue
+            entries.append({**value, "kind": kind})
+        return {"entries": entries, "total": len(rows)}
+
+    def _measure_sizes(self):
+        from .batch_delete import run_bytes
+        while True:
+            with self.lock:
+                if self.closing or not self._pending_sizes:
+                    self._size_thread = None
+                    return
+                key, ids = self._pending_sizes.popitem()
+            try:
+                size = run_bytes(self.store, ids)
+            except OSError:
+                size = None
+            with self.lock:
+                if self._sizes.get(key) == (ids, None):
+                    self._sizes[key] = (ids, size)
+
     def list(self):
         with self.lock:
-            return [self._view(r, detail=False) for r in
-                    sorted(self.records.values(), key=lambda r: r["created_at"], reverse=True)]
+            members = self._members()
+            result = []
+            for record in sorted(self.records.values(), key=_order, reverse=True):
+                key = record["id"]
+                deleting = "deleting" in record
+                if deleting and key not in self.store.failed_deletions:
+                    continue
+                size = None
+                if not deleting and record["status"] in ("done", "failed", "cancelled"):
+                    ids = frozenset(members[key])
+                    if self._sizes.get(key, (None,))[0] != ids:
+                        self._sizes[key] = (ids, None)
+                        self._pending_sizes[key] = ids
+                    size = self._sizes[key][1]
+                result.append({**self._view(record, detail=False), "bytes": size, "deleting": deleting})
+            if self._pending_sizes and self._size_thread is None and not self.closing:
+                self._size_thread = Thread(target=self._measure_sizes, name="batch-sizes", daemon=True)
+                self._size_thread.start()
+            return result
 
-    def get(self, batch_id, page=0):
+    def get(self, batch_id, page=0, *, member=None):
         with self.lock:
-            return self._view(self._record(batch_id), detail=True, page=page)
+            record = self._record(batch_id)
+            if "deleting" in record:
+                raise FileNotFoundError("일괄 생성 기록을 찾을 수 없습니다.")
+            if member is None:
+                return self._view(record, detail=True, page=page)
+            run = self.store.batch_job_states([member]).get(member)
+            matching = {member: run["name"]} if run and run.get("batch_id") == batch_id else {}
+            index = _member_indices(record, matching).get(member)
+            if index is None:
+                raise FileNotFoundError("이 일괄 생성 데이터의 실행을 찾을 수 없습니다.")
+            return {**self._view(record, detail=True, page=index // PAGE_SIZE), "member_index": index}
 
     def busy(self):
         """A queued or running batch holds this PC's generation slot between its members."""
@@ -354,6 +475,8 @@ class BatchManager:
     def transition(self, batch_id, action):
         with self.lock:
             record = self._record(batch_id)
+            if "deleting" in record:
+                raise CollectionConflictError("삭제 중인 묶음입니다")
             state = record["status"]
             target = {"pause": "paused", "resume": "running", "retry": "running", "cancel": "cancelled"}[action]
             if state == target:
@@ -439,7 +562,9 @@ class BatchManager:
 
     def _advance(self, batch_id):
         with self.lock:
-            record = self.records[batch_id]
+            record = self.records.get(batch_id)
+            if record is None or "deleting" in record:
+                return
             if self.closing or record["status"] not in ("queued", "running") or batch_id in self.withheld:
                 return
             active = record["active"]
@@ -491,7 +616,9 @@ class BatchManager:
                     self._advance(batch_id)
                 except Exception as exc:
                     with self.lock:
-                        record = self.records[batch_id]
+                        record = self.records.get(batch_id)
+                        if record is None or "deleting" in record:
+                            continue
                         failed = {**record, "status": "failed", "publishing": False, "error": str(exc)}
                         try:
                             self._save(failed)

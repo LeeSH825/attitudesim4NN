@@ -559,7 +559,10 @@ def migrate(settings):
     if j is None:
         try:
             from .cluster.ownership import storage_workers
+            from .batch_delete import deletion_on_disk
             busy = disk_busy(settings.runtime) + storage_workers(settings.layout)
+            if deletion_on_disk(settings.layout):
+                busy.append("일괄 생성 데이터 삭제")
             if busy:
                 doc = dict(settings.doc, result=dict(status="deferred", message="남은 작업이 있어 옮기기를 미뤘습니다.",
                                                      busy=busy, remaining=[]))

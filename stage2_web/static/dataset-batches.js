@@ -3,7 +3,7 @@
 window.DatasetBatches = (function datasetBatches() {
   const el = (id) => get("batch-" + id);
   const splits = ["TRAIN", "VALID", "TEST"];
-  const statusLabels = {queued: "대기 중", running: "생성 중", paused: "일시 정지", failed: "실패", done: "완료", pending: "등록 예정", cancelled: "취소"};
+  const {utc, orderLabel, visibilityLabel} = BatchRecords;
   const post = (path, body) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   const integer = (id, label, value, min, max) => `<label class="field"><span>${label}</span><input id="batch-${id}" type="number" value="${value}" step="1" min="${min}" ${max == null ? "" : `max="${max}"`} required></label>`;
   let generation = 0;
@@ -15,7 +15,7 @@ window.DatasetBatches = (function datasetBatches() {
   let selected = null;
   let mounted = false;
   let page = 0;
-  let actionBusy = false;
+  let view = {};
   let batchTab = "attitude";
   let workspaceTab = null;
 
@@ -72,7 +72,7 @@ window.DatasetBatches = (function datasetBatches() {
         </form>
       </div>
       <section class="card dc-card dc-library" id="batch-progress">
-        <div class="section-bar"><h2>일괄 생성 기록</h2></div>
+        <div class="section-bar"><h2>일괄 생성 기록</h2><a id="batch-manage" href="#collections/batch">데이터셋 관리에서 보기</a></div>
         <label class="field" id="batch-chooser" hidden><span>생성 작업</span><select id="batch-list"></select></label>
         <div id="batch-detail"></div>
         <p id="batch-history-notice" role="status" class="history-notice"></p>
@@ -106,19 +106,6 @@ window.DatasetBatches = (function datasetBatches() {
       page = 0;
       selectBatch(el("list").value);
     });
-    el("detail").addEventListener("click", (event) => {
-      const button = event.target.closest("button");
-      if (!button || !selected) return;
-      if (button.dataset.batchAction) changeStatus(button.dataset.batchAction);
-      if (button.dataset.page) {
-        // The server returns one page of members, so a large batch never loads its whole list.
-        page = Math.max(0, (selected.page?.index ?? page) + Number(button.dataset.page));
-        selectBatch(selected.id);
-      }
-    });
-    el("detail").addEventListener("toggle", (event) => {
-      if (event.target.id === "batch-jobs" && event.target.open) renderJobs();
-    }, true);
     syncSplitOrder();
   }
 
@@ -127,10 +114,6 @@ window.DatasetBatches = (function datasetBatches() {
     el("order-note").hidden = !chronological;
     el("split-seed").closest("label").hidden = chronological;
     el("split-seed").disabled = chronological || creating;
-  }
-
-  function orderLabel(plan) {
-    return plan.split_order === "chronological" ? "UTC 시간순" : `시드로 섞기 · 분할 시드 ${fmt(plan.split_seed)}`;
   }
 
   function notice(id, message, error = false) {
@@ -185,14 +168,6 @@ window.DatasetBatches = (function datasetBatches() {
     return {name: el("name").value.trim(), ...sizing, count: value("count"), replicas: value("replicas"), spacing_s: value("spacing"),
       split_order: splitOrder, ...(splitOrder === "seeded" ? {split_seed: value("split-seed")} : {}),
       ratios, group_overlaps: true, base_config: payload(sizing)};
-  }
-
-  function utc(iso) { return String(iso || "").replace("T", " ").replace(/(?:\.0+)?(?:Z|\+00:00)$/, " UTC"); }
-
-  function visibilityLabel(rule) {
-    const slew = rule.slew_s != null ? ` · 진입·복귀 각 ${fmt(rule.slew_s)}초` : "";
-    const contact = rule.min_contact_s != null ? ` · ${fmt(rule.min_contact_s)}초 미만 구간 건너뜀` : "";
-    return `${rule.station_id} · ${fmt(rule.min_elevation_deg)}° 이상${slew}${contact}`;
   }
 
   function renderPlan(plan) {
@@ -279,86 +254,21 @@ window.DatasetBatches = (function datasetBatches() {
     }
   }
 
-  async function changeStatus(action) {
-    if (actionBusy || !selected) return;
-    if (action === "cancel" && !window.confirm("남은 실행을 더 등록하지 않고 이 묶음을 중단할까요? 이미 생성 중인 실행은 끝까지 진행되고, 중단한 묶음은 다시 이어갈 수 없습니다.")) return;
-    const id = selected.id;
-    actionBusy = true;
-    renderRecord(selected);
-    try {
-      await post(`/api/batches/${encodeURIComponent(id)}/${action}`, {});
-      if (active() && selected?.id === id) await refresh(id);
-    } catch (error) {
-      notice("history-notice", error.message, true);
-    } finally {
-      actionBusy = false;
-      if (active() && selected?.id === id) renderRecord(selected);
-    }
-  }
-
-  function renderJobs() {
-    const target = el("job-list");
-    if (!target || !selected?.jobs) return;
-    const current = selected.page?.index ?? 0;
-    const lastPage = Math.max(0, (selected.page?.pages ?? 1) - 1);
-    page = current;
-    const rows = selected.jobs.map(j => {
-      const title = `${j.scenario_index}번 시나리오 · 센서 잡음 생성 ${j.replica_index}회차`;
-      const link = j.id && ["queued", "running", "done", "failed"].includes(j.status)
-        ? `<a href="#history/${encodeURIComponent(j.id)}">${esc(title)}</a>` : esc(title);
-      return `<li><span>${link}${j.error ? `<small>${esc(j.error)}</small>` : ""}</span><span>${esc(statusLabels[j.status] || j.status)}</span></li>`;
-    });
-    target.innerHTML = `<ul>${rows.join("")}</ul>${lastPage > 0 ? `<div class="dc-actions">
-      <button type="button" data-page="-1" class="mini-button" ${current === 0 ? "disabled" : ""}>이전</button>
-      <span>${fmt(current + 1)} / ${fmt(lastPage + 1)}</span><button type="button" data-page="1" class="mini-button" ${current === lastPage ? "disabled" : ""}>다음</button></div>` : ""}`;
-  }
-
-  function renderRecord(record) {
-    const jobListOpen = Boolean(el("jobs")?.open);
-    const settingsOpen = Boolean(el("saved-plan")?.open);
-    const plan = record.plan;
-    const c = record.counts;
-    const status = statusLabels[record.status] || record.status;
-    const action = {failed: ["retry", "실패한 작업 다시 시도"], paused: ["resume", "생성 계속"], running: ["pause", "추가 실행 일시 정지"], queued: ["pause", "추가 실행 일시 정지"]}[record.status];
-    const collectionId = encodeURIComponent(record.collection_id || "");
-    el("detail").innerHTML = `
-      <div class="batch-progress-head"><strong>${esc(status)}</strong><span>완료 ${fmt(c.done)} / ${fmt(c.total)}</span></div>
-      <progress max="${esc(c.total || 1)}" value="${esc(c.done)}" aria-label="완료된 실행"></progress>
-      <p class="hint">실행 중 ${fmt(c.running)} · 대기 ${fmt(c.queued + c.pending)} · 실패 ${fmt(c.failed)}</p>
-      ${record.error ? `<p class="history-notice error">${esc(record.error)}</p>` : ""}
-      ${record.withheld ? `<p class="hint">다른 PC가 맡긴 묶음입니다. 노드 네트워크가 이 작업을 확인할 때까지 기다립니다. 이 PC에서 바로 이어서 생성하려면 일시 정지한 뒤 생성 계속을 누르세요.</p>` : ""}
-      <div class="dc-actions">${action ? `<button class="button secondary" type="button" data-batch-action="${action[0]}" ${actionBusy ? "disabled" : ""}>${action[1]}</button>` : ""}
-      ${["queued", "running", "paused", "failed"].includes(record.status) ? `<button class="button secondary" type="button" data-batch-action="cancel" ${actionBusy ? "disabled" : ""}>생성 중단</button>` : ""}
-      ${record.collection_id ? `<a class="button secondary" href="#collections/version/${collectionId}">저장된 분할 보기</a>
-        <a class="button secondary" href="/api/collections/${collectionId}/training-index.csv" download>학습 인덱스 CSV</a>
-        <a class="button secondary" href="#filter/collection/${collectionId}">필터 RMSE 평가</a>
-        <a class="button secondary" href="#experiments/collection/${collectionId}">실험 비교</a>` : ""}</div>
-      ${plan ? `<details id="batch-saved-plan" class="dc-groups" ${settingsOpen ? "open" : ""}><summary>저장한 생성 계획</summary>
-        <dl class="batch-base-list">${[
-          ["생성 범위", `${utc(plan.first_utc)} ~ ${utc(plan.end_utc)}`],
-          ["실행 구성", `${fmt(plan.count)}개 시나리오 × 센서 잡음 생성 ${fmt(plan.replicas)}회`],
-          ["길이·간격", `실행 ${fmt(plan.duration_s)}초 · 시작 간격 ${fmt(plan.spacing_s)}초 · 창 ${fmt(plan.window_s)}초`],
-          ["센서 시드", `${fmt(plan.sensor_seed)} ~ ${fmt(plan.last_sensor_seed)}`],
-          ["분할 방식", orderLabel(plan)],
-          ...(plan.station_visibility ? [["지상국 지향 조건", visibilityLabel(plan.station_visibility)]] : []),
-          ["분할 비율", splits.map(s => `${s} ${fmt(plan.ratios[s])}%`).join(" · ")],
-          ...(plan.attitude_repeat?.period_s ? [["첫 반복 주기", `${fmt(plan.attitude_repeat.period_s)}초`]] : [])
-        ].map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl></details>` : ""}
-      ${c.total ? `<details id="batch-jobs" class="dc-groups" ${jobListOpen ? "open" : ""}><summary>실행별 진행 상태 (${fmt(c.total)}개)</summary><div id="batch-job-list"></div></details>` : ""}`;
-    if (jobListOpen) renderJobs();
-  }
-
   async function selectBatch(id) {
     const token = ++inspecting;
     if (selected?.id !== id) {
       selected = null;
+      view = {};
       el("detail").textContent = "실행별 진행 상태를 불러오는 중…";
     }
     try {
       const record = await api("/api/batches/" + encodeURIComponent(id) + "?page=" + (selected?.id === id ? page : 0));
       if (token !== inspecting || !active()) return;
       selected = record;
-      renderRecord(record);
+      page = record.page.index;
+      el("manage").href = BatchRecords.managementLink(record.id);
+      BatchRecords.recordDetail(el("detail"), record, {view, onRefresh: id => active() && selected?.id === id && refresh(id),
+        onPage: next => { page = next; return selectBatch(record.id); }});
     } catch (error) {
       if (token === inspecting && active()) notice("history-notice", error.message, true);
     }
@@ -369,10 +279,11 @@ window.DatasetBatches = (function datasetBatches() {
     const token = ++listing;
     let poll = false;
     try {
-      const {batches} = await api("/api/batches");
+      const response = await api("/api/batches");
+      const batches = response.batches.filter(b => !b.deleting);
       if (token !== listing || !active()) return;
       const id = wanted || el("list").value;
-      el("list").replaceChildren(...batches.map(b => new Option(`${b.name} · ${statusLabels[b.status] || b.status} · ${utc(b.created_at)}`, b.id)));
+      el("list").replaceChildren(...batches.map(b => new Option(`${BatchRecords.title(b)} · ${BatchRecords.label(b.status)} · ${utc(b.created_at)}`, b.id)));
       if (batches.some(b => b.id === id)) el("list").value = id;
       el("chooser").hidden = !batches.length;
       poll = batches.some(b => ["queued", "running"].includes(b.status) || b.counts.running || b.counts.queued);
@@ -380,6 +291,7 @@ window.DatasetBatches = (function datasetBatches() {
       if (batches.length) await selectBatch(el("list").value);
       else {
         selected = null;
+        el("manage").href = "#collections/batch";
         el("detail").textContent = "아직 일괄 생성한 작업이 없습니다.";
       }
     } catch (error) {

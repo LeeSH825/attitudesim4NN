@@ -1235,15 +1235,19 @@ async function deleteJob(job) {
     }
   }
 }
+const historyBatches = BatchRecords.list({history: true, onRefresh: refreshHistory, onDelete: refreshHistory});
+let locatedHistoryMember = null;
+let locatedHistoryBatch = null;
+
 function historyList() {
   const list = get("job-list");
   if (!state.history.length) {
     list.innerHTML = '<p class="empty">아직 생성한 작업이 없습니다.</p>';
     return;
   }
-  list.innerHTML = state.history
+  const markup = state.history
     .map(
-      (job) =>
+      (job) => job.kind === "batch" ? historyBatches.row(job) :
         `<button class="job-item ${
           state.selected === job.id ? "active" : ""
         }" type="button" data-job="${esc(job.id)}"><strong>${esc(
@@ -1252,9 +1256,11 @@ function historyList() {
           job.status
         )}</span></button>`
     )
-    .join("") + (state.historyTotal > state.history.length
+    .join("") + (locatedHistoryBatch && !state.history.some(row => row.id === locatedHistoryBatch.id)
+      ? historyBatches.row(locatedHistoryBatch) : "") + (state.historyTotal > state.history.length
       ? `<button class="button secondary" type="button" data-more-jobs>이전 기록 더 보기 (${fmt(state.history.length)} / ${fmt(state.historyTotal)})</button>`
       : "");
+  historyBatches.render(list, markup);
 }
 function sizeText(bytes) {
   if (!Number.isFinite(bytes)) return "";
@@ -1387,6 +1393,8 @@ function result(job) {
   const previousSettings = card.querySelector(".run-settings");
   const focusedSetting = previousSettings?.contains(document.activeElement) ? document.activeElement : null;
   card.innerHTML = `<div class="result-actions"><span class="small-label">SIMULATION RUN</span>${
+    job.batch_name != null ? `<p class="history-msg">${esc(job.batch_name)} 일괄 생성의 실행입니다. 묶음 단위로 지울 수 있습니다.
+      <a href="${BatchRecords.managementLink(job.batch_id)}">데이터셋 관리에서 보기</a></p>` :
     done || failed ? `<button id="delete-job" class="delete-trigger" type="button"${state.deleting ? " disabled" : ""}>기록 삭제</button>` : ""
   }</div><div class="result-title"><h2>${esc(
     jobTitle(job)
@@ -1597,34 +1605,47 @@ async function refreshHistory() {
   window.clearTimeout(state.timer);
   if (get("history").hidden) return;
   try {
-    // Only the newest runs are listed. A run opened from a batch can be older than that page.
-    const data = await api("/api/jobs?limit=" + state.historyLimit);
+    const data = await api("/api/history?limit=" + state.historyLimit);
     if (ticket !== state.tabJobs) return;
     connection(true);
-    state.history = data.jobs || [];
-    state.historyTotal = data.total ?? state.history.length;
-    let requested = location.hash.slice("#history/".length);
-    if (!location.hash.startsWith("#history/")) requested = "";
-    let exists = state.history.some((job) => job.id === requested);
-    if (requested && !exists) {
-      exists = await api("/api/jobs/" + encodeURIComponent(requested)).then(() => true, () => false);
-      if (ticket !== state.tabJobs) return;
+    state.history = data.entries;
+    state.historyTotal = data.total;
+    const requested = location.hash.startsWith("#history/") ? location.hash.slice("#history/".length) : "";
+    const first = state.history[0];
+    const fallback = first?.kind === "job" ? first.id : null;
+    let selected = requested || fallback;
+    let nextJob = null;
+    if (selected) {
+      try {
+        nextJob = await api("/api/jobs/" + encodeURIComponent(selected));
+      } catch (error) {
+        if (![400, 404, 409].includes(error.status) || !requested) throw error;
+        if (ticket !== state.tabJobs) return;
+        selected = fallback;
+        window.history.replaceState(null, "", selected ? "#history/" + encodeURIComponent(selected) : "#history");
+        if (selected) nextJob = await api("/api/jobs/" + encodeURIComponent(selected));
+      }
     }
-    const selected = exists ? requested : state.history[0]?.id || null;
-    if (requested && !exists) {
-      window.history.replaceState(null, "", selected ? "#history/" + encodeURIComponent(selected) : "#history");
+    if (ticket !== state.tabJobs) return;
+    if (nextJob?.batch_name != null && locatedHistoryMember !== nextJob.id) {
+      const detail = await api(`/api/batches/${encodeURIComponent(nextJob.batch_id)}?member=${encodeURIComponent(selected)}`);
+      if (ticket !== state.tabJobs) return;
+      historyBatches.locate(detail, selected);
+      locatedHistoryMember = selected;
+      locatedHistoryBatch = detail;
+    } else if (nextJob?.batch_name == null) {
+      locatedHistoryMember = null;
+      locatedHistoryBatch = null;
     }
     state.selected = selected;
     historyList();
-    const nextJob = selected ? await api("/api/jobs/" + encodeURIComponent(selected)) : null;
-    if (ticket !== state.tabJobs) return;
     if (state.job?.id !== nextJob?.id) state.sampleIndex = 0;
     const sameFinishedJob =
       state.job?.id === nextJob?.id && state.job?.status === "done" && !!get("trace-canvas");
     state.job = nextJob;
     if (!sameFinishedJob) result(state.job);
     if (
-      state.history.some((j) => ["running", "queued"].includes(j.status)) ||
+      state.history.some(j => ["running", "queued"].includes(j.status) || j.counts?.running || j.counts?.queued) ||
       ["running", "queued"].includes(state.job?.status)
     )
       state.timer = window.setTimeout(refreshHistory, 1200);
@@ -1637,6 +1658,8 @@ async function refreshHistory() {
   }
 }
 function route() {
+  const batchDialog = get("batch-delete-dialog");
+  if (batchDialog.open) batchDialog.close();
   const dialog = get("delete-dialog");
   if (dialog.open) dialog.close("cancel");
   const sensorDialog = get("sensor-profile-dialog");
@@ -1644,9 +1667,7 @@ function route() {
   const sensorList = get("sensor-list-dialog");
   if (sensorList.open) sensorList.close();
   const oldHash = location.hash;
-  if (oldHash === "#collections/batch" || oldHash.startsWith("#collections/batch/")) {
-    window.history.replaceState(window.history.state, "", "#workspace/batch" + oldHash.slice("#collections/batch".length));
-  } else if (oldHash === "#collections/manual" || oldHash === "#collections/manual/") {
+  if (oldHash === "#collections/manual" || oldHash === "#collections/manual/") {
     window.history.replaceState(window.history.state, "", "#collections");
   }
   const [page, mode, id] = location.hash.split("/");
@@ -1677,6 +1698,7 @@ function route() {
   }
   clearTimeout(state.timer);
   if (!batch) window.DatasetBatches.leave();
+  if (!history) locatedHistoryMember = null;
   if (!experiments) window.FilterExperiments.leave();
   if (!trainingGroups) window.FilterTrainingGroups.leave();
   if (!cluster || ["catalog", "transfers", "jobs"].includes(mode)) window.ClusterNodes.leave();
@@ -1699,7 +1721,7 @@ function route() {
   } else if (cluster) {
     window.ClusterNodes.open(mode, id);
   } else if (collections) {
-    window.DatasetCollections.open(mode === "version" ? id : undefined);
+    window.DatasetCollections.open(mode === "version" ? id : undefined, mode === "batch" ? id || "" : undefined);
   } else if (experiments) {
     window.FilterExperiments.open(mode, id);
   } else if (trainingGroups) {
@@ -1940,7 +1962,7 @@ async function init() {
     selectTab(state.tab);
     connection(true);
     artForSettings();
-    if (!get("history").hidden) refreshHistory();
+    if (!get("history").hidden && state.job) result(state.job);
   } catch (err) {
     connection(false);
     setError("boot-error", "기본 설정을 불러올 수 없습니다. " + err.message);

@@ -15,6 +15,8 @@ from checks.stage0_runtime import PROJECT, safe_state, sanitize_diagnostic
 # Default-equivalence tests compare the training options with the code before each option was added.
 BASE_COMMITS = ("6f1b968956b153223d6b445e9d7b98bdbc7e91bd", "03731505d395341f4ad4f67a1ebd6623082e3c72",
                 "ee8906c5edf0e081a3f668bb440de070b0f14642")
+BATCH_BASE = "584ecf26849dc7e180aa452a839fcd43e4e69ce9"
+BATCH_TESTS = "checks.test_batch_history checks.test_batch_delete checks.test_batch_web checks.test_batch_scale_history"
 TRAINING_OPTION_MODULES = ("checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote "
                            "checks.test_experiment_calibration_csv",
                            "checks.test_split_context checks.test_split_context_training checks.test_split_context_web "
@@ -46,10 +48,11 @@ def check_workflow():
                  "checks.test_stage4_jobs_logic checks.test_stage4_generation checks.test_stage4_jobs_e2e checks.test_stage4_ownership_e2e",
                  "checks.test_stage6_operations_logic checks.test_stage6_preflight_logic checks.test_stage6_restore_logic checks.test_stage6_results_logic",
                  "checks.test_storage_layout checks.test_storage_move checks.test_storage_web checks.test_storage_cluster",
+                 "checks.stage0_ci batch-base", BATCH_TESTS,
                  "checks.test_stage8_single_mode_logic", "checks.test_stage5_training_logic", "checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41"],
         "http-regression": ["checks.stage0_ci support-data", "checks.prepare_http_sample",
                             "checks.test_experiment_routes checks.test_web_stage3"],
-        "browser": ["playwright install chromium","checks.stage0_ci support-data","checks.test_storage_browser checks.test_stage8_browser_e2e", "checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic",
+        "browser": ["playwright install chromium","checks.stage0_ci support-data","checks.test_batch_browser checks.test_storage_browser checks.test_stage8_browser_e2e", "checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic",
                     "checks.test_training_forms_browser"],
         "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage8_single_mode_e2e", "checks.test_storage_e2e", "checks.test_stage5_training_e2e",
                           "checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e"],
@@ -58,7 +61,11 @@ def check_workflow():
     assert set(workflow["jobs"]) == set(commands) | {"linux"}
     assert workflow["defaults"]["run"]["shell"] == "pwsh"
     for name, job in workflow["jobs"].items():
-        assert job["runs-on"] == ("ubuntu-latest" if name == "linux" else "windows-latest"), name
+        if name == "browser":
+            assert job["strategy"]["matrix"]["os"] == ["windows-latest", "ubuntu-latest"]
+            assert job["runs-on"] == "${{ matrix.os }}"
+        else:
+            assert job["runs-on"] == ("ubuntu-latest" if name == "linux" else "windows-latest"), name
         steps = job["steps"]
         assert steps[0]["uses"] == "actions/checkout@v5"
         assert steps[0]["with"]["persist-credentials"] == "false"
@@ -76,6 +83,7 @@ def check_workflow():
                         "pip install -r requirements.txt PyYAML==6.0.3", "checks.stage0_ci workflow",
                         "checks.test_dev_stage_labels", "checks.test_tle_server_settings",
                         "checks.stage0_ci support-data", "checks.test_storage_layout checks.test_storage_move checks.test_storage_web checks.test_storage_cluster",
+                        "checks.stage0_ci batch-base", BATCH_TESTS,
                         "checks.test_stage8_single_mode_logic", "checks.stage0_ci base-copies",
                         "checks.stage7_linux_lane --set ci --require-systemd --report",
                         commands["fast"][-1]]
@@ -85,11 +93,11 @@ def check_workflow():
             assert command in step["run"], (name, command)
         assert steps[-2]["if"] == "failure()" and "collect-logs" in steps[-2]["run"]
         assert steps[-1]["if"] == "failure()" and steps[-1]["uses"] == "actions/upload-artifact@v6"
-    print(f"Validated {len(commands)} Windows jobs and 1 Linux job and their ordered steps.")
+    print(f"Validated {len(commands)} Windows jobs and 2 Linux jobs and their ordered steps.")
 
 
-def base_copies():
-    targets = {commit: PROJECT / ".tmp" / f"base-{commit[:7]}" for commit in BASE_COMMITS}
+def base_copies(commits=BASE_COMMITS):
+    targets = {commit: PROJECT / ".tmp" / f"base-{commit[:7]}" for commit in commits}
     missing = [commit for commit, target in targets.items() if not target.is_dir()]
     absent = [commit for commit in missing if subprocess.run(
         ["git", "cat-file", "-e", commit + "^{commit}"], cwd=PROJECT, capture_output=True).returncode]
@@ -179,7 +187,7 @@ def collect_logs():
 
 if __name__ == "__main__":
     tasks = {"workflow": check_workflow, "support-data": support_data, "base-copies": base_copies,
-             "collect-logs": collect_logs}
+             "collect-logs": collect_logs, "batch-base": lambda: base_copies([BATCH_BASE])}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", choices=tasks)
     tasks[parser.parse_args().task]()

@@ -1,5 +1,5 @@
 """Authenticated direct downloads of confirmed, content-addressed inventory assets."""
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -132,26 +132,43 @@ def _matches(inventory, conn, path, st, row):
             and tuple(record) == (st.st_size, st.st_mtime_ns, str(st.st_ino), row["sha256"]))
 
 
-def verified_origin(inventory, asset_id):
-    """Return a currently verified local root and alias, including its dependency mapping."""
+def _source_lease(store, item):
+    local_id = item["local_id"]
+    if item["kind"] == "collection":
+        from ..collections import collection_lease
+        return collection_lease(store, local_id)
+    if item["kind"] in ("dataset", "generation") and re.fullmatch("[a-f0-9]{32}", local_id):
+        return store.read_record(local_id)
+    return nullcontext()
+
+
+def verified_origin(inventory, asset_id, *, leases=None):
+    """Verify under the same lease the cache keeps until its consumer releases the files."""
+    from ..collections import CollectionConflictError
     from .cache_validation import check_running
 
     try:
         item = _item(inventory, asset_id)
-        root, _, doc = _source(inventory, item, asset_id)
-        with db.transaction(inventory.path, write=False) as conn:
-            for row in doc["files"]:
-                check_running()
-                path = _file_path(inventory, root, item, row)
-                if not _matches(inventory, conn, path, path.stat(), row):
-                    return None
-        if doc["kind"] == "training_result":
-            from .artifacts import model_run_id
-            from .cache_validation import model_origin
-            item = {**item, "kind": doc["kind"], "origin": model_origin(doc, {
-                "run_id": model_run_id(item), "node_id": inventory.agent.store.read()["node_id"]})}
-        return root, {**item, "kind": doc["kind"], "dependencies": doc["dependencies"]}
-    except (OSError, ClusterError, ValueError):
+        with ExitStack() as readers:
+            readers.enter_context(_source_lease(inventory.store, item))
+            root, _, doc = _source(inventory, item, asset_id)
+            with db.transaction(inventory.path, write=False) as conn:
+                for row in doc["files"]:
+                    check_running()
+                    path = _file_path(inventory, root, item, row)
+                    if not _matches(inventory, conn, path, path.stat(), row):
+                        return None
+            if doc["kind"] == "training_result":
+                from .artifacts import model_run_id
+                from .cache_validation import model_origin
+                item = {**item, "kind": doc["kind"], "origin": model_origin(doc, {
+                    "run_id": model_run_id(item), "node_id": inventory.agent.store.read()["node_id"]})}
+            if leases is not None:
+                leases.enter_context(readers.pop_all())
+            return root, {**item, "kind": doc["kind"], "dependencies": doc["dependencies"]}
+    except CollectionConflictError:
+        raise
+    except (OSError, KeyError, ClusterError, ValueError):
         return None
 
 
@@ -278,12 +295,8 @@ class _Handler(BaseHTTPRequestHandler):
         if grant["kind"] != item["asset"]["kind"]:
             raise ClusterError("grant_mismatch", 403)
         self.metric_kind = "view" if grant["purpose"] == "view" else None
-        local_id = item["local_id"]
-        guard = nullcontext()
-        if item["kind"] in ("dataset", "generation") and re.fullmatch("[a-f0-9]{32}", local_id):
-            guard = inventory.store.read_record(local_id)
         try:
-            with guard:
+            with _source_lease(inventory.store, item):
                 root, wire, manifest = _source(inventory, item, aid, service)
                 if index is not None and int(index) >= len(manifest["files"]):
                     raise ClusterError("unknown_asset", 404)

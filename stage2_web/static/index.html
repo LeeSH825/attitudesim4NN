@@ -28,6 +28,7 @@
     <script src="/static/experiment-charts.js" defer></script>
     <script src="/static/experiment-report.js" defer></script>
     <script src="/static/filter-experiments.js" defer></script>
+    <script src="/static/batch-records.js" defer></script>
     <script src="/static/dataset-batches.js" defer></script>
     <script src="/static/dataset-collections.js" defer></script>
     <script src="/static/cluster-placement.js" defer></script>
@@ -266,6 +267,16 @@
           </form>
         </dialog>
       </section>
+      <dialog id="batch-delete-dialog" class="sensor-profile-dialog" aria-labelledby="batch-delete-title">
+        <form method="dialog">
+          <h2 id="batch-delete-title">묶음 삭제</h2>
+          <div id="batch-delete-content" role="status"></div>
+          <div class="delete-actions">
+            <button class="button secondary" type="submit" autofocus>취소</button>
+            <button class="button confirm-delete" type="button" id="batch-delete-confirm" hidden>묶음 삭제</button>
+          </div>
+        </form>
+      </dialog>
       <section id="dataset-collections" hidden aria-labelledby="collections-title"></section>
       <section id="filter-workbench" hidden aria-labelledby="filter-title"></section>
       <section id="filter-training-groups" hidden aria-labelledby="ft-title"></section>

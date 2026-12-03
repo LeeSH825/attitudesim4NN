@@ -8,7 +8,7 @@ import numpy as np
 from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
-from .collections import CollectionConflictError, get_collection, list_collections, verify_member
+from .collections import CollectionConflictError, list_collections, read_collection, verify_member
 from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, saved_file
 from .runs import read_json
 
@@ -57,7 +57,7 @@ def training_source(store, kind, key, *, stage=None):
                         if not lock_path.is_file() or sha256_file(lock_path) != member["split_sha256"]:
                             raise CollectionConflictError(f"split_mismatch · {member['id']}")
             else:
-                collection = get_collection(store, key)
+                collection = stack.enter_context(read_collection(store, key))
             label = f"{collection['name']} · v{collection['version']}"
             members = [m for m in collection["members"] if m["split"] in ("TRAIN", "VALID")]
             widths = {m["window_s"] for m in members}

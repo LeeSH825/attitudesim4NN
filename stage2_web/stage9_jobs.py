@@ -1,6 +1,6 @@
 """웹 학습 요청, 실행 이력과 진행 상태. 학습별 NN·난수·스레드는 자식 프로세스에 둔다."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from tempfile import TemporaryDirectory
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -527,6 +527,10 @@ class TrainingJobs:
             inventory_changed(self.store, "training", key)
 
     def create_group(self, payload, *, cluster=None):
+        with getattr(self.store, "registration", nullcontext)():
+            return self._create_group(payload, cluster=cluster)
+
+    def _create_group(self, payload, *, cluster=None):
         multiple = bool(_option_lists(payload))
         if multiple and cluster is not None:
             raise ValueError("원격 학습 요청 하나에는 조합 하나만 지정하세요.")
@@ -701,6 +705,10 @@ class TrainingJobs:
         return self.cancel_cluster(local_id)
 
     def submit(self, payload, *, job_id=None, cluster=None, pretrained_asset=None):
+        with getattr(self.store, "registration", nullcontext)():
+            return self._submit(payload, job_id=job_id, cluster=cluster, pretrained_asset=pretrained_asset)
+
+    def _submit(self, payload, *, job_id=None, cluster=None, pretrained_asset=None):
         if job_id is not None or cluster is not None:
             if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
                 raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")

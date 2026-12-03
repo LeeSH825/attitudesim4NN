@@ -273,14 +273,14 @@
 #batch-plan { border-top: 1px solid var(--line); padding-top: 14px; font-size: 13px; }
 #batch-plan p { margin: 8px 0; }
 .batch-progress-head { justify-content: space-between; margin: 16px 0 5px; font-size: 14px; }
-#batch-progress progress { display: block; width: 100%; height: 8px; accent-color: var(--brand); }
-#batch-detail, #batch-job-list { font-size: 14px; }
-#batch-detail > .dc-actions { margin: 10px 0; }
-#batch-job-list li { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); padding: 7px 0; }
-#batch-job-list a { color: var(--brand); text-decoration: underline; }
-#batch-job-list small { display: block; }
-#batch-job-list .dc-actions { margin-top: 8px; }
-#batch-detail .button { font-size: 13px; }
+:is(#batch-progress, .batch-row) progress { display: block; width: 100%; height: 8px; accent-color: var(--brand); }
+:is(#batch-detail, .batch-record), .batch-job-list { font-size: 14px; }
+:is(#batch-detail, .batch-record) > .dc-actions { margin: 10px 0; }
+.batch-job-list li { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); padding: 7px 0; }
+.batch-job-list a { color: var(--brand); text-decoration: underline; }
+.batch-job-list small { display: block; }
+.batch-job-list .dc-actions { margin-top: 8px; }
+:is(#batch-detail, .batch-record) .button { font-size: 13px; }
 
 @container batch-plan (max-width: 400px) {
   .batch-fields .field:has(#batch-start),
@@ -330,3 +330,17 @@
 @media (max-width: 410px) {
   .batch-fields { grid-template-columns: minmax(0, 1fr); }
 }
+
+.batch-row { min-width: 0; border-bottom: 1px solid var(--line); }
+.batch-row [data-expand] { width: 100%; text-align: start; }
+.batch-row [data-expand] > strong::before, .dc-source-heading [aria-expanded]::before { content: "▸ "; }
+.batch-row [aria-expanded="true"] > strong::before, .dc-source-heading [aria-expanded="true"]::before { content: "▾ "; }
+.batch-record { padding: 4px 12px 12px; }
+.batch-job-list ul { padding: 0; list-style: none; }
+.batch-job-list .active { background: var(--soft); box-shadow: inset 3px 0 var(--brand); padding-inline-start: 8px; }
+#dc-batches { margin-bottom: 18px; }
+.dc-source-heading { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+.dc-source-heading button { flex: 1; text-align: start; white-space: normal; }
+#batch-delete-content h3 { font-size: 15px; margin: 10px 0 4px; }
+#batch-delete-content ul { max-height: 12em; overflow: auto; }
+#batch-delete-dialog { width: min(460px, calc(100% - 32px)); padding: 24px; }
