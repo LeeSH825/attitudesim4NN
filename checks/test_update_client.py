@@ -125,5 +125,74 @@ class UpdateClientTests(unittest.TestCase):
             redirect.redirect_request(req, None, 302, "", {}, "https://example.org/download")
 
 
+class ConnectionCauseTests(unittest.TestCase):
+    """Failures before any GitHub response name their cause instead of a generic offline message."""
+
+    def setUp(self):
+        token = patch.object(client, "_token", return_value="")
+        token.start()
+        self.addCleanup(token.stop)
+
+    def message(self, error, *, during_read=False):
+        class Response(io.BytesIO):
+            def read(self, *args):
+                raise error
+
+        class Opener:
+            def open(self, req, timeout):
+                if during_read:
+                    return Response()
+                raise error
+
+        with patch.object(client, "build_opener", return_value=Opener()), \
+                self.assertRaises(client.UpdateError) as caught:
+            if during_read:
+                with tempfile.TemporaryDirectory() as temp:
+                    client._download("example/orbit-studio", {"id": 2, "size": 9, "digest": ""}, Path(temp) / "m.zip")
+            else:
+                client._release("example/orbit-studio", "v1.1.2")
+        text = str(caught.exception)
+        self.assertTrue(text.startswith("GitHub에 연결할 수 없습니다. "), text)
+        return text
+
+    def test_each_cause_is_named(self):
+        import errno
+        import http.client
+        import socket
+        import ssl
+        from urllib.error import URLError
+
+        certificate = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+        certificate.verify_message = "unable to get local issuer certificate"
+        cases = [
+            (URLError(certificate), "HTTPS 인증서를 확인하지 못했습니다 (unable to get local issuer certificate)"),
+            (URLError(ssl.SSLCertVerificationError(1, "certificate has expired")), "certificate has expired"),
+            (URLError(socket.gaierror(11001, "getaddrinfo failed")), "(DNS)"),
+            (URLError(TimeoutError("timed out")), "응답 시간이 초과되었습니다"),
+            (URLError(OSError("Tunnel connection failed: 407 Proxy Authentication Required")),
+             "프록시가 연결을 거부했습니다 (407 Proxy Authentication Required)"),
+            (URLError(ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number")), "HTTPS 연결을 맺지 못했습니다"),
+            (URLError(ConnectionRefusedError(10061, "refused")), "연결이 거부되었거나 도중에 끊겼습니다"),
+            (http.client.RemoteDisconnected("closed"), "연결이 거부되었거나 도중에 끊겼습니다"),
+            (URLError(OSError(errno.ENETUNREACH, "Network is unreachable")), "네트워크에 연결되어 있지 않거나"),
+        ]
+        for error, expected in cases:
+            with self.subTest(error=repr(error)):
+                self.assertIn(expected, self.message(error))
+
+    def test_a_stalled_download_is_a_timeout(self):
+        import http.client
+
+        self.assertIn("응답 시간이 초과되었습니다", self.message(TimeoutError("timed out"), during_read=True))
+        self.assertIn("도중에 끊겼습니다", self.message(http.client.IncompleteRead(b"x", 8), during_read=True))
+
+    def test_other_causes_show_their_type_without_proxy_credentials(self):
+        from urllib.error import URLError
+
+        text = self.message(URLError(OSError("proxy http://user:secret@proxy.example:8080 failed")))
+        self.assertIn("인터넷 연결을 확인하세요 (OSError: proxy http://proxy.example:8080 failed)", text)
+        self.assertNotIn("secret", text)
+
+
 if __name__ == "__main__":
     unittest.main()

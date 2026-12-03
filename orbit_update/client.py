@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+import errno
 import hashlib
 import http.client
 import json
@@ -10,6 +11,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -103,7 +106,30 @@ def _api(path, *, binary=False):
         exc.close()
         raise UpdateError(f"GitHub 요청이 실패했습니다 (HTTP {status}). 저장소와 릴리스 접근 권한을 확인하세요.") from exc
     except (URLError, http.client.HTTPException, TimeoutError, ConnectionError) as exc:
-        raise UpdateError("GitHub에 연결할 수 없습니다. 인터넷 연결을 확인하세요.") from exc
+        raise UpdateError(f"GitHub에 연결할 수 없습니다. {_connection_cause(exc)}") from exc
+
+
+def _connection_cause(exc):
+    """Say why no GitHub response arrived, so a certificate or DNS failure is not read as being offline."""
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    # A proxy address may carry a user name and password.
+    detail = re.sub(r"//[^/@\s]+@", "//", " ".join(str(reason).split()))[:160]
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return (f"HTTPS 인증서를 확인하지 못했습니다 ({getattr(reason, 'verify_message', None) or detail}). "
+                "이 컴퓨터의 날짜·시각과 Windows 루트 인증서를 확인하세요.")
+    if isinstance(reason, socket.gaierror):
+        return "GitHub 주소를 찾지 못했습니다 (DNS). 네트워크와 DNS 설정을 확인하세요."
+    if isinstance(reason, TimeoutError):
+        return "응답 시간이 초과되었습니다. 방화벽, 프록시, 네트워크 상태를 확인하세요."
+    if "Tunnel connection failed" in detail:
+        return f"프록시가 연결을 거부했습니다 ({detail.removeprefix('Tunnel connection failed: ')}). 프록시 설정을 확인하세요."
+    if isinstance(reason, ssl.SSLError):
+        return f"HTTPS 연결을 맺지 못했습니다 ({detail}). 프록시나 보안 프로그램의 HTTPS 검사를 확인하세요."
+    if isinstance(reason, (ConnectionError, http.client.HTTPException)):
+        return "연결이 거부되었거나 도중에 끊겼습니다. 네트워크 상태를 확인하고 다시 시도하세요."
+    if getattr(reason, "errno", None) in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+        return "네트워크에 연결되어 있지 않거나 GitHub까지 가는 경로가 없습니다. 인터넷 연결을 확인하세요."
+    return f"인터넷 연결을 확인하세요 ({type(reason).__name__}: {detail})."
 
 
 def _release(repo, tag=None):
