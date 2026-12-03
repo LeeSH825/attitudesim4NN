@@ -1,10 +1,14 @@
 """원본 데이터는 참조하고, 시나리오 분할과 창 목록은 독립 버전으로 보관한다."""
 
 from datetime import datetime, timezone
-from pathlib import Path
 import json
 import re
 from uuid import NAMESPACE_URL, uuid5
+
+if "." in __package__:
+    from ..configs.paths import StorageLayout, storage_layout
+else:
+    from configs.paths import StorageLayout, storage_layout
 
 from .metadata import write_json
 
@@ -14,7 +18,8 @@ _ID = re.compile(r"[0-9a-f]{32}")
 
 
 def _folder(base, *parts):
-    path = Path(base).resolve().joinpath("collections", *parts)
+    layout = base if isinstance(base, StorageLayout) else storage_layout(base)
+    path = layout.collections.joinpath(*parts)
     if path.resolve() != path:
         raise ValueError("데이터셋 묶음 저장 경로를 확인하세요.")
     return path

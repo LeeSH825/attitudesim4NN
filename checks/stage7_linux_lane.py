@@ -17,6 +17,8 @@ from checks.stage7_test_units import NO_USER_MANAGER
 
 # (name, unittest modules, full-only)
 GROUPS = [
+    ("storage", "test_storage_layout test_storage_move test_storage_web test_storage_cluster", False),
+    ("storage-e2e", "test_storage_e2e test_storage_browser", True),
     ("web", "test_stage9_groups test_web_publish test_release_web test_dev_stage_labels test_tle_server_settings "
             "test_web_multi_profile test_earth_pointing test_station_contacts test_launcher_login test_batch_scale test_cluster_imports test_large_collections", False),
     ("release", "test_release_launcher test_update_client", False),

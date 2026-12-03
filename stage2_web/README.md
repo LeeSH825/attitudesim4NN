@@ -85,7 +85,7 @@ t_s,x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s
 
 **자세·지향**에서 전환이나 휠 명령을 한 주기 안의 경과 초로 입력하고, 궤도 주기 또는 초 단위의 사용자 지정 주기로 반복할 수 있습니다. 자동 주기는 각 시나리오의 초기 지구중심 위치·속도로 계산한 타원궤도 주기를 사용합니다. 시작·종료 시각을 지정하는 기동은 마지막에 초기 지향으로 돌아오는 일정으로 구성하세요. 각 실행은 일정의 0초에서 시작하므로 여러 지향 구간을 담으려면 실행 길이를 한 주기 이상으로 잡고 학습 창을 더 짧게 지정하면 됩니다.
 
-**학습 인덱스 CSV**에는 창마다 확정된 분할(`split`), 시나리오 그룹(`group_id`), 센서 시드, 시각 범위, 센서 입력 및 참값 NPZ의 경로가 들어 있습니다. `path_root`가 `runtime`이면 서버의 데이터 폴더, `state`이면 설치 폴더 아래 `state/`, `project`이면 소스 프로젝트 루트를 기준으로 경로를 읽습니다. 복사한 파일은 CSV에 기록된 원본 SHA-256과 대조할 수 있습니다. 아래 예는 설치 폴더 또는 소스 프로젝트 루트에서 다운로드한 인덱스를 첫 번째 인자로 받아 한 TRAIN 창의 자이로 측정과 참값을 엽니다. 학습과 정규화 통계에는 TRAIN, 모델 선택에는 VALID, 최종 RMSE에는 TEST를 사용합니다.
+**학습 인덱스 CSV**에는 창마다 확정된 분할(`split`), 시나리오 그룹(`group_id`), 센서 시드, 시각 범위, 센서 입력 및 참값 NPZ의 경로가 들어 있습니다. `path_root`가 `runtime`이면 서버의 데이터 폴더, `generation`이면 설정 화면의 생성 위치, `state`이면 설치 폴더 아래 `state/`, `project`이면 소스 프로젝트 루트를 기준으로 경로를 읽습니다. 개발용 전송 캐시 위치를 별도로 지정한 경우, 받아 온 자료의 경로는 해당 기준 위치에서 읽습니다. 다른 드라이브에 있는 캐시 파일은 전체 경로로 표시됩니다. 복사한 파일은 CSV에 기록된 원본 SHA-256과 대조할 수 있습니다. 아래 예는 설치 폴더 또는 소스 프로젝트 루트에서 다운로드한 인덱스를 첫 번째 인자로 받아 한 TRAIN 창의 자이로 측정과 참값을 엽니다. 학습과 정규화 통계에는 TRAIN, 모델 선택에는 VALID, 최종 RMSE에는 TEST를 사용합니다.
 
 ```python
 import csv
@@ -97,6 +97,8 @@ import numpy as np
 
 runtime = Path("state/runtime") if Path("install.json").is_file() else Path("stage2_web/runtime")
 roots = {"runtime": runtime, "project": Path("."), "state": Path("state")}
+if len(sys.argv) > 2:
+    roots["generation"] = Path(sys.argv[2])  # 생성 위치를 바꾼 경우 두 번째 인자로 지정합니다.
 with Path(sys.argv[1]).open(encoding="utf-8-sig", newline="") as file:
     row = next(row for row in csv.DictReader(file)
                if row["split"] == "TRAIN" and json.loads(row["gyro_npz_by_profile"]))

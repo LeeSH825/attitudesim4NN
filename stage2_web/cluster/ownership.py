@@ -1,6 +1,7 @@
 """Identify previous local workers, wait for them, then activate recovered queues."""
 
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -61,7 +62,11 @@ def _worker(process, store, user, *, protected=True):
             state_root = Path(state).resolve() if state else None
             matches = state_root is not None and store.folder in (state_root, state_root / "runtime")
             if not matches:
-                matches = any(Path(f.path).resolve().is_relative_to(store.folder) for f in process.open_files())
+                from srcs.configs.paths import layout_for
+                analysis = layout_for(store).analysis
+                roots = (store.folder, analysis) if analysis else (store.folder,)
+                matches = any(Path(f.path).resolve().is_relative_to(root)
+                              for f in process.open_files() for root in roots)
         elif kind in ("train", "generate") and len(arguments) == 5:
             directory = Path(arguments[4]).resolve()
             if kind == "train":
@@ -92,6 +97,59 @@ def previous_workers(store, *, protected=True):
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return workers
+
+
+def _storage_worker(process, layout):
+    """Identify a live writer using its launch arguments and original managed paths."""
+    args = process.cmdline()
+    if len(args) < 4 or args[1:3] != ["-B", "-m"]:
+        return None
+    kind = _MODULES.get(args[3])
+    if kind in ("generate", "train") and len(args) == 5:
+        directory = Path(args[4])
+        parent = layout.jobs if kind == "generate" else layout.training_jobs
+        if (directory.parent == parent and re.fullmatch("[a-f0-9]{32}", directory.name)
+                and (directory / "job.json").is_file()):
+            return kind
+    elif kind == "experiment" and len(args) == 4:
+        # New workers inherit the exact runtime even when --data-dir was supplied.
+        env = process.environ()
+        inherited = env.get("ORBIT_STUDIO_WORKER_LAYOUT")
+        if inherited:
+            try:
+                runtime = json.loads(inherited)["runtime"]
+                return kind if Path(runtime) == layout.runtime else None
+            except (ValueError, KeyError, TypeError):
+                return None
+        # Older installed workers inherit the state root. Source workers have no
+        # state override, so use the checkout's default runtime or an open file.
+        state = env.get("ORBIT_STUDIO_STATE_DIR")
+        if state and Path(state).resolve() / "runtime" == layout.runtime:
+            return kind
+        if not state and Path(process.cwd()).resolve() / "stage2_web/runtime" == layout.runtime:
+            return kind
+        roots = {layout.runtime, layout.jobs, layout.training_jobs}
+        if layout.analysis:
+            roots.add(layout.analysis)
+        if any(Path(file.path).is_relative_to(root) for file in process.open_files() for root in roots):
+            return kind
+    return None
+
+
+def storage_workers(layout):
+    import psutil
+    user = psutil.Process().username().casefold()
+    kinds = set()
+    for process in psutil.process_iter(["name"]):
+        if not re.fullmatch(r"python(?:w?\.exe|3(?:\.[0-9]+)?)?", (process.info["name"] or "").lower()):
+            continue
+        try:
+            if process.pid != os.getpid() and process.username().casefold() == user:
+                kinds.add(_storage_worker(process, layout))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+    labels = {"generate": "이전 생성 작업자", "train": "이전 학습 작업자", "experiment": "이전 필터 분석 작업자"}
+    return [label for kind, label in labels.items() if kind in kinds]
 
 
 class Startup:

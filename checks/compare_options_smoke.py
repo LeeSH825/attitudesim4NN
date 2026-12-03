@@ -16,7 +16,7 @@ from time import monotonic
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.training.artifacts import code_sha256
 from srcs.training.options import FEATURE_SOURCES, GYRO_MODES, INJECTIONS, MAG_MODES, diagnostic_reason, nondefault_options
-from .compare_options_source import evaluation_source
+from .compare_options_source import comparison_layout, evaluation_source
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -187,7 +187,8 @@ def smoke(runtime, collection, profile, out, *, train_windows=8, valid_windows=4
         raise ValueError("웹 추론 일치 확인을 위해 VALID 창을 두 개 이상 지정하세요.")
     if suite not in ("calibration", "features", "injection"):
         raise ValueError("실행 확인 묶음은 calibration, features 또는 injection이어야 합니다.")
-    prepared = evaluation_source(runtime, out, collection=collection,
+    layout = comparison_layout(runtime)
+    prepared = evaluation_source(layout, out, collection=collection,
                                  smoke_subset=dict(train_windows=train_windows, valid_windows=valid_windows))
     source = prepared[3]
     if source["validation_windows"] < 2:
@@ -196,7 +197,7 @@ def smoke(runtime, collection, profile, out, *, train_windows=8, valid_windows=4
         raise ValueError("묶음에 저장된 프로파일을 선택하세요.")
     temp = out / ".tmp"
     temp.mkdir(exist_ok=True)
-    env = dict(os.environ, ORBIT_STUDIO_STATE_DIR=str(temp / "state"), TMP=str(temp), TEMP=str(temp),
+    env = dict(layout.worker_env(), ORBIT_STUDIO_STATE_DIR=str(temp / "state"), TMP=str(temp), TEMP=str(temp),
                TMPDIR=str(temp), OMP_NUM_THREADS=str(threads), MKL_NUM_THREADS=str(threads),
                OPENBLAS_NUM_THREADS=str(threads))
     total = math.ceil(source["train_windows"] / 4) * ((source["window_s"] - 60) // 10)

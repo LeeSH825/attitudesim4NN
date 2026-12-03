@@ -8,14 +8,23 @@ from pathlib import Path
 import numpy as np
 
 from srcs.datasets.windows import profile_filename
-from srcs.configs.paths import STATE_ROOT
+from srcs.configs.paths import current_layout
 
 from .runs import IDENTIFIER, read_json, saved_settings
 
 
-SAMPLES = {f"sample-{width}s": STATE_ROOT / "data" / "stage3_sample" / f"window_{width}s"
-           for width in (600, 3600)}
-PROJECT_DATASETS = {f"project-{width}s": STATE_ROOT / "data" / f"sensor_{width}s" for width in (600, 3600)}
+def local_datasets(store=None):
+    state = (getattr(store, "layout", None) or current_layout()).state
+    data = state / "data"
+    return {**{f"project-{width}s": data / f"sensor_{width}s" for width in (600, 3600)},
+            **{f"sample-{width}s": data / "stage3_sample" / f"window_{width}s" for width in (600, 3600)}}
+
+
+def __getattr__(name):
+    prefixes = {"PROJECT_DATASETS": "project-", "SAMPLES": "sample-"}
+    if name in prefixes:
+        return {k: v for k, v in local_datasets().items() if k.startswith(prefixes[name])}
+    raise AttributeError(name)
 
 
 def _local_dataset_info(dataset_id):
@@ -71,7 +80,7 @@ def list_datasets(store):
         (store.jobs / job["id"] / "data" / "stage3", {"id": job["id"], "label": job["name"], "source": "workbench"})
         for job in store.list() if job["status"] == "done"
     ]
-    candidates.extend((root, _local_dataset_info(key)) for key, root in (PROJECT_DATASETS | SAMPLES).items())
+    candidates.extend((root, _local_dataset_info(key)) for key, root in local_datasets(store).items())
     datasets = []
     for root, dataset in candidates:
         if _readable_manifest(root):
@@ -83,7 +92,7 @@ def list_datasets(store):
 def open_dataset(store, dataset_id):
     """계산 중 원본 실행이 삭제되지 않도록 읽기 잠금을 같은 구간에 유지한다."""
     with ExitStack() as stack:
-        local_datasets = PROJECT_DATASETS | SAMPLES
+        available = local_datasets(store)
         if isinstance(dataset_id, str) and dataset_id.startswith("asset:"):
             resolver = getattr(store, "asset_resolver", None)
             if resolver is None:
@@ -93,8 +102,8 @@ def open_dataset(store, dataset_id):
                 yield stack.enter_context(open_dataset(store, resolved_info["id"]))
                 return
             info = {k: resolved_info[k] for k in ("id", "label", "source", "asset_id", "origin")}
-        elif dataset_id in local_datasets:
-            root = local_datasets[dataset_id]
+        elif dataset_id in available:
+            root = available[dataset_id]
             info = _local_dataset_info(dataset_id)
         elif isinstance(dataset_id, str) and IDENTIFIER.fullmatch(dataset_id):
             try:

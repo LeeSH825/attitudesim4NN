@@ -1,5 +1,6 @@
 """실행기가 앱을 운영자 로그인 상태로 여는지, 이미 실행 중이면 그 앱을 여는지 확인한다."""
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from configparser import ConfigParser
 import io
 import json
 import os
@@ -8,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 
-from checks.stage0_runtime import safe_state
+from checks.stage0_runtime import PROJECT, safe_state
 from checks.stage6_test_paths import check_paths
 from orbit_update import deployment, launcher
 
@@ -106,6 +107,55 @@ class LauncherLoginTest(unittest.TestCase):
                 stack.enter_context(patch.object(sys, "stdout", stdout))
                 self.assertEqual(launcher.main(self.root), 0)
                 self.assertEqual(run.call_args.kwargs["creationflags"], flags)
+
+    def test_slow_server_opens_after_original_deadline(self):
+        env = launcher._app_env(self.root)
+        proc = MagicMock()
+        proc.poll.return_value = None
+        opener = MagicMock()
+        opener.open.side_effect = [OSError()] * 125 + [_reply({}), _reply({"enabled": True, "role": "agent"})]
+        with patch.object(launcher, "build_opener", return_value=opener), patch.object(launcher.time, "sleep") as wait, \
+                patch.object(launcher.webbrowser, "open") as opened:
+            launcher._open_when_ready(proc, 49124, self.root, 0, env)
+            self.assertEqual(wait.call_count, 125)
+            self.assertTrue(opened.call_count == 1 and opened.call_args.args[0] == self.link)
+
+    def test_browser_wait_reports_early_exit(self):
+        proc = MagicMock()
+        proc.poll.return_value = 1
+        out = io.StringIO()
+        with redirect_stdout(out), patch.object(launcher.webbrowser, "open") as opened:
+            launcher._open_when_ready(proc, 49124, self.root, 0, launcher._app_env(self.root))
+        self.assertIn("서버가 브라우저를 열기 전에 종료되었습니다.", out.getvalue())
+        opened.assert_not_called()
+
+    def test_restart_limit_and_reset_after_long_run(self):
+        for elapsed, count in (([0] * 6, 6), ([0] * 5 + [61] + [0] * 5, 11)):
+            with self.subTest(count=count), ExitStack() as stack:
+                stack.enter_context(patch.object(sys, "argv", ["start", "--no-browser", "--port", "0"]))
+                stack.enter_context(patch.object(launcher, "configure_output"))
+                pending = stack.enter_context(patch.object(launcher, "_apply_pending"))
+                stack.enter_context(patch.object(launcher, "_version_dir", return_value=self.root))
+                stack.enter_context(patch.object(launcher, "_environment", return_value=sys.executable))
+                proc = stack.enter_context(patch.object(launcher.subprocess, "Popen")).return_value.__enter__.return_value
+                proc.wait.return_value = 75
+                times = [value for duration in elapsed for value in (0, duration)]
+                stack.enter_context(patch.object(launcher.time, "monotonic", side_effect=times))
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(launcher.main(self.root), 75)
+                self.assertEqual(pending.call_count, count)
+                self.assertIn("다섯 번", err.getvalue())
+
+    def test_linux_service_restarts_exit_75(self):
+        unit = ConfigParser(interpolation=None)
+        unit.read(PROJECT / "scripts/linux/orbit-studio-node.service", encoding="utf-8")
+        service = unit["Service"]
+        self.assertEqual(service["Restart"], "on-failure")
+        self.assertNotIn("RestartPreventExitStatus", service)
+        self.assertNotIn("SuccessExitStatus", service)
+        self.assertTrue(service["ExecStart"].endswith("/scripts/linux/orbit-studio-node.sh"))
+        script = (PROJECT / "scripts/linux/orbit-studio-node.sh").read_text(encoding="utf-8")
+        self.assertRegex(script, r'(?m)^exec [^\n]+ -m stage2_web\.server\b')
 
 
 class AppServerPortTest(unittest.TestCase):

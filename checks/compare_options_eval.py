@@ -241,10 +241,11 @@ def _incomplete(out, run):
     return out / (run.name + "-" + _digest(str(run.resolve()))[:12] + "-incomplete") / "result.json"
 
 
-def _evaluate(args, run):
-    from checks.compare_options_source import evaluation_source
+def _evaluate(args, run, layout=None):
+    from checks.compare_options_source import check_destination, comparison_layout, evaluation_source
 
-    out = args.out.resolve()
+    layout = layout or comparison_layout(args.runtime)
+    out = check_destination(args.out, layout.runtime, layout.generation, args.dataset, run)
     if run is None:
         config = None
         digest, path = None, None
@@ -291,7 +292,7 @@ def _evaluate(args, run):
             profile, method, options = args.profile, "baseline", {}
         source_folder = out / "sources" / _source_id(config, args)
         root, members, windows, source = evaluation_source(
-            args.runtime, source_folder, config=config, collection=args.collection, dataset=args.dataset)
+            layout, source_folder, config=config, collection=args.collection, dataset=args.dataset)
         input_dir = source_folder / "input"
         segments = prepare_segments(input_dir)
         ds = TrainingData(root, profile, member_roots=members, cache_mib=128)
@@ -333,16 +334,15 @@ def _evaluate(args, run):
 
 
 def main(args):
-    protected = [args.runtime, *getattr(args, "runs", [])]
-    if args.dataset is not None:
-        protected.append(args.dataset)
-    if any(args.out.resolve().is_relative_to(path.resolve()) for path in protected):
-        raise ValueError("평가 출력은 원본 실행과 자료 폴더 밖에 두세요.")
+    from checks.compare_options_source import check_destination, comparison_layout
+
+    layout = comparison_layout(args.runtime)
+    check_destination(args.out, layout.runtime, layout.generation, args.dataset, *getattr(args, "runs", []))
     torch.set_num_threads(args.threads)
     failures = 0
     for run in getattr(args, "runs", [None]):
         try:
-            _evaluate(args, run)
+            _evaluate(args, run, layout)
         except Exception as exc:
             failures += 1
             print(f"평가 실패 ({run or args.collection}): {exc}", flush=True)

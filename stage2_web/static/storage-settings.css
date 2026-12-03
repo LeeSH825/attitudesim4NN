@@ -1,0 +1,39 @@
+#storage-settings {
+  max-width: 64rem;
+  margin: 0 auto;
+}
+.storage-card {
+  padding: clamp(1rem, 3vw, 2rem);
+  overflow-wrap: anywhere;
+}
+.storage-locations {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: 1rem;
+  margin: 1.5rem 0;
+}
+.storage-location {
+  min-width: 0;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+}
+.storage-location legend {
+  font-weight: 650;
+}
+.storage-location label {
+  display: block;
+  margin-top: 0.75rem;
+}
+.storage-location input[type=text] {
+  width: 100%;
+}
+.storage-card ul {
+  padding-inline-start: 1.4rem;
+}
+.storage-card section {
+  margin-top: 1.5rem;
+}
+#storage-error:empty, #storage-busy:empty, #storage-guidance:empty {
+  display: none;
+}

@@ -186,9 +186,7 @@ def _apply_pending(root):
 def _open_when_ready(proc, port, root, started_ns, env):
     url = f"http://127.0.0.1:{port}/"
     opener = build_opener(ProxyHandler({}))
-    for _ in range(120):
-        if proc.poll() is not None:
-            return
+    while proc.poll() is None:
         try:
             with opener.open(url, timeout=0.5) as response:
                 if response.status == 200 and proc.poll() is None:
@@ -197,11 +195,14 @@ def _open_when_ready(proc, port, root, started_ns, env):
             pass
         time.sleep(0.5)
     else:
+        print("서버가 브라우저를 열기 전에 종료되었습니다.", flush=True)
         return
 
     target = _login_target(opener, url, port, root, env, started_ns, proc)
     if proc.poll() is None:
         webbrowser.open(target)
+    else:
+        print("서버가 브라우저를 열기 전에 종료되었습니다.", flush=True)
 
 
 def _login_target(opener, url, port, root, env, started_ns, proc=None):
@@ -265,20 +266,36 @@ def main(root):
         with _session(root):
             if args.cluster_mode:
                 print("--cluster-mode는 v1.1.1부터 쓰지 않습니다. 노드 네트워크는 앱의 «노드 네트워크» 화면에서 만들거나 참가합니다.")
-            tag = _apply_pending(root)
-            app = _version_dir(root, tag)
-            python = _environment(root, app)
-            env = _app_env(root)
-            started_ns = time.time_ns()
-            with subprocess.Popen([str(python), "-B", "-m", "stage2_web", "--port", str(args.port)],
-                                  cwd=app, env=env) as proc:
-                if not args.no_browser and args.port:
-                    threading.Thread(target=_open_when_ready, args=(proc, args.port, root, started_ns, env), daemon=True).start()
-                try:
-                    return proc.wait()
-                except KeyboardInterrupt:
-                    # The foreground server receives the same console Ctrl+C and closes its store.
-                    return proc.wait()
+            restarts = 0
+            while True:
+                tag = _apply_pending(root)
+                app = _version_dir(root, tag)
+                python = _environment(root, app)
+                env = _app_env(root)
+                started_ns = time.time_ns()
+                with subprocess.Popen([str(python), "-B", "-m", "stage2_web", "--port", str(args.port)],
+                                      cwd=app, env=env) as proc:
+                    started = time.monotonic()
+                    browser = None
+                    if not args.no_browser and args.port:
+                        browser = threading.Thread(target=_open_when_ready, args=(proc, args.port, root, started_ns, env))
+                        browser.start()
+                    try:
+                        code = proc.wait()
+                    except KeyboardInterrupt:
+                        # The foreground server receives the same console Ctrl+C and closes its store.
+                        code = proc.wait()
+                    elapsed = time.monotonic() - started
+                    if browser:
+                        browser.join()
+                if code != 75:
+                    return code
+                if elapsed > 60:
+                    restarts = 0
+                if restarts >= 5:
+                    print("서버가 다섯 번 연속 다시 시작되어 실행기를 종료합니다.", file=sys.stderr, flush=True)
+                    return code
+                restarts += 1
     except AlreadyRunning as exc:
         # Starting again while the app runs opens it in the browser, for example after the session expired.
         if not args.no_browser and args.port and _open_running(root, args.port):

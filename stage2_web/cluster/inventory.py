@@ -146,14 +146,18 @@ def _directories(root):
 
 class Inventory:
     def __init__(self, agent, store, training, *, clock=time.time, state_root=None):
-        from srcs.configs.paths import STATE_ROOT
+        from dataclasses import replace
+        from srcs.configs.paths import layout_for
 
         self.agent = agent
         self.store = store
         self.training = training
         self.path = Path(agent.store.path)
         self.exports = Path(store.folder) / "cluster" / "exports"
-        self.state_root = Path(state_root or STATE_ROOT).resolve()
+        self.layout = layout_for(store)
+        if state_root is not None:
+            self.layout = replace(self.layout, state=Path(state_root).resolve())
+        self.state_root = self.layout.state
         self.clock = clock
         self.interval = _rescan_interval()
         self.stop = threading.Event()
@@ -218,15 +222,24 @@ class Inventory:
             self.network_version += 1
             self.cond.notify_all()
 
-    def _key(self, path):
+    def _named_root(self, path):
         # Reject junctions, symlinks and escapes before touching any content.
         path = Path(path)
         if path.resolve() != path:
             raise ValueError("unsupported_path")
-        for label, root in (("runtime", self.store.folder), ("state", self.state_root)):
-            if path.is_relative_to(root):
-                return label + "/" + path.relative_to(root).as_posix()
-        raise ValueError("unsupported_path")
+        roots = [(label, root) for label, root in self.layout.named_roots() if path.is_relative_to(root)]
+        if not roots:
+            raise ValueError("unsupported_path")
+        # When both destinations are identical, the managed child identifies training records.
+        def priority(entry):
+            label, root = entry
+            training_file = path.is_relative_to(self.layout.runs) or path.is_relative_to(self.layout.training_jobs)
+            return len(root.parts), label == ("training" if training_file else "generation")
+        return max(roots, key=priority)
+
+    def _key(self, path):
+        label, root = self._named_root(path)
+        return label + "/" + Path(path).relative_to(root).as_posix()
 
     def track_hash(self, kind, local_id):
         self.hash_alias = (kind, local_id)
@@ -297,7 +310,7 @@ class Inventory:
 
         if not _id_ok("stage9_model", identifier):
             raise ValueError("unsupported_path")
-        folder = self.state_root / "runs" / identifier
+        folder = self.layout.runs / identifier
 
         def signatures():
             values = []
@@ -377,11 +390,11 @@ class Inventory:
         if scope == "generation":
             return [self.store.jobs]
         if scope == "collection":
-            return [self.store.folder / "collections"]
+            return [self.layout.collections]
         if scope == "training":
             return [self.training.folder, self.training.group_folder]
         if scope == "stage9_model":
-            return [self.state_root / "runs"]
+            return [self.layout.runs]
         return [self.state_root / "data"]
 
     def _anchors(self, scope, key, training):
@@ -392,13 +405,13 @@ class Inventory:
         if scope == "sample_dataset":
             return [self.state_root / "data" / "stage3_sample" / ("window_" + key.split("-")[1]) / "manifest.json"]
         if scope == "collection":
-            return [self.store.folder / "collections" / key / "manifest.json"]
+            return [self.layout.collections / key / "manifest.json"]
         if scope == "generation":
             return [self.store.jobs / key / "job.json"]
         if scope == "training":
             group = training.get(key, {}).get("group_id") or key
             return [self.training.folder / key / "job.json", self.training.group_folder / (group + ".json")]
-        return [self.state_root / "runs" / key / "config.json"]
+        return [self.layout.runs / key / "config.json"]
 
     def _discover(self, scope, keys=None):
         """Success enumerating a parent never masks an I/O failure on a child."""
@@ -484,7 +497,7 @@ class Inventory:
         if metadata.get("status") == "read_failed":
             raise PermissionError
         if scope == "stage9_model":
-            folder = self.state_root / "runs" / key
+            folder = self.layout.runs / key
             self._key(folder)
             if key.startswith("web_stage9/") and not _is_file(folder / "web_result.json"):
                 return False

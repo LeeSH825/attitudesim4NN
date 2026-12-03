@@ -14,6 +14,50 @@ from checks.test_stage6_update_e2e import snapshot
 
 
 class PreflightCases(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Import scientific libraries before mocking subprocess.run. NumPy queries Windows with it on import.
+        from stage2_web import runs
+
+    def test_storage_is_validated_without_writing_to_user_folders(self):
+        from stage2_web.cluster import preflight
+        from srcs.configs.paths import storage_layout
+        with TemporaryDirectory(dir=check_paths()) as tmp:
+            base = safe_state(tmp)
+            source = safe_state(base / "state")
+            settings = source / "settings"
+            settings.mkdir(parents=True)
+            paths = {kind: safe_state(base / kind) for kind in ("generation", "training", "analysis")}
+            for path in paths.values():
+                path.mkdir()
+                (path / "fixture").write_bytes(b"unchanged")
+            active = {kind: str(path) for kind, path in paths.items()}
+            config = settings / "storage.json"
+            config.write_text(json.dumps({"format": 1, "active": active}), encoding="utf-8")
+            def signatures():
+                return {path: [(p.relative_to(path), p.stat().st_mtime_ns)
+                               for p in sorted([path, *path.rglob("*")])] for path in (source, *paths.values())}
+            before = signatures()
+            inherited = storage_layout(source / "runtime", active=active, state=source).worker_env()["ORBIT_STUDIO_WORKER_LAYOUT"]
+            with patch.dict(os.environ, ORBIT_STUDIO_WORKER_LAYOUT=inherited), \
+                    patch.object(preflight.subprocess, "run", wraps=preflight.subprocess.run) as restart:
+                dest = base / "trial"
+                preflight.check(source, dest, source / "cluster-keys")
+                self.assertEqual(signatures(), before)
+                self.assertFalse((dest / "settings/storage.json").exists())
+                self.assertEqual(restart.call_args.kwargs["env"]["ORBIT_STUDIO_STATE_DIR"], str(dest))
+                self.assertNotIn("ORBIT_STUDIO_WORKER_LAYOUT", restart.call_args.kwargs["env"])
+            for invalid, expected in (("{", "설정 파일"),
+                                      (json.dumps({"format": 1, "active": dict(active, analysis=str(base / "absent"))}),
+                                       "저장 위치가 없습니다")):
+                config.write_text(invalid, encoding="utf-8")
+                before = signatures()
+                with self.assertRaisesRegex(preflight.PreflightError, expected), patch.object(preflight.subprocess, "run") as probe:
+                    preflight.check(source, base / "rejected", source / "cluster-keys")
+                probe.assert_not_called()
+                self.assertFalse((base / "absent").exists())
+                self.assertEqual(signatures(), before)
+
     def test_migrate_copy_key_match_tls_and_original_bytes_and_times(self):
         from stage2_web.cluster import db, pki, preflight
         from stage2_web.cluster.agent import Agent

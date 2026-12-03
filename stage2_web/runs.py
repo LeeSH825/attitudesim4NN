@@ -17,6 +17,8 @@ import traceback
 from uuid import uuid4
 from zipfile import BadZipFile, Path as ZipPath, ZipFile
 
+from srcs.configs.paths import current_layout, storage_layout
+
 from .attitude_preview import saved_attitude_preview
 
 
@@ -181,13 +183,14 @@ def inventory_changed(store, scope, local_id):
 
 
 class RunStore:
-    def __init__(self, folder, *, start=True, resources=None):
+    def __init__(self, folder, *, start=True, resources=None, layout=None):
         from .batches import BatchManager
         from .experiments import ExperimentManager
         from .stage9_jobs import TrainingJobs
         self.folder = Path(folder).resolve()
-        self.jobs = self.folder / "jobs"
-        self.uploads = self.folder / "uploads"
+        self.layout = layout or storage_layout(self.folder)
+        self.jobs = self.layout.jobs
+        self.uploads = self.layout.uploads
         if self.jobs.resolve() != self.jobs:
             raise ValueError("실행 기록 폴더의 경로를 확인하세요.")
         self.jobs.mkdir(parents=True, exist_ok=True)
@@ -220,7 +223,7 @@ class RunStore:
         self._thread = Thread(target=self._consume, name="stage2-jobs", daemon=True)
         self.batches = BatchManager(self)
         self.experiments = ExperimentManager(self)
-        self.training = TrainingJobs(self, start=start)
+        self.training = TrainingJobs(self, self.layout.runs / "web_stage9", start=start)
         if start:
             self._start_consumers()
 
@@ -253,6 +256,41 @@ class RunStore:
                     self._queue.put(key)
         self.training.resume_cluster(local_ids)
         self.batches.resume_cluster(local_ids)
+
+    def storage_busy(self, cluster, filter_requests=0, *, wait=True):
+        from .cluster.storage_activity import disk_busy, live_busy
+        busy = []
+        active = {"queued", "running"}
+        @contextmanager
+        def inspect(lock, label):
+            acquired = lock.acquire(blocking=wait)
+            try:
+                if not acquired:
+                    busy.append(label + " 상태 확인 중")
+                yield acquired
+            finally:
+                if acquired:
+                    lock.release()
+
+        with inspect(self._lock, "생성 작업") as ready:
+            if ready and any(job["status"] in active for job in self._records.values()):
+                busy.append("생성 작업")
+        with inspect(self.batches.lock, "일괄 생성") as ready:
+            if ready and any(batch["status"] in active for batch in self.batches.records.values()):
+                busy.append("일괄 생성")
+        with inspect(self.training.lock, "학습") as ready:
+            if ready and (self.training.active or any(job["status"] in active and not job.get("group_id")
+                                                      for job in self.training.records.values())):
+                busy.append("학습 작업")
+            if ready and any(job["status"] in active for group in self.training.groups.values() for job in group["jobs"]):
+                busy.append("학습 그룹")
+        manager = self.experiments
+        with inspect(manager.lock, "필터 분석") as ready:
+            if ready and (filter_requests or manager.active_id or manager.sensor_replay_lock.locked() or
+                    manager.db.execute("SELECT 1 FROM experiments WHERE status IN ('queued','running') LIMIT 1").fetchone()):
+                busy.append("필터 분석")
+        busy.extend(live_busy(cluster.runtime) if cluster and cluster.runtime else disk_busy(self.folder))
+        return busy
 
     def generation_busy(self):
         with self._lock:
@@ -553,7 +591,7 @@ class RunStore:
                             continue
                         self._process = subprocess.Popen(
                             [sys.executable, "-B", "-m", "stage2_web.runs", str(directory)],
-                            cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT,
+                            cwd=PROJECT, env=self.layout.worker_env(), stdout=log, stderr=subprocess.STDOUT,
                         )
                     try:
                         code = self._process.wait()
@@ -601,7 +639,7 @@ def _worker(directory):
         upload_id = request["upload_id"]
         if not IDENTIFIER.fullmatch(upload_id):
             raise ValueError("잘못된 궤도 업로드 ID입니다.")
-        data = np.load(directory.parent.parent / "uploads" / (upload_id + ".npy"),
+        data = np.load(current_layout().uploads / (upload_id + ".npy"),
                        mmap_mode="r", allow_pickle=False)
         external_states = data[:, :3], data[:, 3:]
 

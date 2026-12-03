@@ -16,7 +16,7 @@ from uuid import uuid4
 import numpy as np
 
 from srcs.datasets.collection_split import SPLITS, fingerprint
-from srcs.configs.paths import RUNTIME_DIR
+from srcs.configs.paths import RUNTIME_DIR, layout_for, set_layout, storage_layout
 from srcs.datasets.metadata import sha256_file
 from srcs.datasets.windows import profile_filename
 from srcs.filters.acquisition import RAW60_SECONDS
@@ -58,6 +58,7 @@ _MAG_FIELDS = ("mag_used_uT", "correction_time_s", "mag_correction_uT")
 
 
 def _implementation_hash():
+    from .experiment_identity import evaluation_digest
     files = [Path(__file__), Path(__file__).with_name("filter_analysis.py"),
              Path(__file__).with_name("experiment_metrics.py"), Path(__file__).with_name("filter_options.py"),
              Path(__file__).with_name("stage9_checkpoints.py"), Path(__file__).with_name("experiment_worker.py"),
@@ -70,7 +71,7 @@ def _implementation_hash():
             versions[package] = version(package)
         except PackageNotFoundError:
             versions[package] = None
-    return fingerprint([versions, {p.relative_to(PROJECT).as_posix(): sha256_file(p) for p in files}])
+    return fingerprint([versions, {p.relative_to(PROJECT).as_posix(): evaluation_digest(p, sha256_file(p)) for p in files}])
 
 
 @lru_cache(maxsize=256)
@@ -153,7 +154,7 @@ class ExperimentManager:
 
     def __init__(self, store):
         self.store = store
-        path = Path(store.folder).resolve() / "experiments.sqlite3"
+        path = layout_for(store).experiments
         if path != path.resolve():
             raise ValueError("필터 실험 저장 경로를 확인하세요.")
         self.db = sqlite3.connect(path, check_same_thread=False)
@@ -595,9 +596,10 @@ class ExperimentManager:
 class _OfflineSources:
     """own_storage가 실행 기록을 보호하는 동안 완료된 원본만 찾아본다."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, layout=None):
         self.folder = Path(folder).resolve()
-        self.jobs = self.folder / "jobs"
+        self.layout = layout or storage_layout(self.folder)
+        self.jobs = self.layout.jobs
 
     @contextmanager
     def read_record(self, identifier):
@@ -618,7 +620,10 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=RUNTIME_DIR)
     args = parser.parse_args()
     with own_storage(args.data_dir):
-        manager = ExperimentManager(_OfflineSources(args.data_dir))
+        from .storage import StorageSettings
+        layout = StorageSettings(args.data_dir).active_layout()
+        set_layout(layout)
+        manager = ExperimentManager(_OfflineSources(args.data_dir, layout))
         try:
             experiment = manager.get(args.resume) if args.resume else manager.create(read_json(args.spec))
             identifier = experiment["id"]

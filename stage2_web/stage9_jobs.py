@@ -7,14 +7,13 @@ from datetime import datetime, timezone
 from itertools import product
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 import sys
 from threading import RLock
 from uuid import uuid4
 
-from srcs.configs.paths import STATE_ROOT
+from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import (
@@ -368,11 +367,11 @@ def _last_record(path):
 class TrainingJobs:
     def __init__(self, store, output_root=None, *, start=True):
         self.store = store
-        self.folder = store.folder / "stage9"
+        self.folder = layout_for(store).training_jobs
         self.folder.mkdir(exist_ok=True)
         self.group_folder = self.folder / "groups"
         self.group_folder.mkdir(exist_ok=True)
-        self.output = Path(output_root) if output_root else STATE_ROOT / "runs" / "web_stage9"
+        self.output = Path(output_root) if output_root else layout_for(store).runs / "web_stage9"
         self.lock = RLock()
         self.pool = None
         self.records = {}
@@ -801,7 +800,7 @@ class TrainingJobs:
                     from .stage9_checkpoints import get_stage9_run
                     worker["pretrained_path"] = str(get_stage9_run(params["pretrained"], params["pretrained_sha256"]).path)
                 write_json(directory / "worker.json", worker)
-                env = os.environ.copy()
+                env = layout_for(self.store).worker_env()
                 for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
                     env[var] = str(params["threads"])
                 if resources is not None:

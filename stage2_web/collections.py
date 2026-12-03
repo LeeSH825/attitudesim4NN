@@ -3,11 +3,11 @@
 from contextlib import ExitStack
 from datetime import timedelta
 from math import isfinite
-from pathlib import Path
 import re
 from threading import Lock
 from zipfile import BadZipFile, ZipFile
 
+from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import SPLITS, assign_splits, fingerprint, group_scenarios, split_options
 from srcs.datasets.collection_store import publish_version, read_version
 from srcs.datasets.metadata import sha256_file
@@ -224,7 +224,7 @@ def create_collection(store, payload, *, source_batch_id=None):
             raise CollectionConflictError("원본 데이터 또는 분할 설정이 바뀌었습니다. 다시 미리보세요.")
         if not preview["can_save"]:
             raise ValueError(preview["warnings"][-1])
-        version = publish_version(store.folder, preview, source_batch_id=source_batch_id)
+        version = publish_version(layout_for(store), preview, source_batch_id=source_batch_id)
     inventory_changed(store, "collection", version["id"])
     return version
 
@@ -238,7 +238,8 @@ def list_collections(store):
 
     A manifest grows with its member count, and the list is requested on every page view.
     """
-    folder = Path(store.folder).resolve() / "collections"
+    layout = layout_for(store)
+    folder = layout.collections
     if not folder.is_dir():
         return []
     items = []
@@ -251,7 +252,7 @@ def list_collections(store):
         with _LISTED_LOCK:
             cached = _LISTED.get(manifest)
         if cached is None or cached[0] != signature:
-            version = read_version(store.folder, path.name)
+            version = read_version(layout, path.name)
             cached = (signature, {key: version[key] for key in ("id", "name", "version", "created_at", "counts")})
             with _LISTED_LOCK:
                 _LISTED[manifest] = cached
@@ -260,7 +261,7 @@ def list_collections(store):
 
 
 def get_collection(store, collection_id):
-    return read_version(store.folder, collection_id)
+    return read_version(layout_for(store), collection_id)
 
 
 def verify_member(collection, dataset_id, manifest, root, window_id=None, split=None):

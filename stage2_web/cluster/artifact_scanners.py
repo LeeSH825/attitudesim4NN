@@ -7,6 +7,8 @@ import math
 import re
 from tempfile import NamedTemporaryFile
 
+from srcs.configs.paths import layout_for, storage_layout
+
 from .artifacts import (ChangedDuringScan, UnsupportedPath, asset_manifest, provenance_bytes, read_provenance, validate_model_id, validate_path)
 
 
@@ -116,22 +118,21 @@ def _simple_files(ctx, item, kind, schema, directory, names, dependencies=None):
 
 
 def _dataset_path(ctx, key):
-    from ..filter_data import PROJECT_DATASETS, SAMPLES
+    from ..filter_data import local_datasets
     from ..runs import IDENTIFIER
 
-    if key in PROJECT_DATASETS or key in SAMPLES:
-        from srcs.configs.paths import STATE_ROOT
-        configured = (PROJECT_DATASETS | SAMPLES)[key]
-        return ctx.state_root / configured.relative_to(STATE_ROOT)
+    presets = local_datasets(ctx.store)
+    if key in presets:
+        return ctx.state_root / presets[key].relative_to(layout_for(ctx.store).state)
     if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
         raise UnsupportedPath("unsupported_path")
     return _plain(ctx.store.jobs / key / "data" / "stage3")
 
 
 def _dataset_location(ctx, key):
-    from ..filter_data import PROJECT_DATASETS, SAMPLES, _local_dataset_info
+    from ..filter_data import local_datasets, _local_dataset_info
     root = _dataset_path(ctx, key)
-    if key in PROJECT_DATASETS or key in SAMPLES:
+    if key in local_datasets(ctx.store):
         info = _local_dataset_info(key)
         return root, info["label"], info["source"]
     record = _json(root.parent.parent / "job.json")
@@ -303,7 +304,7 @@ def _collection(ctx, key):
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
 
-    _observe(ctx.store.folder / "collections" / key / "manifest.json")
+    _observe(layout_for(ctx.store).collections / key / "manifest.json")
     doc = get_collection(ctx.store, key)
     item = _item("collection", key, doc["name"], "READY")
     deps, details, results = {}, [], []
@@ -355,7 +356,7 @@ def _collection(ctx, key):
                 for field in ("asset", "summary", "status", "display_name", "reason", "usable_for_training"):
                     item[field] = previous.get(field)
     else:
-        _simple_files(ctx, item, "collection", "scenario-collection-v1", ctx.store.folder / "collections" / key,
+        _simple_files(ctx, item, "collection", "scenario-collection-v1", layout_for(ctx.store).collections / key,
                       ["manifest.json"], deps)
         item["summary"] = dict(fingerprint=fingerprint([key, doc["preview_token"]]),
                                window_s=next(iter(widths)) if len(widths) == 1 else None,
@@ -609,7 +610,8 @@ def _training(ctx, key):
 def _scan_item(ctx, scope, local_id):
     if scope == "stage9_model":
         validate_model_id(local_id)
-        directory = _plain(ctx.state_root / "runs" / local_id)
+        layout = getattr(ctx, "layout", None) or storage_layout(ctx.store.folder, state=ctx.state_root)
+        directory = _plain(layout.runs / local_id)
         directory.stat()
         item = _item("training", local_id, local_id, "done")
         item["history"] = _history(ctx, local_id, {"status": "done"})

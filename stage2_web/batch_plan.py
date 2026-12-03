@@ -8,6 +8,7 @@ import shutil
 
 import numpy as np
 
+from srcs.configs.paths import layout_for
 from srcs.configs.orbit import SCENARIO_CONFIG
 from srcs.datasets.collection_split import SPLITS, assign_splits, fingerprint, split_options
 from srcs.datasets.metadata import sha256_file
@@ -152,7 +153,7 @@ def build_batch_plan(store, payload, *, directory=None, edges_only=False, **cata
             write_json(directory / f"scenario-{index}.json", cfg)
     if edges_only:
         return {"edge_digests": [edges[0], edges[count - 1]]}
-    free = shutil.disk_usage(store.folder).free
+    free = shutil.disk_usage(layout_for(store).batches.parent).free
     estimated_groups = 1 if overlaps and spacing < duration else count
     groups = [{"id": str(i), "first_utc": _iso(start + timedelta(seconds=i * spacing))}
               for i in range(estimated_groups)]

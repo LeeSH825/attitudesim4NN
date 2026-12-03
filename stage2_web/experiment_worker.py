@@ -2,10 +2,12 @@
 
 from io import BytesIO
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
+
+
+from srcs.configs.paths import current_layout
 
 
 class WorkerExited(RuntimeError):
@@ -21,7 +23,7 @@ class EvaluationProcess:
 
     def evaluate(self, folder, inputs, config, common_start, *, needs_torch):
         if self.process is None:
-            env = os.environ.copy()
+            env = current_layout().worker_env()
             # These runtimes read thread limits when first loaded in the process.
             for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
                 env[key] = "1"

@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 
@@ -95,7 +96,7 @@ def _rename(source, target):
 class BatchManager:
     def __init__(self, store):
         self.store = store
-        self.folder = store.folder / "batches"
+        self.folder = layout_for(store).batches
         if self.folder.resolve() != self.folder:
             raise ValueError("일괄 생성 저장 폴더의 경로를 확인하세요.")
         self.lock = Lock()

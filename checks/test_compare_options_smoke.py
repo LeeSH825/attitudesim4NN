@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -18,7 +20,7 @@ from checks.compare_options_eval import main as evaluate
 from checks.compare_options_fixture import PROFILE, _dataset, make_dataset, make_runtime
 from checks.compare_options_report import make_report
 from checks.compare_options_smoke import FEATURE_CASES, MODES, _eval_job, _train_job, smoke, write_report
-from checks.compare_options_source import evaluation_source
+from checks.compare_options_source import comparison_layout, evaluation_source
 from srcs.datasets.metadata import sha256_file, write_json
 from stage2_web.experiments import _OfflineSources
 from stage2_web.stage9_sources import training_source
@@ -74,6 +76,66 @@ class CompareOptionsIO(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "종류"):
             evaluation_source(self.runtime, self.root / "unknown", config=remote, collection=self.collection)
         self.assertEqual(before, snapshot(self.runtime))
+
+    def test_relocated_sources_and_output_protection(self):
+        fixture = evaluation_source(self.runtime, self.root / "before", collection=self.collection)
+        generation = self.root / "generation"
+        generation.mkdir()
+        for name in ("jobs", "collections"):
+            (self.runtime / name).rename(generation / name)
+        config = self.root / "settings" / "storage.json"
+        config.parent.mkdir()
+        write_json(config, dict(format=1, active=dict(generation=str(generation), training=None, analysis=None),
+                                pending={"generation": str(self.root / "unused")}))
+        before = snapshot(generation)
+        dataset = {key: sha256_file(fixture[0] / file) for file, key in
+                   (("manifest.json", "manifest_sha256"), ("split_lock.json", "split_sha256"))}
+        recorded = dict(dataset=dataset, training_source=dict(fixture[3], id="asset:" + "b" * 64))
+        moved = evaluation_source(self.runtime, self.root / "after", config=recorded)
+        self.assertEqual(moved[2:], fixture[2:])
+        self.assertTrue(moved[1] and all(Path(path).is_relative_to(generation / "jobs") for path in moved[1].values()))
+        output = generation / "jobs" / "output"
+        with self.assertRaisesRegex(ValueError, "겹치지 않는"):
+            evaluation_source(self.runtime, output, config=recorded)
+        with self.assertRaisesRegex(ValueError, "겹치지 않는"):
+            evaluate(Namespace(out=output, runtime=self.runtime, runs=[self.root / "missing"], dataset=None))
+        self.assertFalse(output.exists())
+        self.assertEqual(before, snapshot(generation))
+        self.assertEqual(comparison_layout(self.root / "archive").jobs, self.root / "archive" / "jobs")
+
+    def test_smoke_children_inherit_the_selected_storage(self):
+        generation = self.root / "generation"
+        generation.mkdir()
+        for name in ("jobs", "collections"):
+            (self.runtime / name).rename(generation / name)
+        config = self.root / "settings" / "storage.json"
+        config.parent.mkdir()
+        write_json(config, dict(format=1, active=dict(generation=str(generation), training=None, analysis=None)))
+        out = self.root / "smoke"
+        environments = []
+        def worker(folder, request, prepared, dependency, env):
+            environments.append(env)
+            folder.mkdir(parents=True)
+            checkpoint = folder / "example.pt"
+            checkpoint.write_bytes(b"example")
+            return checkpoint, False
+        def evaluate_job(folder, checkpoint, runtime, collection, nv, threads, env, windows_sha):
+            environments.append(env)
+            return dict(rms_deg=1., agreement_max_rad=0.), False
+
+        with patch("checks.compare_options_smoke._train_job", side_effect=worker), \
+                patch("checks.compare_options_smoke._eval_job", side_effect=evaluate_job), redirect_stdout(io.StringIO()):
+            smoke(self.runtime, self.collection, PROFILE, out, modes=(("legacy", "legacy"),), valid_windows=2)
+        self.assertEqual(len(environments), 4)
+        config.write_bytes(b"invalid")
+        command = ["-c", "import sys; from checks.compare_options_source import comparison_layout; "
+                   "print(comparison_layout(sys.argv[1]).jobs)", str(self.runtime)]
+        env = environments[0]
+        self.assertTrue(all(item == env for item in environments))
+        self.assertEqual(Path(env["ORBIT_STUDIO_STATE_DIR"]), out / ".tmp" / "state")
+        result = subprocess.run([sys.executable, "-B", *command], cwd=PROJECT, env=env,
+                                check=True, capture_output=True, encoding="utf8", timeout=45)
+        self.assertEqual(Path(result.stdout.strip()), generation / "jobs")
 
     def test_fixed_split_and_missing_contact_metadata(self):
         path = make_dataset(self.root / "dataset")

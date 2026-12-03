@@ -62,15 +62,16 @@ def _rename(source, target):
             time.sleep(delay)
 
 
-def _root_path(store, key_dir, override):
+def _root_path(store, layout, key_dir, configured, override):
     from srcs.configs.paths import PROJECT_ROOT, RUNTIME_DIR, STATE_ROOT
 
     default = store.folder / "cluster" / "cache"
-    configured = Path(override) if override is not None else default
-    protected = [Path(key_dir), STATE_ROOT / "data", STATE_ROOT / "runs", PROJECT_ROOT / "data",
-                 PROJECT_ROOT / "runs", PROJECT_ROOT / "stage2_web/runtime"]
-    if configured != default:
-        protected.extend((store.folder, RUNTIME_DIR))
+    protected = [Path(key_dir)]
+    if override is not None:
+        protected.extend(p for p in (layout.generation, layout.training, layout.analysis) if p is not None)
+        if configured != default:
+            protected.extend((STATE_ROOT / "data", STATE_ROOT / "runs", PROJECT_ROOT / "data",
+                              PROJECT_ROOT / "runs", PROJECT_ROOT / "stage2_web/runtime", store.folder, RUNTIME_DIR))
     if (not configured.is_absolute() or configured != configured.resolve() or any(
             configured.is_relative_to(path.resolve()) or path.resolve().is_relative_to(configured)
             for path in protected)):
@@ -95,65 +96,89 @@ class VerifiedCache:
         self.agent = agent
         self.inventory = inventory
         self.db_path = agent.store.path
-        self.root = _root_path(store, key_dir, root or os.environ.get("ORBIT_STUDIO_CLUSTER_CACHE_DIR"))
+        from srcs.configs.paths import layout_for
+        layout = layout_for(store)
+        override = root or layout.cache_override
+        self._roots = {}
+        for kind in ("dataset", "training_result"):
+            configured = Path(override) if override is not None else layout.cache(kind)
+            self._roots[kind] = _root_path(store, layout, key_dir, configured, override)
+        self.root = self.root_for("dataset")
         self.lock = threading.RLock()
+        self.cleanup_marker = Path(self.db_path).with_name("cache-cleanup.pending")
+        self.cleaning = False
 
-    def _folder(self, name):
-        if self.root.resolve() != self.root:
+    def root_for(self, kind):
+        return self._roots["training_result" if kind == "training_result" else "dataset"]
+
+    def _folder(self, name, root=None):
+        root = root or self.root
+        if root.resolve() != root:
             raise CacheValidationError("unsupported_path")
-        return confined(self.root, name)
+        return confined(root, name)
 
     def start(self):
-        self.root.mkdir(parents=True, exist_ok=True)
-        for name in ("partial", "objects", "manifests", "quarantine"):
-            self._folder(name).mkdir(exist_ok=True)
         with db.transaction(self.db_path) as conn:
             conn.execute("DELETE FROM cache_leases")
-            active = {r[0] for r in conn.execute("SELECT asset_id FROM transfer_assets")}
-            verified = {r[0] for r in conn.execute("SELECT asset_id FROM cache_entries WHERE state='verified'")}
-        objects = {p.name: p for p in self._folder("objects").iterdir()}
-        missing = verified - objects.keys()
+            active = {r[0]: self.root_for(r[1]) for r in conn.execute("SELECT asset_id,kind FROM transfer_assets")}
+            verified = {r[0]: self.root_for(r[1]) for r in conn.execute(
+                "SELECT asset_id,kind FROM cache_entries WHERE state='verified'")}
+        pending = []
+        missing = set(verified)
+        for root in set(self._roots.values()):
+            root.mkdir(parents=True, exist_ok=True)
+            for name in ("partial", "objects", "manifests", "quarantine"):
+                self._folder(name, root).mkdir(exist_ok=True)
+            for part in self._folder("partial", root).iterdir():
+                if active.get(part.name) != root:
+                    _clean(part)
+            for obj in self._folder("objects", root).iterdir():
+                key = obj.name
+                if verified.get(key) == root:
+                    missing.discard(key)
+                    continue
+                try:
+                    manifest = read_asset_manifest(self._read_manifest(key, root), expected_asset_id=key)
+                    check_limits(manifest)
+                    if self.root_for(manifest["kind"]) != root:
+                        raise ValueError("unsupported_path")
+                    pending.append((manifest["kind"] == "collection", key, obj, manifest))
+                except (OSError, ValueError, TypeError, ClusterError):
+                    self._quarantine(obj, "invalid_manifest", register=key not in verified)
         if missing:
             with db.transaction(self.db_path) as conn:
                 conn.executemany("UPDATE cache_entries SET state='missing' WHERE asset_id=?", [(k,) for k in missing])
-        for part in self._folder("partial").iterdir():
-            if part.name not in active:
-                _clean(part)
-        pending = []
-        for key in objects.keys() - verified:
-            try:
-                data = self._read_manifest(key)
-                manifest = read_asset_manifest(data, expected_asset_id=key)
-                check_limits(manifest)
-                pending.append((manifest["kind"] == "collection", key, manifest))
-            except (OSError, ValueError, TypeError, ClusterError):
-                self._quarantine(objects[key], "invalid_manifest")
-        for _, key, manifest in sorted(pending):
+        for _, key, obj, manifest in sorted(pending):
             try:
                 self._register_existing(key, manifest, self._stored_origin(key))
             except (ValueError, KeyError, OSError, ClusterError) as exc:
-                self._quarantine(objects[key], getattr(exc, "reason", "invalid_asset"))
+                self._quarantine(obj, getattr(exc, "reason", "invalid_asset"))
+        self.cleanup_marker.unlink(missing_ok=True)
 
     def close(self):
         pass
 
-    def _quarantine(self, source, reason):
+    def _quarantine(self, source, reason, *, register=True):
+        root = source.parent.parent
         prefix = source.name if is_digest(source.name) else "unknown"
-        target = self._folder("quarantine") / (prefix + "-" + uuid.uuid4().hex)
+        target = self._folder("quarantine", root) / (prefix + "-" + uuid.uuid4().hex)
         _rename(source, target)
         if is_digest(source.name):
-            sidecar = self._folder("manifests") / (source.name + ".json")
+            sidecar = self._folder("manifests", root) / (source.name + ".json")
             if sidecar.exists() or sidecar.is_symlink():
                 _rename(sidecar, target.with_suffix(".json"))
+            if not register:
+                return
+            kind = "training_result" if root != self.root else None
             with db.transaction(self.db_path) as conn:
-                conn.execute("""INSERT INTO cache_entries(asset_id,state,restriction) VALUES (?,'quarantined',?)
+                conn.execute("""INSERT INTO cache_entries(asset_id,state,restriction,kind) VALUES (?,'quarantined',?,?)
                     ON CONFLICT(asset_id) DO UPDATE SET state='quarantined',restriction=excluded.restriction""",
-                             (source.name, reason))
+                             (source.name, reason, kind))
 
-    def _read_manifest(self, key):
+    def _read_manifest(self, key, root=None):
         if not is_digest(key):
             raise FileNotFoundError
-        path = self._folder(f"manifests/{key}.json")
+        path = self._folder(f"manifests/{key}.json", root)
         with path.open("rb") as stream:
             size = os.fstat(stream.fileno()).st_size
             if size > MAX_MANIFEST:
@@ -168,23 +193,23 @@ class VerifiedCache:
             row = conn.execute("SELECT origin FROM cache_entries WHERE asset_id=?", (key,)).fetchone()
         return json.loads(row[0]) if row and row[0] else {}
 
-    def file_path(self, asset_id, index):
+    def file_path(self, asset_id, index, kind=None):
         if not is_digest(asset_id) or type(index) is not int or not 0 <= index:
             raise CacheValidationError("unsupported_path")
-        path = self._folder(f"partial/{asset_id}/files/{index}.part")
+        path = self._folder(f"partial/{asset_id}/files/{index}.part", self.root_for(kind))
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _sidecar(self, key, data):
-        target = self._folder("manifests") / (key + ".json")
+    def _sidecar(self, key, data, root):
+        target = self._folder("manifests", root) / (key + ".json")
         if target.exists() or target.is_symlink():
             try:
-                if self._read_manifest(key) == data:
+                if self._read_manifest(key, root) == data:
                     return
             except CacheValidationError:
                 pass
             # E.g. a damaged sidecar survived a crash before the objects/ rename.
-            _rename(target, self._folder("quarantine") / (key + "-" + uuid.uuid4().hex + ".json"))
+            _rename(target, self._folder("quarantine", root) / (key + "-" + uuid.uuid4().hex + ".json"))
         staged = target.with_name(uuid.uuid4().hex + ".tmp")
         try:
             with staged.open("xb") as stream:
@@ -208,14 +233,15 @@ class VerifiedCache:
             conn.executemany("INSERT INTO cache_signatures VALUES (?,?,?,?)", ((key, *s) for s in signatures))
 
     def _register_existing(self, key, manifest, origin, manifest_bytes=None):
-        root = self._folder(f"objects/{key}")
+        cache_root = self.root_for(manifest["kind"])
+        root = self._folder(f"objects/{key}", cache_root)
         if manifest["kind"] == "training_result":
             from .cache_validation import model_origin
             origin = model_origin(manifest, origin)
         with self.lock:
             signatures, restriction = verify_tree(root, manifest, self.lease)
             if manifest_bytes is not None:
-                self._sidecar(key, manifest_bytes)
+                self._sidecar(key, manifest_bytes, cache_root)
             self._register(key, manifest, origin, signatures, restriction)
 
     def publish(self, asset_id, manifest_bytes, origin):
@@ -228,8 +254,9 @@ class VerifiedCache:
             origin = model_origin(manifest, origin)
         if not is_digest(asset_id):
             raise CacheValidationError("protocol_error")
-        target = self._folder(f"objects/{asset_id}")
-        partial = self._folder(f"partial/{asset_id}")
+        cache_root = self.root_for(manifest["kind"])
+        target = self._folder(f"objects/{asset_id}", cache_root)
+        partial = self._folder(f"partial/{asset_id}", cache_root)
         if target.exists():
             try:
                 self._register_existing(asset_id, manifest, origin, manifest_bytes)
@@ -242,23 +269,23 @@ class VerifiedCache:
             else:
                 _clean(partial)
                 return
-        tree = self._folder(f"partial/{asset_id}/tree")
+        tree = self._folder(f"partial/{asset_id}/tree", cache_root)
         tree.mkdir(parents=True, exist_ok=True)
         for index, entry in enumerate(manifest["files"]):
             dest = confined(tree, entry["path"])
             if not dest.exists():
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                _rename(self.file_path(asset_id, index), dest)
+                _rename(self.file_path(asset_id, index, manifest["kind"]), dest)
         # Keep collection dependencies pinned across the rename and DB registration.
         with ExitStack() as stack:
             for key in set(manifest["dependencies"].values()):
                 stack.enter_context(self.lease(key, "dataset"))
             signatures, restriction = verify_tree(tree, manifest, self.lease)
-            self._sidecar(asset_id, manifest_bytes)
+            self._sidecar(asset_id, manifest_bytes, cache_root)
             with db.transaction(self.db_path) as conn:
-                conn.execute("""INSERT INTO cache_entries(asset_id,state,origin) VALUES (?,'publishing',?)
-                                ON CONFLICT(asset_id) DO UPDATE SET state='publishing',origin=excluded.origin""",
-                             (asset_id, json.dumps(origin, ensure_ascii=False)))
+                conn.execute("""INSERT INTO cache_entries(asset_id,state,origin,kind) VALUES (?,'publishing',?,?)
+                                ON CONFLICT(asset_id) DO UPDATE SET state='publishing',origin=excluded.origin,kind=excluded.kind""",
+                             (asset_id, json.dumps(origin, ensure_ascii=False), manifest["kind"]))
             _rename(tree, target)
             with self.lock:
                 self._register(asset_id, manifest, origin, signatures, restriction)
@@ -302,7 +329,7 @@ class VerifiedCache:
             if kind is not None and kind != row["kind"]:
                 raise FileNotFoundError
             try:
-                root = self._folder(f"objects/{key}")
+                root = self._folder(f"objects/{key}", self.root_for(row["kind"]))
                 if len(signatures) != row["files"]:
                     raise FileNotFoundError
                 for name, size, mtime in signatures:
@@ -368,8 +395,25 @@ class VerifiedCache:
     def remove(self, asset_id, *, reason=None):
         if not is_digest(asset_id):
             raise ClusterError("invalid_request")
-        with self.lock, db.transaction(self.db_path) as conn:
-            row = conn.execute("SELECT state FROM cache_entries WHERE asset_id=?", (asset_id,)).fetchone()
+        with self.lock, self._cleanup():
+            return self._remove(asset_id, reason)
+
+    @contextmanager
+    def _cleanup(self):
+        if self.cleaning:
+            yield
+            return
+        self.cleanup_marker.touch()
+        self.cleaning = True
+        try:
+            yield
+        finally:
+            self.cleaning = False
+            self.cleanup_marker.unlink(missing_ok=True)
+
+    def _remove(self, asset_id, reason):
+        with db.transaction(self.db_path) as conn:
+            row = conn.execute("SELECT state,kind FROM cache_entries WHERE asset_id=?", (asset_id,)).fetchone()
             if not row or row[0] == "publishing":
                 raise ClusterError("unknown_asset", 404)
             if reason and conn.execute(PROTECTED_INPUTS + "SELECT 1 FROM protected WHERE id=?", (asset_id,)).fetchone():
@@ -379,13 +423,14 @@ class VerifiedCache:
             if conn.execute(IMPORTED + "SELECT 1 FROM imported WHERE id=?", (asset_id,)).fetchone():
                 # A local collection or model added by an import reads these files.
                 raise ClusterError("asset_imported", 409)
-            root = self._folder(f"objects/{asset_id}")
+            cache_root = self.root_for(row["kind"])
+            root = self._folder(f"objects/{asset_id}", cache_root)
             if root.exists():
-                trash = self._folder("quarantine") / uuid.uuid4().hex
+                trash = self._folder("quarantine", cache_root) / uuid.uuid4().hex
                 _rename(root, trash)
                 _clean(trash)
-            self._folder(f"manifests/{asset_id}.json").unlink(missing_ok=True)
-            for retired in self._folder("quarantine").glob(asset_id + "-*"):
+            self._folder(f"manifests/{asset_id}.json", cache_root).unlink(missing_ok=True)
+            for retired in self._folder("quarantine", cache_root).glob(asset_id + "-*"):
                 _clean(retired)
             conn.execute("DELETE FROM cache_entries WHERE asset_id=?", (asset_id,))
             if reason:
@@ -402,34 +447,41 @@ class VerifiedCache:
         self.trim()
         return {"cache_max_bytes":cache_max_bytes, "auto_cleanup":self.agent.store.read().get("auto_cleanup",True)}
 
-    def _available(self):
-        available = shutil.disk_usage(self.root).free - DISK_RESERVE
+    def _available(self, root):
+        free = shutil.disk_usage(root).free - DISK_RESERVE
         limit = self.agent.store.read().get("cache_max_bytes")
-        if limit is not None:
-            with db.transaction(self.db_path, write=False) as conn:
-                used, = conn.execute("SELECT COALESCE(SUM(bytes),0) FROM cache_entries WHERE state='verified'").fetchone()
-            available = min(available, limit - used)
-        return available
+        if limit is None:
+            return free
+        with db.transaction(self.db_path, write=False) as conn:
+            groups = conn.execute("""SELECT kind,SUM(bytes) FROM cache_entries
+                                    WHERE state='verified' GROUP BY kind""")
+            used = sum(n for kind, n in groups if self.root_for(kind) == root)
+        return min(free, limit - used)
 
-    def available(self):
-        return max(0, self._available())
+    def available(self, kind=None):
+        roots = set(self._roots.values()) if kind is None else (self.root_for(kind),)
+        return max(0, min(self._available(root) for root in roots))
 
-    def trim(self, required=0):
+    def trim(self, required=0, kind=None):
         settings = self.agent.store.read()
         if not settings.get("auto_cleanup", True) or (not required and settings.get("cache_max_bytes") is None):
             return
+        roots = set(self._roots.values()) if kind is None else (self.root_for(kind),)
         with self.lock:
-            if self._available() >= required:
-                return
-            with db.transaction(self.db_path, write=False) as conn:
-                candidates = [r[0] for r in conn.execute(PROTECTED_INPUTS + """SELECT e.asset_id FROM cache_entries e LEFT JOIN cache_usage u USING(asset_id)
-                    WHERE state='verified' AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id=e.asset_id)
-                    ORDER BY COALESCE(u.last_used,e.verified_at),e.asset_id""")]
-            reason = "transfer_space" if required else "cache_limit"
-            for key in candidates:
-                self.remove(key, reason=reason)
-                if self._available() >= required:
-                    break
+            for root in roots:
+                if self._available(root) >= required:
+                    continue
+                with db.transaction(self.db_path, write=False) as conn:
+                    rows = conn.execute(PROTECTED_INPUTS + """SELECT e.asset_id,e.kind FROM cache_entries e
+                        LEFT JOIN cache_usage u USING(asset_id)
+                        WHERE state='verified' AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id=e.asset_id)
+                        ORDER BY COALESCE(u.last_used,e.verified_at),e.asset_id""")
+                    candidates = [key for key, asset_kind in rows if self.root_for(asset_kind) == root]
+                with self._cleanup():
+                    for key in candidates:
+                        self.remove(key, reason="transfer_space" if required else "cache_limit")
+                        if self._available(root) >= required:
+                            break
 
     def status(self):
         with db.transaction(self.db_path, write=False) as conn:

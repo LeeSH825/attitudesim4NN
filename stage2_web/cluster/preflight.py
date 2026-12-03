@@ -145,8 +145,15 @@ def check(source, dest, keys):
 
 
 def _check(source, dest, keys):
+    from ..storage import StorageLocationMissing, validate_active
     from .agent import AGENT_MIGRATIONS
     from .coordinator import COORDINATOR_MIGRATIONS
+    try:
+        validate_active(source, source / "runtime")
+    except StorageLocationMissing:
+        raise PreflightError("지정한 저장 위치가 없습니다.") from None
+    except (OSError, ValueError):
+        raise PreflightError("저장 위치 설정 파일을 확인하세요.") from None
     # These two editable catalogues are read by configuration.options during restart.
     with verifying("로컬 카탈로그 복사"):
         for name in ("spacecraft.json", "ground_stations.json"):
@@ -190,9 +197,10 @@ def _check(source, dest, keys):
     if network and state.get("role") != "coordinator":
         raise ValueError("조정자 신원 기록을 확인하세요.")
     with verifying("임시 상태 서버 재기동"):
+        env = {**os.environ, "ORBIT_STUDIO_STATE_DIR": str(dest)}
+        env.pop("ORBIT_STUDIO_WORKER_LAYOUT", None)
         subprocess.run([sys.executable,"-B","-m","stage2_web","--port","0","--preflight"],
-                       env={**os.environ, "ORBIT_STUDIO_STATE_DIR": str(dest)},
-                       check=True, timeout=90, capture_output=True)
+                       env=env, check=True, timeout=90, capture_output=True)
 
 
 def serve(folder):

@@ -14,6 +14,7 @@
     <link rel="stylesheet" href="/static/filter-experiments.css" />
     <link rel="stylesheet" href="/static/stage9-training.css" />
     <link rel="stylesheet" href="/static/cluster-nodes.css" />
+    <link rel="stylesheet" href="/static/storage-settings.css" />
     <script src="/static/visuals.js" defer></script>
     <script src="/static/attitude-window.js" defer></script>
     <script src="/static/run-settings.js" defer></script>
@@ -39,6 +40,7 @@
     <script src="/static/cluster-help.js" defer></script>
     <script src="/static/tle-sync-status.js" defer></script>
     <script src="/static/app.js" defer></script>
+    <script src="/static/storage-settings.js" defer></script>
     <script src="/static/release-updates.js" defer></script>
   </head>
   <body>
@@ -73,6 +75,7 @@
               <option value="dark">다크</option>
             </select>
           </label>
+          <a id="settings-link" class="nav-link" href="#settings">설정</a>
           <span id="connection" class="connection"><b></b><span>연결 중</span></span>
         </div>
       </div>
@@ -268,6 +271,7 @@
       <section id="filter-training-groups" hidden aria-labelledby="ft-title"></section>
       <section id="filter-experiments" hidden aria-labelledby="exp-title"></section>
       <section id="cluster-nodes" hidden aria-labelledby="cluster-title"></section>
+      <section id="storage-settings" hidden aria-labelledby="settings-title"></section>
       <footer>
         <span class="footer-brand">Orbit Studio</span><span>데이터 생성</span>
       </footer>

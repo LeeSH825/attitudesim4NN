@@ -1,6 +1,8 @@
 """Local HTTP entry points for the Orbit Studio web app."""
 
 import argparse
+from collections import Counter
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -8,6 +10,8 @@ import mimetypes
 import os
 from pathlib import Path
 import shutil
+import sys
+from threading import RLock
 from tempfile import TemporaryFile
 from io import TextIOWrapper
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -15,7 +19,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from srcs.configs.ground_stations import (
     GROUND_STATION_CATALOG_PATH, DuplicateGroundStationError, add_ground_station_profile, load_ground_station_catalog,
 )
-from srcs.configs.paths import RUNTIME_DIR
+from srcs.configs.paths import RUNTIME_DIR, set_layout
 from srcs.training.options import FIELDS
 from srcs.configs.spacecraft import (
     SPACECRAFT_CATALOG_PATH, DuplicateSpacecraftError, add_spacecraft_profile, load_spacecraft_catalog,
@@ -64,13 +68,14 @@ class ClientError(Exception):
 class Handler(BaseHTTPRequestHandler):
     def __init__(self, *args, store, catalog_path=SPACECRAFT_CATALOG_PATH,
                  ground_station_catalog_path=GROUND_STATION_CATALOG_PATH, updates=None, cluster=None,
-                 tle_sync=None, **kwargs):
+                 tle_sync=None, storage=None, **kwargs):
         self.store = store
         self.catalog_path = catalog_path
         self.ground_station_catalog_path = ground_station_catalog_path
         self.updates = updates
         self.cluster = cluster
         self.tle_sync = tle_sync
+        self.storage = storage
         super().__init__(*args, **kwargs)
 
     def _json(self, status, data, *, cookie=None):
@@ -149,6 +154,10 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get("Origin")
             if origin is not None and origin.lower() not in {f"http://{host}" for host in hosts}:
                 raise ClientError(403, "같은 로컬 페이지에서 요청하세요.")
+        if path in ("/api/storage", "/api/storage/plan", "/api/storage/cancel", "/api/restart"):
+            return self._storage_request(path)
+        if getattr(self.server, "restarting", False) and self.command in ("POST", "DELETE"):
+            raise ClientError(409, "앱이 다시 시작되는 중입니다.")
         startup = getattr(self.store, "startup", None)
         if startup and startup.state == "blocked":
             queues = ("/api/jobs", "/api/batches", "/api/stage9/jobs", "/api/stage9/groups", "/api/experiments")
@@ -170,7 +179,18 @@ class Handler(BaseHTTPRequestHandler):
                     raise ClientError(400, "TLE 서버 주소 설정 형식을 확인하세요.")
                 return self._json(200, set_tle_server(body["server_url"]))
         if path.startswith("/api/filter/"):
-            self._filter_request(path, url.query)
+            if path == "/api/filter/run" and self.command == "POST" and self.storage:
+                with self.server.storage_lock:
+                    if self.server.restarting:
+                        raise ClientError(409, "앱이 다시 시작되는 중입니다.")
+                    self.server.filter_requests += 1
+                try:
+                    self._filter_request(path, url.query)
+                finally:
+                    with self.server.storage_lock:
+                        self.server.filter_requests -= 1
+            else:
+                self._filter_request(path, url.query)
             return
         if path == "/api/stage9" or path.startswith("/api/stage9/"):
             self._stage9_request(path, url.query)
@@ -266,6 +286,85 @@ class Handler(BaseHTTPRequestHandler):
                 self._file(file)
                 return
         raise ClientError(404, "요청한 주소를 찾을 수 없습니다.")
+
+    def _storage_busy(self, *, wait=True):
+        if not self.server.storage_lock.acquire(blocking=wait):
+            return ["저장 위치 요청 처리 중"]
+        try:
+            requests = list(self.server.submissions)
+            filters = self.server.filter_requests
+        finally:
+            self.server.storage_lock.release()
+        return list(dict.fromkeys([*self.store.storage_busy(self.cluster, filters, wait=wait), *requests]))
+
+    @contextmanager
+    def _submitting(self):
+        label = None
+        if self.storage and self.command == "POST":
+            path = urlsplit(self.path).path
+            for prefix, name in (("/api/cluster/transfers", "자료 전송"), ("/api/cluster/jobs", "원격 작업"),
+                                 ("/api/cluster/cache/settings", "캐시 정리"), ("/api/cluster/cache/remove", "캐시 정리"),
+                                 ("/api/cluster/import", "자료 가져오기"), ("/api/cluster/import/remove", "자료 가져오기"),
+                                 ("/api/jobs", "생성 작업"), ("/api/uploads", "궤적 업로드"),
+                                 ("/api/batches", "일괄 생성"), ("/api/stage9/jobs", "학습 작업"),
+                                 ("/api/stage9/groups", "학습 그룹"), ("/api/experiments", "필터 분석"),
+                                 ("/api/collections", "데이터셋 묶음")):
+                if path == prefix or path.startswith(prefix + "/") and path.endswith(("/resume", "/retry")):
+                    label = name
+                    break
+        if label is None:
+            yield
+            return
+        with self.server.storage_lock:
+            if self.server.restarting and not path.startswith("/api/cluster/"):
+                raise ClientError(409, "앱이 다시 시작되는 중입니다.")
+            self.server.submissions[label] += 1
+        try:
+            yield
+        finally:
+            with self.server.storage_lock:
+                self.server.submissions[label] -= 1
+                if self.server.submissions[label] == 0:
+                    del self.server.submissions[label]
+
+    def _storage_request(self, path):
+        if self.storage is None:
+            raise ClientError(404, "저장 위치 설정을 열 수 없습니다.")
+        restart = ("launcher" if os.environ.get("ORBIT_STUDIO_INSTALL_ROOT") else
+                   "systemd" if os.environ.get("INVOCATION_ID") else None)
+        if self.command in ("GET", "HEAD") and path == "/api/storage":
+            busy = self._storage_busy(wait=False)
+            return self._json(200, dict(self.storage.status(), busy=busy, restart=restart))
+        if self.command != "POST":
+            raise ClientError(405, "이 저장 위치 요청 방식을 사용할 수 없습니다.")
+        if self.headers.get("Origin", "").lower() != "http://" + self.headers["Host"].lower():
+            raise ClientError(403, "저장 위치는 현재 열려 있는 Orbit Studio에서 변경하세요.")
+        body = self._json_object()
+        if path in ("/api/restart", "/api/storage/cancel") and body:
+            raise ClientError(400, "빈 JSON 객체를 보내세요.")
+        if path == "/api/storage/plan":
+            return self._json(200, self.storage.plan(body))
+        with self.server.storage_lock:
+            if self.server.restarting:
+                raise ClientError(409, "앱이 다시 시작되는 중입니다.")
+            busy = self._storage_busy()
+            if busy and path != "/api/storage/cancel":
+                return self._json(409, {"error": "남은 작업이 있습니다.", "busy": busy})
+            if path == "/api/restart":
+                if not restart:
+                    raise ClientError(409, "앱을 닫고 다시 시작하면 옮깁니다.")
+                self.server.restarting = True
+                if self.cluster:
+                    with self.cluster.requests:
+                        self.cluster.closing = True
+                try:
+                    self._json(202, {"restart": restart})
+                    self.wfile.flush()
+                finally:
+                    self.server.shutdown()
+                return
+            result = self.storage.save(body) if path == "/api/storage" else self.storage.cancel()
+            self._json(200, dict(result, busy=busy, restart=restart))
 
     def _update_request(self, path):
         if self.command in ("HEAD", "GET") and path == "/api/updates":
@@ -577,7 +676,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            self._route()
+            with self._submitting():
+                self._route()
         except ClientError as exc:
             self._json(exc.status, {"error": str(exc)})
         except CollectionConflictError as exc:
@@ -601,6 +701,13 @@ class _AppServer(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second program bind the same port and receive its connections.
     allow_reuse_address = os.name != "nt"
 
+    def __init__(self, *args, **kwargs):
+        self.restarting = False
+        self.storage_lock = RLock()
+        self.filter_requests = 0
+        self.submissions = Counter()
+        super().__init__(*args, **kwargs)
+
 
 def main():
     parser = argparse.ArgumentParser(description="BEE-1012 시나리오 데이터 생성 웹앱")
@@ -618,50 +725,61 @@ def main():
             resources = ResourceLedger.from_environment()
     except ValueError as exc:
         parser.error(str(exc))
-    # Reserve the local port before a new instance touches persistent job history.
-    with _AppServer(("127.0.0.1", args.port), Handler, bind_and_activate=False) as server:
-        server.server_bind()
-        server.server_activate()
-        startup = None
-        if settings.enabled:
-            from .cluster.ownership import Startup
-            startup = Startup()
-        with own_storage(args.data_dir):
-            if startup:
+    from .storage import StorageSettings, StorageStartupError
+    server = _AppServer(("127.0.0.1", args.port), Handler, bind_and_activate=False)
+    try:
+        with server, ExitStack() as cleanup:
+            server.server_bind()
+            server.server_activate()
+            try:
+                cleanup.enter_context(own_storage(args.data_dir))
+                storage = StorageSettings(args.data_dir.resolve())
+                cleanup.callback(storage.close)
+                layout = storage.start()
+            except StorageStartupError as exc:
+                print(exc, file=sys.stderr)
+                return 1
+            except OSError as exc:
+                print(f"저장 위치를 준비할 수 없습니다: {exc.filename or args.data_dir}", file=sys.stderr)
+                return 1
+            set_layout(layout)
+            if settings.enabled and any((layout.generation, layout.training, layout.analysis)):
+                settings = read_cluster_settings(args.data_dir)
+            startup = cluster = None
+            if settings.enabled:
+                from .cluster.ownership import Startup
+                startup = Startup()
                 startup.mark("storage_lock")
                 startup.check_storage(args.data_dir, keys_available=settings.key_dir is not None)
-                store = RunStore(args.data_dir, start=False, resources=resources)
+                store = RunStore(args.data_dir, start=False, resources=resources, layout=layout)
                 store.startup = startup
                 startup.mark("run_store")
             else:
-                store = RunStore(args.data_dir)
+                store = RunStore(args.data_dir, layout=layout)
+            cleanup.callback(store.close)
             updates = ReleaseUpdates(os.environ.get("ORBIT_STUDIO_INSTALL_ROOT"))
-            cluster = None
             if settings.enabled:
                 from .cluster.web import LocalCluster
                 cluster = LocalCluster(settings, store, server.server_port)
+                cleanup.callback(cluster.close)
+                cleanup.callback(startup.close)
                 startup.start(store, cluster.runtime)
             tle_sync = DailyTleSync()
+            cleanup.callback(tle_sync.close)
             server.RequestHandlerClass = partial(Handler, store=store, updates=updates, cluster=cluster,
-                                                 tle_sync=tle_sync)
+                                                 tle_sync=tle_sync, storage=storage)
             print(f"Orbit Studio: http://127.0.0.1:{server.server_port}/", flush=True)
+            tle_sync.start()
             try:
-                tle_sync.start()
                 server.serve_forever()
             except KeyboardInterrupt:
                 pass
-            finally:
-                try:
-                    try:
-                        tle_sync.close()
-                    finally:
-                        if startup:
-                            startup.close()
-                        if cluster:
-                            cluster.close()
-                finally:
-                    store.close()
+    except Exception:
+        if not server.restarting:
+            raise
+        print("다시 시작을 준비하며 일부 자원을 정리하지 못했습니다.", flush=True)
+    return 75 if server.restarting else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

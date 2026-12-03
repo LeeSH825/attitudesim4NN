@@ -202,7 +202,10 @@ k.CreateFileW.argtypes=[w.LPCWSTR,w.DWORD,w.DWORD,w.LPVOID,w.DWORD,w.DWORD,w.HAN
 h=k.CreateFileW(sys.argv[1],0x80000000,0,None,3,0,None)
 if h==w.HANDLE(-1).value: raise ctypes.WinError(ctypes.get_last_error())
 print("locked",flush=True)
-time.sleep(float(sys.argv[2]))
+if sys.argv[2] == "hold":
+    sys.stdin.buffer.read(1)
+else:
+    time.sleep(float(sys.argv[2]))
 """
         from stage2_web import jobs
         publish = jobs._publish_output
@@ -212,14 +215,15 @@ time.sleep(float(sys.argv[2]))
 
             def locked(source, target):
                 p = subprocess.Popen([sys.executable, "-B", "-c", kernel_script, str(source / "job.json"),
-                                      str(duration)], stdout=subprocess.PIPE, cwd=PROJECT)
+                                      "hold" if duration > 10 else str(duration)],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=PROJECT)
                 processes.append(p)
                 try:
                     self.assertEqual(read_line(p.stdout, 8).strip(), b"locked")
                     publish(source, target)
                 finally:
-                    if p.poll() is None:
-                        p.kill()
+                    # EOF reaches the interpreter holding the handle, including through a venv launcher.
+                    p.stdin.close()
                     p.wait(timeout=5)
                     p.stdout.close()
 

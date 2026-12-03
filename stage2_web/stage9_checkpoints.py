@@ -11,13 +11,22 @@ from pathlib import Path
 from pickle import UnpicklingError
 
 from srcs.datasets.windows import profile_filename
-from srcs.configs.paths import STATE_ROOT
+from srcs.configs.paths import current_layout
 from srcs.training.options import checkpoint_options, diagnostic_reason, nondefault_options
 
-from .filter_data import PROJECT_DATASETS, SAMPLES
+from .filter_data import local_datasets
 
 
-RUNS = STATE_ROOT / "runs"
+def runs_root():
+    return globals().get("RUNS") or current_layout().runs
+
+
+def __getattr__(name):
+    if name == "RUNS":
+        return current_layout().runs
+    raise AttributeError(name)
+
+
 INJECTION_LABELS = {"film": "FiLM", "shift": "이동만", "gain_scale": "이득 배율", "attention": "어텐션"}
 
 
@@ -72,7 +81,7 @@ def _run_folder(identifier):
     parts = identifier.split("/")
     for part in parts:
         profile_filename(part)  # 빈 성분, .., 드라이브 문자와 Windows 장치명 등을 거부한다.
-    path = RUNS.joinpath(*parts)
+    path = runs_root().joinpath(*parts)
     if path.resolve() != path or not path.is_dir():
         raise ValueError("저장된 학습 실행을 찾을 수 없습니다.")
     return path
@@ -113,7 +122,7 @@ def _training_width(config, folder):
             raise ValueError("학습 창 길이가 올바르지 않습니다.")
         return width
     # 초기 실행에는 창 길이가 없었다. 같은 원본 manifest 또는 한 묶음 전체의 실제 기록을 사용한다.
-    for root in (*PROJECT_DATASETS.values(), *SAMPLES.values()):
+    for root in local_datasets().values():
         try:
             path = root / "manifest.json"
             digest, width = _manifest_width(path, _signature(path))
@@ -193,7 +202,7 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         pretrain_updates=cfg["pretrain_updates"] if sensor_nn else 0, selected_step=selected,
         best_round=best_round, checkpoint_sha256=digest, manifest_sha256=cfg["dataset"]["manifest_sha256"],
         split_sha256=cfg["dataset"]["split_sha256"], training_source=cfg.get("training_source"),
-        verified_folder=None if folder == RUNS / identifier else folder,
+        verified_folder=None if folder == runs_root() / identifier else folder,
         options=nondefault_options(options, features=features),
     )
 
@@ -241,12 +250,12 @@ def stage9_asset(store, asset_id, expected_sha256):
 
 def stage9_catalog():
     runs, errors = [], []
-    for root, dirs, files in os.walk(RUNS):
+    for root, dirs, files in os.walk(runs_root()):
         folder = Path(root)
         dirs[:] = sorted(d for d in dirs if (folder / d).resolve() == folder / d)
         if "config.json" not in files or not {"best.pt", "pretrain_selected.pt"}.intersection(files):
             continue
-        identifier = folder.relative_to(RUNS).as_posix()
+        identifier = folder.relative_to(runs_root()).as_posix()
         if identifier.startswith("web_stage9/") and "web_result.json" not in files:
             continue
         try:

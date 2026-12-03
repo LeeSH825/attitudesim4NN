@@ -9,10 +9,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
 from orbit_update import launcher
+from checks.stage0_runtime import safe_state
 
 
 BASELINE = "v1.0.0"
@@ -131,6 +132,52 @@ class ReleaseLauncherTests(unittest.TestCase):
             self.assertEqual((self.state / name).read_bytes(), contents)
         self.assertEqual((self.state / "runs/baseline/best.pt").read_bytes(), b"baseline model")
         self.assertTrue((self.root / "versions" / BASELINE / "my_filter/release.json").is_file())
+
+    def test_restart_reapplies_pending_and_opens_authenticated_tab(self):
+        safe_state(self.root)
+        self.install()
+        app = self.root / "versions" / BASELINE / "my_filter"
+        fake = """
+import os, secrets, sys, time
+from pathlib import Path
+state = Path(os.environ["ORBIT_STUDIO_STATE_DIR"])
+first = state / "first-start"
+if not first.exists():
+    first.touch()
+    sys.exit(75)
+keys = Path(os.environ["ORBIT_STUDIO_CLUSTER_KEY_DIR"])
+keys.mkdir()
+link = "http://127.0.0.1:49124/#cluster/login/" + secrets.token_urlsafe(32)
+(keys / "operator-login.txt").write_text(link, encoding="ascii")
+deadline = time.monotonic() + 15
+while not (state / "opened").exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+sys.exit(0 if (state / "opened").exists() else 1)
+"""
+        (app / "stage2_web/__main__.py").write_text(fake, encoding="utf-8")
+        keys = safe_state(self.state / "fixture-keys")
+        target = keys / "operator-login.txt"
+        opener = MagicMock()
+        def reply(*args, **kwargs):
+            if not target.is_file():
+                raise OSError("waiting")
+            result = MagicMock()
+            result.__enter__.return_value.status = 200
+            return result
+        opener.open.side_effect = reply
+        accepted = []
+        def open_tab(url):
+            accepted.append(target.is_file() and url == target.read_text(encoding="ascii"))
+            (self.state / "opened").touch()
+        with patch.dict(os.environ, ORBIT_STUDIO_CLUSTER_KEY_DIR=str(keys), ORBIT_STUDIO_CLUSTER_MODE="on"), \
+                patch.object(launcher.deployment, "network_status", return_value={"enabled": True, "role": "agent"}), \
+                patch.object(launcher, "build_opener", return_value=opener), \
+                patch.object(launcher, "_apply_pending", wraps=launcher._apply_pending) as apply, \
+                patch.object(launcher.webbrowser, "open", side_effect=open_tab), \
+                patch.object(sys, "argv", ["start.py", "--port", "49124"]):
+            self.assertEqual(launcher.main(self.root), 0)
+        self.assertEqual(apply.call_count, 2)
+        self.assertEqual(accepted, [True])
 
     def test_failed_dependency_install_keeps_working_version_and_retries(self):
         self.install()

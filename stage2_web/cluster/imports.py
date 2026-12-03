@@ -46,6 +46,7 @@ def _save(runtime, asset_id, kind, **fields):
 
 
 def _collection(runtime, asset_id, root, info, dependencies):
+    from srcs.configs.paths import layout_for
     from srcs.datasets.collection_store import read_version
     from ..runs import write_json
     from .cache_validation import collection_document
@@ -54,7 +55,7 @@ def _collection(runtime, asset_id, root, info, dependencies):
     doc = collection_document(root, origin)
     local = local_collection_id(asset_id)
     try:
-        return read_version(runtime.store.folder, local)["id"]
+        return read_version(layout_for(runtime.store), local)["id"]
     except (FileNotFoundError, ValueError):
         pass
     # The list pages sort and show these fields for every collection; check them before writing.
@@ -71,7 +72,7 @@ def _collection(runtime, asset_id, root, info, dependencies):
                 "groups": [dict(g, dataset_ids=[ids[k] for k in g["dataset_ids"]]) for g in doc["groups"]],
                 "assignments": {ids[k]: split for k, split in doc["assignments"].items()},
                 "source_asset_id": asset_id}
-    folder = runtime.store.folder.resolve() / "collections" / local
+    folder = layout_for(runtime.store).collections / local
     folder.mkdir(parents=True, exist_ok=True)
     write_json(folder / "manifest.json", imported)
     from ..runs import inventory_changed
@@ -81,11 +82,11 @@ def _collection(runtime, asset_id, root, info, dependencies):
 
 def _model(asset_id, root, info):
     from ..jobs import _publish_output
-    from ..stage9_checkpoints import RUNS, get_stage9_run, inspect_checkpoint
+    from ..stage9_checkpoints import get_stage9_run, inspect_checkpoint, runs_root
 
     origin = info["origin"]
     identifier = local_run_id(asset_id)
-    target = RUNS / identifier
+    target = runs_root() / identifier
     if not target.is_dir():
         inspect_checkpoint(root, identifier=origin["run_id"], web=origin["web"], expected_sha256=origin["sha256"])
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -188,7 +189,8 @@ def remove(runtime, body):
     if row is None:
         raise ClusterError("unknown_asset", 404)
     if row["kind"] == "collection" and row["local_id"]:
-        folder = runtime.store.folder.resolve() / "collections" / row["local_id"]
+        from srcs.configs.paths import layout_for
+        folder = layout_for(runtime.store).collections / row["local_id"]
         if folder.parent.name == "collections" and (folder / "manifest.json").is_file():
             shutil.rmtree(folder)
             from ..runs import inventory_changed

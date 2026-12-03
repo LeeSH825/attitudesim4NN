@@ -666,6 +666,8 @@ def off_forms(browser, config, *, observations=None):
         expect(page.get_by_label("실행 위치")).to_have_count(0)
         if observations is not None:
             expect(page.locator("#cluster-link")).to_be_visible(visible=config["enabled"])
+            # The TLE address is fetched separately. Compare the two complete forms after both are editable.
+            expect(page.locator("#tle-server-url")).to_be_enabled()
             # Generation keeps its submit panel outside the editor form.
             observations.append((page.locator("#editor").evaluate("form => form.outerHTML"),
                                  page.locator("#run").evaluate("button => button.parentElement.outerHTML")))

@@ -5,7 +5,7 @@ import math
 import os
 from pathlib import Path
 
-from srcs.configs.paths import PROJECT_ROOT, RUNTIME_DIR, STATE_ROOT
+from srcs.configs.paths import PROJECT_ROOT, RUNTIME_DIR, STATE_ROOT, current_layout
 
 from .membership import in_network
 
@@ -40,6 +40,8 @@ def read_cluster_settings(data_dir=None) -> ClusterSettings:
     if path is not None and data_dir is not None:
         protected = [PROJECT_ROOT, Path(data_dir), STATE_ROOT / "data", STATE_ROOT / "runs",
                      STATE_ROOT / "runtime", RUNTIME_DIR]
+        layout = current_layout()
+        protected.extend(p for p in (layout.generation, layout.training, layout.analysis) if p is not None)
         if not path.is_absolute() or resolved != path or any(
             resolved.is_relative_to(p.resolve()) or p.resolve().is_relative_to(resolved) for p in protected
         ):

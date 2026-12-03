@@ -45,12 +45,13 @@ def check_workflow():
                  "checks.test_stage3_transfer_logic checks.test_stage3_transfer_e2e",
                  "checks.test_stage4_jobs_logic checks.test_stage4_generation checks.test_stage4_jobs_e2e checks.test_stage4_ownership_e2e",
                  "checks.test_stage6_operations_logic checks.test_stage6_preflight_logic checks.test_stage6_restore_logic checks.test_stage6_results_logic",
+                 "checks.test_storage_layout checks.test_storage_move checks.test_storage_web checks.test_storage_cluster",
                  "checks.test_stage8_single_mode_logic", "checks.test_stage5_training_logic", "checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41"],
         "http-regression": ["checks.stage0_ci support-data", "checks.prepare_http_sample",
                             "checks.test_experiment_routes checks.test_web_stage3"],
-        "browser": ["playwright install chromium","checks.stage0_ci support-data","checks.test_stage8_browser_e2e", "checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic",
+        "browser": ["playwright install chromium","checks.stage0_ci support-data","checks.test_storage_browser checks.test_stage8_browser_e2e", "checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic",
                     "checks.test_training_forms_browser"],
-        "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage8_single_mode_e2e", "checks.test_stage5_training_e2e",
+        "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage8_single_mode_e2e", "checks.test_storage_e2e", "checks.test_stage5_training_e2e",
                           "checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e"],
         "training-options": ["checks.stage0_ci base-copies", "checks.stage0_ci support-data", *TRAINING_OPTION_MODULES],
     }
@@ -74,7 +75,8 @@ def check_workflow():
             expected = [manager, "pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu",
                         "pip install -r requirements.txt PyYAML==6.0.3", "checks.stage0_ci workflow",
                         "checks.test_dev_stage_labels", "checks.test_tle_server_settings",
-                        "checks.stage0_ci support-data", "checks.test_stage8_single_mode_logic", "checks.stage0_ci base-copies",
+                        "checks.stage0_ci support-data", "checks.test_storage_layout checks.test_storage_move checks.test_storage_web checks.test_storage_cluster",
+                        "checks.test_stage8_single_mode_logic", "checks.stage0_ci base-copies",
                         "checks.stage7_linux_lane --set ci --require-systemd --report",
                         commands["fast"][-1]]
         else:

@@ -463,10 +463,8 @@ class TransferManager:
                     with db.transaction(self.path, write=False) as conn:
                         row = conn.execute("""SELECT total_bytes-received_bytes FROM transfer_assets
                             WHERE asset_id=?""", (asset,)).fetchone()
-                    with self.condition:
-                        other = sum(n for a, n in self.reservations.items() if a != asset)
-                        fields.update(required_bytes=max(0, row[0]),
-                                      available_bytes=max(0, self.cache.available() - other))
+                    fields.update(required_bytes=max(0, row[0]),
+                                  available_bytes=self.available(item["kind"], exclude=asset))
                 member = getattr(error, "member_id", None)
                 if member:
                     fields["member_id"] = member
@@ -583,18 +581,30 @@ class TransferManager:
             check_limits(manifest)
             return wire, manifest
 
-    def _reserve(self, asset, required):
+    def _reserve(self, asset, required, kind="dataset"):
         with self.condition:
-            if required > self.available():
-                self.cache.trim(required + sum(self.reservations.values()))
-            available = self.available()
+            root = self.cache.root_for(kind)
+            if required > self.available(kind):
+                reserved = sum(n for other, n in self.reservations.values() if other == root)
+                self.cache.trim(required + reserved, kind)
+            available = self.available(kind)
             if required > available:
                 raise ClusterError("insufficient_space", 409, required_bytes=required, available_bytes=available)
-            self.reservations[asset] = required
+            self.reservations[asset] = (root, required)
 
-    def available(self):
+    def available(self, kind=None, *, exclude=None):
+        from .cache import DISK_RESERVE
+        import shutil
         with self.condition:
-            return max(0, self.cache.available() - sum(self.reservations.values()))
+            if kind is None:
+                return min(self.available(k, exclude=exclude) for k in ("dataset", "training_result"))
+            root = self.cache.root_for(kind)
+            reserved = [(r, n) for asset, (r, n) in self.reservations.items() if asset != exclude]
+            volume = root.stat().st_dev
+            same_root = sum(n for r, n in reserved if r == root)
+            same_disk = sum(n for r, n in reserved if r.stat().st_dev == volume)
+            return max(0, min(self.cache.available(kind) - same_root,
+                              shutil.disk_usage(root).free - DISK_RESERVE - same_disk))
 
     def _download(self, item):
         from .cache_validation import MAX_BYTES, MAX_FILES
@@ -613,7 +623,7 @@ class TransferManager:
             progress = conn.execute("SELECT COALESCE(sum(completed),0) FROM transfer_files WHERE asset_id=?",
                                     (asset,)).fetchone()[0]
             ready = conn.execute("SELECT publish_ready FROM transfer_assets WHERE asset_id=?", (asset,)).fetchone()[0]
-        self._reserve(asset, max(0, item["bytes"] - progress))
+        self._reserve(asset, max(0, item["bytes"] - progress), item["kind"])
         wire, manifest = self._manifest(item)
         if not ready:
             with db.transaction(self.path, write=False) as conn:
@@ -621,7 +631,7 @@ class TransferManager:
                     "SELECT * FROM transfer_files WHERE asset_id=?", (asset,))}
             files = []
             for i, spec in enumerate(manifest["files"]):
-                path = self.cache.file_path(asset, i)
+                path = self.cache.file_path(asset, i, item["kind"])
                 prev = progress.get(i)
                 offset = 0
                 if prev and prev["etag"] == spec["sha256"] and path.is_file():
@@ -630,7 +640,7 @@ class TransferManager:
                 files.append((i, spec, path, offset, done))
             with self.condition:
                 self.reservations.pop(asset, None)
-                self._reserve(asset, sum(s["bytes"] - offset for _,s,_,offset,_ in files))
+                self._reserve(asset, sum(s["bytes"] - offset for _,s,_,offset,_ in files), item["kind"])
             self._mark(asset, "downloading", received_bytes=sum(r[3] for r in files),
                        available_bytes=None, required_bytes=None)
             self._download_files(item, [entry[:4] for entry in files if not entry[4]])

@@ -2,10 +2,12 @@
 
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 
+from srcs.configs.paths import RUNTIME_DIR, STATE_ROOT, StorageLayout, current_layout, layout_for, storage_layout
 from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
@@ -14,6 +16,7 @@ from stage2_web.collections import get_collection
 from stage2_web.experiments import _OfflineSources
 from stage2_web.filter_data import open_dataset
 from stage2_web.stage9_sources import training_source
+from stage2_web.storage import validate_active
 
 
 def _read(path):
@@ -31,6 +34,20 @@ def check_destination(output, *sources):
     return output
 
 
+def comparison_layout(runtime):
+    runtime = Path(runtime).resolve()
+    if os.environ.get("ORBIT_STUDIO_WORKER_LAYOUT"):
+        inherited = current_layout()
+        if inherited.runtime == runtime:
+            return inherited
+        return storage_layout(runtime, state=inherited.state)
+    if runtime == RUNTIME_DIR:
+        return validate_active(STATE_ROOT, runtime)
+    if runtime == runtime.parent / "runtime" and (runtime.parent / "settings" / "storage.json").is_file():
+        return validate_active(runtime.parent, runtime)
+    return storage_layout(runtime)
+
+
 def _local_collection(store, key, digest):
     if key is None and not digest:
         raise ValueError("묶음 ID 또는 실행에 기록된 묶음 지문이 필요합니다.")
@@ -39,7 +56,7 @@ def _local_collection(store, key, digest):
         if digest and fingerprint([doc["id"], doc["preview_token"]]) != digest:
             raise ValueError("선택한 묶음과 실행의 학습 데이터 지문이 다릅니다.")
         return doc
-    for path in sorted((store.folder / "collections").glob("*/manifest.json")):
+    for path in sorted(layout_for(store).collections.glob("*/manifest.json")):
         try:
             doc = get_collection(store, path.parent.name)
         except FileNotFoundError:
@@ -115,7 +132,8 @@ def evaluation_source(runtime, output, *, config=None, collection=None, dataset=
     recorded = config.get("training_source") or {}
     if recorded and (not isinstance(recorded, dict) or recorded.get("kind") not in ("dataset", "collection")):
         raise ValueError("학습 실행의 데이터 종류는 dataset 또는 collection이어야 합니다.")
-    output = check_destination(output, runtime, dataset)
+    layout = runtime if isinstance(runtime, StorageLayout) else comparison_layout(runtime)
+    output = check_destination(output, layout.runtime, layout.generation, dataset)
     output.mkdir(parents=True, exist_ok=True)
     folder = output / "input"
     if dataset is not None:
@@ -150,7 +168,7 @@ def evaluation_source(runtime, output, *, config=None, collection=None, dataset=
     else:
         if recorded.get("kind") == "dataset" or (config and not recorded):
             raise ValueError("고정 분할 학습 실행에는 --dataset으로 원본 폴더를 지정하세요.")
-        store = _OfflineSources(runtime)
+        store = _OfflineSources(layout.runtime, layout)
         doc = _local_collection(store, collection, recorded.get("fingerprint"))
         members = {m["id"]: m for m in doc["members"] if m["split"] in ("TRAIN", "VALID")}
         groups = {key: g["id"] for g in doc["groups"] for key in g["dataset_ids"]}

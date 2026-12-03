@@ -28,17 +28,19 @@ CHUNK = 64 * 1024
 
 
 def _plain(inventory, path):
-    inventory._key(path)
-    top = inventory.store.folder if path.is_relative_to(inventory.store.folder) else inventory.state_root
-    current = path
-    while True:
+    if path.parent == path:
+        raise ValueError("unsupported_path")
+    _, top = inventory._named_root(path)
+    if not path.is_relative_to(top):
+        raise ValueError("unsupported_path")
+    for current in (path, *path.parents):
         attrs = current.lstat()
         if (stat.S_ISLNK(attrs.st_mode)
                 or getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise ClusterError("asset_changed", 409)
         if current == top:
             return path
-        current = current.parent
+    raise ValueError("unsupported_path")
 
 
 def _item(inventory, aid):
@@ -63,7 +65,7 @@ def _source(inventory, item, aid, service=None):
     if item["kind"] in {"trajectory", "collection", "generation", "training_curve"} and not re.fullmatch("[0-9a-f]{32}", key):
         raise ClusterError("unknown_asset", 404)
     root = (_dataset_path(inventory, key) if item["kind"] == "dataset" else
-            inventory.store.folder / "collections" / key)
+            inventory.layout.collections / key)
     if item["kind"] == "trajectory":
         root = inventory.store.uploads
     elif item["kind"] == "generation":
@@ -72,7 +74,7 @@ def _source(inventory, item, aid, service=None):
         root = inventory.exports / "training_curve" / key
     elif item["kind"] == "training":
         from .artifacts import model_run_id
-        root = inventory.state_root / "runs" / model_run_id(item)
+        root = inventory.layout.runs / model_run_id(item)
     path = _plain(inventory, inventory.exports / "manifests" / (aid + ".json"))
     def read_manifest():
         with _pinned(path) as stream:

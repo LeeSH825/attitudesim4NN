@@ -9,7 +9,7 @@ import re
 import shutil
 import sys
 
-from srcs.configs.paths import STATE_ROOT
+from srcs.configs.paths import layout_for
 
 
 def _reference_data():
@@ -121,7 +121,10 @@ def collect(store, training):
     generating = store.generation_busy()
     busy = getattr(training, "training_busy", None)
     training_now = busy() if busy else any(r["status"] in ("queued", "running") for r in training.list())
-    volume = next(p for p in (STATE_ROOT, *STATE_ROOT.parents) if p.exists())
+    layout = layout_for(store)
+    volumes = {next(p for p in (root, *root.parents) if p.exists())
+               for root in (layout.jobs, layout.runs)}
+    free = min(shutil.disk_usage(volume).free for volume in volumes)
     return {
         "protocol_version": 1, "app_version": _version(),
         "job_kinds": ["generate", "generate_batch", "train_single", "train_group"],
@@ -130,5 +133,5 @@ def collect(store, training):
         **({"resources": store.resources.heartbeat()} if getattr(store, "resources", None) else {}),
         "cpu_count": psutil.cpu_count() or 1, "cpu_percent": psutil.cpu_percent(),
         "memory_available": psutil.virtual_memory().available,
-        "disk_free": shutil.disk_usage(volume).free, "reference_data": _reference_data(),
+        "disk_free": free, "reference_data": _reference_data(),
     }
