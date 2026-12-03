@@ -7,6 +7,7 @@ from importlib.metadata import version
 import json
 from pathlib import Path
 from platform import python_version
+from time import sleep
 
 import numpy as np
 
@@ -59,6 +60,16 @@ def _publish_file(staged, destination):
     with destination.open("xb"):
         pass
     try:
+        # On Windows another process (a real-time scanner, say) briefly holding either new file
+        # makes the swap fail with WinError 5/32/33. Only those refusals wait, about 10 s in total.
+        for delay in (0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 4.0):
+            try:
+                staged.replace(destination)
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                sleep(delay)
         staged.replace(destination)
     except BaseException:
         destination.unlink()

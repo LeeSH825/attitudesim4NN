@@ -208,6 +208,114 @@ class DatasetPublishCases(unittest.TestCase):
                 self.assertEqual((1, []), (staged.calls, waits))
 
 
+class EnvironmentPublishCases(unittest.TestCase):
+    """environment.npz and run.json move from .writing onto a reserved name in the run folder."""
+
+    def setUp(self):
+        safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
+        temp = TemporaryDirectory(dir=os.environ["TEMP"])
+        self.addCleanup(temp.cleanup)
+        self.base = safe_state(Path(temp.name))
+
+    refusal = staticmethod(DatasetPublishCases.refusal)
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing mode")
+    def test_move_waits_for_a_reader_of_the_staged_file(self):
+        from threading import Timer
+        from srcs.recording import run_output
+
+        staged = self.base / ".writing" / "environment.npz"
+        staged.parent.mkdir()
+        staged.write_bytes(b"data")
+        reader = staged.open("rb")  # A scanner holding the fresh file blocks the move.
+        timer = Timer(0.3, reader.close)
+        timer.start()
+        try:
+            run_output._publish_file(staged, self.base / staged.name)
+        finally:
+            timer.cancel()
+            reader.close()
+        self.assertFalse(staged.exists())
+        self.assertEqual(b"data", (self.base / staged.name).read_bytes())
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing mode")
+    def test_move_waits_for_a_reader_of_the_reserved_name(self):
+        # The app's batches stopped with WinError 5 when the empty reserved file was being read.
+        from threading import Timer
+        from srcs.recording import run_output
+
+        real_open, timers = Path.open, []
+
+        def reserve_and_read(path, mode="r", *args, **kwargs):
+            stream = real_open(path, mode, *args, **kwargs)
+            if mode == "xb":
+                reader = real_open(path, "rb")
+                timers.append((Timer(0.3, reader.close), reader))
+                timers[-1][0].start()
+            return stream
+
+        staged = self.base / ".writing" / "run.json"
+        staged.parent.mkdir()
+        staged.write_bytes(b"{}")
+        try:
+            with patch.object(Path, "open", reserve_and_read):
+                run_output._publish_file(staged, self.base / staged.name)
+        finally:
+            for timer, reader in timers:
+                timer.cancel()
+                reader.close()
+        self.assertEqual(1, len(timers))
+        self.assertEqual(b"{}", (self.base / staged.name).read_bytes())
+
+    def test_move_retries_only_sharing_refusals_and_frees_the_name(self):
+        from srcs.recording import run_output
+
+        class Staged:
+            def __init__(self, *errors):
+                self.errors, self.calls = list(errors), 0
+
+            def replace(self, destination):
+                self.calls += 1
+                if self.errors:
+                    raise self.errors.pop(0)
+
+        waits = []
+        destination = self.base / "run.json"
+        with patch.object(run_output, "sleep", side_effect=waits.append):
+            staged = Staged(self.refusal(32), self.refusal(5))
+            run_output._publish_file(staged, destination)
+            self.assertEqual((3, [0.1, 0.2]), (staged.calls, waits))
+            destination.unlink()
+            for staged, calls, waited in ((Staged(*[self.refusal(5)] * 8), 8, 9.0), (Staged(self.refusal(None)), 1, 0)):
+                waits.clear()
+                with self.assertRaises(PermissionError):
+                    run_output._publish_file(staged, destination)
+                self.assertEqual((calls, calls - 1), (staged.calls, len(waits)))
+                self.assertGreaterEqual(sum(waits), waited)
+                self.assertFalse(destination.exists())
+
+    def test_environment_run_survives_a_refused_move(self):
+        import numpy as np
+        from srcs.recording import run_output
+
+        real_replace = Path.replace
+        refused = []
+
+        def replace_once_refused(source, target):
+            if not refused:
+                refused.append(Path(source).name)
+                raise self.refusal(5)
+            return real_replace(source, target)
+
+        env = {"t_s": np.arange(3.0), "r_I_m": np.ones((3, 3)), "v_I_m_s": np.zeros((3, 3))}
+        with patch.object(Path, "replace", replace_once_refused):
+            folder = run_output.save_environment_run(self.base / "env", {"epoch_utc_iso": "2026-01-01T00:00:00"}, env)
+        self.assertEqual(["environment.npz"], refused)
+        self.assertEqual(["environment.npz", "run.json"], sorted(path.name for path in folder.iterdir()))
+        with np.load(folder / "environment.npz") as saved:
+            self.assertEqual([0.0, 1.0, 2.0], saved["t_s"].tolist())
+
+
 class MetadataWriteCases(unittest.TestCase):
     """write_json replaces an existing file, e.g. the empty config.json created by training start_run."""
 
