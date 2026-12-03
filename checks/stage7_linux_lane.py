@@ -19,6 +19,8 @@ from checks.stage7_test_units import NO_USER_MANAGER
 GROUPS = [
     ("batch-management", "test_batch_history test_batch_delete test_batch_web test_batch_scale_history", False),
     ("batch-browser", "test_batch_browser", True),
+    ("evaluation", "test_valid_evaluation test_remote_eval_jobs test_remote_eval_cluster test_remote_eval_protocol test_remote_eval_assemble", False),
+    ("evaluation-e2e", "test_remote_eval_e2e test_existing_model_evaluation test_remote_eval_browser", True),
     ("storage", "test_storage_layout test_storage_move test_storage_web test_storage_cluster", False),
     ("storage-e2e", "test_storage_e2e test_storage_browser", True),
     ("web", "test_stage9_groups test_web_publish test_release_web test_dev_stage_labels test_tle_server_settings "

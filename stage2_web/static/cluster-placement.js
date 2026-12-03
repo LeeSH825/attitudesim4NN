@@ -3,10 +3,10 @@
 window.ClusterPlacement = (() => {
   const mounted = new WeakMap();
   const local = "";
-  const reasons = {target_offline:"오프라인", target_incompatible:"버전 또는 작업 종류 비호환",
+  const reasons = {target_no_evaluation:"이 노드는 학습 뒤 평가를 지원하지 않습니다", target_offline:"오프라인", target_incompatible:"버전 또는 작업 종류 비호환",
     target_draining:"신규 접수 중지", target_busy:"작업 슬롯 사용 중", target_resources:"계산 자원 부족",
     target_not_permitted:"실행 권한 없음", target_session_conflict:"세션 충돌"};
-  const blocked = new Set(["target_not_permitted","target_incompatible","target_draining","target_session_conflict"]);
+  const blocked = new Set(["target_no_evaluation","target_not_permitted","target_incompatible","target_draining","target_session_conflict"]);
   const waiting = reason => reason && !blocked.has(reason) ? "지금은 대기합니다: " + (reasons[reason] || reason) : "";
   const budgets = {rounds:"라운드", pretrain_updates:"사전학습 갱신", passes:"TRAIN 반복", batch:"배치",
     threads:"CPU 스레드", cache_mib:"캐시(MiB)", warmup:"warmup", validate_every:"검증 간격"};
@@ -53,8 +53,9 @@ window.ClusterPlacement = (() => {
     }
     return roots.reduce((sum, id) => sum + visit(id), 0);
   }
-  function waitReason(node, kind) {
+  function waitReason(node, kind, evaluate = false) {
     if (!node?.permissions?.includes("execute")) return "target_not_permitted";
+    if (evaluate && !node.capabilities?.job_kinds?.includes("evaluate_valid")) return "target_no_evaluation";
     if (node.draining) return "target_draining";
     const caps = node.capabilities;
     if (node.duplicate_session) return "target_session_conflict";
@@ -127,20 +128,29 @@ window.ClusterPlacement = (() => {
       const [{nodes}, assets] = await Promise.all([api("nodes"), catalog()]);
       data.nodes = new Map(nodes.map(n => [n.node_id,n]));
       data.assets = assets;
-      for (const node of nodes) {
-        const reason = waitReason(node, kind);
-        if (node.node_id === current.node_id) {
-          if (waiting(reason)) select.firstElementChild.text = "이 PC · " + waiting(reason);
-          continue;
-        }
-        if (!node.permissions.includes("execute")) continue;
-        const option = new Option([nodeLabel(node), node.state === "online" ? "온라인" : "오프라인",
-          node.capabilities?.protocol_version == null ? "호환 미확인" :
-            node.compatible === false || !node.capabilities.job_kinds?.includes(kind) ? "비호환" : "호환",
-          node.draining ? "drain 켬" : "drain 끔", waiting(reason) || reasons[reason]].filter(Boolean).join(" · "),node.node_id);
-        option.disabled = blocked.has(reason);
+      const evaluate = submit.form?.elements.namedItem("evaluate_valid");
+      const targets = nodes.filter(n => n.node_id === data.self || n.permissions.includes("execute")).map(node => {
+        if (node.node_id === data.self) return [node, select.firstElementChild];
+        const option = new Option("", node.node_id);
         select.append(option);
+        return [node, option];
+      });
+      function updateTargets() {
+        for (const [node, option] of targets) {
+          const reason = waitReason(node, kind, evaluate?.checked);
+          if (node.node_id === data.self) {
+            option.text = ["이 PC", waiting(reason)].filter(Boolean).join(" · ");
+            continue;
+          }
+          option.text = [nodeLabel(node), node.state === "online" ? "온라인" : "오프라인",
+            node.capabilities?.protocol_version == null ? "호환 미확인" :
+              node.compatible === false || reason === "target_no_evaluation" || !node.capabilities.job_kinds?.includes(kind) ? "비호환" : "호환",
+            node.draining ? "drain 켬" : "drain 끔", waiting(reason) || reasons[reason]].filter(Boolean).join(" · ");
+          option.disabled = blocked.has(reason);
+        }
       }
+      updateTargets();
+      evaluate?.addEventListener("change", updateTargets);
     } catch (e) { panel.append(element("p",e.message)); }
   }
   async function sources(data, localSources) {
@@ -232,6 +242,7 @@ window.ClusterPlacement = (() => {
       const modeLabel = {joint:"연계 학습", frozen:"센서 고정", raw:"원시 센서", sensor:"센서 사전학습"};
       dialog.append(info("confirm-method","p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
         info("confirm-budget","p","학습 예산 · " + Object.keys(budgets).filter(k => k in params).map(k => budgets[k] + " " + (params[k] ?? "자동")).join(" · ")));
+      if (params.evaluate_valid) dialog.append(element("p","학습이 끝나면 VALID 전체 평가"));
       const showSensors = params.methods ? params.methods.some(method => method !== "c3") : params.mode !== "raw";
       if (params.methods) {
         dialog.append(info("confirm-options", "h3", `제출할 학습 묶음 ${plans.length}개`));
@@ -306,7 +317,7 @@ window.ClusterPlacement = (() => {
         data.kind.startsWith("train_") && window.Stage9Training?.loadOptionDefaults?.()]);
       data.assets = assets;
       data.nodes = new Map(nodes.map(n => [n.node_id,n]));
-      const reason = waitReason(data.nodes.get(target), data.kind);
+      const reason = waitReason(data.nodes.get(target), data.kind, request.evaluate_valid);
       if (blocked.has(reason)) throw new Error(reasons[reason]);
       const plan = await prepare(data, request, info, target);
       const plans = groups ? groups.map(group => {
@@ -317,5 +328,5 @@ window.ClusterPlacement = (() => {
     })().finally(() => { data.preparing = null; });
     return data.preparing;
   }
-  return {mount, sources, intercept, estimatedBytes, waitReason};
+  return {mount, sources, intercept, estimatedBytes, waitReason, catalog};
 })();

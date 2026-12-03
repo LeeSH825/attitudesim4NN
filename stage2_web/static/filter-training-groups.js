@@ -119,6 +119,7 @@ window.FilterTrainingGroups = (() => {
         ${numberField("passes","TRAIN 반복 횟수",1,1)}${numberField("rounds","기법당 실행 라운드","",1,"전체 일정")}
         ${numberField("warmup","연계 학습 warmup 라운드","",0,"자동 (최대 100)")}${numberField("validate_every","검증 간격 (라운드)",200,1)}
         ${numberField("threads","CPU 스레드",1,1)}${numberField("cache_mib","창 캐시 상한 (MiB)",1024,0)}</div></details>
+      <label class="exp-choice"><input type="checkbox" name="evaluate_valid" id="ft-evaluate" checked>학습이 끝나면 VALID 전체 평가</label>
       <p id="ft-plan" class="hint" role="status"></p><button class="button primary" type="submit" id="ft-start" disabled>선택한 필터 일괄 학습</button>
       <p class="history-notice error" id="ft-create-error" role="status"></p></section></form>`;
     let info, sourceRequest = 0, sending = false, lastSubmission;
@@ -266,6 +267,7 @@ window.FilterTrainingGroups = (() => {
       if (needsPreview && !payload.name && info.asset_id) payload.name = (info.alias?.display_name || info.label).slice(0, 100);
       for (const key of ["batch","threads","cache_mib","pretrain_updates","passes","rounds","warmup","validate_every"])
         if (!el(key).disabled) payload[key] = val(key);
+      if (el("evaluate").checked) payload.evaluate_valid = true;
       const signature = JSON.stringify([payload, placement.target?.value || ""]);
       if (lastSubmission?.signature !== signature) lastSubmission = {signature, id:Array.from(
         crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2,"0")).join("")};
@@ -297,12 +299,13 @@ window.FilterTrainingGroups = (() => {
       <div class="exp-table-scroll"><table class="exp-table"><thead><tr><th scope="col">기법</th><th scope="col">상태</th>
         <th scope="col">학습 기록</th></tr></thead><tbody id="ft-jobs"></tbody></table></div>
       <div class="dc-actions ft-actions"><a class="button" id="ft-compare" hidden>이 필터로 실험 비교</a>
-        <button type="button" class="button secondary" id="ft-cancel" hidden>남은 학습 중단</button></div></section>`;
+        <span id="ft-evaluations"></span><button type="button" class="button secondary" id="ft-cancel" hidden>남은 학습 중단</button></div></section>`;
     async function refresh() {
       const n = ++ticket;
       clearTimeout(timer);
       try {
         const group = await api(endpoint);
+        if (group.jobs.some(j => j.evaluation?.node_id)) await window.ModelEvaluation.loadNodeNames();
         if (v !== visit || n !== ticket) return;
         notice("");
         sourceLinks(group.source);
@@ -323,19 +326,27 @@ window.FilterTrainingGroups = (() => {
           if (r.selected_step != null) notes.push(`센서 선택 step ${r.selected_step}`);
           const rms = r.best_rms_deg ?? p.val_rms;
           if (Number.isFinite(rms)) notes.push(`VALID RMS ${rms.toFixed(4)}°`);
+          const evaluating = ["queued","running"].includes(job.evaluation?.state);
+          const state = evaluating ? window.Stage9Training.evaluationText(job) : statusLabel[job.status] || job.status;
+          if (job.evaluation && !evaluating) notes.push(window.Stage9Training.evaluationText(job));
           if (job.error) notes.push(job.error);
           const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";
           const label = window.Stage9Training.filmMethod(job.method)
             ? method + " · " + window.Stage9Training.variantLabel(job.request) : method;
-          return `<tr><th scope="row">${esc(label)}</th><td>${esc(statusLabel[job.status] || job.status)}</td>
+          return `<tr><th scope="row">${esc(label)}</th><td>${esc(state)}</td>
             <td>${esc(notes.join(" · ") || "—")}</td></tr>`;
         }).join("");
+        const models = jobs.map(job => window.ModelEvaluation.forJob(job, job.name || labels.get(job.method) || job.method));
+        for (const [i, row] of Array.from(el("jobs").rows).entries())
+          window.ModelEvaluation.actions(row.cells[2], [models[i]], {refresh});
+        el("evaluations").replaceChildren();
+        window.ModelEvaluation.actions(el("evaluations"), models, {bulk:true, refresh});
         el("compare").hidden = done !== requestedJobs.length || !done;
         el("compare").href = "#experiments/group/" + encodeURIComponent(group.id);
         if (!el("compare").hidden) el("experiments").href = el("compare").getAttribute("href");
         el("cancel").hidden = !pending;
         el("cancel").disabled = cancelling;
-        if (pending && !cancelling) timer = setTimeout(refresh, 2000);
+        if ((pending || jobs.some(j => ["queued","running"].includes(j.evaluation?.state))) && !cancelling) timer = setTimeout(refresh, 2000);
       } catch (error) {
         if (v !== visit || n !== ticket) return;
         notice(error.message, true);

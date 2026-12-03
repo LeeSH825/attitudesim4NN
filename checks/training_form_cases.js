@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require(process.argv[2]);
 
-async function test(page) {
+async function test(page, mode = "options", staticDir = "../stage2_web/static") {
   const old = {kind:"sensor", id:"saved", profile:"p", checkpoint_sha256:"b".repeat(64), selected_step:1,
     options:{seed:99, gyro_nn:"affine", mag_nn:"direction"}};
   const source = {kind:"collection", id:"source", label:"묶음", window_s:3600, profiles:["p"],
@@ -12,14 +12,15 @@ async function test(page) {
   const remoteAsset = "d".repeat(64), remoteSource = "collection:asset:" + remoteAsset;
   const methods = ["c2","c3","c4","c5","c6","c7"].map(id => ({id, label:id}));
   const remote = {node_id:"peer", label:"원격", display_no:2, state:"online", permissions:["execute"],
-    compatible:true, capabilities:{protocol_version:1, job_kinds:["train_group","train_single"], slots:{train:{used:0,total:1}}}};
+    compatible:true, capabilities:{protocol_version:1, job_kinds:["train_group","train_single","evaluate_valid","evaluate_model"], slots:{train:{used:0,total:1}}}};
   const expanded = [], jobs = [], singles = [], postedGroups = [];
   const peerJob = {job_id:"e".repeat(32), kind:"train_group", issuer_node_id:"self", target_node_id:"peer",
     spec:{params:{name:"공유 센서 비교", methods:["c5"], training:{filter_variants:[
       {}, {feature_sources:["hidden","oracle_vector"], feature_control:"batch_roll", feature_norm:"spread", injection:"attention"}]}}},
     request_sha256:"f".repeat(64), status:"failed", current_attempt:1, events:[],
     attempts:[{number:1, attempt_id:"1".repeat(32), node_id:"peer", fence:1, state:"failed", reason:"unsupported_spec"}]};
-  let groupDone = false;
+  let groupDone = false, evaluation;
+  const modelAssets = [], resultAssets = [], localEvaluations = [];
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", async route => {
@@ -28,14 +29,16 @@ async function test(page) {
     let data;
     if (url === "/") return route.fulfill({contentType:"text/html",
       body:'<div id="fw-training"></div><div id="filter-training-groups"></div><div id="cluster-nodes"></div>'});
-    if (url === "/api/stage9") data = {sources:[source], jobs:[]};
+    if (url === "/api/stage9/evaluations" && payload) {
+      localEvaluations.push(payload); data = {id:"evaluated", status:"running"};
+    } else if (url === "/api/stage9") data = {sources:[source], jobs:[]};
     else if (url === "/api/stage9/options") data = {defaults:{
       gyro_nn:"legacy", mag_nn:"legacy", seed:11, feature_sources:null, feature_control:"none", feature_norm:"legacy", injection:"film"}};
     else if (url === "/api/stage9/sources") data = {sources:[source]};
     else if (url === "/api/stage9/source") data = source;
     else if (url === "/api/stage9/jobs" && payload) {
       singles.push(payload); data = {id:"single", name:"학습", status:"done", request:payload};
-    } else if (url === "/api/stage9/jobs/single") data = {id:"single", name:"학습", status:"done", request:singles.at(-1)};
+    } else if (url === "/api/stage9/jobs/single") data = {id:"single", name:"학습", status:"done", request:singles.at(-1), evaluation};
     else if (url === "/api/stage9/groups" && !payload) data = {methods, groups:[]};
     else if (url === "/api/stage9/groups/expand") {
       expanded.push(payload);
@@ -60,9 +63,9 @@ async function test(page) {
         {method:"c2", request:{}, status:"done"}, {method:"c4", request:{}, status:"done"},
         {method:"c5", request:{features:true}, status:"done"},
         {method:"c5", request:{features:true, ...variant}, status:groupDone ? "done" : "running"}]};
-    } else if (url === "/api/cluster/status") data = {network:true, enabled:true, session:true, node_id:"self"};
-    else if (url === "/api/cluster/nodes") data = {nodes:[remote]};
-    else if (url === "/api/cluster/catalog") data = {assets:[
+    } else if (url === "/api/cluster/status") data = {network:true, enabled:true, session:true, node_id:"self", evaluation_version:1};
+    else if (url === "/api/cluster/nodes") data = {nodes:[remote, {...remote, node_id:"peer2",label:"다른 노드"}, {...remote, node_id:"self",label:"이 PC"}, {...remote, node_id:"older", capabilities:{...remote.capabilities, job_kinds:["train_group","train_single"]}}]};
+    else if (url === "/api/cluster/catalog") data = {assets:[...modelAssets,
       {kind:"collection", asset_id:"a".repeat(64), bytes:1, usable_for_training:true, replicas:[],
         aliases:[{origin_node_id:"self", local_id:"source", display_name:"묶음"}]},
       {kind:"collection", asset_id:remoteAsset, bytes:1, usable_for_training:true, replicas:[],
@@ -72,6 +75,7 @@ async function test(page) {
     else if (url === "/api/cluster/execution") data = {state:"open", submissions:[], inbox:[]};
     else if (url === "/api/cluster/jobs" && !payload) data = {jobs:[peerJob]};
     else if (url === "/api/cluster/jobs/" + peerJob.job_id) data = peerJob;
+    else if (url === "/api/cluster/jobs/" + peerJob.job_id + "/result") data = {job:peerJob, assets:resultAssets};
     else if (url === "/api/cluster/jobs" && payload) {
       jobs.push(payload); data = {job_id:"remote" + jobs.length};
     } else return route.fulfill({status:404, json:{error:url}});
@@ -90,8 +94,9 @@ async function test(page) {
     window.ClusterHelp = {mark(node, key) { node.dataset.helpKey = key; return node; },
       reading:() => false, refreshContents:(node, content) => node.replaceChildren(content)};
   });
+  if (mode !== "base") await page.addScriptTag({path:path.resolve(__dirname, "../stage2_web/static/model-evaluation.js")});
   for (const file of ["stage9-training.js", "cluster-placement.js", "filter-training-groups.js", "cluster-jobs.js"]) {
-    await page.addScriptTag({path:path.join(__dirname, "../stage2_web/static", file)});
+    await page.addScriptTag({path:path.resolve(__dirname, staticDir, file)});
   }
   await page.evaluate(() => Stage9Training.mount(get("fw-training"), {getSource:() => ({collection_id:"source"})}));
   const form = page.locator(".s9-form");
@@ -100,6 +105,112 @@ async function test(page) {
     await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/stage9/jobs"), form.locator("[type=submit]").click()]);
     await page.waitForFunction(() => !document.querySelector(".s9-form [type=submit]").disabled);
   };
+  if (mode !== "options") {
+    const legacy = mode === "base";
+    const enabled = mode === "on";
+    await page.evaluate(() => crypto.getRandomValues = bytes => bytes.fill(42));
+    const toggle = form.getByLabel("학습이 끝나면 VALID 전체 평가");
+    if (!legacy) {
+      assert(await toggle.isChecked());
+      if (!enabled) await toggle.uncheck();
+    }
+    const result = [];
+    for (const [where, click] of [["/api/stage9/jobs", sendSingle], ["/api/stage9/groups", async () => {
+      await page.evaluate(() => FilterTrainingGroups.open("collection","source"));
+      const groupToggle = page.locator("#ft-evaluate");
+      if (!legacy) {
+        assert(await groupToggle.isChecked());
+        const older = page.locator('#ft-form [name="cluster_target"] option[value=older]');
+        assert(await older.isDisabled());
+        assert.match(await older.innerText(), /이 노드는 학습 뒤 평가를 지원하지 않습니다/);
+        if (!enabled) { await groupToggle.uncheck(); assert(await older.isEnabled()); }
+      }
+      await page.locator("#ft-start").click();
+    }]]) {
+      const request = page.waitForRequest(r => new URL(r.url()).pathname === where && r.method() === "POST");
+      await click(); result.push((await request).postData());
+      if (enabled && where.endsWith("/jobs")) {
+        for (const [record, expected] of [
+          [{state:"running", done:1,total:3}, "평가 중 · VALID 1/3창"],
+          [{state:"failed",error:"모델을 읽을 수 없습니다."}, "평가 실패: 모델을 읽을 수 없습니다."],
+          [{state:"queued"}, "평가 대기"], [{state:"skipped"}, "평가 건너뜀"],
+          [{state:"complete",split_rms_deg:1,mekf_rms_deg:2,windows:3,node_id:"시험 노드"}, "Split RMS 평균 1.0000° · 보정 MEKF RMS 평균 2.0000° · 창 3개 · 평가한 노드 시험 노드"]]) {
+          evaluation = record; await sendSingle();
+          await page.waitForFunction(s => document.querySelector('[data-role="progress"]').textContent.includes(s), expected);
+        }
+      }
+    }
+    if (enabled) {
+      peerJob.spec.params.training.evaluate_valid = true;
+      peerJob.spec.params.training.threads = 4;
+      peerJob.attempts[0].result = {node_id:"peer", children:[{method:"c5", local_id:"one", status:"done",
+        evaluation:{state:"complete", windows:4, split_rms_deg:3, mekf_rms_deg:2}}]};
+      await page.addScriptTag({path:path.resolve(__dirname, staticDir, "cluster-results.js")});
+      await page.evaluate(async id => {
+        const controller = new AbortController();
+        await ClusterResults.open(get("cluster-nodes"), id, controller.signal);
+        controller.abort();
+      }, peerJob.job_id);
+      const summary = await page.locator("#cluster-nodes").innerText();
+      assert.match(summary, /평가 완료 · Split RMS 평균 3\.0000° · 보정 MEKF RMS 평균 2\.0000° · 창 4개 · 평가한 노드 원격/);
+      for (const [i, origin] of ["peer2", "peer", "peer2", "peer"].entries()) {
+        const model = {kind:"training_result", asset_id:String(i + 1).repeat(64), local_id:"학습 " + (i + 1),
+          aliases:[{kind:"training",origin_node_id:origin}], available:true, replicas:[], parts:[]};
+        modelAssets.push(model); resultAssets.push(model);
+      }
+      const completed = {kind:"evaluation_result", asset_id:"5".repeat(64), local_id:"학습 4",
+        dependencies:{training_result:"4".repeat(64)}, available:true, replicas:[], parts:[]};
+      modelAssets.push(completed); resultAssets.push(completed);
+      await page.evaluate(async id => {
+        const controller = new AbortController();
+        await ClusterResults.open(get("cluster-nodes"), id, controller.signal);
+        controller.abort();
+      }, peerJob.job_id);
+      await page.getByRole("button", {name:"평가 안 된 모델 모두 평가"}).click();
+      const dialog = page.getByRole("dialog", {name:"저장된 모델 평가"});
+      await dialog.getByRole("heading", {name:"노드별 예상 실행 순서"}).waitFor();
+      assert.deepEqual(await dialog.locator("select").evaluateAll(items => items.map(item => item.value)), ["peer2","peer","peer2"]);
+      assert.deepEqual(await dialog.locator("ol").allTextContents(), ["학습 1학습 3","학습 2"]);
+      assert.match(await dialog.innerText(), /다른 노드 · 2개/);
+      assert(await dialog.locator("select").first().locator("option[value=older]").isDisabled());
+      assert.equal(await dialog.getByLabel("CPU 스레드").inputValue(), "4");
+      await dialog.getByLabel("CPU 스레드").fill("2");
+      await dialog.getByRole("button", {name:"평가 제출"}).click();
+      await dialog.getByText("평가 요청 확인 · 모델 3개").waitFor();
+      assert.deepEqual(jobs.slice(-3).map(j => [j.kind,j.target_node_id,j.params]), ["peer2","peer","peer2"].map((target,i) =>
+        ["evaluate_model",target,{model_asset_id:String(i+1).repeat(64),threads:2}]));
+      await dialog.getByRole("button", {name:"닫기"}).click();
+      await page.getByRole("button", {name:"VALID 전체 다시 평가"}).click();
+      await dialog.getByRole("button", {name:"평가 제출"}).click();
+      await dialog.getByText("평가 요청 확인 · 모델 1개").waitFor();
+      assert.equal(jobs.at(-1).params.force, true);
+      assert.equal(jobs.at(-1).params.threads, 4);
+      await dialog.getByRole("button", {name:"닫기"}).click();
+      await page.evaluate(() => {
+        const holder = document.createElement("div"); document.body.append(holder);
+        ModelEvaluation.actions(holder, [ModelEvaluation.forJob({status:"done", run_id:"web_stage9/" + "a".repeat(32), name:"로컬 모델", request:{threads:3}})]);
+        holder.querySelector("button").click();
+      });
+      await dialog.getByRole("button", {name:"평가 제출"}).click();
+      await dialog.getByText("평가 요청 확인 · 모델 1개").waitFor();
+      assert.deepEqual(localEvaluations, [{run_id:"web_stage9/" + "a".repeat(32),threads:3}]);
+      await dialog.getByRole("button", {name:"닫기"}).click();
+      for (const budgets of [[2,4], [3,null], [null,null], [5,5]]) {
+        await page.evaluate(values => {
+          const holder = document.createElement("div"); document.body.append(holder);
+          ModelEvaluation.actions(holder, values.map((threads, i) => ModelEvaluation.forJob({status:"done",
+            run_id:"web_stage9/" + String(i).repeat(32), name:"모델 " + i, request:{threads}})), {bulk:true});
+          holder.querySelector("button").click();
+        }, budgets);
+        await dialog.getByRole("heading", {name:"노드별 예상 실행 순서"}).waitFor();
+        assert.equal(await dialog.getByLabel("CPU 스레드").inputValue(), budgets[0] === 5 ? "5" : "1");
+        await dialog.getByRole("button", {name:"닫기"}).click();
+      }
+    }
+    assert.deepEqual(errors, []); return result;
+  }
+  assert(await input("evaluate_valid").isChecked());
+  await input("evaluate_valid").uncheck();
   await sendSingle();
   assert.match(await page.evaluate(() => Stage9Training.optionLabel({options:{extra_option:"on"}})), /extra_option on/);
   const defaults = {source_kind:"collection", source_id:"source", profile:"p", mode:"joint", name:"",
@@ -182,6 +293,8 @@ async function test(page) {
   const openGroup = () => page.evaluate(() => FilterTrainingGroups.open("collection","source"));
   await openGroup();
   const start = page.locator("#ft-start"), seeds = page.locator("#ft-seed");
+  assert(await page.locator("#ft-evaluate").isChecked());
+  await page.locator("#ft-evaluate").uncheck();
   await start.click();
   await page.waitForFunction(() => location.hash === "#filters/group/one");
   const reference = {source_kind:"collection", source_id:"source", profile:"p", methods:methods.map(m => m.id), name:"",
@@ -325,6 +438,7 @@ async function test(page) {
   assert.deepEqual(expanded.at(-1).filter_variants, remoteVariants);
   for (const job of jobs) {
     assert.equal(job.params.source.asset_id, remoteAsset);
+    assert.equal(job.params.evaluate_valid, true);
     assert(!("injection" in job.params));
     assert.deepEqual(job.params.filter_variants, remoteVariants);
   }
@@ -367,7 +481,15 @@ async function main() {
   try {
     const page = await browser.newPage();
     page.setDefaultTimeout(8000);
-    await test(page);
+    if (process.argv[3] === "evaluation") {
+      const off = await test(page, "off");
+      const enabled = await test(await browser.newPage(), "on");
+      for (let i = 0; i < off.length; i++) {
+        assert.equal(enabled[i].includes('"evaluate_valid":true'), true);
+        assert.equal(enabled[i].replace(',"evaluate_valid":true', ''), off[i]);
+      }
+      if (process.argv[4]) assert.deepEqual(off, await test(await browser.newPage(), "base", process.argv[4]));
+    } else await test(page);
   } finally {
     await browser.close();
   }

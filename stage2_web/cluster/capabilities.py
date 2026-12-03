@@ -127,7 +127,7 @@ def collect(store, training):
     free = min(shutil.disk_usage(volume).free for volume in volumes)
     return {
         "protocol_version": 1, "app_version": _version(),
-        "job_kinds": ["generate", "generate_batch", "train_single", "train_group"],
+        "job_kinds": ["generate", "generate_batch", "train_single", "train_group", "evaluate_valid", "evaluate_model"],
         "slots": {"generate": {"total": 1, "used": int(generating)}, "train": {"total": 1, "used": int(training_now)}},
         "evaluation": _evaluation(store.experiments),
         **({"resources": store.resources.heartbeat()} if getattr(store, "resources", None) else {}),

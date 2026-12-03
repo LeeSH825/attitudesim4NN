@@ -2,7 +2,7 @@
   "use strict";
   const container = document.getElementById("cluster-nodes");
   const kinds = {dataset: "데이터셋", collection: "묶음 버전", training_result: "학습 결과",
-    training_curve: "학습 곡선", generation_result: "생성 결과", trajectory: "궤적", training: "학습 이력", generation: "생성 이력"};
+    evaluation_result: "평가 결과", evaluation: "평가", training_curve: "학습 곡선", generation_result: "생성 결과", trajectory: "궤적", training: "학습 이력", generation: "생성 이력"};
   const scopes = {generation: "웹 생성", project_dataset: "프로젝트 데이터", sample_dataset: "예제 데이터",
     collection: "묶음 버전", training: "웹 학습", stage9_model: "기존 모델"};
   const states = {queued: "대기", running: "진행 중", done: "완료", failed: "실패", cancelled: "취소",
@@ -112,6 +112,10 @@
       row.append(p);
       showDetails(row, a);
     }
+    if (v.supportsEvaluation && value.kind === "training_result") {
+      const alias = value.aliases.find(a => a.kind === "training");
+      if (alias) window.ModelEvaluation.actions(row, [{asset:value.asset_id, origin:alias.origin_node_id, label:alias.display_name}]);
+    }
     for (const r of value.replicas) row.append(el("p", [nodeName(v, r.node_id), states[r.node_state], states[r.availability],
       "검증 " + date(r.verified_at), "마지막 성공 " + date(r.last_success_at), "마지막 관측 " + date(r.last_seen), r.error].filter(Boolean).join(" · ")));
     return row;
@@ -218,6 +222,13 @@
       v.alert.replaceChildren(el("span", status.enabled ? "공유 목록을 보려면 운영자 로그인이 필요합니다. " : "분산 모드가 꺼져 있습니다. "));
       if (status.enabled) v.alert.append(link("노드에서 로그인", "#cluster"));
       return;
+    }
+    const supportsEvaluation = status.evaluation_version === 1;
+    if (v.supportsEvaluation !== supportsEvaluation) {
+      v.supportsEvaluation = supportsEvaluation;
+      options(v.fields.kind, Object.fromEntries(Object.entries(kinds).filter(([kind]) =>
+        kind !== "evaluation" && (supportsEvaluation || kind !== "evaluation_result"))));
+      if (!v.fields.kind.value) v.fields.kind.value = "";
     }
     v.self = status.node_id;
     v.csrf = (await request(v, "session")).csrf;

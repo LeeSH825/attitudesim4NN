@@ -397,8 +397,7 @@ def worker(config):
                     observed.append(rows)
                 if observed[0] != observed[1]:
                     index = next(i for i, (a, b) in enumerate(zip(*observed)) if a != b)
-                    raise HelpFailure(("생성", "단일 학습", "여러 필터")[index // 2] +
-                                      (" 폼 DOM 불일치" if index % 2 == 0 else " 요청 바이트 불일치"))
+                    raise HelpFailure(f"로컬 양식 또는 제출 요청 바이트 불일치 (관측 {index + 1})")
                 return {"forms": 3}
             viewer = Screens(config, browser)
             viewer.visit()

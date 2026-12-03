@@ -28,6 +28,7 @@ def _kernel():
         "CreateJobObjectW": (w.HANDLE, [w.LPVOID, w.LPCWSTR]),
         "SetInformationJobObject": (w.BOOL, [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD]),
         "AssignProcessToJobObject": (w.BOOL, [w.HANDLE, w.HANDLE]),
+        "TerminateJobObject": (w.BOOL, [w.HANDLE, w.UINT]),
         "GetCurrentProcess": (w.HANDLE, []),
         "IsProcessInJob": (w.BOOL, [w.HANDLE, w.HANDLE, ctypes.POINTER(w.BOOL)]),
         "QueryInformationJobObject": (w.BOOL, [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, w.LPVOID]),

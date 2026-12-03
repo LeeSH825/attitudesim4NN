@@ -5,11 +5,11 @@
     generate:"생성", generate_batch:"묶음 생성", generation_failed:"생성 실패", queued:"배정 대기", preparing:"준비 중", running:"실행 중", publishing:"결과 게시 중",
     failed:"실패", cancelled:"취소", succeeded:"완료", unknown:"미확정", abandoned:"포기한 시도",
     waiting_claim:"대상 노드의 수령 대기", target_offline:"대상 오프라인", target_busy:"대상 작업 슬롯 사용 중", target_resources:"대상 계산 자원 부족",
-    train_single:"단일 필터 학습", train_group:"여러 필터 학습", training_queue:"앞선 로컬 학습 대기",
+    evaluate_model:"저장된 모델 평가", train_single:"단일 필터 학습", train_group:"여러 필터 학습", training_queue:"앞선 로컬 학습 대기",
     unsupported_spec:"이 노드에서 실행할 수 없는 작업 명세입니다.",
     resource_wait:"계산 자원 대기", resource_exceeds_budget:"노드 자원 예산 초과", done:"완료",
     target_draining:"대상이 신규 작업 접수를 중지했습니다", target_not_permitted:"대상에 실행 권한 없음", target_incompatible:"대상 버전 또는 작업 종류 비호환",
-    target_session_conflict:"대상 실행 세션 충돌", delivered:"수령 확인 대기", input_check:"입력 확인",
+    target_no_evaluation:"이 노드는 학습 뒤 평가를 지원하지 않습니다", target_session_conflict:"대상 실행 세션 충돌", delivered:"수령 확인 대기", input_check:"입력 확인",
     input_transfer:"입력 전송", local_queue:"로컬 큐 대기", blocked:"차단", open:"열림", reconciling:"기록 대조 중",
     waiting_previous_workers:"이전 워커 종료 대기", clone_suspected:"상태 폴더 복제 의심", no_provider:"공급 노드 대기",
     reference_data_missing:"참조 자료 누락", reference_mismatch:"참조 파일 불일치", config_mismatch:"설정 불일치",
@@ -112,10 +112,11 @@
     const events = attempt.number === job.current_attempt ? job.events : [];
     const summary = [...events].reverse().find(e => e.summary?.children || e.summary?.training)?.summary || {};
     const progress = summary.children || [];
-    const single = job.kind === "train_single";
+    const single = job.kind !== "train_group";
     const methods = {c2:"C2 · 센서 NN + MEKF", c3:"C3 · 원시 센서 + Split", c4:"C4 · 센서 고정 + Split",
       c5:"C5 · 센서 고정 + Split FiLM", c6:"C6 · 센서 연계 + Split", c7:"C7 · 센서 연계 + Split FiLM"};
-    const settings = job.spec.params.training;
+    const settings = job.spec.params.training || {};
+    const showEvaluation = settings.evaluate_valid || job.kind === "evaluate_model";
     const method = {sensor:"c2", raw:"c3", frozen:settings.features ? "c5" : "c4",
       joint:settings.features ? "c7" : "c6"}[settings.mode];
     const rows = single ? [{...summary.training, ...result.run, local_id:attempt.local_id}]
@@ -128,8 +129,9 @@
       ["chosen", "선택 스텝 / 라운드"], ["weights", "체크포인트 SHA"], ["result-id", "결과 자산 ID"],
       ["error", "오류"],
     ];
+    if (showEvaluation) columns.push(["last-progress", "VALID 전체 평가"]);
     for (const [key, name] of columns) header.append(window.ClusterHelp.mark(el("th", name), key));
-    const titles = window.Stage9Training.trainingRowLabels(rows, settings, r => methods[r.method || method]);
+    const titles = window.Stage9Training.trainingRowLabels(rows, settings, r => methods[r.method || method] || "저장된 모델");
     for (const [index, r] of rows.entries()) {
       const row = body.insertRow();
       for (const value of [titles[index], r.dependency_only ? "예" : "—",
@@ -138,6 +140,7 @@
                            r.checkpoint_sha256?.slice(0,16), r.result_asset_id, r.error]) {
         row.insertCell().textContent = value ?? "—";
       }
+      if (showEvaluation) row.insertCell().textContent = window.Stage9Training.evaluationText(r, result.node_id) || "—";
     }
     part.append(table);
   }
@@ -177,7 +180,7 @@
       line(row,"progress", "진행률 · 이유",[a.progress == null ? "" : a.progress + "%",a.reason && label(a.reason)].filter(Boolean).join(" · "));
       if (a.result) {
         line(row,"result-location", "결과 위치",a.result.node_id + " · " + a.result.local_id);
-        const kinds = {generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적",collection:"데이터셋 묶음"};
+        const kinds = {model:"선택 모델", source:"학습 입력", generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적",collection:"데이터셋 묶음"};
         for (const [kind,id] of Object.entries(a.result.assets || {})) line(row,"attempt-asset",kinds[kind] || kind,id);
         if (a.result.assets_reason === "inventory_pending") line(row,"published", "공유 목록","게시 확인 대기");
       }
@@ -206,8 +209,13 @@
       part.append(retry);
     }
     part.append(el("h3","최근 이벤트"));
-    for (const ev of j.events) line(part,"event",ev.seq,[label(ev.state),ev.phase && label(ev.phase),ev.stage,ev.reason,
-      ev.summary && JSON.stringify(ev.summary)].filter(Boolean).join(" · "));
+    for (const ev of j.events) {
+      const rows = ev.summary?.children || [ev.summary?.training];
+      const progress = rows.filter(r => r?.evaluation_done != null).map(r =>
+        [r.method?.toUpperCase(), window.Stage9Training.evaluationText(r)].filter(Boolean).join(" · "));
+      line(part,"event",ev.seq,[label(ev.state),ev.phase && label(ev.phase),ev.stage,ev.reason,
+        progress.length ? progress.join(", ") : ev.summary && JSON.stringify(ev.summary)].filter(Boolean).join(" · "));
+    }
     return part;
   }
   async function refresh(v) {
@@ -226,6 +234,7 @@
       jobs.push(...page.jobs); cursor = page.next_cursor;
     } while (cursor);
     const job = v.id && await api(v,"jobs/" + v.id);
+    if (current() && (job?.kind === "evaluate_model" || job?.spec?.params?.training?.evaluate_valid)) await window.ModelEvaluation.loadNodeNames();
     if (current() && job?.kind?.startsWith("train_")) await window.Stage9Training.loadOptionDefaults();
     if (!current()) return;
     window.ClusterHelp.refreshContents(v.list, listing(jobs));
@@ -265,9 +274,12 @@
       const r = v.receipts.find(row => row.request_id === input.value.trim());
       result.replaceChildren();
       if (!r) result.textContent = "이 노드에 해당 제출 영수증이 없습니다.";
+      else if (r.state === "evaluated") result.append(el("span","평가 완료"));
       else if (r.job_id) result.append(link(r.job_id,"#cluster/jobs/" + r.job_id));
       else result.append(el("span","접수 확인 대기 "),button("resend", "저장한 요청 재전송",async () => {
-        const job = await api(v,"submissions/" + r.request_id + "/resend",{}); location.hash = "#cluster/jobs/" + job.job_id;
+        const job = await api(v,"submissions/" + r.request_id + "/resend",{});
+        if (job.job_id) location.hash = "#cluster/jobs/" + job.job_id;
+        else if (job.state === "complete") result.replaceChildren(el("span","평가 완료"));
       }));
     }),result);
     root.replaceChildren(el("h1","노드 네트워크"),tabs,v.warning,v.local,receipt,v.detail,v.list);

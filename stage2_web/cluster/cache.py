@@ -109,7 +109,7 @@ class VerifiedCache:
         self.cleaning = False
 
     def root_for(self, kind):
-        return self._roots["training_result" if kind == "training_result" else "dataset"]
+        return self._roots["training_result" if kind in ("training_result", "evaluation_result") else "dataset"]
 
     def _folder(self, name, root=None):
         root = root or self.root
@@ -142,7 +142,7 @@ class VerifiedCache:
                     check_limits(manifest)
                     if self.root_for(manifest["kind"]) != root:
                         raise ValueError("unsupported_path")
-                    pending.append((manifest["kind"] == "collection", key, obj, manifest))
+                    pending.append((manifest["kind"] in ("collection", "evaluation_result"), key, obj, manifest))
                 except (OSError, ValueError, TypeError, ClusterError):
                     self._quarantine(obj, "invalid_manifest", register=key not in verified)
         if missing:
@@ -279,7 +279,8 @@ class VerifiedCache:
         # Keep collection dependencies pinned across the rename and DB registration.
         with ExitStack() as stack:
             for key in set(manifest["dependencies"].values()):
-                stack.enter_context(self.lease(key, "dataset"))
+                dep_kind = "training_result" if manifest["kind"] == "evaluation_result" else "dataset"
+                stack.enter_context(self.lease(key, dep_kind))
             signatures, restriction = verify_tree(tree, manifest, self.lease)
             self._sidecar(asset_id, manifest_bytes, cache_root)
             with db.transaction(self.db_path) as conn:
@@ -301,10 +302,13 @@ class VerifiedCache:
                 result = self._acquire(asset_id, kind, stack)
                 root, info, dependencies = result
                 if dependencies and info.get("kind") != "generation_result":
-                    if info.get("kind") != "collection":
+                    if info.get("kind") not in ("collection", "evaluation_result"):
+                        raise FileNotFoundError
+                    if info["kind"] == "evaluation_result" and set(dependencies) != {"training_result"}:
                         raise FileNotFoundError
                     for dep in set(dependencies.values()) if members else ():
-                        stack.enter_context(self.lease(dep, "dataset"))
+                        dep_kind = "training_result" if info["kind"] == "evaluation_result" else "dataset"
+                        stack.enter_context(self.lease(dep, dep_kind))
             yield result
 
     def verified(self, asset_ids):

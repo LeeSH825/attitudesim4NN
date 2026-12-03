@@ -194,7 +194,7 @@ def batch_references(store, run_ids, version_ids):
         conn.execute("BEGIN")
         assets, shared = _batch_assets(conn, runs, versions)
         for row in conn.execute("SELECT request_id, job_id, spec FROM submissions "
-                                "WHERE kind IN ('train_single','train_group')"):
+                                "WHERE kind IN ('train_single','train_group','evaluate_model')"):
             spec = json.loads(row["spec"])
             if assets.keys().isdisjoint(spec["inputs"].values()):
                 continue
@@ -272,6 +272,7 @@ class Inventory:
         self.threads = []
 
     def start(self):
+        self._withdraw_unsupported_evaluations()
         self.agent.inventory = self
         for name, target in (("cluster-inventory", self._worker), ("cluster-inventory-sync", self._sender)):
             thread = threading.Thread(name=name, target=target, daemon=True)
@@ -315,6 +316,25 @@ class Inventory:
                 conn.execute("DELETE FROM inventory_shares WHERE scope=? AND local_id IN " + ids_query, params)
             self._materialize(conn, touched)
         self.enqueue_many(items)
+
+    def evaluation_supported(self):
+        version = self.agent.store.read().get("evaluation_version")
+        return type(version) is int and version == 1
+
+    def _withdraw_unsupported_evaluations(self):
+        # A failed or interrupted filesystem scan must not leave an old alias in a snapshot.
+        with db.transaction(self.path) as conn:
+            version = self.agent.store._read(conn).get("evaluation_version")
+            if type(version) is int and version == 1:
+                return
+            keys = {(r[0], r[1]) for r in conn.execute(
+                "SELECT kind,local_id FROM inventory_items WHERE kind='evaluation' AND item IS NOT NULL")}
+            conn.execute("DELETE FROM inventory_observations WHERE kind='evaluation'")
+            self._materialize(conn, keys)
+
+    def evaluation_version_changed(self):
+        self._withdraw_unsupported_evaluations()
+        self.rescan()
 
     def rescan(self):
         with self.cond:
@@ -468,6 +488,16 @@ class Inventory:
     def lookup_asset(self, kind, local_id):
         item = self.lookup_item(kind, local_id) or {}
         return (item.get("asset") or {}).get("asset_id")
+
+    def model_asset_for_run(self, run_id):
+        if run_id.startswith("cluster/"):
+            with db.transaction(self.path, write=False) as conn:
+                row = conn.execute("""SELECT asset_id FROM cluster_imports
+                    WHERE kind='training_result' AND local_id=?""", (run_id,)).fetchone()
+            if row:
+                return row["asset_id"]
+        key = run_id.removeprefix("web_stage9/")
+        return self.lookup_asset("training", key)
 
     def lookup_source_asset(self, info):
         evidence = {k: info[k] for k in ("fingerprint", "manifest_sha256", "split_sha256") if info.get(k)}
@@ -781,6 +811,11 @@ class Inventory:
             touched = set(prior)
             scanned = {}
             conn.execute("DELETE FROM inventory_observations WHERE scope=? AND owner=?", (scope, owner))
+            # A capability change may have arrived while this owner was being read.
+            if any(item["kind"] == "evaluation" for item in rows):
+                state = self.agent.store._read(conn)
+                if type(state.get("evaluation_version")) is not int or state["evaluation_version"] != 1:
+                    rows = [item for item in rows if item["kind"] != "evaluation"]
             for item in rows:
                 kind, key = item["kind"], item["local_id"]
                 touched.add((kind, key))

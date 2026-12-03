@@ -41,7 +41,7 @@ def validate(kind, inputs, params):
         mode = cfg.get("mode")
         _require(mode in ("raw", "sensor", "frozen", "joint"))
         keys = ("mode", "profile", "features", "batch", "threads", "cache_mib", "pretrain_updates")
-        _fields(cfg, keys if mode == "sensor" else (*keys, *SCHEDULE), FIELDS)
+        _fields(cfg, keys if mode == "sensor" else (*keys, *SCHEDULE), (*FIELDS, "evaluate_valid"))
         _require(_identifier(cfg["profile"]) and type(cfg["features"]) is bool
                  and (not cfg["features"] or mode in ("joint", "frozen")))
         _require(("pretrained" in inputs) == ("pretrained" in params))
@@ -57,7 +57,9 @@ def validate(kind, inputs, params):
             required.add("pretrain_updates")
         if any(m != "c2" for m in methods):
             required.update(("passes", "validate_every"))
-        _fields(cfg, required, (*BUDGET, *SENSOR_FIELDS, "filter_variants"))
+        _fields(cfg, required, (*BUDGET, *SENSOR_FIELDS, "filter_variants", "evaluate_valid"))
+    if "evaluate_valid" in cfg:
+        _require(cfg["evaluate_valid"] is True)
     options = {key: cfg[key] for key in FIELDS if key in cfg}
     try:
         if single:
@@ -104,16 +106,20 @@ def _validate_children(rows):
         _require(row["depends_on"] is None or row["depends_on"] in ids)
 
 
-def validate_progress(kind, summary):
+def validate_progress(kind, summary, *, evaluate_valid=False):
     from .jobs import _fields, _id, _require, _uint
 
+    evaluate_valid = evaluate_valid or kind == "evaluate_model"
     group = kind == "train_group"
     _fields(summary, ("children",) if group else ("training",))
     rows = summary["children"] if group else [summary["training"]]
     _require(isinstance(rows, list) and rows)
     for row in rows:
         fields = ("local_id", "method", "dependency_only", "depends_on", "status") if group else ()
-        _fields(row, fields, ("round", "pretrain_step", "val_rms_deg"))
+        counters = ("evaluation_done", "evaluation_total") if evaluate_valid else ()
+        _fields(row, fields, ("round", "pretrain_step", "val_rms_deg", *counters))
+        if any(key in row for key in counters):
+            _require(all(_uint(row.get(key)) for key in counters) and row["evaluation_done"] <= row["evaluation_total"])
         if group:
             _require(_id(row["local_id"]) and type(row["dependency_only"]) is bool and
                      (row["depends_on"] is None or _id(row["depends_on"])) and
@@ -127,13 +133,19 @@ def validate_progress(kind, summary):
         _validate_children(rows)
 
 
-def validate_result(kind, result, state):
+def validate_result(kind, result, state, *, evaluate_valid=False):
     from .jobs import _fields, _id, _require, _uint
 
+    evaluate_valid = evaluate_valid or kind == "evaluate_model"
     group = kind == "train_group"
     section = "children" if group else "run"
-    _fields(result, ("node_id", "local_id", "assets", section), ("assets_reason",))
-    _fields(result["assets"], ("source",), () if group else ("pretrained",))
+    optional = ("assets_reason", "cancelled_during_evaluation") if evaluate_valid and group else ("assets_reason",)
+    _fields(result, ("node_id", "local_id", "assets", section), optional)
+    if kind == "evaluate_model":
+        _fields(result["assets"], ("source", "model"))
+        _require(grants.is_digest(result["assets"]["model"]))
+    else:
+        _fields(result["assets"], ("source",), () if group else ("pretrained",))
     _require(all(grants.is_digest(v) for v in result["assets"].values()))
     if "assets_reason" in result:
         _require(result["assets_reason"] == "inventory_pending")
@@ -142,7 +154,20 @@ def validate_result(kind, result, state):
     for record in entries:
         keys = ("method", "status", "selected_step", "selected_round", "best_rms_deg", "rounds",
                 "checkpoint_sha256", "result_asset_id", "error")
-        _fields(record, (*keys, "local_id", "dependency_only", "depends_on") if group else keys)
+        _fields(record, (*keys, "local_id", "dependency_only", "depends_on") if group else keys,
+                ("evaluation",) if evaluate_valid else ())
+        if kind == "evaluate_model":
+            _require("evaluation" in record and record["result_asset_id"] == result["assets"]["model"])
+        if "evaluation" in record:
+            evaluation = record["evaluation"]
+            _fields(evaluation, ("state", "asset_id", "error", "windows", "split_rms_deg", "mekf_rms_deg"))
+            _require(evaluation["state"] in ("complete", "failed", "skipped"))
+            _require(evaluation["asset_id"] is None or (evaluation["state"] == "complete" and
+                                                       grants.is_digest(evaluation["asset_id"])))
+            _require(evaluation["error"] is None or isinstance(evaluation["error"], str))
+            _require(evaluation["windows"] is None or _uint(evaluation["windows"]))
+            for key in ("split_rms_deg", "mekf_rms_deg"):
+                _require(evaluation[key] is None or type(evaluation[key]) in (int, float) and evaluation[key] >= 0)
         if group:
             _require(_id(record["local_id"]) and type(record["dependency_only"]) is bool
                      and (record["depends_on"] is None or _id(record["depends_on"])))
@@ -159,6 +184,11 @@ def validate_result(kind, result, state):
         _validate_children(entries)
     statuses = {row["status"] for row in entries}
     expected = "failed" if "failed" in statuses else "cancelled" if "cancelled" in statuses else "succeeded"
+    if "cancelled_during_evaluation" in result:
+        _require(result["cancelled_during_evaluation"] is True and statuses == {"done", "cancelled"}
+                 and any(row["status"] == "done" and (row.get("evaluation") or {}).get("state") == "skipped"
+                         for row in entries))
+        expected = "succeeded"
     _require(state == expected)
 
 
@@ -202,7 +232,7 @@ def snapshot(runtime, body):
     kind, params = body["kind"], body["params"]
     single = kind == "train_single"
     optional = ("mode", "features", "pretrained") if single else ("methods", "pretrained", "filter_variants")
-    jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional, *FIELDS))
+    jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional, *FIELDS, "evaluate_valid"))
     ref = params["source"]
     source, alias = catalog_training_source(runtime, ref)
     inputs = {"source": ref["asset_id"]}
@@ -230,12 +260,14 @@ def snapshot(runtime, body):
             kwargs["pretrained_asset"] = model["asset_id"]
             frozen["pretrained"] = {"sha256": model["sha256"]}
         settings = _settings(payload, source, **kwargs)
-        frozen["training"] = {k: settings[k] for k in ("mode", "features", "profile", *BUDGET, *FIELDS)
+        frozen["training"] = {k: settings[k] for k in ("mode", "features", "profile", *BUDGET, *FIELDS, "evaluate_valid")
                               if k in settings}
     else:
         plan = _group_plan(params, source)
         training = {k: params[k] for k in BUDGET if params.get(k) is not None}
         training.update(plan.get("options", {}))
+        if params.get("evaluate_valid") is True:
+            training["evaluate_valid"] = True
         if "filter_variants" in plan:
             training["filter_variants"] = plan["filter_variants"]
         frozen.update(methods=plan["methods"], profile=plan["profile"],

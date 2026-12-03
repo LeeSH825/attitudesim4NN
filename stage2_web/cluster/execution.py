@@ -291,7 +291,8 @@ class Execution:
             cluster = record.get("cluster") or {}
             if (cluster.get("attempt_id"), cluster.get("request_sha256")) != (row["attempt_id"], row["request_sha256"]):
                 raise ClusterError("local_id_mismatch")
-        training = row["kind"] in ("train_single", "train_group")
+        from .jobs import TRAINING
+        training = row["kind"] in TRAINING
         batch = row["kind"] == "generate_batch"
         if row["cancel_requested"]:
             if record is None or (not training and not batch and store.cancel_queued(local_id)):

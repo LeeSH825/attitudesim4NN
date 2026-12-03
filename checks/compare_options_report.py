@@ -139,7 +139,8 @@ def _epochs(folder, record):
     if ids != record["window_ids"] or (sensor and not all(np.array_equal(sensor[k], attitude[k])
                                                          for k in ("window_ids", "dataset_ids", "epochs"))):
         raise ValueError("저장된 평가 파일의 창 목록이 다릅니다.")
-    width = attitude["err_deg"].shape[1]
+    primary = "err_deg" if "err_deg" in attitude else "split_err_deg" if "split_err_deg" in attitude else "mekf_err_deg"
+    width = attitude[primary].shape[1]
     selected = [current_bounds(bounds[str(i)]) for i in ids]
     legacy = [{("sun" if k == "no_contact" else k): v for k, v in b.items()} for b in selected]
     if (record["segments_sha256"] not in (fingerprint(selected), fingerprint(legacy))

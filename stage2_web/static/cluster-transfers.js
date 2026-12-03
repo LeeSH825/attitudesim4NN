@@ -117,7 +117,7 @@
       (reasons[r.reason] || r.reason) + " · " + new Date(r.removed_at * 1000).toLocaleString("ko-KR"))));
     const items = cache.items.map(item => {
       const row = el("article", null, "cluster-row");
-      row.append(el("strong", item.origin?.display_name || item.kind), el("p", item.asset_id),
+      row.append(el("strong", item.origin?.display_name || (item.kind === "evaluation_result" ? "평가 결과" : item.kind)), el("p", item.asset_id),
         el("p", [states[item.state] || item.state, bytes(item.bytes), reasons[item.restriction] || item.restriction].filter(Boolean).join(" · ")),
         button(v, "remove-cache", "제거", () => api(v, "cache/remove", {asset_id: item.asset_id})));
       return row;

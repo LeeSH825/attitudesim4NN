@@ -7,7 +7,11 @@ the verified files into the cache and adds a local entry for them:
   it stays pinned in the cache so trimming keeps its files;
 - a trained model is copied into runs/cluster/<asset>, where the model lists find it.
 """
+from contextlib import nullcontext
+import hashlib
+import json
 import shutil
+import threading
 import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -19,8 +23,9 @@ SCHEMA = """
 CREATE TABLE cluster_imports(asset_id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_id TEXT,
     local_id TEXT, created_at REAL NOT NULL);
 """
-KINDS = ("collection", "training_result")
+KINDS = ("collection", "training_result", "evaluation_result")
 _SUFFIX = " · 가져옴"
+_evaluation_lock = threading.RLock()
 
 
 def local_collection_id(asset_id):
@@ -80,13 +85,17 @@ def _collection(runtime, asset_id, root, info, dependencies):
     return local
 
 
-def _model(asset_id, root, info):
+def _model(asset_id, root, info, store=None):
+    from srcs.configs.paths import layout_for
     from ..jobs import _publish_output
     from ..stage9_checkpoints import get_stage9_run, inspect_checkpoint, runs_root
 
     origin = info["origin"]
     identifier = local_run_id(asset_id)
-    target = runs_root() / identifier
+    runs = layout_for(store).runs if store is not None else runs_root()
+    target = runs / identifier
+    if target.resolve() != target:
+        raise ValueError("모델을 가져올 실행 폴더를 확인하세요.")
     if not target.is_dir():
         inspect_checkpoint(root, identifier=origin["run_id"], web=origin["web"], expected_sha256=origin["sha256"])
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -99,12 +108,126 @@ def _model(asset_id, root, info):
                 pass  # A concurrent import of the same model finished first; it is checked below.
         finally:
             shutil.rmtree(staged, ignore_errors=True)
+    from .cache_validation import file_digest
+    names = ("config.json", "web_result.json") if origin["web"] else ("config.json",)
+    for name in names:
+        if file_digest(root / name) != file_digest(target / name):
+            raise ValueError("가져온 모델의 설정 또는 학습 결과 해시가 다릅니다.")
     # The copy must read back as the same model.
-    get_stage9_run(identifier, origin["sha256"], recover_width=False)
+    if runs == runs_root():
+        get_stage9_run(identifier, origin["sha256"], recover_width=False)
+    else:
+        inspect_checkpoint(target, identifier=identifier, web=origin["web"], expected_sha256=origin["sha256"])
     return identifier
 
 
+def _previous_evaluation(runtime, directory, deps):
+    from .cache_validation import file_digest, plain, verify_tree
+    files = []
+    for path in directory.iterdir():
+        if path.name not in {"result.json", "attitude.npz", "sensor.npz"}:
+            raise ValueError("기존 평가 결과의 파일 목록이 다릅니다.")
+        files.append(dict(path=path.name, bytes=plain(path).st_size, sha256=file_digest(path)))
+    wire = artifacts.asset_manifest("evaluation_result", "orbit-studio-evaluation/1", files, deps)
+    previous = hashlib.sha256(wire).hexdigest()
+    # Only replace bytes that still match a known, verified evaluation of the same model.
+    with runtime.cache.lease(previous, "evaluation_result") as (_, _, previous_deps):
+        if previous_deps != deps:
+            raise ValueError("기존 평가 결과의 모델이 다릅니다.")
+        verify_tree(directory, artifacts.read_asset_manifest(wire, expected_asset_id=previous), runtime.cache.lease)
+
+
+def _evaluation(runtime, asset_id, root, info, deps):
+    from srcs.configs.paths import layout_for
+    from ..jobs import _publish_output
+    from .cache_validation import CacheValidationError, verify_tree
+
+    model = deps["training_result"]
+    with runtime.cache.lease(model, "training_result") as (model_root, model_info, _):
+        if model_info["source"] == "cluster_origin":
+            local = model_info["origin"]["run_id"]
+        else:
+            local = _model(model, model_root, model_info, runtime.store)
+            _save(runtime, model, "training_result", local_id=local)
+        target = layout_for(runtime.store).runs / local / "evaluation"
+        if target.resolve() != target:
+            raise ValueError("평가 결과를 가져올 실행 폴더를 확인하세요.")
+        if info["source"] == "cluster_origin":
+            from .provider import _item, _source
+            inventory = runtime.cache.inventory
+            _, _, manifest = _source(inventory, _item(inventory, asset_id), asset_id)
+        else:
+            wire = runtime.cache._read_manifest(asset_id, runtime.cache.root_for("evaluation_result"))
+            manifest = artifacts.read_asset_manifest(wire, expected_asset_id=asset_id)
+        manager = getattr(runtime, "training", None)
+        with _evaluation_lock, (manager.lock if manager is not None else nullcontext()):
+            if target.is_dir():
+                try:
+                    verify_tree(target, manifest, runtime.cache.lease)
+                    return local
+                except CacheValidationError:
+                    try:
+                        _previous_evaluation(runtime, target, deps)
+                    except FileNotFoundError:
+                        raise ValueError("기존 평가 결과의 해시가 확인된 자산과 다릅니다.") from None
+            staged = target.with_name(".evaluation-" + uuid4().hex)
+            try:
+                shutil.copytree(root, staged)
+                verify_tree(staged, manifest, runtime.cache.lease)
+                if manager is not None and local.startswith("web_stage9/"):
+                    from ..model_evaluation import preserve_training_evaluation
+                    preserve_training_evaluation(manager, local, json.loads((staged / "result.json").read_bytes()))
+                if target.is_dir():
+                    backup = target.with_name(".previous-evaluation-" + uuid4().hex)
+                    target.rename(backup)
+                    try:
+                        _publish_output(staged, target)
+                    except BaseException:
+                        backup.rename(target)
+                        raise
+                    shutil.rmtree(backup)
+                else:
+                    _publish_output(staged, target)
+            finally:
+                shutil.rmtree(staged, ignore_errors=True)
+    return local
+
+
+def _latest_evaluation(runtime, model):
+    from urllib.parse import urlencode
+    query = dict(kind="evaluation_result", training_result=model, limit=200)
+    choice, rank = None, None
+    while True:
+        page = runtime.action("catalog", {"query": urlencode(query)})
+        for asset in page["assets"]:
+            observed = max((a["observed_at"] for a in asset["aliases"] if a["availability"] == "confirmed"), default=0)
+            order = (int(asset["downloadable"]), observed, asset["asset_id"])
+            if rank is None or order > rank:
+                choice, rank = asset["asset_id"], order
+        if not page.get("next_cursor"):
+            return choice
+        query["cursor"] = page["next_cursor"]
+
+
 def bring(runtime, body):
+    result = _bring(runtime, body)
+    if (body["kind"] == "training_result" and result["state"] in ("local", "imported")
+            and runtime.agent.store.read().get("evaluation_version") == 1):
+        # A later import of an already present model picks up evaluations published since then.
+        try:
+            evaluation = _latest_evaluation(runtime, body["asset_id"])
+        except ClusterError as exc:
+            if exc.reason not in ("coordinator_unreachable", "coordinator_unavailable", "coordinator_reconnecting"):
+                raise
+            return result
+        if evaluation:
+            other = _bring(runtime, {**body, "asset_id": evaluation, "kind": "evaluation_result"})
+            if other["state"] not in ("local", "imported"):
+                return {**other, "kind": body["kind"]}
+    return result
+
+
+def _bring(runtime, body):
     """Import an asset, asking for its transfer first when this PC does not have it yet.
 
     A failed transfer is reported, and asked for again only with retry=true.
@@ -126,14 +249,19 @@ def bring(runtime, body):
             # Members are checked in one query: leasing each one takes tens of milliseconds.
             with runtime.cache.lease(asset_id, kind, members=False) as (root, info, dependencies):
                 if info["source"] == "cluster_origin":
-                    # This PC published it; its own entry is already in the lists.
-                    return {"state": "local", "kind": kind, "local_id": info["id"]}
+                    local = (_evaluation(runtime, asset_id, root, info, dependencies)
+                             if kind == "evaluation_result" else info["id"])
+                    return {"state": "local", "kind": kind, "local_id": local}
                 if kind == "collection" and runtime.cache.verified(dependencies.values()) != set(dependencies.values()):
                     raise FileNotFoundError
                 # Recorded first, so the files stay pinned from here on.
                 _save(runtime, asset_id, kind)
-                local = (_collection(runtime, asset_id, root, info, dependencies) if kind == "collection"
-                         else _model(asset_id, root, info))
+                if kind == "evaluation_result":
+                    local = _evaluation(runtime, asset_id, root, info, dependencies)
+                elif kind == "collection":
+                    local = _collection(runtime, asset_id, root, info, dependencies)
+                else:
+                    local = _model(asset_id, root, info, runtime.store)
         except FileNotFoundError:
             pass
         except (ValueError, OSError, KeyError) as exc:

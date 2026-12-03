@@ -344,6 +344,9 @@ class Driver:
             raise AssertionError("source_version_missing")
         expect(form.locator("[data-role=source]")).to_contain_text("선택 VALID")
         form.locator("[name=mode]").select_option("raw")
+        toggle = form.get_by_label("학습이 끝나면 VALID 전체 평가")
+        expect(toggle).to_be_checked()
+        toggle.uncheck()
         for key,value in {"rounds":1,"passes":1,"batch":1,"threads":1,"cache_mib":16,"validate_every":1}.items():
             form.locator(f"[name={key}]").fill(str(value))
         form.get_by_role("button", name="학습 시작").click()
@@ -356,6 +359,9 @@ class Driver:
         page.locator("#ft-source").select_option("dataset:asset:" + self.cfg["asset_id"])
         expect(page.locator("#ft-source-note")).to_contain_text("선택 VALID")
         page.locator("#ft-none").click()
+        toggle = page.locator("#ft-evaluate")
+        expect(toggle).to_be_checked()
+        toggle.uncheck()
         for method in ("c4","c5"):
             page.locator(f'input[name=method][value={method}]').check()
         page.get_by_text("학습 예산",exact=True).filter(visible=True).click()
@@ -684,26 +690,40 @@ def off_forms(browser, config, *, observations=None):
         expect(form.get_by_label("실행 위치")).to_have_count(0)
         if observations is not None:
             observations.append(form.evaluate("el => el.outerHTML"))
+        toggle = form.get_by_label("학습이 끝나면 VALID 전체 평가")
+        expect(toggle).to_be_checked()
+        form.get_by_role("button", name="학습 시작").click()
+        expect(form.locator("[data-role=notice]")).to_contain_text("로컬 제출")
+        enabled = posts[-1][1]
+        toggle.uncheck()
         form.get_by_role("button", name="학습 시작").click()
         expect(form.locator("[data-role=notice]")).to_contain_text("로컬 제출")
         fixed = dict(source_kind="dataset",source_id="sample",profile="MTI2_COMMON_SPEC",name="",
                      batch=128,threads=1,cache_mib=1024,passes=1,validate_every=200)
-        if posts[-1] != ("/api/stage9/jobs",dict(fixed,rounds=1,mode="raw",features=False)):
+        if enabled != dict(posts[-1][1], evaluate_valid=True) or posts[-1] != (
+                "/api/stage9/jobs",dict(fixed,rounds=1,mode="raw",features=False)):
             raise AssertionError("single_training_post_changed")
         page.goto(base + "/#filters")
         expect(page.get_by_label("실행 위치")).to_have_count(0)
         if observations is not None:
             expect(page.locator("#ft-start")).to_be_enabled()
             observations.append(page.locator("#ft-form").evaluate("el => el.outerHTML"))
+        toggle = page.locator("#ft-evaluate")
+        expect(toggle).to_be_checked()
+        page.locator("#ft-start").click()
+        expect(page.locator("#ft-create-error")).to_contain_text("로컬 제출")
+        enabled = dict(posts[-1][1])
+        enabled.pop("request_id")
+        toggle.uncheck()
         page.locator("#ft-start").click()
         expect(page.locator("#ft-create-error")).to_contain_text("로컬 제출")
         path, request = posts[-1]
         if path != "/api/stage9/groups" or not JOB.fullmatch(request.pop("request_id", "")):
             raise AssertionError("group_training_route_changed")
-        if request != dict(fixed,rounds=None,methods=["c3"]):
+        if enabled != dict(request, evaluate_valid=True) or request != dict(fixed,rounds=None,methods=["c3"]):
             raise AssertionError("group_training_post_changed")
         ctx.close()
-    if len(posts) != (6 if observations is None else 3):
+    if len(posts) != (10 if observations is None else 5):
         raise AssertionError("extra_submissions")
     if observations is None:
         emit(event="done")

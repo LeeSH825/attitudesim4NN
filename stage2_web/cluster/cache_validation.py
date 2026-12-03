@@ -77,6 +77,11 @@ def model_origin(manifest, origin):
 
 def check_limits(manifest):
     files = manifest["files"]
+    if manifest.get("kind") == "evaluation_result":
+        names = {row["path"] for row in files}
+        if (names not in ({"result.json", "attitude.npz"}, {"result.json", "attitude.npz", "sensor.npz"})
+                or set(manifest["dependencies"]) != {"training_result"}):
+            raise CacheValidationError("protocol_error")
     if manifest.get("kind") == "training_result" and any(f["bytes"] > MAX_MODEL for f in files):
         raise CacheValidationError("limit_exceeded")
     if manifest.get("kind") == "trajectory" and (len(files) != 1 or files[0]["bytes"] > MAX_ARRAY_BYTES):
@@ -285,6 +290,27 @@ def collection_document(root, expected_id=None):
     return doc
 
 
+def evaluation_source(config):
+    data, source = config.get("dataset"), config.get("training_source")
+    return dict(fingerprint=source.get("fingerprint") if isinstance(source, dict) else None,
+                manifest_sha256=data.get("manifest_sha256") if isinstance(data, dict) else None,
+                split_sha256=data.get("split_sha256") if isinstance(data, dict) else None)
+
+
+def check_evaluation_source(doc, expected):
+    from .artifacts import is_digest
+    for key in ("fingerprint", "manifest_sha256", "split_sha256"):
+        if not is_digest(doc.get(key)) or doc[key] != expected.get(key):
+            raise CacheValidationError("source_mismatch")
+
+
+def check_evaluation_result(doc, hashes):
+    arrays = {key: digest for key, digest in hashes.items() if key != "result.json"}
+    if ("result.json" not in hashes or set(arrays) not in ({"attitude.npz"}, {"attitude.npz", "sensor.npz"})
+            or not isinstance(doc, dict) or doc.get("state") != "complete" or doc.get("output_sha256") != arrays):
+        raise CacheValidationError("source_mismatch")
+
+
 def verify_tree(root, manifest, lease):
     check_limits(manifest)
     files = manifest["files"]
@@ -316,6 +342,13 @@ def verify_tree(root, manifest, lease):
             for name in hashes:
                 if name.endswith(".json") and not isinstance(json.loads((root / name).read_bytes()), dict):
                     raise CacheValidationError("protocol_error")
+        elif manifest["kind"] == "evaluation_result" and set(deps) == {"training_result"}:
+            doc = json.loads((root / "result.json").read_bytes())
+            check_evaluation_result(doc, hashes)
+            with lease(deps["training_result"], "training_result") as (folder, model, _):
+                check_evaluation_source(doc, evaluation_source(json.loads((folder / "config.json").read_bytes())))
+                if doc.get("checkpoint_sha256") != model["origin"]["sha256"]:
+                    raise CacheValidationError("source_mismatch")
         elif manifest["kind"] == "dataset" and not deps:
             restriction = _dataset(root, json.loads((root / "manifest.json").read_bytes()), hashes)
         elif manifest["kind"] == "collection":

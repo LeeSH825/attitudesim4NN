@@ -1,11 +1,10 @@
 """관측 창의 초 표본을 접촉 경계에 따라 나눈다."""
 
-from collections import defaultdict
 import json
 import math
 from pathlib import Path
 
-from srcs.datasets.collection_split import fingerprint
+from stage2_web.valid_evaluation import partner_ids, roll_lanes, selection_digest
 from srcs.datasets.metadata import write_json
 
 
@@ -46,33 +45,6 @@ def segment_bounds(row, window_s):
     add("after", b, b + 300)
     add("later", b + 300, window_s + 1)
     return bounds
-
-
-def roll_lanes(ids, rows):
-    """동일 시각의 실현을 한 개씩 순회하고 마지막 외톨이 창은 앞 묶음에 붙인다."""
-    if len(ids) < 2:
-        raise ValueError("batch_roll 평가에는 VALID 창이 두 개 이상 필요합니다.")
-    by_epoch = defaultdict(list)
-    for i in sorted(ids):
-        by_epoch[rows[i]["epoch_utc"]].append(i)
-    ordered = sorted((rank, epoch.removesuffix("Z"), i) for epoch, members in by_epoch.items()
-                     for rank, i in enumerate(members))
-    lanes = [[i for _, _, i in ordered[start:start + 4]] for start in range(0, len(ids), 4)]
-    if len(lanes[-1]) == 1:
-        last = lanes.pop()
-        lanes[-1].extend(last)
-    return lanes
-
-
-def partner_ids(ids, lanes):
-    donors = {i: lane[(j + 1) % len(lane)] for lane in lanes for j, i in enumerate(lane)}
-    return [donors[i] for i in ids]
-
-
-def selection_digest(ids, rows, source):
-    # 고정 분할의 원격 ID와 로컬 폴더 이름은 같은 데이터에도 다를 수 있다.
-    return fingerprint([[i, source["fingerprint"] if source["kind"] == "dataset" else rows[i]["dataset_id"],
-                         rows[i]["epoch_utc"]] for i in ids])
 
 
 def current_bounds(bounds):

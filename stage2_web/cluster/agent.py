@@ -318,6 +318,10 @@ class Agent:
             with self.lock:
                 state = self.store.read()
                 check_control_scope(state=state)
+                if path == "/v1/inventory" and isinstance(body, dict) and state.get("evaluation_version") != 1:
+                    entries = body.get("items", body.get("events", ()))
+                    if any(entry.get("item", entry).get("kind") == "evaluation" for entry in entries):
+                        raise ClusterError("inventory_resync", 409)
                 if not state.get("certificate"):
                     raise ClusterError("client_certificate_required", 403)
                 options = self._credentials(state, path, bool(state.get("next_certificate")))
@@ -399,6 +403,8 @@ class Agent:
         fields = {"state": "active", "permissions": result["permissions"], "reason": None}
         fields.update(operations_version=result.get("operations_version"), admin_drain=result.get("admin_drain",False),
                       coordinator_schema=result.get("coordinator_schema"), tls_expires_at=result.get("tls_expires_at"))
+        version = result.get("evaluation_version")
+        fields["evaluation_version"] = version if type(version) is int else None
         if report and report["pins"]:
             fields["input_check_cursor"] = report["pins"][-1]
             operations.release_inputs(self, report["pins"], result.get("release_inputs", []))
@@ -416,6 +422,8 @@ class Agent:
             current = self.store.update(**fields)
         self._remove_old_key(current)
         if self.inventory is not None:
+            if current.get("evaluation_version") != state.get("evaluation_version"):
+                self.inventory.evaluation_version_changed()
             self.inventory.observe_cursor(result.get("inventory_cursor"), fields["permissions"], cursor_version)
         self.confirmed_execution = self.execution_scope(current)
         return result.get("attempts", [])

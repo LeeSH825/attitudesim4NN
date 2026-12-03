@@ -26,7 +26,7 @@ def _profiles(manifest):
 
 
 @contextmanager
-def training_source(store, kind, key, *, stage=None):
+def training_source(store, kind, key, *, stage=None, member_epochs=None):
     """작업 중 원본 읽기 잠금을 유지한다. stage를 주면 묶음의 메타데이터만 투영한다."""
     with ExitStack() as stack:
         roots = {}
@@ -60,6 +60,8 @@ def training_source(store, kind, key, *, stage=None):
                 collection = stack.enter_context(read_collection(store, key))
             label = f"{collection['name']} · v{collection['version']}"
             members = [m for m in collection["members"] if m["split"] in ("TRAIN", "VALID")]
+            if member_epochs is not None:
+                member_epochs.update({m["id"]: m["epoch_utc"] for m in members})
             widths = {m["window_s"] for m in members}
             if len(widths) != 1:
                 raise ValueError("같은 창 길이의 TRAIN·VALID가 있는 묶음을 선택하세요.")

@@ -583,7 +583,7 @@ class Coordinator:
         conn.execute("UPDATE nodes SET last_seen=?,capabilities=?,provider_endpoint=?,free_generate=? WHERE node_id=?",
                      (self.clock(),json.dumps(caps),endpoint,max(0, slot["total"] - slot["used"]),nid))
         revoked = conn.execute("SELECT node_id,fingerprint,reason FROM certificates WHERE state='revoked'")
-        return {"operations_version": 1, "admin_drain": bool(node["admin_drain"]), "release_inputs": released, "repin_inputs": needed,
+        return {"evaluation_version": 1, "operations_version": 1, "admin_drain": bool(node["admin_drain"]), "release_inputs": released, "repin_inputs": needed,
                 "coordinator_schema": conn.execute("PRAGMA user_version").fetchone()[0],
                 "tls_expires_at": operations.expires(cfg["server_certificate"]), "state": "online", "permissions": json.loads(node["permissions"]),
                 "inventory_cursor": catalog.cursor(conn, nid), **leases,

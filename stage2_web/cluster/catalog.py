@@ -42,7 +42,7 @@ CREATE TABLE inventory_pages(
     FOREIGN KEY(node_id,snapshot_id) REFERENCES inventory_snapshots ON DELETE CASCADE);
 """
 SCOPES = {"job_input", "generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model"}
-ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory", "training_curve"}
+ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory", "training_curve", "evaluation"}
 HISTORY_KEYS = set("""local_run_id group_id method mode features sensor_nn joint status input split profile
     selected_round selected_step metrics error result_asset_id created_at last_record pretrained children
     methods stage3_published include_in_zip curve_asset_id""".split())
@@ -122,7 +122,7 @@ def _public(value, depth=0):
 def _asset(value, alias_kind):
     _keys(value, ("kind", "schema", "bytes", "asset_id", "file_count", "dependencies"))
     _hash(value["asset_id"])
-    kind = {"generation": "generation_result", "training": "training_result"}.get(alias_kind, alias_kind)
+    kind = {"generation": "generation_result", "training": "training_result", "evaluation": "evaluation_result"}.get(alias_kind, alias_kind)
     _require(value["kind"] == kind)
     _enum(value["schema"], SCHEMAS[kind])
     _integer(value["bytes"])
@@ -133,6 +133,8 @@ def _asset(value, alias_kind):
         _hash(dependency)
     if kind == "generation_result":
         _require(set(value["dependencies"]) <= {"trajectory"})
+    elif kind == "evaluation_result":
+        _require(set(value["dependencies"]) == {"training_result"})
     elif kind != "collection":
         _require(not value["dependencies"])
 
@@ -140,6 +142,8 @@ def _asset(value, alias_kind):
 def _identity(kind, local_id):
     _enum(kind, ALIAS_KINDS)
     _text(local_id)
+    if kind == "evaluation":
+        _require(HEX32.fullmatch(local_id))
     _require(not ABSOLUTE.search(local_id) and "\\" not in local_id
              and all(p not in ("", ".", "..") for p in local_id.split("/")))
 
@@ -263,6 +267,20 @@ def _item(value):
                     _hash(summary[key])
             if summary.get("profile") is not None:
                 _text(summary["profile"])
+        elif kind == "evaluation":
+            _keys(summary, ("training_result", "windows", "split_rms_deg", "mekf_rms_deg"),
+                  ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256", "node_id"))
+            for field in ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256"):
+                if field in summary:
+                    _hash(summary[field])
+            if summary.get("node_id") is not None:
+                from .grants import node_id
+                _require(node_id(summary["node_id"]))
+            _hash(summary["training_result"])
+            _require(value.get("asset") and summary["training_result"] == value["asset"]["dependencies"]["training_result"])
+            _integer(summary["windows"])
+            for key in ("split_rms_deg", "mekf_rms_deg"):
+                _require(summary[key] is None or type(summary[key]) in (int, float) and summary[key] >= 0)
         else:
             _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
                                 "window_s", "train_windows", "validation_windows", "profiles"))
@@ -500,7 +518,11 @@ def transfer_assets(conn, root, *, include_members=True):
                          files=row["file_count"], dependencies=json.loads(row["dependencies"]))
         opened[aid] = asset
         stack.append((aid, True))
-        if include_members and asset["kind"] == "collection":
+        if include_members and asset["kind"] in ("collection", "evaluation_result"):
+            if asset["kind"] == "evaluation_result":
+                dep = asset["dependencies"]["training_result"]
+                target = conn.execute("SELECT kind FROM assets WHERE asset_id=?", (dep,)).fetchone()
+                _require(target is None or target["kind"] == "training_result")
             children = set(asset["dependencies"].values())
             if len(children) >= MAX_GRAPH_ASSETS:
                 # A final reason: the receiver stops instead of asking for this plan again.
@@ -548,13 +570,16 @@ def _parse_query(query):
         _require(isinstance(query, str) and len(query) <= 8192 and "#" not in query)
         pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=5)
         args = dict(pairs)
-        _require(len(pairs) == len(args) and args.keys() <= {"kind", "origin", "node", "cursor", "limit", "asset"})
+        _require(len(pairs) == len(args) and args.keys() <= {"kind", "origin", "node", "cursor", "limit", "asset", "training_result"})
         limit = args.pop("limit", "50")
         _require(re.fullmatch("[1-9][0-9]{0,2}", limit) and int(limit) <= 200)
         if "kind" in args:
             _enum(args["kind"], SCHEMAS.keys() | ALIAS_KINDS)
-        if "asset" in args:
-            _require(re.fullmatch("[0-9a-f]{64}", args["asset"]))
+        for key in ("asset", "training_result"):
+            if key in args:
+                _hash(args[key])
+        if "training_result" in args:
+            _require(args.get("kind") == "evaluation_result")
         for key in ("node", "origin"):
             if key in args:
                 _require(str(UUID(args[key])) == args[key])
@@ -579,6 +604,7 @@ def _keys_page(conn, args, after, limit):
             SELECT 'a/' || a.asset_id AS k,'assets' AS section,a.asset_id,NULL AS node,NULL AS kind,
                    NULL AS local_id FROM assets a
             WHERE (:kind IS NULL OR a.kind=:kind) AND (:asset IS NULL OR a.asset_id=:asset)
+              AND (:model IS NULL OR json_extract(a.dependencies, '$.training_result')=:model)
               AND EXISTS(SELECT 1 FROM replicas r WHERE r.asset_id=a.asset_id AND (:node IS NULL OR r.node_id=:node))
               AND (:origin IS NULL OR EXISTS(SELECT 1 FROM aliases x
                           WHERE x.asset_id=a.asset_id AND x.origin_node_id=:origin))
@@ -594,7 +620,7 @@ def _keys_page(conn, args, after, limit):
                    OR EXISTS(SELECT 1 FROM replicas r WHERE r.asset_id=x.asset_id AND r.node_id=:node))
         ) SELECT * FROM candidates WHERE k>:after ORDER BY k LIMIT :limit
     """, {"kind": args.get("kind"), "origin": args.get("origin"), "node": args.get("node"),
-          "asset": args.get("asset"), "after": after, "limit": limit + 1})
+          "asset": args.get("asset"), "model": args.get("training_result"), "after": after, "limit": limit + 1})
 
 
 def _alias_view(row):

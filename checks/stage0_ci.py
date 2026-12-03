@@ -14,7 +14,8 @@ from checks.stage0_runtime import PROJECT, safe_state, sanitize_diagnostic
 
 # Default-equivalence tests compare the training options with the code before each option was added.
 BASE_COMMITS = ("6f1b968956b153223d6b445e9d7b98bdbc7e91bd", "03731505d395341f4ad4f67a1ebd6623082e3c72",
-                "ee8906c5edf0e081a3f668bb440de070b0f14642")
+                "ee8906c5edf0e081a3f668bb440de070b0f14642", "ca685e6b9c317a83474ff25d4e8cea3e3ff0f9a5",
+                "584ecf26849dc7e180aa452a839fcd43e4e69ce9")
 BATCH_BASE = "584ecf26849dc7e180aa452a839fcd43e4e69ce9"
 BATCH_TESTS = "checks.test_batch_history checks.test_batch_delete checks.test_batch_web checks.test_batch_scale_history"
 TRAINING_OPTION_MODULES = ("checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote "
@@ -49,14 +50,17 @@ def check_workflow():
                  "checks.test_stage6_operations_logic checks.test_stage6_preflight_logic checks.test_stage6_restore_logic checks.test_stage6_results_logic",
                  "checks.test_storage_layout checks.test_storage_move checks.test_storage_web checks.test_storage_cluster",
                  "checks.stage0_ci batch-base", BATCH_TESTS,
+                 "checks.stage0_ci base-copies",
+                 "checks.test_remote_eval_jobs checks.test_remote_eval_cluster checks.test_remote_eval_protocol",
                  "checks.test_stage8_single_mode_logic", "checks.test_stage5_training_logic", "checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41"],
         "http-regression": ["checks.stage0_ci support-data", "checks.prepare_http_sample",
                             "checks.test_experiment_routes checks.test_web_stage3"],
         "browser": ["playwright install chromium","checks.stage0_ci support-data","checks.test_batch_browser checks.test_storage_browser checks.test_stage8_browser_e2e", "checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic",
-                    "checks.test_training_forms_browser"],
+                    "checks.stage0_ci base-copies", "checks.test_training_forms_browser", "checks.test_remote_eval_browser"],
         "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage8_single_mode_e2e", "checks.test_storage_e2e", "checks.test_stage5_training_e2e",
-                          "checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e"],
-        "training-options": ["checks.stage0_ci base-copies", "checks.stage0_ci support-data", *TRAINING_OPTION_MODULES],
+                          "checks.stage0_ci base-copies", "checks.test_remote_eval_e2e checks.test_existing_model_evaluation", "checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e"],
+        "training-options": ["checks.stage0_ci base-copies", "checks.stage0_ci support-data", *TRAINING_OPTION_MODULES,
+                             "checks.test_valid_evaluation checks.test_remote_eval_assemble"],
     }
     assert set(workflow["jobs"]) == set(commands) | {"linux"}
     assert workflow["defaults"]["run"]["shell"] == "pwsh"

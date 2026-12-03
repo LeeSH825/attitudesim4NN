@@ -1,0 +1,402 @@
+"""학습 입력 투영과 선택 가중치로 VALID 창의 자세와 센서 오차를 계산한다."""
+
+from collections import defaultdict
+from contextlib import contextmanager
+from datetime import timedelta
+from functools import partial
+from hashlib import sha256
+from io import BytesIO
+import json
+import multiprocessing
+import os
+from pathlib import Path
+from time import monotonic
+
+import numpy as np
+import torch
+
+from srcs.attitude.quaternion import qangle, qconj, qexp, qmul, qnormalize
+from srcs.datasets.collection_split import fingerprint
+from srcs.datasets.metadata import sha256_file, write_json
+from srcs.datasets.split import as_utc
+from srcs.filters.acquisition import RAW60_SECONDS
+from srcs.filters.sensor_nn_mekf import run_sensor_nn_mekf
+from srcs.filters.split_filter import run_split
+from srcs.filters.split_gain import load_gain
+from srcs.filters.tracking import run_mekf_window
+from srcs.sensors.calibration import load_sensor
+from srcs.training.artifacts import code_sha256
+from srcs.training.data import TrainingData, make_batch
+from srcs.training.gain import _advance, _sensor_outputs
+from srcs.training.options import DIAGNOSTIC_SOURCES, checkpoint_options, diagnostic_reason
+from srcs.training.sensors import sensor_outputs
+
+
+class EvaluationError(ValueError):
+    """입력 파일 경로나 원본 데이터를 포함하지 않는 평가 진단."""
+
+
+def roll_lanes(ids, rows):
+    """동일 시각의 실현을 한 개씩 순회하고 마지막 외톨이 창은 앞 묶음에 붙인다."""
+    if len(ids) < 2:
+        raise EvaluationError("batch_roll 평가에는 VALID 창이 두 개 이상 필요합니다.")
+    by_epoch = defaultdict(list)
+    for i in sorted(ids):
+        by_epoch[rows[i]["epoch_utc"]].append(i)
+    ordered = sorted((rank, epoch.removesuffix("Z"), i) for epoch, members in by_epoch.items()
+                     for rank, i in enumerate(members))
+    lanes = [[i for _, _, i in ordered[start:start + 4]] for start in range(0, len(ids), 4)]
+    if len(lanes[-1]) == 1:
+        last = lanes.pop()
+        lanes[-1].extend(last)
+    return lanes
+
+
+def partner_ids(ids, lanes):
+    donors = {i: lane[(j + 1) % len(lane)] for lane in lanes for j, i in enumerate(lane)}
+    return [donors[i] for i in ids]
+
+
+def selection_digest(ids, rows, source):
+    # 고정 분할의 원격 ID와 로컬 폴더 이름은 같은 데이터에도 다를 수 있다.
+    return fingerprint([[i, source["fingerprint"] if source["kind"] == "dataset" else rows[i]["dataset_id"],
+                         rows[i]["epoch_utc"]] for i in ids])
+
+
+def _web_data(window):
+    width = len(window["mag_raw_uT"])
+    return dict(window, gyro_t_s=np.arange(1, width * 10 + 1) / 10,
+                mag_t_s=np.arange(1, width + 1, dtype=np.float64))
+
+
+def _agreement(predicted, expected):
+    angles = qangle(predicted, expected)
+    if predicted.shape != expected.shape or not np.isfinite(angles).all() or angles.max() > 1e-9:
+        raise EvaluationError(f"웹 추론 경로와 초별 자세가 다릅니다 (최대 {angles.max():.12g} rad).")
+    return float(angles.max())
+
+
+def _increment_errors(gyro, truth):
+    steps = qexp(0.1 * gyro).reshape(-1, 10, 4)
+    seconds = steps[:, 0].copy()
+    for index in range(1, 10):
+        seconds = qmul(seconds, steps[:, index])
+    # 시간 순서를 유지하는 누적곱으로 모든 초의 시작·끝 자세를 구한다.
+    stride = 1
+    while stride < len(seconds):
+        seconds[stride:] = qmul(seconds[:-stride], seconds[stride:])
+        stride *= 2
+    prefix = np.vstack(([1., 0., 0., 0.], qnormalize(seconds)))
+    result = {}
+    for duration in (1, 10, 60):
+        error = np.full(len(seconds), np.nan)
+        start = np.arange(RAW60_SECONDS, len(seconds) - duration + 1)
+        end = start + duration
+        if start.size:
+            predicted = qmul(qconj(prefix[start]), prefix[end])
+            reference = qmul(qconj(truth[start]), truth[end])
+            error[end - 1] = np.rad2deg(qangle(predicted, reference))
+        result[f"gyro_integral_{duration}s_deg"] = error
+    return result
+
+
+def sensor_metrics(window, gyro, mag, norm):
+    raw = window["gyro_raw_rad_s"]
+    omega = window["gyro_true_rad_s"]
+    field = window["mag_true_B_uT"]
+    mode = norm.get("gyro_nn", "legacy") if norm is not None else "raw"
+    cap_fraction = np.full(len(mag), np.nan)
+    if mode in ("legacy", "affine_cnn"):
+        if mode == "legacy":
+            base, cap = raw, norm["gyro_cap_rad_s"]
+        else:
+            base = (raw - norm["gyro_b"]) @ np.asarray(norm["gyro_S_inv"]).T
+            cap = np.asarray(norm["gyro_u_cap"])
+        cap_fraction = (abs(gyro - base) >= 0.95 * cap).reshape(-1, 10, 3).mean(axis=(1, 2))
+    angle = np.arctan2(np.linalg.norm(np.cross(mag, field), axis=-1), np.sum(mag * field, axis=-1))
+    return dict(_increment_errors(gyro, window["q_true_wxyz"]),
+                gyro_error_deg_s=np.rad2deg((gyro - omega).reshape(-1, 10, 3).mean(axis=1)),
+                gyro_truth_deg_s=np.rad2deg(omega.reshape(-1, 10, 3).mean(axis=1)),
+                cap_fraction=cap_fraction, mag_angle_deg=np.rad2deg(angle),
+                mag_size_uT=np.linalg.norm(mag, axis=-1) - np.linalg.norm(field, axis=-1))
+
+
+def _mean_attitude(ds, rows):
+    moment = np.zeros((4, 4))
+    for i in ds.ids("TRAIN"):
+        if not rows[i]["intervals_s"]:
+            q = qnormalize(ds.window(i)["q_true_wxyz"][61::60])
+            moment += q.T @ q
+    return np.linalg.eigh(moment)[1][:, -1] if moment.any() else None
+
+
+def _split_lane(ds, ids, gain, sensor):
+    prefix = np.stack([ds.acquisition(i)["q_prefix"] for i in ids])
+    parts = [prefix]
+    state = gain.initial_state(torch.as_tensor(prefix[:, -1]).to(gain.mag_scale_uT))
+    for start in range(RAW60_SECONDS, ds.window_s, 30):
+        inputs, labels = make_batch(ds, ids, start, min(30, ds.window_s - start), include_qinit=False)
+        outputs = _sensor_outputs(gain, sensor, inputs)
+        state, posterior = _advance(gain, state, inputs, outputs, labels=labels)
+        parts.append(posterior.numpy())
+    return np.concatenate(parts, axis=1)
+
+
+def _correct_lane(ds, ids, sensor):
+    gyro, mag = [], []
+    for start in range(0, ds.window_s, 30):
+        inputs, _ = make_batch(ds, ids, start, min(30, ds.window_s - start), sensor_only=True)
+        corrected = sensor_outputs(sensor, inputs, return_hidden=False)
+        gyro.append(corrected.gyro.numpy())
+        mag.append(corrected.mag.numpy())
+    return np.concatenate(gyro, axis=1), np.concatenate(mag, axis=1)
+
+
+
+def _mekf(task, ds, norm):
+    i, corrected, expected, selected, center = task
+    data = _web_data(ds.window(i))
+    g, m = corrected if corrected is not None else (data["gyro_raw_rad_s"], data["mag_raw_uT"])
+    initial = ds.acquisition(i) if corrected is not None else "raw60"
+    result = run_mekf_window(dict(data, gyro_raw_rad_s=g, mag_raw_uT=m), ds.sigmas,
+                             initial=initial)["qhat_wxyz"]
+    diff = None if expected is None else _agreement(result, expected)
+    attitude = {}
+    metrics = {}
+    if selected:
+        truth = data["q_true_wxyz"][1:]
+        attitude["mekf_err_deg"] = np.rad2deg(qangle(result, truth))
+        metrics = sensor_metrics(data, g, m, norm)
+        if center is not None:
+            attitude["train_mean_err_deg"] = np.rad2deg(qangle(center, truth))
+    return i, attitude, metrics, diff
+
+
+def _start_process(path, profile, roots, norm):
+    global _process_window
+    torch.set_num_threads(1)
+    data = TrainingData(path, profile, member_roots=roots, cache_mib=128)
+    _process_window = partial(_mekf, ds=data, norm=norm)
+
+
+def _one_window(task):
+    return _process_window(task)
+
+
+@contextmanager
+def _single_thread_children():
+    keys = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "BLIS_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        os.environ.update(dict.fromkeys(keys, "1"))
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _measure_windows(tasks, ds, norm, processes, member_roots):
+    if processes is None:
+        for task in tasks:
+            yield _mekf(task, ds, norm)
+    elif tasks:
+        with _single_thread_children():
+            context = multiprocessing.get_context("spawn")
+            with context.Pool(processes, _start_process, (ds.path, ds.profile, member_roots, norm)) as pool:
+                yield from pool.imap(_one_window, tasks)
+
+
+def _save_arrays(folder, name, values, compact):
+    target = folder / name
+    temporary = target.with_suffix(".partial")
+    with temporary.open("wb") as stream:
+        save = np.savez_compressed if compact else np.savez
+        save(stream, **values)
+    temporary.replace(target)
+
+
+@torch.no_grad()
+def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, member_roots=None,
+             compact=False, progress=None):
+    baseline = gain is None and sensor is None
+    rolled = gain is not None and gain.split.feature_control == "batch_roll"
+    oracle = gain is not None and bool(DIAGNOSTIC_SOURCES.intersection(gain.split.feature_sources))
+    center = _mean_attitude(ds, rows) if baseline else None
+    if not baseline and not rolled and len(ds.ids("VALID")) < 2:
+        raise EvaluationError("웹 추론과 비교할 VALID 창 두 개가 필요합니다.")
+    # 한 창만 저장할 때에도 둘째 창에서 웹 추론 일치 여부를 확인한다.
+    checked = [] if baseline or rolled else ds.ids("VALID")[:2]
+    work = list(dict.fromkeys([*ids, *checked]))
+    selected = set(ids)
+    arrays, metrics = defaultdict(list), defaultdict(list)
+    agreement = {}
+    lanes = roll_lanes(ids, rows) if rolled else [work[start:start + 4] for start in range(0, len(work), 4)]
+    tasks = []
+    done = 0
+    for lane in lanes:
+        if gain is not None:
+            split_q = _split_lane(ds, lane, gain, sensor)
+        if sensor is not None:
+            gyro, mag = _correct_lane(ds, lane, sensor)
+        for pos, i in enumerate(lane):
+            data = _web_data(ds.window(i))
+            truth = data["q_true_wxyz"][1:]
+            if gain is not None:
+                if i in checked:
+                    expected = run_split(data, ds.sigmas, gain, sensor, chunk_s=30, initial="raw60",
+                                         allow_diagnostic=oracle)
+                    diff = _agreement(split_q[pos], expected["qhat_wxyz"])
+                    agreement["split"] = max(agreement.get("split", 0.), diff)
+                if i in selected:
+                    arrays["split_err_deg"].append(np.rad2deg(qangle(split_q[pos], truth)))
+            if sensor is not None or baseline:
+                corrected = None if baseline else (gyro[pos], mag[pos])
+                expected = None
+                if sensor is not None and i in checked:
+                    expected = run_sensor_nn_mekf(data, ds.sigmas, sensor, initial="raw60")["qhat_wxyz"]
+                tasks.append((i, corrected, expected, i in selected, center))
+            elif i in selected and progress:
+                done += 1
+                progress(done, len(ids))
+    for i, attitude, sensor_values, diff in _measure_windows(tasks, ds, norm, mekf_processes, member_roots):
+        if diff is not None:
+            agreement["mekf"] = max(agreement.get("mekf", 0.), diff)
+        if i in selected:
+            for key, value in attitude.items():
+                arrays[key].append(value)
+            for key, value in sensor_values.items():
+                if key != "gyro_truth_deg_s" or not compact:
+                    metrics[key].append(value)
+            if progress:
+                done += 1
+                progress(done, len(ids))
+    identity = dict(window_ids=ids, dataset_ids=[rows[i]["dataset_id"] for i in ids],
+                    epochs=[rows[i]["epoch_utc"] for i in ids])
+    details = {}
+    if rolled:
+        # 실행 순서와 무관하게 저장한 모든 배열은 원래 VALID 목록과 같은 순서다.
+        positions = {i: k for k, i in enumerate(i for lane in lanes for i in lane)}
+        for dataset in (arrays, metrics):
+            for key, values in dataset.items():
+                dataset[key] = [values[positions[i]] for i in ids]
+        details = dict(partner_window_ids=partner_ids(ids, lanes),
+                       agreement_skip_reason="batch_roll은 다른 창의 특징이 필요해 창 하나의 웹 추론에 해당하지 않습니다.")
+    method = "split" if gain is not None else "raw_mekf" if baseline else "sensor_mekf"
+    primary = np.stack(arrays["split_err_deg" if gain is not None else "mekf_err_deg"])
+    if not all(np.isfinite(values).all() for values in arrays.values()):
+        raise FloatingPointError("유한하지 않은 자세 오차가 있습니다.")
+    maximum = None if rolled else max(agreement.values(), default=0.)
+    packed = dict(**identity, **arrays, method=method,
+                  agreement_max_rad=np.nan if rolled else maximum, **details)
+    if not compact:
+        packed["err_deg"] = primary
+    _save_arrays(folder, "attitude.npz", packed, compact)
+    if metrics:
+        _save_arrays(folder, "sensor.npz", dict(**identity, **metrics), compact)
+    summary = {}
+    if compact:
+        for name in ("split", "mekf"):
+            key = f"{name}_err_deg"
+            if key in arrays:
+                summary[f"{name}_rms_deg"] = float(np.sqrt(np.square(arrays[key]).mean(axis=1)).mean())
+    return dict(**summary, rms_deg=float(np.sqrt(np.square(primary).mean(axis=1)).mean()),
+                agreement_max_rad=maximum, agreement_by_method_rad=agreement, agreement_window_ids=checked,
+                train_mean_wxyz=None if center is None else center.tolist(), **details)
+
+
+def _method(cfg):
+    if "sensor_nn" not in cfg:
+        return "sensor"
+    name = "raw" if not cfg["sensor_nn"] else "joint" if cfg["joint"] else "frozen"
+    if not cfg["features"]:
+        return name
+    injection = cfg.get("injection", "film")
+    return name + "+" + ("FiLM" if injection == "film" else injection)
+
+
+def _identity(root, member_epochs, source, recorded=None):
+    records = json.loads((root / "manifest.json").read_bytes())["records"]
+    lock = json.loads((root / "split_lock.json").read_bytes())
+    epochs = dict(member_epochs)
+    if recorded and (recorded.get("kind"), recorded.get("fingerprint")) != (source["kind"], source["fingerprint"]):
+        raise ValueError("평가 입력과 학습한 자료의 지문이 다릅니다.")
+    if source["kind"] == "dataset":
+        dataset_id = (recorded or source)["id"]
+        epochs[dataset_id] = lock["epoch_utc"]
+    rows = {}
+    for record in records:
+        if record["split"] not in ("TRAIN", "VAL"):
+            continue
+        key = record["source_dataset"] if source["kind"] == "collection" else dataset_id
+        epoch = as_utc(epochs[key]) + timedelta(seconds=record["start_s"])
+        rows[record["id"]] = dict(dataset_id=key, epoch_utc=epoch.isoformat().replace("+00:00", "Z"))
+    return rows
+
+
+def evaluate_job(job):
+    from stage2_web.cluster.capabilities import _version
+
+    started = monotonic()
+    settings = json.loads((job / "evaluation.json").read_bytes())
+    root = Path(settings["dataset"])
+    run = Path(settings["run"])
+    folder = Path(settings["output"])
+    folder.mkdir(exist_ok=True, parents=True)
+    marker = folder / "result.json"
+    write_json(marker, dict(state="running"))
+    for orphan in folder.glob(".result.json.*.tmp"):
+        orphan.unlink(missing_ok=True)
+    for name in ("attitude.npz", "sensor.npz", "attitude.partial", "sensor.partial"):
+        (folder / name).unlink(missing_ok=True)
+    payload = Path(settings["model"]).read_bytes()
+    digest = sha256(payload).hexdigest()
+    config = json.loads((run / "config.json").read_bytes())
+    threads = settings["threads"]
+    processes = settings.get("mekf_processes", threads)
+    if not 1 <= processes <= threads:
+        raise EvaluationError("MEKF 프로세스 수는 작업 스레드 수 이하여야 합니다.")
+    torch.set_num_threads(threads)
+    saved = torch.load(BytesIO(payload), map_location="cpu", weights_only=True)
+    options = checkpoint_options(saved, config=config)
+    method = _method(config)
+    gain = None if method == "sensor" else load_gain(BytesIO(payload), allow_diagnostic=bool(diagnostic_reason(options)))
+    sensor = None if method.startswith("raw") else load_sensor(BytesIO(payload))
+    norm = None if sensor is None else saved["norm"]
+    source = settings["source"]
+    roots = settings["member_roots"] or None
+    profile = config["dataset"]["profile"]
+    ds = TrainingData(root, profile, member_roots=roots, cache_mib=128)
+    if (ds.manifest_sha256, ds.split_sha256) != (config["dataset"]["manifest_sha256"], config["dataset"]["split_sha256"]):
+        raise EvaluationError("평가 입력과 학습한 자료의 지문이 다릅니다.")
+    rows = _identity(root, settings.get("member_epochs", {}), source, config.get("training_source"))
+    ids = ds.ids("VALID")[:settings.get("max_windows")]
+    if not ids:
+        raise EvaluationError("입력 투영에 평가할 VALID 창이 필요합니다.")
+
+    def progress(done, total):
+        write_json(job / "evaluation_progress.json", dict(done=done, total=total))
+
+    progress(0, len(ids))
+    # 단일 스레드로 시작한 작업자는 자체 MEKF를 실행할 수 있다.
+    # 여러 스레드로 추론한 작업자는 MEKF 한 개를 요청해도 단일 스레드 자식을 사용한다.
+    pool_size = processes if threads > 1 else None
+    stats = _measure(ds, ids, rows, gain=gain, sensor=sensor, norm=norm, folder=folder, compact=True,
+                     mekf_processes=pool_size, member_roots=roots, progress=progress)
+    files = ["attitude.npz"] + (["sensor.npz"] if sensor is not None else [])
+    result = dict(state="complete", profile=profile, method=method, options=options,
+                  checkpoint_sha256=digest, fingerprint=source["fingerprint"], source_kind=source["kind"],
+                  manifest_sha256=ds.manifest_sha256, split_sha256=ds.split_sha256, window_ids=ids,
+                  dataset_ids=[rows[i]["dataset_id"] for i in ids], epochs=[rows[i]["epoch_utc"] for i in ids],
+                  windows=len(ids), selection_sha256=selection_digest(ids, rows, source),
+                  training_code_sha256=config.get("code_sha256"), inference_code_sha256=code_sha256(),
+                  evaluator_sha256=sha256_file(Path(__file__)), output_sha256={f: sha256_file(folder / f) for f in files},
+                  evaluated_by=dict(node_id=settings["node_id"], app_version=_version(), numpy=np.__version__,
+                                    torch=str(torch.__version__), threads=threads,
+                                    mekf_processes=processes if sensor is not None else 0, seconds=monotonic() - started),
+                  **stats)
+    write_json(marker, result)
+    return result

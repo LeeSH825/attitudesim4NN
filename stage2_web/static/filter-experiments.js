@@ -137,7 +137,9 @@ window.FilterExperiments = (() => {
         box.innerHTML = '<p class="hint">다른 노드의 묶음·모델을 가져오려면 <a href="#cluster">노드 네트워크에 로그인</a>하세요.</p>';
         return;
       }
-      const [collections, models, {imports}] = await Promise.all([sharedAssets("collection"), sharedAssets("training_result"),
+      const [collections, models, evaluations, {imports}] = await Promise.all([
+        sharedAssets("collection"), sharedAssets("training_result"),
+        status.evaluation_version === 1 ? sharedAssets("evaluation_result") : {found:[], nodes:new Map()},
         clusterApi("imports")]);
       if (v !== visit) return;
       const done = new Map(imports.filter(i => i.local_id).map(i => [i.asset_id, i]));
@@ -156,7 +158,8 @@ window.FilterExperiments = (() => {
         const rows = found.map(a => row(a, kind, nodes)).filter(Boolean);
         return rows.length ? `<h3>${title}</h3><ul class="dc-list">${rows.join("")}</ul>` : "";
       };
-      const body = list("데이터셋 묶음", collections, "collection") + list("학습된 모델", models, "training_result");
+      const body = list("데이터셋 묶음", collections, "collection") + list("학습된 모델", models, "training_result")
+        + list("학습 뒤 평가 결과", evaluations, "evaluation_result");
       box.innerHTML = `<details class="dc-groups"><summary>다른 노드의 묶음·모델 가져오기</summary>
         <p class="hint">실험은 이 PC에서 실행합니다. 가져오기를 누르면 검증된 파일을 받아 이 화면의 묶음 버전과 학습된 모델 목록에 추가합니다.</p>
         ${body || '<p class="hint">가져올 수 있는 다른 노드의 묶음이나 모델이 없습니다.</p>'}<p class="hint" id="exp-import-note" role="status"></p></details>`;
@@ -203,7 +206,9 @@ window.FilterExperiments = (() => {
           if (v !== visit) return;
           continue;
         }
-        note.textContent = result.kind === "collection" ? "묶음 버전을 가져왔습니다." : "학습된 모델을 가져왔습니다.";
+        const messages = {collection:"묶음 버전을 가져왔습니다.", training_result:"학습된 모델을 가져왔습니다.",
+          evaluation_result:"학습 뒤 평가 결과를 가져왔습니다."};
+        note.textContent = messages[result.kind];
         if (result.kind === "collection") location.hash = "#experiments/collection/" + encodeURIComponent(result.local_id);
         else open("collection", el("collection")?.value);
         return;

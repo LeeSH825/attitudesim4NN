@@ -137,7 +137,7 @@ def _eval_job(folder, checkpoint, runtime, collection, nv, threads, env, windows
                     verification_code={name: sha256_file(PROJECT / name) for name in (
                         "checks/compare_default_training.py", "checks/compare_options_eval.py", "checks/compare_options_smoke.py",
                         "checks/compare_options_segments.py", "checks/compare_options_source.py",
-                        "stage2_web/stage9_checkpoints.py")},
+                        "stage2_web/stage9_checkpoints.py", "stage2_web/valid_evaluation.py")},
                     config_sha256=sha256_file(checkpoint.parent / "config.json"))
     if result_path.is_file() and receipt.is_file():
         result = _receipt(result_path)

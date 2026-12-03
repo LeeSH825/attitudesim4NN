@@ -151,6 +151,9 @@ def _batch_snapshot(runtime, body):
 
 
 def _snapshot(runtime, body):
+    if body["kind"] == "evaluate_model":
+        from .evaluate_model import snapshot
+        return snapshot(runtime, body)
     if body["kind"] in ("train_single", "train_group"):
         from .training_spec import snapshot
         return snapshot(runtime, body)
@@ -220,7 +223,7 @@ def submit(runtime, body):
         raise ClusterError("invalid_request")
     digest = jobs.request_digest({**body, "request_id": key})
     path = runtime.agent.store.path
-    registering = body.get("kind") in ("train_single", "train_group")
+    registering = body.get("kind") in ("train_single", "train_group", "evaluate_model")
     store = getattr(runtime, "store", None)
     guard = getattr(store, "registration", nullcontext)() if registering else nullcontext()
     with guard, _submission_lock:
@@ -269,16 +272,26 @@ def submit(runtime, body):
 def resend(runtime, request_id):
     path = runtime.agent.store.path
     with db.transaction(path, write=False) as conn:
-        saved = conn.execute("SELECT spec,request_sha256 FROM submissions WHERE request_id=?", (request_id,)).fetchone()
+        saved = conn.execute("SELECT spec,request_sha256,job_id,state FROM submissions WHERE request_id=?", (request_id,)).fetchone()
         if conn.execute("SELECT 1 FROM agent_state,json_each(document,'$.retired_submissions') WHERE value=?",
                         (request_id,)).fetchone():
             raise ClusterError("unreconciled", 409)
     if saved is None:
         raise ClusterError("not_found", 404)
     spec = json.loads(saved["spec"])
+    if saved["state"] == "following":
+        return dict(state="evaluating", job_id=saved["job_id"], model_asset_id=spec["inputs"]["model"],
+                    created=False, request_id=request_id, request_sha256=saved["request_sha256"])
     payload = {k: spec[k] for k in ("target_node_id", "inputs", "params", "kind")}
     try:
         reply = runtime.agent.relay("/v1/jobs", dict(payload, protocol_version=1, request_id=request_id))
+        if (spec["kind"] == "evaluate_model" and reply.get("state") == "complete" and not spec["params"].get("force")
+                and reply.get("model_asset_id") == spec["inputs"]["model"]
+                and reply.get("request_sha256") == saved["request_sha256"] and reply.get("request_id") == request_id
+                and re.fullmatch("[0-9a-f]{64}", str(reply.get("evaluation_asset_id")))):
+            with db.transaction(path) as conn:
+                conn.execute("UPDATE submissions SET state='evaluated',updated_at=? WHERE request_id=?", (time.time(), request_id))
+            return reply
         if (reply.get("request_sha256") != saved["request_sha256"] or reply.get("request_id") != request_id
                 or not re.fullmatch("[0-9a-f]{32}", str(reply.get("job_id"))) or type(reply.get("created")) is not bool):
             raise ClusterError("invalid_response", 502)
@@ -289,6 +302,14 @@ def resend(runtime, request_id):
             conn.execute("UPDATE submissions SET state='unconfirmed',updated_at=? WHERE request_id=? AND job_id IS NULL",
                          (time.time(), request_id))
         raise ClusterError("submission_unconfirmed", 503, request_id=request_id) from None
+    if reply.get("state") == "evaluating":
+        if (spec["kind"] != "evaluate_model" or spec["params"].get("force") or reply["created"]
+                or reply.get("model_asset_id") != spec["inputs"]["model"]):
+            raise ClusterError("invalid_response", 502)
+        with db.transaction(path) as conn:
+            conn.execute("UPDATE submissions SET job_id=?,state='following',updated_at=? WHERE request_id=?",
+                         (reply["job_id"], time.time(), request_id))
+        return reply
     with db.transaction(path) as conn:
         conn.execute("UPDATE submissions SET job_id=?,state='confirmed',updated_at=? WHERE request_id=?",
                      (reply["job_id"], time.time(), request_id))

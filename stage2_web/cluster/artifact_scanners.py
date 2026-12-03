@@ -552,8 +552,49 @@ def _model(ctx, identifier, directory, item):
         history["metrics"] = {k: result[k] for k in ("best_rms_deg", "mean_rms_deg", "val_rms") if k in result} or None
 
 
+def _evaluation(ctx, key, model, directory, expected):
+    # A damaged evaluation must not prevent publication of its trained model.
+    from .cache_validation import check_evaluation_result, check_evaluation_source
+    marker = directory / "result.json"
+    try:
+        if not _exists(marker):
+            return []
+        doc = _json(marker)
+        if doc.get("state") != "complete" or doc.get("checkpoint_sha256") != model["summary"]["sha256"]:
+            return []
+        check_evaluation_source(doc, expected)
+        arrays = doc.get("output_sha256")
+        if not isinstance(arrays, dict) or set(arrays) not in (
+                {"attitude.npz"}, {"attitude.npz", "sensor.npz"}):
+            return []
+        _track(ctx, "evaluation", key)
+        files = [_file(ctx, name, directory / name) for name in ("result.json", *sorted(arrays))]
+        check_evaluation_result(doc, {r["path"]: r["sha256"] for r in files})
+        dependency = {"training_result": model["asset"]["asset_id"]}
+        item = _item("evaluation", key, model["display_name"], "done")
+        item["summary"] = dict(dependency, windows=len(doc["window_ids"]),
+                               split_rms_deg=doc.get("split_rms_deg"), mekf_rms_deg=doc.get("mekf_rms_deg"))
+        for field in ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256"):
+            if doc.get(field):
+                item["summary"][field] = doc[field]
+        item["summary"]["node_id"] = (doc.get("evaluated_by") or {}).get("node_id")
+        item["asset"] = _asset(ctx, "evaluation_result", "orbit-studio-evaluation/1", files, dependency)
+        return [item]
+    except (KeyError, OSError, TypeError, ValueError):
+        return []
+
+
 def _training_job(ctx, job):
     key, status = job["id"], job["status"]
+    if job.get("kind") == "evaluate_model":
+        if status != "done" or (job.get("evaluation") or {}).get("state") != "complete" or not ctx.evaluation_supported():
+            return []
+        request = job["request"]
+        asset_id = request.get("model_asset") or ctx.model_asset_for_run(job["run_id"])
+        if not asset_id:
+            return []
+        model = dict(asset={"asset_id": asset_id}, summary={"sha256": request["checkpoint_sha256"]}, display_name=job["name"])
+        return _evaluation(ctx, key, model, ctx.training.folder / key / "evaluation", request)
     item = _item("training", key, job.get("name", key), status)
     item["history"] = _history(ctx, key, job)
     if status == "running":
@@ -570,8 +611,25 @@ def _training_job(ctx, job):
         curve["asset"] = _asset(ctx, "training_curve", "orbit-studio-training-curve/1",
                                 [_file(ctx, "curve.json", path)])
         item["history"]["curve_asset_id"] = curve["asset"]["asset_id"]
-        return [item, curve]
+        items = [item, curve]
+        if (item["asset"] and job.get("request", {}).get("evaluate_valid")
+                and (job.get("evaluation") or {}).get("state") == "complete"
+                and ctx.evaluation_supported()):
+            from .cache_validation import evaluation_source
+            evidence = evaluation_source(_json(directory / "config.json"))
+            stored = ctx.training.folder / key / "evaluation"
+            folder = stored if stored.is_dir() else directory / "evaluation"
+            items.extend(_evaluation(ctx, key, item, folder, evidence))
+        return items
     return [item]
+
+
+def _training_record(manager, key):
+    # The training asset keeps the evaluation of this job after the model is evaluated independently.
+    job = getattr(manager, "find_cluster", manager.get)(key)
+    if job is None:
+        raise KeyError(key)
+    return job
 
 
 def _training(ctx, key):
@@ -590,13 +648,13 @@ def _training(ctx, key):
         items = [item]
         for child in children:
             try:
-                items.extend(_training_job(ctx, ctx.training.get(child["id"])))
+                items.extend(_training_job(ctx, _training_record(ctx.training, child["id"])))
             except (OSError, ValueError, KeyError, TypeError):
                 items.append(dict(_item("training", child["id"], child.get("name", child["id"]), child["status"]),
                                   availability="read_failed", error="read_failed"))
         return items
     try:
-        job = ctx.training.get(key)
+        job = _training_record(ctx.training, key)
     except KeyError:
         path = ctx.training.folder / key / "job.json"
         _json(path)

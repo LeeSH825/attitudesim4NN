@@ -132,9 +132,27 @@ window.Stage9Training = (() => {
     if (!withOptions) return diagnostic(run.options || run) ? name + " · 진단용" : name;
     return [name, optionLabel(run)].filter(Boolean).join(" · ");
   }
+  function evaluationText(record, node) {
+    const evaluation = record.evaluation;
+    if (!evaluation) return record.evaluation_done == null ? "" :
+      `평가 중 · VALID ${record.evaluation_done}/${record.evaluation_total}창`;
+    if (evaluation.state === "queued") return "평가 대기";
+    if (evaluation.state === "running") return `평가 중 · VALID ${evaluation.done}/${evaluation.total}창`;
+    if (evaluation.state === "skipped") return "평가 건너뜀";
+    if (evaluation.state === "failed") return "평가 실패: " + evaluation.error;
+    const parts = ["평가 완료"];
+    for (const [key, label] of [["split_rms_deg","Split RMS 평균"], ["mekf_rms_deg","보정 MEKF RMS 평균"]]) {
+      if (Number.isFinite(evaluation[key])) parts.push(`${label} ${evaluation[key].toFixed(4)}°`);
+    }
+    if (evaluation.windows != null) parts.push(`창 ${evaluation.windows}개`);
+    parts.push("평가한 노드 " + window.ModelEvaluation.nodeName(evaluation.node_id || node));
+    return parts.join(" · ");
+  }
+
   function jobLabel(job) {
     const variant = !job.method && job.request?.features ? variantLabel(job.request, false) : "";
-    return [job.name, variant, names[job.status] || job.status].filter(Boolean).join(" · ");
+    const state = ["queued","running"].includes(job.evaluation?.state) ? evaluationText(job) : names[job.status] || job.status;
+    return [job.name, variant, state].filter(Boolean).join(" · ");
   }
 
   function unmount(host) { instances.get(host)?.(); instances.delete(host); }
@@ -178,6 +196,7 @@ window.Stage9Training = (() => {
           ${num("warmup","이득만 학습할 라운드 (warmup)",100,0)}${num("validate_every","검증 간격 (라운드)",200,1)}
           ${num("threads","CPU 스레드",1,1)}${num("cache_mib","창 캐시 상한 (MiB)",1024,0)}
         </div></details>
+        <label class="exp-choice"><input type="checkbox" name="evaluate_valid" checked>학습이 끝나면 VALID 전체 평가</label>
         <p class="hint" data-role="plan"></p>
         <button type="submit" class="button primary" disabled>학습 시작</button>
         <p class="history-notice" role="status" data-role="notice"></p>
@@ -186,7 +205,7 @@ window.Stage9Training = (() => {
         ${select("job","학습 기록")}
         <div class="dc-actions"><button type="button" class="button secondary" data-action="refresh">목록 새로고침</button>
         <button type="button" class="button secondary" data-action="cancel" hidden>학습 중단</button></div>
-        <p role="status" class="hint" data-role="progress"></p>
+        <p role="status" class="hint" data-role="progress"></p><div class="dc-actions" data-role="evaluation-actions"></div>
       </div></details>`;
     const q = selector => host.querySelector(selector);
     const form = q("form"), box = q(".s9-box"), submit = q('[type="submit"]');
@@ -289,24 +308,31 @@ window.Stage9Training = (() => {
       clearTimeout(timer);
       const seq = ++jobRequest, id = input("job").value;
       button("cancel").hidden = true;
+      role("evaluation-actions").replaceChildren();
       if (!id) { role("progress").textContent = "저장된 학습 기록이 없습니다."; return; }
       try {
         const job = await api("/api/stage9/jobs/" + encodeURIComponent(id));
+        if (job.evaluation?.node_id) await window.ModelEvaluation.loadNodeNames();
         if (stopped || seq !== jobRequest) return;
-        const parts = [names[job.status] || job.status], p = job.progress || {}, r = job.result || {};
+        const evaluating = ["queued","running"].includes(job.evaluation?.state);
+        const parts = [evaluating ? evaluationText(job) : names[job.status] || job.status], p = job.progress || {}, r = job.result || {};
         if (p.round != null) parts.push(`이득 학습 ${p.round}/${job.request.rounds}라운드`);
         else if (p.pretrain_step != null) parts.push(`센서 사전학습 ${p.pretrain_step}/${job.request.pretrain_updates}회`);
-        else if (job.status === "running") parts.push("입력 준비·TRAIN 정규화");
+        else if (job.status === "running" && !job.evaluation) parts.push("입력 준비·TRAIN 정규화");
         if (r.best_round != null) parts.push(`선택 라운드 ${r.best_round}`);
         if (r.selected_step != null) parts.push(`사전학습 선택 step ${r.selected_step}`);
         if (r.best_rms_deg != null || p.val_rms != null) parts.push(`VALID RMS ${(r.best_rms_deg ?? p.val_rms).toFixed(4)}°`);
         const options = optionLabel(job.request);
         if (options) parts.push(options);
+        if (job.evaluation && !evaluating) parts.push(evaluationText(job));
         if (job.error) parts.push(job.error);
         role("progress").textContent = parts.join(" · ");
         input("job").selectedOptions[0].textContent = jobLabel(job);
-        const pending = ["queued","running"].includes(job.status);
+        window.ModelEvaluation.actions(role("evaluation-actions"), [window.ModelEvaluation.forJob(job)], {refresh:() => inspect()});
+        const pending = ["queued","running"].includes(job.status) || evaluating;
         button("cancel").hidden = !pending;
+        button("cancel").dataset.job = evaluating && job.evaluation_job_id || job.id;
+        button("cancel").textContent = evaluating ? "평가 중단" : "학습 중단";
         if (pending && active()) timer = setTimeout(() => inspect(true), 1800);
         if (job.status === "done" && notify && !notified.has(job.id)) {
           notified.add(job.id);
@@ -346,7 +372,7 @@ window.Stage9Training = (() => {
     button("follow").onclick = () => reload(true);
     button("refresh").onclick = () => reload();
     button("cancel").onclick = async () => {
-      try { await post("/api/stage9/jobs/" + input("job").value + "/cancel", {}); await inspect(); }
+      try { await post("/api/stage9/jobs/" + encodeURIComponent(button("cancel").dataset.job) + "/cancel", {}); await inspect(); }
       catch(e) { notice(e.message); }
     };
     form.onsubmit = async event => {
@@ -367,6 +393,7 @@ window.Stage9Training = (() => {
       if (!input("pretrained").disabled && selected) {
         payload.pretrained = selected.id; payload.pretrained_sha256 = selected.checkpoint_sha256;
       }
+      if (input("evaluate_valid").checked) payload.evaluate_valid = true;
       sending = true; state(); notice("");
       try {
         const remote = window.ClusterPlacement.intercept(submit, payload, info);
@@ -394,6 +421,6 @@ window.Stage9Training = (() => {
   }
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
-    trainingRowLabels,
+    trainingRowLabels, evaluationText,
     checked, diagnostic, diagnosticNote, affineNote};
 })();

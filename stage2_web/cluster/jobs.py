@@ -16,7 +16,7 @@ TERMINAL = ("succeeded", "failed", "cancelled")
 ACTIVE = ("preparing", "running", "publishing")
 # Both generation kinds use a node's generation slot; everything else is training.
 GENERATION = ("generate", "generate_batch")
-TRAINING = ("train_single", "train_group")
+TRAINING = ("train_single", "train_group", "evaluate_model")
 KINDS = (*GENERATION, *TRAINING)
 STATES = ("queued", *ACTIVE, *TERMINAL, "unknown", "unreconciled")
 PHASES = ("delivered", "input_check", "input_transfer", "local_queue")
@@ -118,7 +118,10 @@ def validate_spec(spec):
     _fields(spec, ("format", "target_node_id", "kind", "inputs", "params"))
     _require(spec["format"] == FORMAT and grants.node_id(spec["target_node_id"]))
     inputs, params = spec["inputs"], spec["params"]
-    if spec["kind"] in TRAINING:
+    if spec["kind"] == "evaluate_model":
+        from .evaluate_model import validate
+        validate(inputs, params)
+    elif spec["kind"] in TRAINING:
         from .training_spec import validate
         validate(spec["kind"], inputs, params)
     else:
@@ -181,9 +184,20 @@ def _busy(conn, target, slot="generate"):
                         (a.acked_at IS NULL OR a.phase='local_queue')))""", (target, slot)).fetchone()[0]
 
 
-def _wait(conn, target, kind, now, interval):
+def _evaluation_requested(spec):
+    return spec["kind"] == "evaluate_model" or (spec["kind"] in TRAINING and
+            spec["params"]["training"].get("evaluate_valid") is True)
+
+
+def _supports_evaluation(target, kind=None):
+    return ("evaluate_model" if kind == "evaluate_model" else "evaluate_valid") in json.loads(target["capabilities"] or "{}").get("job_kinds", ())
+
+
+def _wait(conn, target, kind, now, interval, evaluate_valid=False):
     if target["revoked"] or "execute" not in json.loads(target["permissions"]):
         return "target_not_permitted"
+    if (evaluate_valid or kind == "evaluate_model") and not _supports_evaluation(target, kind):
+        return "target_no_evaluation"
     if target["local_drain"] or target["admin_drain"]:
         return "target_draining"
     if target["last_seen"] is None or now - target["last_seen"] > 3 * interval:
@@ -218,13 +232,19 @@ def _reject_over_budget(conn, target, now, interval):
             now - target["last_seen"] > 3 * interval):
         return
     from .resources import TRAINING_OVERHEAD_MIB
+    if "evaluate_model" in caps["job_kinds"]:
+        conn.execute("""UPDATE jobs SET status='failed',wait_reason='resource_exceeds_budget',updated_at=?
+                        WHERE target_node_id=? AND status='queued' AND kind='evaluate_model' AND
+                        (json_extract(spec,'$.params.threads') > ? OR ? < 128)""",
+                     (now, target["node_id"], resources["cpu_total"], resources["memory_total_mib"] - TRAINING_OVERHEAD_MIB))
     for kind in ("train_single", "train_group"):
         if kind in caps["job_kinds"]:
             conn.execute("""UPDATE jobs SET status='failed',wait_reason='resource_exceeds_budget',updated_at=?
                             WHERE target_node_id=? AND status='queued' AND kind=? AND
-                            (json_extract(spec,'$.params.training.threads') > ? OR
+                            (? OR json_extract(spec,'$.params.training.evaluate_valid') IS NULL) AND
+                             (json_extract(spec,'$.params.training.threads') > ? OR
                              json_extract(spec,'$.params.training.cache_mib') > ?)""",
-                         (now, target["node_id"], kind, resources["cpu_total"],
+                         (now, target["node_id"], kind, "evaluate_valid" in caps["job_kinds"], resources["cpu_total"],
                           resources["memory_total_mib"] - TRAINING_OVERHEAD_MIB))
 
 
@@ -267,6 +287,18 @@ def submit(conn, node, body, now, interval):
             raise ClusterError("unknown_target")
         if target["revoked"]:
             raise ClusterError("target_revoked", 409)
+        if _evaluation_requested(spec) and not _supports_evaluation(target, spec["kind"]):
+            raise ClusterError("target_no_evaluation", 409)
+        if spec["kind"] == "evaluate_model" and not spec["params"].get("force"):
+            from .evaluate_model import active_job, matching_asset
+            match = matching_asset(conn, spec)
+            if match:
+                return dict(state="complete", model_asset_id=spec["inputs"]["model"], evaluation_asset_id=match,
+                            request_id=rid, request_sha256=digest)
+            active = active_job(conn, spec)
+            if active:
+                return dict(state="evaluating", job_id=active["job_id"], target_node_id=active["target_node_id"],
+                            model_asset_id=spec["inputs"]["model"], created=False, request_id=rid, request_sha256=digest)
         jid, status = secrets.token_hex(16), "queued"
         conn.execute("""INSERT INTO jobs(job_id,issuer_node_id,request_id,request_sha256,target_node_id,
                         kind,spec,status,wait_reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
@@ -297,7 +329,7 @@ def _summary(conn, row, now, interval, *, spec=False):
         doc["reason"] = doc["wait_reason"]
     if doc["status"] == "queued":
         node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (row["target_node_id"],)).fetchone()
-        doc["wait_reason"] = _wait(conn, node, row["kind"], now, interval)
+        doc["wait_reason"] = _wait(conn, node, row["kind"], now, interval, _evaluation_requested(json.loads(row["spec"])))
     return doc
 
 
@@ -424,8 +456,10 @@ def claim(conn, node, body, now, interval):
             continue
         placeholders = ",".join("?" for _ in allowed)
         queue = conn.execute(f"""SELECT job_id,current_attempt FROM jobs WHERE target_node_id=?
-                             AND status='queued' AND kind IN ({placeholders}) ORDER BY created_at,rowid LIMIT ?""",
-                             (nid, *allowed, limit)).fetchall()
+                             AND status='queued' AND kind IN ({placeholders})
+                             AND (? OR json_extract(spec,'$.params.training.evaluate_valid') IS NULL)
+                             ORDER BY created_at,rowid LIMIT ?""",
+                             (nid, *allowed, _supports_evaluation(node), limit)).fetchall()
         for job in queue:
             aid = secrets.token_hex(16)
             fence, sequence = conn.execute("""UPDATE job_counters SET fence=fence+1,delivery_seq=delivery_seq+1
@@ -454,7 +488,7 @@ def claim(conn, node, body, now, interval):
             "stale": [e["attempt_id"] for e in notices if e["state"] in ("stale", "unknown_attempt")]}
 
 
-def _event_payload(event, kind="generate"):
+def _event_payload(event, kind="generate", *, evaluate_valid=False):
     _fields(event, ("seq", "state"), ("phase", "stage", "progress", "reason", "summary", "result"))
     _require(_uint(event["seq"]) and event["seq"] > 0 and event["state"] in ("accepted", *ACTIVE, *TERMINAL))
     if event.get("phase") is not None:
@@ -470,7 +504,7 @@ def _event_payload(event, kind="generate"):
         _require(isinstance(event["summary"], dict) and len(canonical_bytes(event["summary"])) <= 65536)
         if kind in TRAINING and event["state"] == "running":
             from .training_spec import validate_progress
-            validate_progress(kind, event["summary"])
+            validate_progress(kind, event["summary"], evaluate_valid=evaluate_valid)
         if kind == "generate_batch" and event["state"] in ("running", *TERMINAL) and "batch" in event["summary"]:
             counts = event["summary"]["batch"]
             _fields(counts, ("total", "done", "failed"))
@@ -480,7 +514,9 @@ def _event_payload(event, kind="generate"):
         if kind in TRAINING:
             _require(event["state"] in TERMINAL)
             from .training_spec import validate_result
-            validate_result(kind, result, event["state"])
+            if evaluate_valid:
+                _require(len(canonical_bytes(result)) <= 65536)
+            validate_result(kind, result, event["state"], evaluate_valid=evaluate_valid)
         else:
             _fields(result, ("node_id", "local_id"), ("assets", "assets_reason"))
         _require(grants.node_id(result["node_id"]) and _id(result["local_id"]))
@@ -516,7 +552,8 @@ def record_events(conn, node, aid, body, now, interval):
         raise ClusterError("unknown_attempt", 404)
     check_session(conn, node, body["session_id"], now, interval)
     job = _job(conn, attempt["job_id"])
-    packets = [_event_payload(e, job["kind"]) for e in batch]
+    evaluate_valid = _evaluation_requested(json.loads(job["spec"]))
+    packets = [_event_payload(e, job["kind"], evaluate_valid=evaluate_valid) for e in batch]
     if job["status"] == "unreconciled":
         raise ClusterError("unreconciled", 409)
     if (job["current_attempt"] != attempt["number"] or fence != attempt["fence"]

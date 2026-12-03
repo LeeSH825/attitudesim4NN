@@ -334,7 +334,7 @@ class TransferManager:
                     or item["asset_id"] in seen or item.get("state") not in ("local", "granted", "waiting")
                     or not isinstance(item.get("dependencies"), dict)):
                 raise ClusterError("invalid_response", 502)
-            if purpose == "input" and item.get("kind") == "collection" and any(
+            if purpose == "input" and item.get("kind") in ("collection", "evaluation_result") and any(
                     not artifacts.is_digest(dep) or dep not in seen for dep in item["dependencies"].values()):
                 raise ClusterError("invalid_response", 502)
             seen.add(item["asset_id"])
@@ -358,6 +358,8 @@ class TransferManager:
             if len(known) == 1:
                 # Ask for this one collection; a dataset or model root finds none and needs only itself.
                 page = self.agent.relay(f"/v1/catalog?kind=collection&asset={root}&limit=1")
+                if not page["assets"] and self.agent.store.read().get("evaluation_version") == 1:
+                    page = self.agent.relay(f"/v1/catalog?kind=evaluation_result&asset={root}&limit=1")
                 match = next((a for a in page["assets"] if a["asset_id"] == root), None)
                 if match is not None:
                     known.update(match["dependencies"].values())

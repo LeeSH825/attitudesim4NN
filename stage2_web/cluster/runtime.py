@@ -466,7 +466,7 @@ class Runtime:
         public = {key: state[key] for key in (
             "role", "state", "name", "label", "endpoint", "node_id", "permissions",
             "network_id", "generation", "ca_fingerprint", "public_key_sha256",
-            "enrollment_id", "witness_warning",
+            "enrollment_id", "witness_warning", "evaluation_version",
         ) if key in state}
         if state.get("role") != "coordinator":
             public.pop("endpoint", None)

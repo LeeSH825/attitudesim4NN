@@ -13,6 +13,7 @@ SCHEMAS = {
     "dataset": {"bee-profile-data-v1"},
     "collection": {"scenario-collection-v1"},
     "training_result": {"stage9-sensor/1", "stage9-split/1"},
+    "evaluation_result": {"orbit-studio-evaluation/1"},
     "training_curve": {"orbit-studio-training-curve/1"},
     "generation_result": {"orbit-studio-generation/1"},
     "trajectory": {"orbit-studio-trajectory-npy/1"},

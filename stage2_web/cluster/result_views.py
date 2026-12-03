@@ -14,7 +14,7 @@ from .transfer import _length, _response_error, record_bytes
 PARTS = {"generation_result": ("settings", "summary", "download"),
          "training_result": ("model", "config"), "training_curve": ("curve",),
          # A batch's collection is fetched whole through a transfer, not opened part by part.
-         "collection": ()}
+         "collection": (), "evaluation_result": ()}
 NAMES = {"settings": ("request.json", "configuration.json"), "summary": ("summary.json",),
          "download": ("results.zip",), "config": ("config.json", "web_result.json"), "curve": ("curve.json",)}
 CHUNK = 64 * 1024
@@ -86,6 +86,12 @@ def _job_assets(conn, job):
         if not aid:
             continue
         yield "training_result", local_id, aid
+        from .evaluate_model import available
+        confirmed = next(iter(available(conn, aid)), None)
+        evaluation = run.get("evaluation") or {}
+        evaluation_id = confirmed["asset_id"] if confirmed is not None else evaluation.get("asset_id")
+        if evaluation_id:
+            yield "evaluation_result", local_id, evaluation_id
         curve = run.get("curve_asset_id") or _history_curve(conn, job["target_node_id"], local_id, aid)
         if curve:
             yield "training_curve", local_id, curve
@@ -130,8 +136,13 @@ def coordinator_summary(conn, job_id, now, interval):
     for kind, local, aid in _job_assets(conn, job):
         if not artifacts.is_digest(aid):
             continue
-        assets.append(dict(kind=kind, local_id=local, asset_id=aid, parts=PARTS[kind],
-                           **replica_status(conn, aid, now, interval)))
+        entry = dict(kind=kind, local_id=local, asset_id=aid, parts=PARTS[kind], **replica_status(conn, aid, now, interval))
+        if kind == "evaluation_result":
+            row = conn.execute("""SELECT item FROM aliases WHERE asset_id=? AND kind='evaluation'
+                                  ORDER BY observed_at DESC LIMIT 1""", (aid,)).fetchone()
+            if row:
+                entry["summary"] = json.loads(row["item"]).get("summary") or {}
+        assets.append(entry)
     return public({"job": job, "assets": assets})
 
 

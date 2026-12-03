@@ -178,6 +178,9 @@ def _numbers(record):
     progress = record.get("progress", {})
     values = dict(pretrain_step=progress.get("pretrain_step"), round=progress.get("round"),
                   val_rms_deg=progress.get("val_rms"))
+    evaluation = record.get("evaluation") or {}
+    if record.get("request", {}).get("evaluate_valid") and evaluation.get("state") == "running":
+        values.update(evaluation_done=evaluation["done"], evaluation_total=evaluation["total"])
     return {k: n for k, n in values.items() if type(n) in (int, float) and math.isfinite(n)}
 
 
@@ -192,9 +195,16 @@ def progress(record):
     return {"training": _numbers(record)}
 
 
-def publish(runtime, attempt):
+def _result_error(value, evaluating):
     from .artifact_scanners import _public_error
+    message = _public_error(value)
+    # Leave room for both public diagnostics in each child of a maximum-size group.
+    if evaluating and message and len(jobs.canonical_bytes(message)) > 512:
+        return message[:80] + "…"
+    return message
 
+
+def publish(runtime, attempt):
     record = runtime.training.find_cluster(attempt["local_id"])
     children = record.get("jobs", [record])
     keys = {record["id"], *(child["id"] for child in children)}
@@ -208,36 +218,57 @@ def publish(runtime, attempt):
                 added.append(key)
     for key in added:
         inventory.enqueue("training", key)
-    items = {key: inventory.lookup_item("training", key) or {} for key in keys}
+    standalone = attempt["spec"]["kind"] == "evaluate_model"
+    items = {} if standalone else {key: inventory.lookup_item("training", key) or {} for key in keys}
     final = {entry["id"]: entry["status"] for entry in [record, *children]}
     pending = any(item.get("availability") != "confirmed" or item.get("status") != final[key]
                   for key, item in items.items())
+    evaluate = jobs._evaluation_requested(attempt["spec"])
     runs = []
     for child in children:
-        item = items[child["id"]]
-        asset = (item.get("asset") or {}).get("asset_id") if item.get("availability") == "confirmed" else None
-        outcome = child.get("result", {})
+        if standalone:
+            asset = attempt["spec"]["inputs"]["model"]
+            outcome = {"checkpoint_sha256": attempt["spec"]["params"]["model_sha256"]}
+        else:
+            item = items[child["id"]]
+            asset = (item.get("asset") or {}).get("asset_id") if item.get("availability") == "confirmed" else None
+            outcome = child.get("result", {})
         if child["status"] == "done" and not asset:
             pending = True
         runs.append(dict(method=child.get("method"), status=child["status"], selected_step=outcome.get("selected_step"),
                          selected_round=outcome.get("best_round"), best_rms_deg=outcome.get("best_rms_deg"),
                          rounds=outcome.get("rounds"), checkpoint_sha256=outcome.get("checkpoint_sha256"),
-                         result_asset_id=asset, error=_public_error(child.get("error"))))
+                         result_asset_id=asset, error=_result_error(child.get("error"), evaluate)))
+        if evaluate:
+            evaluation = child.get("evaluation") or {"state": "skipped"}
+            evaluation_asset = None
+            if evaluation["state"] == "complete":
+                shared = inventory.lookup_item("evaluation", child["id"]) or {}
+                descriptor = shared.get("asset") or {}
+                if shared.get("availability") == "confirmed" and descriptor.get("dependencies") == {"training_result": asset}:
+                    evaluation_asset = descriptor.get("asset_id")
+                if not evaluation_asset:
+                    pending = True
+            runs[-1]["evaluation"] = dict(state=evaluation["state"], asset_id=evaluation_asset,
+                                          error=_result_error(evaluation.get("error"), True), windows=evaluation.get("windows"),
+                                          split_rms_deg=evaluation.get("split_rms_deg"), mekf_rms_deg=evaluation.get("mekf_rms_deg"))
     if not pending:
         placeholders = ",".join("?" for _ in keys)
         with db.transaction(inventory.path, write=False) as conn:
             pending = conn.execute(f"""
                 SELECT 1 FROM inventory_events AS e
                 WHERE e.seq > (SELECT acked_seq FROM inventory_state)
-                  AND coalesce(json_extract(e.body, '$.item.kind'), json_extract(e.body, '$.kind'))='training'
+                  AND coalesce(json_extract(e.body, '$.item.kind'), json_extract(e.body, '$.kind')) IN ('training',?)
                   AND coalesce(json_extract(e.body, '$.item.local_id'), json_extract(e.body, '$.local_id'))
-                      IN ({placeholders}) LIMIT 1""", tuple(keys)).fetchone() is not None
+                      IN ({placeholders}) LIMIT 1""", ("evaluation" if evaluate else "training", *keys)).fetchone() is not None
     if pending and time.time() - attempt["updated_at"] < 600:
         return None
     result = dict(node_id=runtime.agent.store.read()["node_id"], local_id=record["id"],
                   assets=dict(attempt["spec"]["inputs"]))
     if "jobs" in record:
         result["children"] = [dict(_child(child), **run) for child, run in zip(children, runs)]
+        if evaluate and record["status"] == "done" and any(c["status"] == "cancelled" for c in children):
+            result["cancelled_during_evaluation"] = True
     else:
         result["run"] = runs[0]
     if pending:

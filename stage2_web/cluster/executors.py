@@ -17,6 +17,9 @@ def for_kind(runtime, kind):
         return runtime.store, prepare, publish
     if kind == "generate_batch":
         return runtime.store.batches, prepare_batch, publish_batch
+    if kind == "evaluate_model":
+        from . import evaluate_model, training_exec
+        return runtime.training, evaluate_model.prepare, training_exec.publish
     if kind in ("train_single", "train_group"):
         from . import training_exec
         return runtime.training, training_exec.prepare, training_exec.publish

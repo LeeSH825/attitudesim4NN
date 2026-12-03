@@ -156,7 +156,8 @@ def send_report(agent, state, *, use_next=False):
                 if category == "inbox" and record["attempt_id"] in state.get("retired_attempts", ()):
                     continue
                 if category == "submission":
-                    if record["request_id"] in state.get("retired_submissions", ()):
+                    if (record["state"] in ("following", "evaluated") or
+                            record["request_id"] in state.get("retired_submissions", ())):
                         continue
                     record["spec"] = json.loads(record["spec"])
                 send("items", items=[dict(category=category, record=record)])

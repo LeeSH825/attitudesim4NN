@@ -56,7 +56,8 @@ try:
         while not (root / "stop").exists():
             time.sleep(.1)
         _thread.interrupt_main()
-    threading.Thread(target=interrupt, daemon=True).start()
+    if "stage2_web.server" in sys.orig_argv:
+        threading.Thread(target=interrupt, daemon=True).start()
 except BaseException:
     os.write(2, b"cluster test child preflight failed\\n")
     os._exit(74)
@@ -196,14 +197,14 @@ class Node:
         self.secrets.update((self.csrf, self.cookie.split("=", 1)[1]))
         self.remember_login()  # The replacement code must also be absent from logs and databases.
 
-    def raw(self, action, data=None, csrf=True):
+    def raw(self, action, data=None, csrf=True, *, timeout=6):
         path = action if action.startswith("/") else PREFIX + action
         headers = {"Content-Type": "application/json", "Origin": f"http://{LOCAL}:{self.port}"}
         if self.cookie:
             headers["Cookie"] = self.cookie
         if csrf and self.csrf:
             headers["X-Orbit-CSRF"] = self.csrf
-        code, body, cookie = http(HTTPConnection(LOCAL, self.port, timeout=6),
+        code, body, cookie = http(HTTPConnection(LOCAL, self.port, timeout=timeout),
                                   "GET" if data is None else "POST", path, data, headers)
         if b"PRIVATE KEY" in json.dumps(body).encode():
             raise AssertionError("로컬 웹 응답에 개인 키가 포함되었습니다.")

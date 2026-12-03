@@ -582,6 +582,11 @@ class Handler(BaseHTTPRequestHandler):
                                   and r.get("split_sha256") == source["split_sha256"])
                                  or (r.get("training_source") or {}).get("fingerprint") == source["fingerprint"])]
                 return self._json(200, dict(source, pretrained=reusable))
+        if self.command == "POST" and path == "/api/stage9/evaluations":
+            request = self._json_object()
+            if set(request) - {"run_id", "threads", "force"} or not {"run_id", "threads"} <= request.keys():
+                raise ValueError("평가할 실행과 CPU 스레드 수를 지정하세요.")
+            return self._json(202, manager.submit_evaluation(**request))
         if self.command == "POST" and path == "/api/stage9/jobs":
             return self._json(202, submit_training(self.store, self._json_object()))
         if path == "/api/stage9/groups/expand" and self.command == "POST":
