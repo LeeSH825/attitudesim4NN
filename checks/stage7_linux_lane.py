@@ -33,6 +33,10 @@ GROUPS = [
                "test_stage7_tools test_stage7_unit_runner_logic test_stage7_two_machine test_stage7_compare", False),
     ("stage8", "test_stage8_single_mode_logic test_stage8_single_mode_e2e", False),
     ("http", "test_experiment_routes test_web_stage3", False),
+    ("options", "test_calibration_math test_calibration_options test_calibration_remote test_experiment_calibration_csv "
+                "test_split_context test_split_context_training test_split_context_web test_split_injection "
+                "test_injection_training test_web_training_options test_compare_options_eval "
+                "test_compare_options_smoke test_injection_tools", False),
     ("baseline", "test_stage0_baseline_real", True),
     ("training", "test_stage5_training_e2e", True),
     ("results", "test_stage6_results_e2e test_stage6_restore_e2e test_stage6_update_e2e test_stage6_browser_e2e test_stage8_browser_e2e", True),

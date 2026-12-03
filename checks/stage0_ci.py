@@ -1,12 +1,25 @@
 """Validate the test workflow, fetch its model inputs, or stage small failure logs."""
 
 import argparse
+import io
 import json
 import logging
 import os
 from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
 
 from checks.stage0_runtime import PROJECT, safe_state, sanitize_diagnostic
+
+# Default-equivalence tests compare the training options with the code before each option was added.
+BASE_COMMITS = ("6f1b968956b153223d6b445e9d7b98bdbc7e91bd", "03731505d395341f4ad4f67a1ebd6623082e3c72",
+                "ee8906c5edf0e081a3f668bb440de070b0f14642")
+TRAINING_OPTION_MODULES = ("checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote "
+                           "checks.test_experiment_calibration_csv",
+                           "checks.test_split_context checks.test_split_context_training checks.test_split_context_web "
+                           "checks.test_split_injection checks.test_injection_training checks.test_web_training_options",
+                           "checks.test_compare_options_eval checks.test_compare_options_smoke checks.test_injection_tools")
 
 
 def check_workflow():
@@ -35,9 +48,11 @@ def check_workflow():
                  "checks.test_stage8_single_mode_logic", "checks.test_stage5_training_logic", "checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41"],
         "http-regression": ["checks.stage0_ci support-data", "checks.prepare_http_sample",
                             "checks.test_experiment_routes checks.test_web_stage3"],
-        "browser": ["playwright install chromium","checks.stage0_ci support-data","checks.test_stage8_browser_e2e", "checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic"],
+        "browser": ["playwright install chromium","checks.stage0_ci support-data","checks.test_stage8_browser_e2e", "checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic",
+                    "checks.test_training_forms_browser"],
         "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage8_single_mode_e2e", "checks.test_stage5_training_e2e",
                           "checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e"],
+        "training-options": ["checks.stage0_ci base-copies", "checks.stage0_ci support-data", *TRAINING_OPTION_MODULES],
     }
     assert set(workflow["jobs"]) == set(commands) | {"linux"}
     assert workflow["defaults"]["run"]["shell"] == "pwsh"
@@ -59,7 +74,8 @@ def check_workflow():
             expected = [manager, "pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu",
                         "pip install -r requirements.txt PyYAML==6.0.3", "checks.stage0_ci workflow",
                         "checks.test_dev_stage_labels", "checks.test_tle_server_settings",
-                        "checks.stage0_ci support-data", "checks.test_stage8_single_mode_logic", "checks.stage7_linux_lane --set ci --require-systemd --report",
+                        "checks.stage0_ci support-data", "checks.test_stage8_single_mode_logic", "checks.stage0_ci base-copies",
+                        "checks.stage7_linux_lane --set ci --require-systemd --report",
                         commands["fast"][-1]]
         else:
             expected = ["pip install -r requirements.txt " + deps, *commands[name]]
@@ -67,7 +83,28 @@ def check_workflow():
             assert command in step["run"], (name, command)
         assert steps[-2]["if"] == "failure()" and "collect-logs" in steps[-2]["run"]
         assert steps[-1]["if"] == "failure()" and steps[-1]["uses"] == "actions/upload-artifact@v4"
-    print("Validated 4 Windows jobs and 1 Linux job and their ordered steps.")
+    print(f"Validated {len(commands)} Windows jobs and 1 Linux job and their ordered steps.")
+
+
+def base_copies():
+    targets = {commit: PROJECT / ".tmp" / f"base-{commit[:7]}" for commit in BASE_COMMITS}
+    missing = [commit for commit, target in targets.items() if not target.is_dir()]
+    absent = [commit for commit in missing if subprocess.run(
+        ["git", "cat-file", "-e", commit + "^{commit}"], cwd=PROJECT, capture_output=True).returncode]
+    if absent:
+        # A shallow CI checkout holds only the tested commit.
+        subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", *absent], cwd=PROJECT, check=True)
+    for commit in missing:
+        target = targets[commit]
+        target.parent.mkdir(exist_ok=True)
+        archive = subprocess.run(["git", "archive", "--format=tar", commit], cwd=PROJECT,
+                                 stdout=subprocess.PIPE, check=True).stdout
+        staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=target.name + "-"))
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            tar.extractall(staging, filter="data")
+        staging.rename(target)
+    for target in targets.values():
+        print(f"{target.name}: {sum(path.is_file() for path in target.rglob('*'))} files")
 
 
 def support_data():
@@ -139,7 +176,8 @@ def collect_logs():
 
 
 if __name__ == "__main__":
-    tasks = {"workflow": check_workflow, "support-data": support_data, "collect-logs": collect_logs}
+    tasks = {"workflow": check_workflow, "support-data": support_data, "base-copies": base_copies,
+             "collect-logs": collect_logs}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", choices=tasks)
     tasks[parser.parse_args().task]()

@@ -180,6 +180,7 @@ jobs:
         run: python -B -m checks.stage0_ci support-data
       - run: python -B -m unittest checks.test_stage8_browser_e2e
       - run: python -B -m unittest checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic
+      - run: python -B -m unittest checks.test_training_forms_browser
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
@@ -192,6 +193,50 @@ jobs:
             ${{ runner.temp }}/orbit-browser-shots/*.png
             ${{ runner.temp }}/orbit-browser-shots/*requests*.json
             ${{ runner.temp }}/orbit-browser-shots/browser-result-retries.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  training-options:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Set temporary state and caches
+        run: |
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'orbit-tmp'
+          New-Item -ItemType Directory -Force $tmpDir | Out-Null
+          @(
+            "TEMP=$tmpDir"
+            "TMP=$tmpDir"
+            "TMPDIR=$tmpDir"
+            "ORBIT_STUDIO_STATE_DIR=$env:RUNNER_TEMP/orbit-stage0"
+            "BSK_SUPPORT_DATA_CACHE=$env:RUNNER_TEMP/bsk-support"
+            "MPLCONFIGDIR=$tmpDir/matplotlib"
+            "TORCH_HOME=$tmpDir/torch"
+          ) >> $env:GITHUB_ENV
+      - name: Install runtime and workflow test dependencies
+        run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
+      # Default-equivalence tests compare with copies of the code before each training option.
+      - name: Copy the code before the training options
+        run: python -B -m checks.stage0_ci base-copies
+      - name: Fetch Basilisk gravity, magnetic field and SPICE files
+        run: python -B -m checks.stage0_ci support-data
+      - run: python -B -m unittest checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote checks.test_experiment_calibration_csv
+      - run: python -B -m unittest checks.test_split_context checks.test_split_context_training checks.test_split_context_web checks.test_split_injection checks.test_injection_training checks.test_web_training_options
+      - run: python -B -m unittest checks.test_compare_options_eval checks.test_compare_options_smoke checks.test_injection_tools
+      - name: Collect small diagnostic files
+        if: failure()
+        run: python -B -m checks.stage0_ci collect-logs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/orbit-diagnostics/
           if-no-files-found: ignore
           retention-days: 3
 
@@ -243,6 +288,7 @@ jobs:
       - run: python -B -m unittest checks.test_tle_server_settings
       - run: python -B -m checks.stage0_ci support-data
       - run: python -B -m unittest checks.test_stage8_single_mode_logic
+      - run: python -B -m checks.stage0_ci base-copies
       - run: python -B -m checks.stage7_linux_lane --set ci --require-systemd --report .tmp/lane-linux.json
       - run: python -B -m checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41
       - name: Collect small diagnostic files
