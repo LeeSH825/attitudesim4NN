@@ -183,7 +183,7 @@ def drive(port):
 class BatchBrowser(unittest.TestCase):
     def test_history_management_and_generation(self):
         from checks.batch_fixtures import batch, isolated_layout, job, run_id, serve
-        from stage2_web.collections import create_collection
+        from stage2_web.collections import create_collection, list_sources
         from stage2_web.runs import RunBusyError, RunStore
         from unittest.mock import patch
 
@@ -195,6 +195,9 @@ class BatchBrowser(unittest.TestCase):
                 job(layout, f"{index:032x}", ready=True)
             store = RunStore(layout.runtime, start=False, layout=layout)
             try:
+                # The first-paint limits check the screens, not reading 950 new files cold (on
+                # Windows also their antivirus scan). The release reads the same files the same way.
+                list_sources(store)
                 create_collection(store, {"name": "자동 분할", "dataset_ids": [run_id(BATCH, i) for i in range(3)],
                                           "ratios": {"TRAIN": 70, "VALID": 15, "TEST": 15}}, source_batch_id=BATCH)
                 rename = store._rename_run

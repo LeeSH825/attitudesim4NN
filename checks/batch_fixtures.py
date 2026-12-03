@@ -68,6 +68,10 @@ def serve(store):
             pass
 
     class TestServer(ThreadingHTTPServer):
+        # Closing waits for requests still in progress (a browser may leave a long source listing
+        # running), so no handler holds a file open while the temporary folder is removed.
+        daemon_threads = False
+
         def handle_error(self, request, client_address):
             print("시험 요청 처리 오류", type(sys.exception()).__name__, file=sys.stderr)
 

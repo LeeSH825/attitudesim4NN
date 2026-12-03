@@ -106,7 +106,28 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(413, f"파일 또는 요청 크기는 {maximum // (1024 * 1024)} MiB까지 허용됩니다.")
         if length <= 0:
             raise ClientError(400, "전송할 데이터가 비어 있습니다.")
+        self.body_consumed = True  # The caller reads the whole body.
         return length
+
+    def _discard_body(self):
+        """Read a request body the route did not use before the connection closes.
+
+        Closing a socket with unread data resets the connection, so the client can lose the
+        response already sent (WinError 10053/10054 on Windows). Larger bodies are left alone.
+        """
+        if getattr(self, "body_consumed", False) or self.command not in ("POST", "PUT", "PATCH", "DELETE"):
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            return
+        if not 0 < length <= 1024 * 1024:
+            return
+        try:
+            self.connection.settimeout(5)
+            self.rfile.read(length)
+        except (OSError, ValueError):
+            pass  # The client went away; the connection closes either way.
 
     def _file(self, path, *, download_name=None):
         if not path.is_file():
@@ -706,6 +727,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(404, "요청한 주소를 찾을 수 없습니다.")
 
     def do_GET(self):
+        self.body_consumed = False
         try:
             with self._submitting():
                 self._route()
@@ -724,6 +746,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.server.handle_error(self.request, self.client_address)
             self._json(500, {"error": "서버에서 요청을 처리하지 못했습니다. 서버 로그를 확인하세요."})
+        finally:
+            self._discard_body()
 
     do_POST = do_HEAD = do_DELETE = do_GET
 

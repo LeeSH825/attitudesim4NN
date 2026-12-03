@@ -1,6 +1,5 @@
 """생성이 완료된 센서 데이터셋에서 시나리오 분할을 미리보고 고정 버전을 발행한다."""
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from math import isfinite
@@ -148,27 +147,23 @@ def _read_member(root, manifest, info):
 
 
 def list_sources(store):
+    # Read the sources one by one. Concurrent readers only help where opening a file is slow;
+    # on fast disks threads competing for the interpreter made the list slower than this loop.
     batch_members = store.batches.source_members() if hasattr(store, "batches") else {}
-
-    def read_source(item):
-        _, candidate, batch_id = item
+    sources = []
+    for _, candidate, batch_id in dataset_candidates(store):
         try:
             with open_dataset(store, candidate["id"]) as opened:
                 member = _read_member(*opened)
         except (OSError, KeyError, ValueError):
-            return None
+            # 하나의 이전/불완전한 실행 때문에 나머지 완료된 실행까지 목록에서 사라지면 안 된다.
+            continue
         row = {key: value for key, value in member.items() if not key.startswith("_") and key != "windows"}
         if batch_id in batch_members:
             name, indices = batch_members[batch_id]
             row.update(batch_id=batch_id, batch_name=name, batch_index=indices.get(candidate["id"]))
-        return row
-
-    candidates = list(dataset_candidates(store))
-    if len(candidates) < 50:
-        return list(filter(None, map(read_source, candidates)))
-    # Open independent manifests concurrently, preserving source order and each run's read lease.
-    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="collection-sources") as readers:
-        return list(filter(None, readers.map(read_source, candidates)))
+        sources.append(row)
+    return sources
 
 
 def _preview(store, payload, stack):

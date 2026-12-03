@@ -105,6 +105,7 @@ def _body(handler, limit=65536):
         length = int(handler.headers["Content-Length"])
         if not 0 < length <= limit:
             raise ClusterError("invalid_request", 413)
+        handler.body_consumed = True
         value = json.loads(handler.rfile.read(length).decode("utf-8"))
         if not isinstance(value, dict):
             raise ValueError

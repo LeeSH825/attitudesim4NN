@@ -17,6 +17,14 @@ def measure(layout, baseline=False):
     store = RunStore(layout.runtime, start=False, layout=layout)
     try:
         with serve(store) as api:
+            # Both copies list the same files, and the one measured first would otherwise pay for
+            # reading them cold (on Windows also the antivirus scan of the new files). Read the
+            # sources once, untimed, so both are measured with the same cache.
+            with closing(HTTPConnection("127.0.0.1", api.port, timeout=120)) as conn:
+                conn.request("GET", "/api/collections/sources")
+                warmed = conn.getresponse()
+                assert warmed.status == 200, warmed.status
+                warmed.read()
             paths = (["jobs?limit=200"] if baseline else ["history?limit=200", "batches"]) + ["collections/sources"]
             if not baseline:
                 paths.append("collections")

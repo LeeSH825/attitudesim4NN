@@ -2,6 +2,8 @@
 from http.client import HTTPConnection
 from contextlib import closing
 import json
+import socket
+from time import sleep
 from unittest import TestCase
 
 from checks.batch_fixtures import batch, isolated_layout, job, run_id, serve
@@ -75,6 +77,36 @@ class BatchWeb(TestCase):
             self.assertEqual(self.api.request("POST", self.path + "/" + action, {}),
                              (404, {"error": "일괄 생성 기록을 찾을 수 없습니다."}))
         self.assertEqual(self.api.request("DELETE", "/api/jobs/" + self.single), (200, {"id": self.single}))
+
+    def test_early_responses_consume_the_request_body(self):
+        # A server that answers without reading the body and then closes resets the connection
+        # (WinError 10053/10054 on Windows, ECONNRESET on POSIX) and the client loses the answer.
+        # The client here sends the rest of the body only after the server has answered, which is
+        # the slow-sender case of that race, every time.
+        missing = "/api/batches/" + "f" * 32
+        cases = [("POST", missing + "/pause", "", 404), ("POST", self.path + "/resume", "", 409),
+                 ("POST", self.path + "/pause", "Origin: http://untrusted.invalid\r\n", 403),
+                 ("DELETE", missing, "", 404), ("POST", "/api/not-a-route", "", 404),
+                 ("POST", "/api/cluster/jobs", "", 404)]
+        host = f"127.0.0.1:{self.api.port}"
+        for body in (b"{}", json.dumps({"padding": "x" * 200_000}).encode("utf-8")):
+            for method, path, headers, status in cases:
+                with self.subTest(size=len(body), method=method, path=path):
+                    with socket.create_connection(("127.0.0.1", self.api.port), timeout=30) as conn:
+                        conn.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n{headers}"
+                                     f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+                                     .encode("ascii") + body[:1])
+                        sleep(0.25)
+                        answer = b""
+                        try:
+                            conn.sendall(body[1:])
+                            while chunk := conn.recv(65536):
+                                answer += chunk
+                        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError) as exc:
+                            self.fail(f"응답을 받기 전에 연결이 끊겼습니다: {exc!r}")
+                    head, _, payload = answer.partition(b"\r\n\r\n")
+                    self.assertEqual(int(head.split()[1]), status)
+                    self.assertIn("error", json.loads(payload))
 
     def test_old_controls_after_restart(self):
         self.assertEqual(self.api.request("DELETE", self.path)[0], 200)

@@ -367,12 +367,14 @@ window.DatasetCollections = (() => {
     const batchList = el("batch-list");
     batchList.inert = true;
     batchList.setAttribute("aria-busy", "true");
-    const [sourceResult, versionResult, batchResult] = await Promise.allSettled([
-      api("/api/collections/sources"), api("/api/collections"), api("/api/batches"),
-    ]);
+    const settle = (request) => request.then((value) => ({status: "fulfilled", value}),
+      (reason) => ({status: "rejected", reason}));
+    const sourceRequest = settle(api("/api/collections/sources"));
+    const versionRequest = settle(api("/api/collections"));
+    // The batch list is short; draw it without waiting for the source list, which reads every run.
+    // It stays inert until the sources are in, as the source request holds the runs' read leases.
+    const batchResult = await settle(api("/api/batches"));
     if (ticket !== listRequest) return;
-    batchList.inert = false;
-    batchList.removeAttribute("aria-busy");
     batches = batchResult.status === "fulfilled" ? batchResult.value.batches : [];
     if (wantedBatch) records.expand(wantedBatch);
     if (batchResult.status === "rejected") el("batch-list").textContent = batchResult.reason.message;
@@ -381,6 +383,10 @@ window.DatasetCollections = (() => {
       const target = el("batch-list").querySelector(`[data-batch="${CSS.escape(wantedBatch)}"]`);
       (target || el("batches")).scrollIntoView({block: "start"});
     }
+    const [sourceResult, versionResult] = await Promise.all([sourceRequest, versionRequest]);
+    if (ticket !== listRequest) return;
+    batchList.inert = false;
+    batchList.removeAttribute("aria-busy");
     groups.clear();
     if (sourceResult.status === "fulfilled") {
       sources = sourceResult.value.sources;
