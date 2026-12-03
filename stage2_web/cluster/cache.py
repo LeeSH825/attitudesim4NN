@@ -31,7 +31,7 @@ CREATE TABLE cache_leases (
 PROTECTED_INPUTS = """
 WITH RECURSIVE protected(id) AS (
                     SELECT asset_id FROM cache_leases UNION SELECT asset_id FROM job_inputs
-                    UNION SELECT asset_id FROM cluster_imports WHERE kind='collection'
+                    UNION SELECT asset_id FROM cluster_imports WHERE kind IN ('dataset','collection')
                     UNION SELECT m.asset_id FROM transfer_members m JOIN transfer_requests r USING(request_id) WHERE r.state='preparing'
                     UNION SELECT input.value FROM execution_inbox i, json_each(i.spec,'$.inputs') input
                     WHERE i.state NOT IN ('succeeded','failed','cancelled','stale')
@@ -42,7 +42,7 @@ WITH RECURSIVE protected(id) AS (
 
 IMPORTED = """
 WITH RECURSIVE imported(id) AS (
-                    SELECT asset_id FROM cluster_imports WHERE kind='collection' AND local_id IS NOT NULL
+                    SELECT asset_id FROM cluster_imports WHERE kind IN ('dataset','collection') AND local_id IS NOT NULL
                     UNION SELECT child.value FROM imported p JOIN cache_entries e ON e.asset_id=p.id,
                     json_each(e.dependencies) child)
 """

@@ -138,12 +138,35 @@ class ImportCases(unittest.TestCase):
             imports._collection(runtime, "e" * 64, cached, {"origin": {"local_id": "1" * 32}}, {})
         self.assertFalse((self.root / "state" / "collections").exists())
 
+    def test_dataset_import_pins_and_releases_the_verified_input(self):
+        from contextlib import closing, nullcontext
+        import sqlite3
+        from stage2_web.cluster import cache, imports
+
+        asset = "a" * 64
+        db_path = self.root / "agent.sqlite3"
+        conn = self.enterContext(closing(sqlite3.connect(db_path)))
+        conn.executescript(cache.CACHE_SCHEMA + imports.SCHEMA)
+
+        def lease(key, kind, *, members):
+            self.assertEqual((key, kind, members), (asset, "dataset", False))
+            return nullcontext((self.root, {"source": "cluster_cache"}, {}))
+
+        runtime = SimpleNamespace(cache=SimpleNamespace(lease=lease), transfers=object(),
+                                  agent=SimpleNamespace(store=SimpleNamespace(path=db_path)))
+        body = {"asset_id": asset, "kind": "dataset"}
+        self.assertEqual(imports.bring(runtime, body),
+                         {"state": "imported", "kind": "dataset", "local_id": "asset:" + asset})
+        self.assertEqual(conn.execute(cache.IMPORTED + "SELECT id FROM imported").fetchall(), [(asset,)])
+        imports.remove(runtime, {"asset_id": asset})
+        self.assertEqual(conn.execute(cache.IMPORTED + "SELECT id FROM imported").fetchall(), [])
+
     def test_request_shape(self):
         from stage2_web.cluster import imports
         from stage2_web.cluster.errors import ClusterError
 
         runtime = SimpleNamespace(cache=object(), transfers=object())
-        for body in ({"asset_id": "e" * 64}, {"asset_id": "e" * 64, "kind": "dataset"},
+        for body in ({"asset_id": "e" * 64}, {"asset_id": "e" * 64, "kind": "trajectory"},
                      {"asset_id": "nothex", "kind": "collection"}):
             with self.subTest(body=body), self.assertRaises(ClusterError):
                 imports.bring(runtime, body)

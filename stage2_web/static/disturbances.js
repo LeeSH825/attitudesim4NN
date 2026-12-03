@@ -6,7 +6,6 @@ window.Disturbances = (function disturbanceControls() {
   const sensors = {gyro:"자이로", mag:"자력계"};
   const init = {allow:"허용", clear:"비움"};
   const inject = {before_response:"센서 응답 앞", output:"출력에 직접 더함"};
-  const remoteReason = "센서 교란을 넣은 생성은 아직 다른 노드로 보낼 수 없습니다. 이 PC에서 생성하세요.";
   const axes = {x:"X", y:"Y", z:"Z", xyz:"세 축 모두", vector:"본체 방향 벡터"};
   const magnitudeKeys = {bias_step:"magnitude", bias_drift:"rate", spike:"magnitude", noise_burst:"factor", saturation:"limit"};
   const magnitudeNames = {magnitude:"크기", rate:"증가율", factor:"잡음 배율", limit:"포화 한계", magnitude_uT:"자기장 크기"};
@@ -264,7 +263,6 @@ window.Disturbances = (function disturbanceControls() {
       const el = event.target;
       if (el.matches("[data-enable]")) {
         box.querySelector("[data-content]").hidden = !el.checked;
-        updatePlacement();
       }
       const key = el.dataset.key;
       if (["kind","sensor","axis","end_mode","field_mode","direction","pulse"].includes(key)) {
@@ -303,43 +301,11 @@ window.Disturbances = (function disturbanceControls() {
       }
     });
   }
-  function placement(select,kind) {
-    if (!["generate","generate_batch"].includes(kind)) return;
-    select.dataset.distTarget = "true";
-    let hint = select.closest(".cluster-placement").querySelector("[data-dist-reason]");
-    if (!hint) {
-      hint = document.createElement("p");
-      hint.dataset.distReason = "";
-      hint.textContent = remoteReason;
-      select.closest(".cluster-placement").append(hint);
-    }
-    const blocked = enabled();
-    hint.hidden = !blocked;
-    if (blocked && select.value) {
-      select.value = "";
-      select.dispatchEvent(new Event("change"));
-    }
-    // Keep the placement module's existing compatibility and permission decisions.
-    for (const option of select.options) {
-      if (!option.value) continue;
-      if (blocked && !option.disabled) {
-        option.disabled = true;
-        option.dataset.distDisabled = "true";
-      } else if (!blocked && option.dataset.distDisabled) {
-        option.disabled = false;
-        delete option.dataset.distDisabled;
-      }
-    }
-  }
-  function updatePlacement() {
-    for (const select of document.querySelectorAll("[data-dist-target]")) placement(select,"generate");
-  }
   document.addEventListener("input", event => {
     if (!enabled() || !event.target.closest("#editor, #batch-form")) return;
     notice("");
     root().querySelector("[data-preview-area]").replaceChildren();
   });
-  const localOnly = request => Boolean((request.base_config || request).stage3?.disturbances);
   const preview = async (host,body) => renderPreview(host, await post(body));
   async function confirmRequest(body) {
     const settings = (body.config || body.batch?.base_config)?.stage3?.disturbances;
@@ -379,12 +345,16 @@ window.Disturbances = (function disturbanceControls() {
     return `${Array.isArray(value) ? value.map(numberText).join(", ") : numberText(value)} ${displayUnit(e.unit)}`;
   }
   function table(record) {
-    const head = ["종류","센서","프로파일","축","시작 (s)","끝 (s)","크기"];
-    const rows = record.disturbances.flatMap(e => (e.applied_intervals.length ? e.applied_intervals : [null]).map(interval => {
+    const head = ["종류","센서","프로파일","축","시작 (s)","끝 (s)","크기","저장 창 활성 표본 수 (교란 전체)"];
+    const rows = record.disturbances.flatMap(e => {
       const axis = e.axis ?? (e.vector ? "본체 벡터" : "세 축 모두");
-      return [kinds[e.kind], sensors[e.sensor], e.profiles.join(", "), Array.isArray(axis) ? axis.map(numberText).join(", ") : axes[axis] ?? axis,
-        interval ? numberText(interval.start_s) : "적용되는 표본이 없습니다", interval ? numberText(interval.end_s) : "—", magnitude(e)];
-    }));
+      const intervals = e.applied_intervals.length ? e.applied_intervals : [null];
+      return intervals.flatMap(interval => e.profiles.map(profile => [
+        kinds[e.kind], sensors[e.sensor], profile, Array.isArray(axis) ? axis.map(numberText).join(", ") : axes[axis] ?? axis,
+        interval ? numberText(interval.start_s) : "적용되는 표본이 없습니다", interval ? numberText(interval.end_s) : "—",
+        magnitude(e), e.saved_samples?.[profile] ?? "기록 없음",
+      ]));
+    });
     return `<div class="dist-table-scroll"><table class="dist-table"><thead><tr>${head.map(v => `<th scope="col">${v}</th>`).join("")}</tr></thead>
       <tbody>${rows.map(cols => `<tr>${cols.map(v => `<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
   }
@@ -498,10 +468,24 @@ window.Disturbances = (function disturbanceControls() {
     }
     clockAxis(g,bottom,left,right,times[0],times.at(-1));
   }
-  async function result(card,job) {
-    const summary=job.summary?.stage3;
+  function result(card,job) {
+    return renderResult(card, job.summary?.stage3, `/api/jobs/${encodeURIComponent(job.id)}/`);
+  }
+
+  async function assetResult(card, id) {
+    const path = `/api/datasets/${encodeURIComponent(id)}/`;
+    const summary = await api(path + "disturbance-summary");
+    if (!summary.disturbances) {
+      card.textContent = "이 데이터셋에는 센서 교란 기록이 없습니다.";
+      return;
+    }
+    card.replaceChildren();
+    await renderResult(card, summary, path);
+  }
+
+  async function renderResult(card,summary,path) {
     if (!summary?.disturbances) return;
-    const block=document.createElement("section"), path=`/api/jobs/${encodeURIComponent(job.id)}/`;
+    const block=document.createElement("section");
     block.className="dist dist-result";
     block.innerHTML="<h3>센서 교란</h3><p role='status'>교란 기록을 불러오는 중입니다.</p>";
     card.append(block);
@@ -536,6 +520,7 @@ window.Disturbances = (function disturbanceControls() {
         const e=selected;
         detail.innerHTML=`<h4>교란 ${esc(e.id)} 상세 · ${esc(kinds[e.kind])}</h4>
           <p>${e.source==="manual"?"직접 지정":"무작위"} · ${esc(sensors[e.sensor])} · ${esc(e.profiles.join(", "))} · ${esc(magnitude(e))}</p>
+          <p>저장 창 활성 표본 수 (교란 전체) · ${e.profiles.map(p => `${esc(p)} ${esc(e.saved_samples?.[p] ?? "기록 없음")}`).join(" · ")}</p>
           <details><summary>모든 기록 항목</summary><pre>${esc(JSON.stringify(e,null,2))}</pre></details>`;
         if (record.settings.field_injection==="before_response" && e.kind==="external_field") {
           const m=loaded?.channels.mag;
@@ -584,5 +569,5 @@ window.Disturbances = (function disturbanceControls() {
       const el=document.createElement("p"); el.setAttribute("role","alert"); el.textContent=error.message; block.append(el);
     }
   }
-  return {html,mount,attach,notice,placement,localOnly,remoteReason,confirmRequest,preview,result};
+  return {html,mount,attach,notice,confirmRequest,preview,result,assetResult};
 })();

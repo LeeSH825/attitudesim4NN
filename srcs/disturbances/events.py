@@ -121,7 +121,8 @@ def _event(row, source, source_index, event_index, start, duration, channels, rn
     profiles = sorted(p for p, kinds in channels.items() if sensor in kinds and row["profile"] in (p, "*"))
     event = dict(kind=kind, sensor=sensor, profiles=profiles, source=source, source_index=source_index,
                  event_index=event_index, start_s=float(start), until_end=False, clipped=False,
-                 samples=dict.fromkeys(profiles, 0), affected=dict.fromkeys(profiles, 0))
+                 samples=dict.fromkeys(profiles, 0), saved_samples=dict.fromkeys(profiles, 0),
+                 affected=dict.fromkeys(profiles, 0))
     hz = stage3.GYRO_HZ if sensor == "gyro" else stage3.MAG_HZ
     max_tick = int(duration * hz)
     first = _first_tick(start, hz)
@@ -205,6 +206,9 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
                   mission_duration_s=duration_s, window_s=window_s, init_window=cfg["init_window"],
                   initialization_rule=f"Stored windows only: start_s < t <= start_s + {RAW60_SECONDS}s, within window.",
                   intervals_rule="applied_intervals endpoints are inclusive times of the first and last active samples.",
+                  counts_rule=("Per profile, samples counts active samples after masking, including GUARD and "
+                               "the discarded tail. affected counts those with a nonzero total output change. "
+                               "saved_samples counts active samples in saved windows, including zero changes."),
                   rng_rule=RNG_RULE, order=order, overlap_rule="Overlaps allowed. Add in ID order, then stuck, then saturation in ID order.",
                   ids_encoding=IDS_ENCODING, units={"gyro": "rad/s", "mag": "uT", "time": "s"},
                   disturbances=events, windows={}, warnings=warnings)

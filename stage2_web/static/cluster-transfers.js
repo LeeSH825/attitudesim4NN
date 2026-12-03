@@ -120,6 +120,18 @@
       row.append(el("strong", item.origin?.display_name || (item.kind === "evaluation_result" ? "평가 결과" : item.kind)), el("p", item.asset_id),
         el("p", [states[item.state] || item.state, bytes(item.bytes), reasons[item.restriction] || item.restriction].filter(Boolean).join(" · ")),
         button(v, "remove-cache", "제거", () => api(v, "cache/remove", {asset_id: item.asset_id})));
+      if (item.kind === "dataset" && item.state === "verified") {
+        const openResult = el("button", "센서 교란 기록 보기", "mini-button");
+        openResult.type = "button";
+        openResult.onclick = async () => {
+          const record = el("div", "센서 교란 기록을 불러오는 중입니다.");
+          v.datasetResult.replaceChildren(el("h3", item.origin?.display_name || "데이터셋"), record);
+          v.datasetResult.scrollIntoView({block: "nearest"});
+          try { await window.Disturbances.assetResult(record, item.asset_id); }
+          catch (error) { record.textContent = error.message; }
+        };
+        row.append(openResult);
+      }
       return row;
     });
     window.ClusterHelp.refreshContents(v.items, ...items);
@@ -189,6 +201,9 @@
     v.auto.type = "checkbox";
     button(v, "save-cache", "캐시 설정 저장", () => api(v, "cache/settings", {auto_cleanup:v.auto.checked,cache_max_bytes: v.limit.value === "" ? null : Number(v.limit.value)}), settings);
     cache.append(v.cacheInfo = window.ClusterHelp.mark(el("p"), "cache-free"), settings, v.items = el("div"),v.evictions = el("div"));
+    v.datasetResult = el("div");
+    v.datasetResult.setAttribute("aria-live", "polite");
+    cache.append(v.datasetResult);
     const provider = card("이 PC의 공급자");
     const config = el("form");
     v.host = field(config, "provider-host", "advertise_host", "다른 노드에 알릴 주소", "");

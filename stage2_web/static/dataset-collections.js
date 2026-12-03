@@ -221,7 +221,7 @@ window.DatasetCollections = (() => {
         <tbody>${rows.join("")}</tbody></table></details>`;
   }
 
-  function manifestSummary(manifest) {
+  function manifestSummary(manifest, showAssetResults = false) {
     const rows = splits.map((split) => {
       const count = manifest.counts[split];
       return `<tr><th scope="row"><span class="dc-split dc-${split.toLowerCase()}">${split}</span></th>
@@ -232,7 +232,8 @@ window.DatasetCollections = (() => {
     const groups = manifest.groups.map((group) => {
       const runs = group.dataset_ids.map((id) => {
         const member = members.get(id);
-        return `<li>${esc(member?.label || id)} <small>· ${esc(id)}</small></li>`;
+        const result = showAssetResults && /^asset:[a-f0-9]{64}$/.test(id) ? `<details data-result-asset="${id.slice(6)}"><summary>센서 교란 기록 보기</summary><div aria-live="polite"></div></details>` : "";
+        return `<li>${esc(member?.label || id)} <small>· ${esc(id)}</small>${result}</li>`;
       }).join("");
       return `<li class="dc-group"><span class="dc-split dc-${esc(group.split.toLowerCase())}">${esc(group.split)}</span><ul>${runs}</ul></li>`;
     }).join("");
@@ -302,7 +303,21 @@ window.DatasetCollections = (() => {
         <div class="dc-actions"><a class="button secondary" href="/api/collections/${encodeURIComponent(version.id)}/training-index.csv" download>학습 인덱스 CSV</a>
         <a class="button secondary" href="#filter/collection/${encodeURIComponent(version.id)}">${ico("signal")}필터 분석에서 열기</a>
         <a class="button secondary" href="#experiments/collection/${encodeURIComponent(version.id)}">실험 비교</a></div></div>
-      ${manifestSummary(version)}`;
+      ${manifestSummary(version, true)}`;
+    for (const panel of el("detail").querySelectorAll("[data-result-asset]")) {
+      panel.ontoggle = async () => {
+        if (!panel.open || panel.dataset.loaded) return;
+        panel.dataset.loaded = "true";
+        const target = panel.querySelector("div");
+        target.textContent = "센서 교란 기록을 불러오는 중입니다.";
+        try {
+          await Disturbances.assetResult(target, panel.dataset.resultAsset);
+        } catch (error) {
+          delete panel.dataset.loaded;
+          target.textContent = error.message;
+        }
+      };
+    }
     const link = el("detail").querySelector('a[href^="#collections/batch/"]');
     if (link) link.onclick = event => {
       if (location.hash !== link.hash) return;

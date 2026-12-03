@@ -108,7 +108,7 @@ class WindowState:
                     self.anchors[anchor_key] = previous.copy()
                 _along(rows[left:boundaries[index + 1]], event["axis"], anchor=self.anchors[anchor_key])
 
-    def _channel(self, name, sensor, window_id, rng_id, times, rows, sigma, baseline):
+    def _channel(self, name, sensor, window_id, rng_id, times, rows, sigma, baseline, saved):
         key = name, sensor
         active = []
         for event in self.events[key]:
@@ -153,10 +153,12 @@ class WindowState:
                 ids[np.arange(a, b), fill[a:b]] = event["id"]
                 fill[a:b] += 1
                 event["samples"][name] += b - a
+                if saved:
+                    event["saved_samples"][name] += b - a
                 event["affected"][name] += int(affected[a:b].sum())
         return [event["id"] for event, _ in active], component, ids
 
-    def apply(self, name, rng_id, window_id, arrays, sigmas, *, baseline_mag=None):
+    def apply(self, name, rng_id, window_id, arrays, sigmas, *, baseline_mag=None, saved=True):
         """원시 측정 배열만 갱신하고 활성 교란의 ID와 창별 압축 파일에 넣을 배열을 반환한다."""
         window_ids = set()
         components = {}
@@ -165,7 +167,7 @@ class WindowState:
                 continue
             rows = arrays[f"{sensor}_raw_{unit}"]
             outcome = self._channel(name, sensor, window_id, rng_id, arrays[sensor + "_t_s"], rows,
-                                    sigmas[f"{sensor}_{unit}"], baseline_mag if sensor == "mag" else None)
+                                    sigmas[f"{sensor}_{unit}"], baseline_mag if sensor == "mag" else None, saved)
             if outcome is not None:
                 ids, delta, encoded = outcome
                 window_ids.update(ids)

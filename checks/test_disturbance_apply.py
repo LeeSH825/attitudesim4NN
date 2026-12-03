@@ -140,6 +140,7 @@ class SampleRules(unittest.TestCase):
         from checks.test_stage3_noise_only import truth_window
         from srcs.datasets.metadata import sha256_file
         from srcs.disturbances.dataset import write_dataset
+        from stage2_web.disturbance_views import _preview_counts
 
         safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
         profile = dict(rng_id=8, gyro_asd_deg_s_sqrt_hz=0.09, mag_output_rms_uT=0.75)
@@ -149,13 +150,30 @@ class SampleRules(unittest.TestCase):
         ])
         with TemporaryDirectory(dir=os.environ["TEMP"]) as scratch:
             root = safe_state(scratch) / "example"
-            m = write_dataset(root, truth_window, 12, receipt_s=[3.5, 9.5], profiles={"profiles": {"p": profile}},
+            m = write_dataset(root, truth_window, 14, receipt_s=[3.5, 9.5], profiles={"profiles": {"p": profile}},
                               window_s=3, seed=7, epoch_utc="2026-01-01T00:00:00Z", noise_scale=0.,
                               disturbances=config)
             self.assertEqual([r["id"] for r in m["records"]], [1, 3])
             history = json.loads((root / "disturbances.json").read_bytes())
             self.assertEqual(history["windows"], {"1": [1], "3": [1, 2]})
-            self.assertEqual([e["samples"]["p"] for e in history["disturbances"]], [9, 4])
+            # Complete windows 1 and 3 were saved, 0 and 2 were GUARD, and samples 13–14 are the tail.
+            self.assertIn("GUARD", history["counts_rule"])
+            self.assertEqual([e["samples"]["p"] for e in history["disturbances"]], [11, 6])
+            self.assertEqual([e["saved_samples"]["p"] for e in history["disturbances"]], [6, 3])
+            starts = [r["start_s"] for r in m["records"]]
+            preview = realize(config, 7, 14, {"p": ["mag", "gyro"]}, saved_starts=starts, window_s=3, native=False)
+            _preview_counts(preview, starts, 3)
+            for predicted, actual in zip(preview["disturbances"], history["disturbances"], strict=True):
+                self.assertEqual(predicted["samples"], actual["samples"])
+                self.assertEqual(predicted["saved_samples"], actual["saved_samples"])
+            counted = {e["id"]: 0 for e in history["disturbances"]}
+            for record in m["records"]:
+                with np.load(root / record["disturbance"]["files"]["p"]["path"]) as archive:
+                    ids = archive["mag_disturbance_ids"]
+                    for event_id in counted:
+                        counted[event_id] += np.count_nonzero(np.any(ids == event_id, axis=1))
+            for event in history["disturbances"]:
+                self.assertEqual(event["saved_samples"]["p"], counted[event["id"]])
             self.assertEqual(m["disturbances"]["sha256"], sha256_file(root / "disturbances.json"))
             last = root / "windows/0003"
             receipt = json.loads((last / "receipt.json").read_bytes())

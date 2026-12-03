@@ -1,8 +1,9 @@
-"""Bring a shared collection or trained model from another node into this PC's own lists.
+"""Bring shared datasets, collections and trained models into this PC.
 
 An experiment runs on this PC and reads local collections and training runs. Importing fetches
 the verified files into the cache and adds a local entry for them:
 
+- a standalone dataset stays pinned in the cache and opens by its asset ID.
 - a collection becomes a local collection version whose members are the cached datasets, and
   it stays pinned in the cache so trimming keeps its files;
 - a trained model is copied into runs/cluster/<asset>, where the model lists find it.
@@ -23,7 +24,7 @@ SCHEMA = """
 CREATE TABLE cluster_imports(asset_id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_id TEXT,
     local_id TEXT, created_at REAL NOT NULL);
 """
-KINDS = ("collection", "training_result", "evaluation_result")
+KINDS = ("collection", "training_result", "evaluation_result", "dataset")
 _SUFFIX = " · 가져옴"
 _evaluation_lock = threading.RLock()
 
@@ -258,6 +259,8 @@ def _bring(runtime, body):
                 _save(runtime, asset_id, kind)
                 if kind == "evaluation_result":
                     local = _evaluation(runtime, asset_id, root, info, dependencies)
+                elif kind == "dataset":
+                    local = "asset:" + asset_id
                 elif kind == "collection":
                     local = _collection(runtime, asset_id, root, info, dependencies)
                 else:

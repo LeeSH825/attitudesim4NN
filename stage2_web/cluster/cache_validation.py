@@ -10,6 +10,7 @@ import stat
 import zipfile
 
 from .artifacts import read_provenance, validate_path
+from . import disturbance_files
 
 
 MAX_FILES = 200_000
@@ -220,7 +221,7 @@ def check_trajectory(path):
         raise CacheValidationError("invalid_trajectory") from None
 
 
-def _entries(record, optional):
+def _entries(record, optional, disturbed):
     for field in ("truth", "field"):
         if not optional or field in record:
             yield record[field], record.get(field + "_sha256")
@@ -230,11 +231,13 @@ def _entries(record, optional):
             yield profile, None
         else:
             yield profile["path"], profile.get("sha256")
+    if disturbed and not optional:
+        yield from disturbance_files.window_entries(record)
 
 
-def _check_entries(record, hashes, *, optional=False):
+def _check_entries(record, hashes, *, optional=False, disturbed=False):
     names = set()
-    for path, expected in _entries(record, optional):
+    for path, expected in _entries(record, optional, disturbed):
         validate_path(path)
         if (path not in hashes or path in names or not path.lower().endswith(".npz")
                 or path.lower().startswith("orbit_export/")):
@@ -248,6 +251,11 @@ def _check_entries(record, hashes, *, optional=False):
 def _dataset(root, doc, hashes):
     if doc.get("schema") != "bee-profile-data-v1" or doc.get("status") != "READY":
         raise CacheValidationError("protocol_error")
+    disturbed = "disturbances" in doc
+    if disturbed:
+        path, digest = disturbance_files.summary_entry(doc)
+        if hashes.get(path) != digest:
+            raise CacheValidationError("source_mismatch")
     for field, name in (("split_sha256", "split_lock.json"), ("protocol_sha256", "protocol.json"),
                         ("source_profiles_sha256", "profiles.json")):
         if doc.get(field) is not None and doc[field] != hashes.get(name):
@@ -259,18 +267,19 @@ def _dataset(root, doc, hashes):
         if type(idx) is not int or idx < 0:
             raise CacheValidationError("protocol_error")
         guard = record["split"] == "GUARD"
-        names = _check_entries(record, hashes, optional=guard)
+        names = _check_entries(record, hashes, optional=guard, disturbed=disturbed)
         if (not guard and set(record["profiles"]) != set(doc["profile_sigmas"])) or names.intersection(seen):
             raise CacheValidationError("source_mismatch")
         receipt = record.get("receipt", f"windows/{idx:04d}/receipt.json")
         validate_path(receipt)
-        if "receipt" in record or "receipt_sha256" in record or receipt in hashes:
+        if (disturbed and not guard) or "receipt" in record or "receipt_sha256" in record or receipt in hashes:
             if receipt not in hashes or receipt in seen or receipt in names:
                 raise CacheValidationError("unsupported_path")
             if record.get("receipt_sha256") is not None and record["receipt_sha256"] != hashes[receipt]:
                 raise CacheValidationError("source_mismatch")
             other = json.loads((root / receipt).read_bytes())
-            if _check_entries(other, hashes, optional=guard) != names:
+            if (disturbed and not guard and other.get("disturbance") != record["disturbance"]
+                    or _check_entries(other, hashes, optional=guard, disturbed=disturbed) != names):
                 raise CacheValidationError("source_mismatch")
             seen.add(receipt)
         seen.update(names)
@@ -376,6 +385,8 @@ def verify_tree(root, manifest, lease):
             raise CacheValidationError("unsupported_kind")
     except CacheValidationError:
         raise
+    except disturbance_files.InvalidDisturbanceRecord:
+        raise CacheValidationError("source_mismatch") from None
     except (TypeError, ValueError, KeyError, IndexError, AttributeError, RecursionError):
         raise CacheValidationError("protocol_error") from None
     return signatures, restriction

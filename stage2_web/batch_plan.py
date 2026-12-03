@@ -54,6 +54,13 @@ def _disk_estimate(cfg, windows):
     return int(2 * physics + (1 + int(stage3["include_in_zip"])) * measurements + 32768)
 
 
+def batch_sensor_output(stage3, request, duration):
+    """Use the batch seed and window when validating or freezing its base scenario."""
+    return {**stage3, "enabled": True, "seed": _integer(request, "sensor_seed", stage3.get("seed", 11), 0),
+            "window_s": _integer(request, "window_s", stage3.get("window_s", duration), 1),
+            "include_in_zip": stage3.get("include_in_zip", False), "window_policy": "scenario_group"}
+
+
 def edge_digests(store, payload, **catalog_paths):
     """Digests of the first and last scenario as they resolve now.
 
@@ -84,11 +91,12 @@ def build_batch_plan(store, payload, *, directory=None, edges_only=False, distur
     replicas = _integer(payload, "replicas", 1, 1)
     total = count * replicas
     duration = _integer(payload, "duration_s", base.get("duration_s", 600), 1)
-    window = _integer(payload, "window_s", stage3.get("window_s", duration), 1)
+    sensor_output = batch_sensor_output(stage3, payload, duration)
+    window = sensor_output["window_s"]
     if window > duration:
         raise ValueError("창 길이는 실행 길이 이하여야 합니다.")
     spacing = _integer(payload, "spacing_s", duration, 1 if count > 1 else 0)
-    sensor_seed = _integer(payload, "sensor_seed", stage3.get("seed", 11), 0)
+    sensor_seed = sensor_output["seed"]
     if sensor_seed + total - 1 > MAX_SEED:
         raise ValueError("마지막 실행의 센서 시드가 4294967295를 초과합니다.")
     ratios, split_seed, overlaps = split_options({
@@ -121,8 +129,7 @@ def build_batch_plan(store, payload, *, directory=None, edges_only=False, distur
         raise ValueError("외부 궤적 모드에서 업로드한 궤도를 사용하세요.")
 
     base["duration_s"] = duration
-    base["stage3"] = {**stage3, "enabled": True, "seed": sensor_seed, "window_s": window,
-                      "include_in_zip": stage3.get("include_in_zip", False), "window_policy": "scenario_group"}
+    base["stage3"] = sensor_output
     capacity = host_memory_capacity()
     window_count = duration // window
     digest = sha256()
@@ -150,13 +157,15 @@ def build_batch_plan(store, payload, *, directory=None, edges_only=False, distur
         if edges_only:
             continue
         if "disturbances" in stage3:
-            from .disturbance_views import preview_run, sensor_disturbances
+            from .disturbance_views import sensor_disturbances
             for replica in range(replicas):
                 run_index = index * replicas + replica
-                record = sensor_disturbances(cfg["stage3"], cfg, seed=sensor_seed + run_index)
+                preview_edge = disturbance_preview and run_index in (0, total - 1)
+                record = sensor_disturbances(cfg["stage3"], cfg, seed=sensor_seed + run_index,
+                                             preview_counts=preview_edge)
                 disturbance_counts.append(len(record["disturbances"]))
-                if disturbance_preview and run_index in (0, total - 1):
-                    disturbance_runs.append(preview_run(run_index, record))
+                if preview_edge:
+                    disturbance_runs.append({"index": run_index, **record})
         estimated_bytes += replicas * _disk_estimate(cfg, window_count)
         if index == 0:
             repeat = cfg["attitude"].get("repeat")

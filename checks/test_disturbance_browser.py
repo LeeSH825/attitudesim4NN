@@ -78,6 +78,7 @@ def drive(port):
             mark.focus()
             page.keyboard.press("Enter")
             expect(card.locator("[data-detail]")).to_contain_text("교란 1 상세")
+            expect(card.locator("[data-detail]")).to_contain_text("저장 창 활성 표본 수 (교란 전체) · test 21")
             expect(card.locator(".dist-table")).to_contain_text("61")
             expect(card.locator("[data-plots] svg")).to_have_count(2)
             expect(card.locator("[data-plots] [data-shade]")).to_have_count(1)

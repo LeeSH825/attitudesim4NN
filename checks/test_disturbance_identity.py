@@ -70,6 +70,7 @@ def web_probe(output):
     from stage2_web.collections import create_collection
     from stage2_web.runs import RunStore
 
+    assert Path(submitter.__file__).resolve() == Path.cwd() / "stage2_web/cluster/submitter.py"
     doc = generation_payload(sample=True)
     doc.update(duration_s=8)
     doc["stage3"].update(window_s=4, include_in_zip=True)
@@ -99,9 +100,27 @@ def web_probe(output):
         items = artifacts.scan_item(ctx, "collection", collection["id"])
         identities = {i["kind"]: i["asset"]["asset_id"] for i in items}
         assert set(identities) == {"dataset", "collection"}
-        spec = submitter._snapshot(SimpleNamespace(store=store), {
-            "kind": "generate", "target_node_id": str(UUID(int=31)), "params": {"name": "동일성", "document": doc}})
-        identities.update(split=collection["preview_token"], request_digest=jobs.request_digest(spec))
+        for kind, asset_id in identities.items():
+            data = (ctx.exports / "manifests" / (asset_id + ".json")).read_bytes()
+            manifest = artifacts.read_asset_manifest(data, expected_asset_id=asset_id)
+            if kind == "dataset":
+                assert "orbit_export/provenance.json" in {row["path"] for row in manifest["files"]}
+            (output / f"{kind}-asset.json").write_bytes(data)
+        provenance = ctx.exports / "dataset" / job["id"] / "provenance.json"
+        (output / "provenance.json").write_bytes(provenance.read_bytes())
+
+        remote_batch = dict(base_config=doc, count=2, sensor_seed=17, ratios={"TRAIN": 100, "VALID": 0, "TEST": 0})
+        identities["split"] = collection["preview_token"]
+        for kind, payload in (("generate", {"document": doc}), ("generate_batch", {"request": remote_batch})):
+            spec = submitter._snapshot(SimpleNamespace(store=store), {
+                "kind": kind, "target_node_id": str(UUID(int=31)), "params": {"name": "동일성", **payload}})
+            params = spec["params"]
+            scenario = params["document"] if kind == "generate" else params["request"]["base_config"]
+            assert "disturbances" not in scenario["stage3"]
+            identities[kind] = {"request_digest": jobs.request_digest(spec)}
+            key = "config_sha256" if kind == "generate" else "plan_token"
+            identities[kind][key] = params[key]
+            (output / f"{kind}-spec.json").write_bytes(jobs.canonical_bytes(spec))
         (output / "identity.json").write_text(json.dumps(identities, sort_keys=True), encoding="ascii")
         plan = build_batch_plan(store, dict(base_config=doc, count=2, sensor_seed=17), directory=output)
         (output / "plan-token").write_text(plan["preview_token"], encoding="ascii")
@@ -109,7 +128,7 @@ def web_probe(output):
 
 def probe(output, target):
     import srcs.datasets.writer
-    assert Path(srcs.datasets.writer.__file__).resolve().is_relative_to(Path.cwd())
+    assert Path(srcs.datasets.writer.__file__).resolve() == Path.cwd() / "srcs/datasets/writer.py"
     if target == "web":
         web_probe(output)
     else:
@@ -138,35 +157,40 @@ class WriterIdentity(unittest.TestCase):
         for key in sorted(files(old)):
             self.assertTrue((old / key).read_bytes() == (new / key).read_bytes(), str(key))
 
-    def compare_commit(self, commit, target):
-        base = PROJECT / ".tmp" / f"base-{commit}"
-        if not (base / "srcs/datasets/writer.py").is_file():
-            self.skipTest(f"{commit} 기준 사본이 필요합니다.")
-        outputs = []
+    def run_probe(self, cwd, target):
+        scratch = cwd / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        tmp = Path(self.stack.enter_context(TemporaryDirectory(dir=scratch)))
+        output = tmp / "output"
+        output.mkdir()
+        env = {**os.environ, "TEMP": str(tmp), "TMP": str(tmp), "TMPDIR": str(tmp),
+               "PYTHONPATH": "", "ORBIT_STUDIO_STATE_DIR": str(tmp / "state")}
         script = ("import runpy,sys; from pathlib import Path; "
                   "runpy.run_path(sys.argv[1])['probe'](Path(sys.argv[2]), sys.argv[3])")
-        for cwd in (base, PROJECT):
-            scratch = cwd / ".tmp"
-            scratch.mkdir(exist_ok=True)
-            tmp = Path(self.stack.enter_context(TemporaryDirectory(dir=scratch)))
-            output = tmp / "output"
-            output.mkdir()
-            env = {**os.environ, "TEMP": str(tmp), "TMP": str(tmp), "TMPDIR": str(tmp),
-                   "PYTHONPATH": "", "ORBIT_STUDIO_STATE_DIR": str(tmp / "state")}
-            result = subprocess.run([sys.executable, "-B", "-c", script, __file__, str(output), target],
-                                    cwd=cwd, env=env, capture_output=True, timeout=360)
-            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-3500:])
-            outputs.append(output)
-        self.compare_trees(*outputs)
+        result = subprocess.run([sys.executable, "-B", "-c", script, __file__, str(output), target],
+                                cwd=cwd, env=env, capture_output=True, timeout=360)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-3500:])
+        return output
+
+    def compare_commits(self, target, *commits):
+        current = None
+        for commit in commits:
+            with self.subTest(commit=commit):
+                base = PROJECT / ".tmp" / f"base-{commit}"
+                if not (base / "srcs/datasets/writer.py").is_file():
+                    self.skipTest(f"{commit} 기준 사본이 필요합니다.")
+                if current is None:
+                    current = self.run_probe(PROJECT, target)
+                self.compare_trees(self.run_probe(base, target), current)
 
     def test_develop_writer(self):
-        self.compare_commit("0e1f2d8", "both")
+        self.compare_commits("both", "0e1f2d8")
 
     def test_earlier_writer(self):
-        self.compare_commit("584ecf2", "native")
+        self.compare_commits("native", "584ecf2")
 
     def test_web_generation_and_batch_token(self):
-        self.compare_commit("0e1f2d8", "web")
+        self.compare_commits("web", "0e1f2d8", "274c176")
 
     def test_enabled_empty_realization(self):
         for model in (True, False):

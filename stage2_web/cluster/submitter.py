@@ -85,7 +85,7 @@ def _batch_snapshot(runtime, body):
     """Freeze a batch request. The node builds every scenario again and must reach the same plan."""
     from srcs.configs.ground_stations import (ground_station_settings, load_ground_station_catalog,
                                              select_ground_station_profile)
-    from ..batch_plan import build_batch_plan
+    from ..batch_plan import batch_sensor_output, build_batch_plan
     from ..configuration import build_config
 
     params = body["params"]
@@ -100,7 +100,11 @@ def _batch_snapshot(runtime, body):
     scenario["duration_s"] = request.get("duration_s", base.get("duration_s", 600))
 
     def resolved(document, epoch):
-        return json_config(build_config({**document, "epoch_utc_iso": epoch}, memory_capacity=2**62, **catalogs))
+        effective = {**document, "stage3": batch_sensor_output(document.get("stage3", {}), request,
+                                                               scenario["duration_s"])}
+        if epoch is not None:
+            effective["epoch_utc_iso"] = epoch
+        return json_config(build_config(effective, memory_capacity=2**62, **catalogs))
 
     # A spacecraft or ground-station profile may exist only on this PC. Send the resolved values,
     # as a single remote generation does, so the node does not look the tags up in its catalogs.
@@ -218,10 +222,6 @@ def _snapshot(runtime, body):
 def submit(runtime, body):
     if not isinstance(body, dict):
         raise ClusterError("invalid_request")
-    if body.get("kind") in jobs.GENERATION:
-        from ..disturbance_views import remote_disturbances
-        if remote_disturbances(body):
-            raise InvalidGeneration("센서 교란을 넣은 생성은 아직 다른 노드로 보낼 수 없습니다. 이 PC에서 생성하세요.")
     key = body.get("request_id", secrets.token_hex(16))
     if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key):
         raise ClusterError("invalid_request")

@@ -223,6 +223,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/collections" or path.startswith("/api/collections/"):
             self._collection_request(path)
             return
+        if path.startswith("/api/datasets/") and self.command in ("GET", "HEAD"):
+            from .disturbance_views import asset_response
+            return asset_response(self, path, url.query)
         if path == "/api/batches" or path.startswith("/api/batches/"):
             self._batch_request(path, url.query)
             return
@@ -718,7 +721,7 @@ class Handler(BaseHTTPRequestHandler):
             if job["status"] != "done":
                 raise ClientError(409, "생성이 끝난 후 센서 교란을 조회할 수 있습니다.")
             from .disturbance_views import result_response
-            result_response(self, self.store.jobs / job_id, kind, query)
+            result_response(self, self.store.jobs / job_id / "data" / "stage3", kind, query)
         elif kind == "attitude-preview":
             if job["status"] != "done":
                 raise ClientError(409, "자세 생성이 끝난 후 구간을 조회할 수 있습니다.")

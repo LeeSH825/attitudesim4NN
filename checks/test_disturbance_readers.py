@@ -97,6 +97,8 @@ class DisturbedReaders(TestCase):
             self.assertTrue(payload.startswith(b"\xef\xbb\xbf"))
             rows = list(csv.DictReader(StringIO(payload.decode("utf-8-sig"))))
             self.assertEqual(rows[0]["크기"], "2.5 °/s")
+            self.assertEqual(int(rows[0]["저장 창 활성 표본 수 (교란 전체)"]),
+                             record["disturbances"][0]["saved_samples"][PROFILE])
         store.experiments.start()
         query = urlencode({"gyro_profile": PROFILE, "mag_profile": PROFILE})
         status, matrix = api.request("GET", "/api/experiments/matrix?" + query)

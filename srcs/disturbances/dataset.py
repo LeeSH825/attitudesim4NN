@@ -68,7 +68,7 @@ def _write_windows(root, records, truth_window, profiles, channels, model, env, 
                 arrays = measurements.sensor_output(truth, profile, *rngs, noise_scale, channels=kinds)
             baseline = getattr(streams.get(name), "baseline_mag", None)
             ids, components = state.apply(name, profile["rng_id"], row["id"], arrays, sigmas[name],
-                                          baseline_mag=baseline)
+                                          baseline_mag=baseline, saved=save)
             if save:
                 np.savez_compressed(folder / profile_filename(name), **arrays)
                 if ids:

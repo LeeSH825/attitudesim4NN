@@ -122,7 +122,6 @@ window.ClusterPlacement = (() => {
         submit.hidden = data.loginHidden;
         hint.hidden = !data.loginHidden;
       };
-      window.Disturbances?.placement(select,kind);
       return;
     }
     try {
@@ -153,7 +152,6 @@ window.ClusterPlacement = (() => {
       updateTargets();
       evaluate?.addEventListener("change", updateTargets);
     } catch (e) { panel.append(element("p",e.message)); }
-    window.Disturbances?.placement(select,kind);
   }
   async function sources(data, localSources) {
     await data.ready;
@@ -310,8 +308,6 @@ window.ClusterPlacement = (() => {
   function intercept(submit, request, info, groups) {
     const data = mounted.get(submit);
     if (!data?.target || (!data.target.value && !info?.asset_id)) return null;
-    if (["generate","generate_batch"].includes(data.kind) && window.Disturbances?.localOnly(request))
-      return Promise.reject(new Error(Disturbances.remoteReason));
     if (data.preparing) return data.preparing;
     const route = location.hash;
     data.preparing = (async () => {

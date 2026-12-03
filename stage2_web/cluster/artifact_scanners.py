@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from srcs.configs.paths import layout_for, storage_layout
 
 from .artifacts import (ChangedDuringScan, UnsupportedPath, asset_manifest, provenance_bytes, read_provenance, validate_model_id, validate_path)
+from . import disturbance_files
 
 
 def _plain(path):
@@ -139,7 +140,7 @@ def _dataset_location(ctx, key):
     return root, record.get("name", key), "workbench"
 
 
-def _arrays(row):
+def _arrays(row, disturbed=False):
     validate_path(row["truth"])
     validate_path(row["field"])
     yield row["truth"], row.get("truth_sha256")
@@ -147,6 +148,8 @@ def _arrays(row):
     for profile in row["profiles"].values():
         name = profile if isinstance(profile, str) else profile["path"]
         yield validate_path(name), None if isinstance(profile, str) else profile.get("sha256")
+    if disturbed:
+        yield from disturbance_files.window_entries(row)
 
 
 def _dataset(ctx, key):
@@ -170,6 +173,10 @@ def _dataset(ctx, key):
             expected[rel] = [digest] if digest else []
     try:
         mismatches = set()
+        disturbed = "disturbances" in doc
+        if disturbed:
+            rel, digest = disturbance_files.summary_entry(doc)
+            expected[rel] = [digest]
         seen_paths = {p.lower() for p in expected.keys() | metadata}
         # A removed window directory accounts for all its missing arrays.
         # Observe the parent so a concurrent addition invalidates this scan.
@@ -186,7 +193,7 @@ def _dataset(ctx, key):
             if type(idx) is not int or idx < 0:
                 raise ValueError("invalid_window")
             receipt = f"windows/{idx:04d}/receipt.json"
-            entries = list(_arrays(row))
+            entries = list(_arrays(row, disturbed))
             paths = dict(entries)
             all_names = [path.lower() for path, _ in entries]
             if len(set(all_names)) != len(entries):
@@ -201,12 +208,17 @@ def _dataset(ctx, key):
                     raise UnsupportedPath("unsupported_path")
                 seen_paths.add(receipt)
                 metadata.add(receipt)
-                other = dict(_arrays(_json(root / receipt)))
+                receipt_doc = _json(root / receipt)
+                other = dict(_arrays(receipt_doc, disturbed))
+                if disturbed and receipt_doc["disturbance"] != row["disturbance"]:
+                    mismatches.add(receipt)
                 if other.keys() != paths.keys():
                     mismatches.add(receipt)
                 for rel, digest in other.items():
                     if rel in paths and digest:
                         expected[rel].append(digest)
+            elif disturbed:
+                metadata.add(receipt)
         _track(ctx, "dataset", key)
         files, missing, unverified = {}, [], []
         for rel in sorted(metadata | expected.keys()):
@@ -251,6 +263,8 @@ def _dataset(ctx, key):
         item["asset"] = _asset(ctx, "dataset", doc["schema"], list(files.values()))
     except UnsupportedPath:
         return dict(item, reason="unsupported_path")
+    except disturbance_files.InvalidDisturbanceRecord as exc:
+        return dict(item, reason="source_mismatch", files=[str(exc)])
     verification = "partial" if unverified else "verified"
     splits = files.get("split_lock.json", {}).get("sha256")
     info = dict(manifest_sha256=files["manifest.json"]["sha256"], split_sha256=splits,

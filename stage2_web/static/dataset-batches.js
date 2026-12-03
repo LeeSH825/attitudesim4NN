@@ -79,6 +79,7 @@ window.DatasetBatches = (function datasetBatches() {
       </section>`;
     mounted = true;
     el("form").addEventListener("input", (event) => {
+      if (event.target.name === "cluster_target") return;
       event.target.dataset.edited = "true";
       if (event.target === el("split-order")) syncSplitOrder();
       if (event.target === el("duration")) {
@@ -222,8 +223,17 @@ window.DatasetBatches = (function datasetBatches() {
     try {
       if (JSON.stringify(specification()) !== JSON.stringify(request.spec))
         throw new Error("설정이 바뀌었습니다. 생성 계획을 다시 미리보세요.");
+      if (request.spec.base_config.stage3?.disturbances) {
+        creating = true;
+        try {
+          if (!await Disturbances.confirmRequest({batch:request.spec})) return;
+        } finally {
+          creating = false;
+        }
+      }
     } catch (error) {
       invalidate();
+      Disturbances.notice(error.message);
       notice("notice", error.message, true);
       return;
     }
@@ -241,7 +251,6 @@ window.DatasetBatches = (function datasetBatches() {
     for (const control of el("form").elements) control.disabled = true;
     notice("notice", "생성 계획을 확정하고 작업을 등록하는 중입니다.");
     try {
-      if (request.spec.base_config.stage3?.disturbances && !await Disturbances.confirmRequest({batch:request.spec})) return;
       const record = await post("/api/batches", {...request.spec, preview_token: request.token, request_id: request.requestId});
       invalidate();
       notice("notice", `${record.name} 일괄 생성을 등록했습니다.`);
