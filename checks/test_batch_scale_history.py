@@ -30,14 +30,19 @@ def measure(layout, baseline=False):
                 paths.append("collections")
             elapsed = {}
             for path in paths:
-                start = perf_counter()
-                # The release's cold source listing can exceed the default client's 30 s timeout.
-                # Finish timing it even then. The assertions below still enforce the current limits.
-                with closing(HTTPConnection("127.0.0.1", api.port, timeout=120)) as conn:
-                    conn.request("GET", "/api/" + path)
-                    response = conn.getresponse()
-                    code, body = response.status, json.load(response)
-                elapsed[path] = perf_counter() - start
+                # A request of a few milliseconds is at the mercy of one scheduler or collector
+                # pause, so take the best of three for the short lists, in both copies alike.
+                timings = []
+                for _ in range(1 if path == "collections/sources" else 3):
+                    start = perf_counter()
+                    # The release's cold source listing can exceed the default client's 30 s timeout.
+                    # Finish timing it even then. The assertions below still enforce the current limits.
+                    with closing(HTTPConnection("127.0.0.1", api.port, timeout=120)) as conn:
+                        conn.request("GET", "/api/" + path)
+                        response = conn.getresponse()
+                        code, body = response.status, json.load(response)
+                    timings.append(perf_counter() - start)
+                elapsed[path] = min(timings)
                 assert code == 200, (path, code)
                 if path == "collections/sources":
                     assert len(body["sources"]) == 950, len(body["sources"])

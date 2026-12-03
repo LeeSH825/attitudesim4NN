@@ -147,6 +147,12 @@ def _read_member(root, manifest, info):
 
 
 def list_sources(store):
+    # Background size measurement of batches waits while this list reads every run.
+    with getattr(store, "source_listing", nullcontext)():
+        return _sources(store)
+
+
+def _sources(store):
     # Read the sources one by one. Concurrent readers only help where opening a file is slow;
     # on fast disks threads competing for the interpreter made the list slower than this loop.
     batch_members = store.batches.source_members() if hasattr(store, "batches") else {}

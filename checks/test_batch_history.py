@@ -1,6 +1,7 @@
 """Grouped history, old attempts and the original sources exposed to the UI."""
 from contextlib import ExitStack
 from threading import Event, current_thread
+from time import monotonic
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -77,7 +78,7 @@ class BatchHistory(TestCase):
         caller = current_thread()
         sizes = []
 
-        def measure(store, ids):
+        def measure(store, ids, pause=None):
             self.assertIsNot(current_thread(), caller)
             sizes.append(frozenset(ids))
             entered.set()
@@ -107,6 +108,31 @@ class BatchHistory(TestCase):
             self.assertEqual(manager.list()[0]["bytes"], 22)
             self.assertEqual(len(sizes), 2)
             self.assertEqual(sizes[0] - sizes[1], {self.old})
+
+    def test_size_measurement_waits_while_sources_are_listed(self):
+        manager = self.store.batches
+        with patch("stage2_web.collections._sources", side_effect=lambda store: [store._source_listings]):
+            self.assertEqual(list_sources(self.store), [1])
+        self.assertEqual(self.store._source_listings, 0)
+        with self.store.source_listing():
+            self.assertIsNone(manager.list()[0]["bytes"])
+            worker = manager._size_thread
+            worker.join(0.6)
+            self.assertTrue(worker.is_alive())  # waits for the listing instead of measuring
+            self.assertIsNone(manager.list()[0]["bytes"])
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertGreater(manager.list()[0]["bytes"], 0)
+        # Closing does not wait for a listing that is still in progress.
+        with self.store._lock:
+            del self.store._records[self.old]
+        with self.store.source_listing():
+            manager.list()
+            worker = manager._size_thread
+            started = monotonic()
+            manager.close()
+            self.assertLess(monotonic() - started, 2)
+            self.assertFalse(worker.is_alive())
 
     def test_source_fields_and_version_origin(self):
         sources = {s["id"]: s for s in list_sources(self.store)}

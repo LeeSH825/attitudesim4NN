@@ -80,10 +80,15 @@ def _verify_recovery(store, key, run_ids, versions):
             raise ValueError("삭제 기록과 일괄 생성의 저장 버전이 다릅니다.")
 
 
-def run_bytes(store, ids):
-    """Measure regular files only, without traversing symbolic links or Windows junctions."""
+def run_bytes(store, ids, *, pause=None):
+    """Measure regular files only, without traversing symbolic links or Windows junctions.
+
+    pause, if given, is called before each run so a background measurement can wait.
+    """
     size = 0
     for key in ids:
+        if pause is not None:
+            pause()
         root = store.jobs / key
         if not _ordinary(root):
             return None

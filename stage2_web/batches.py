@@ -126,6 +126,10 @@ def _rename(source, target):
     source.rename(target)
 
 
+class _SizeStopped(Exception):
+    """The manager is closing while a background size measurement waits."""
+
+
 class BatchManager:
     def __init__(self, store):
         self.store = store
@@ -262,8 +266,20 @@ class BatchManager:
                     self._size_thread = None
                     return
                 key, ids = self._pending_sizes.popitem()
+            # The dataset screen asks for the source list at the same time. That list reads every
+            # run and is the slow request, so stop between runs while one is in progress.
+            waiting = getattr(self.store, "wait_for_source_listings", None)
+
+            def pause():
+                if waiting is not None:
+                    waiting(lambda: self.closing)
+                if self.closing:
+                    raise _SizeStopped
+
             try:
-                size = run_bytes(self.store, ids)
+                size = run_bytes(self.store, ids, pause=pause)
+            except _SizeStopped:
+                continue  # The loop ends on closing.
             except OSError:
                 size = None
             with self.lock:

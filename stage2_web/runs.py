@@ -217,6 +217,8 @@ class RunStore:
         self._registration_local = local()
         self._registrations = 0
         self._checking_deletion = False
+        self._listing_condition = Condition()
+        self._source_listings = 0
         self._cleanup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="batch-cleanup")
         self._batch_cleanup = 0
         self._pending_cleanup = False
@@ -288,6 +290,24 @@ class RunStore:
                 with self._registration_condition:
                     self._checking_deletion = False
                     self._registration_condition.notify_all()
+
+    @contextmanager
+    def source_listing(self):
+        """Mark a source list in progress. It reads every run, so background size measurement waits."""
+        with self._listing_condition:
+            self._source_listings += 1
+        try:
+            yield
+        finally:
+            with self._listing_condition:
+                self._source_listings -= 1
+                self._listing_condition.notify_all()
+
+    def wait_for_source_listings(self, stopping):
+        """Block a background measurement while a source list runs, or until stopping() is true."""
+        with self._listing_condition:
+            while self._source_listings and not stopping():
+                self._listing_condition.wait(0.2)
 
     def _enqueue_waiting(self, cluster_ids=None):
         # A member of a batch made for a remote job waits with its batch until the node confirms it.
