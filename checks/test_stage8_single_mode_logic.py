@@ -337,6 +337,11 @@ class SingleMode(ScratchTest):
         ).encode()
         self.assertIn(selection, workflow)
         reference = workflow.replace(selection, b"").replace(b'"${notes[@]}"', f"--notes '{install}'".encode())
+        # The Node 24 versions of the two actions are the only other change since then.
+        for node24, node20 in ((b"actions/checkout@v5", b"actions/checkout@v4"),
+                               (b"actions/setup-python@v6", b"actions/setup-python@v5")):
+            self.assertEqual(1, reference.count(node24))
+            reference = reference.replace(node24, node20)
         # SHA-256 of release.yml at c9bded3 (also works in shallow checkouts).
         self.assertEqual(sha256(reference).hexdigest(), "65b5cd3fd43432070e4cb3e854c2fcc3ba019e6b9fae66231e49c5afe1b8dccb")
 

@@ -18,10 +18,10 @@ jobs:
   fast:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
@@ -59,7 +59,7 @@ jobs:
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: diagnostics-${{ github.job }}
@@ -70,10 +70,10 @@ jobs:
   http-regression:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
@@ -99,7 +99,7 @@ jobs:
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: diagnostics-${{ github.job }}
@@ -110,10 +110,10 @@ jobs:
   real-baseline:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
@@ -141,7 +141,7 @@ jobs:
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: diagnostics-${{ github.job }}
@@ -152,10 +152,10 @@ jobs:
   browser:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
@@ -184,7 +184,7 @@ jobs:
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: diagnostics-${{ github.job }}
@@ -199,10 +199,10 @@ jobs:
   training-options:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
@@ -232,7 +232,7 @@ jobs:
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: diagnostics-${{ github.job }}
@@ -246,10 +246,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
@@ -294,7 +294,7 @@ jobs:
       - name: Collect small diagnostic files
         if: failure()
         run: python -B -m checks.stage0_ci collect-logs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: diagnostics-${{ github.job }}

@@ -59,9 +59,9 @@ def check_workflow():
     for name, job in workflow["jobs"].items():
         assert job["runs-on"] == ("ubuntu-latest" if name == "linux" else "windows-latest"), name
         steps = job["steps"]
-        assert steps[0]["uses"] == "actions/checkout@v4"
+        assert steps[0]["uses"] == "actions/checkout@v5"
         assert steps[0]["with"]["persist-credentials"] == "false"
-        assert steps[1]["uses"] == "actions/setup-python@v5"
+        assert steps[1]["uses"] == "actions/setup-python@v6"
         assert steps[1]["with"]["python-version"] == "3.13"
         assert "RUNNER_TEMP" in steps[2]["run"] and "ORBIT_STUDIO_STATE_DIR" in steps[2]["run"]
         deps = "-r requirements-dev.txt" if name == "browser" else "PyYAML==6.0.3"
@@ -82,7 +82,7 @@ def check_workflow():
         for command, step in zip(expected, steps[3:-2], strict=True):
             assert command in step["run"], (name, command)
         assert steps[-2]["if"] == "failure()" and "collect-logs" in steps[-2]["run"]
-        assert steps[-1]["if"] == "failure()" and steps[-1]["uses"] == "actions/upload-artifact@v4"
+        assert steps[-1]["if"] == "failure()" and steps[-1]["uses"] == "actions/upload-artifact@v6"
     print(f"Validated {len(commands)} Windows jobs and 1 Linux job and their ordered steps.")
 
 
