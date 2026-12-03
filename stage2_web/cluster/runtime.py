@@ -28,7 +28,7 @@ class Runtime:
         self.keys = Path(config.key_dir) if config.key_dir is not None else None
         self._member = False
         self._started = False
-        self.collect = lambda: capabilities.collect(store, training)
+        self.collect = lambda: capabilities.collect(store, training, start=self.in_network())
         self.clock = clock
         self.store = store
         store.cluster_runtime = self

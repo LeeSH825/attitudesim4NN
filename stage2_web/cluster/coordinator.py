@@ -140,7 +140,7 @@ def _resource_capacity(report):
 def _capabilities(body):
     caps = body["capabilities"]
     _schema(caps, ("protocol_version", "app_version", "job_kinds", "slots", "evaluation", "cpu_count",
-                   "cpu_percent", "memory_available", "disk_free", "reference_data"), ("resources",))
+                   "cpu_percent", "memory_available", "disk_free", "reference_data"), ("resources", "training"))
     # The heartbeat envelope must speak v1. A peer can still advertise a different
     # execution protocol; keep it online and explain why it cannot claim a v1 job.
     if type(caps["protocol_version"]) is not int or not 1 <= caps["protocol_version"] < 2**31:
@@ -160,6 +160,12 @@ def _capabilities(body):
     _counts(caps["evaluation"], ("used", "reserved"))
     if "resources" in caps:
         _resource_capacity(caps["resources"])
+    if "training" in caps:
+        training = caps["training"]
+        _schema(training, ("state", "reason"))
+        reason = _text(training, "reason", 64)
+        if training["state"] != "unavailable" or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+            raise ClusterError("invalid_request")
     names = ("cpu_count", "memory_available", "disk_free")
     _counts({k: caps[k] for k in names}, names)
     percent = caps["cpu_percent"]
@@ -584,6 +590,7 @@ class Coordinator:
                      (self.clock(),json.dumps(caps),endpoint,max(0, slot["total"] - slot["used"]),nid))
         revoked = conn.execute("SELECT node_id,fingerprint,reason FROM certificates WHERE state='revoked'")
         return {"evaluation_version": 1, "operations_version": 1, "admin_drain": bool(node["admin_drain"]), "release_inputs": released, "repin_inputs": needed,
+                "accepts_capabilities": ["training"],
                 "coordinator_schema": conn.execute("PRAGMA user_version").fetchone()[0],
                 "tls_expires_at": operations.expires(cfg["server_certificate"]), "state": "online", "permissions": json.loads(node["permissions"]),
                 "inventory_cursor": catalog.cursor(conn, nid), **leases,

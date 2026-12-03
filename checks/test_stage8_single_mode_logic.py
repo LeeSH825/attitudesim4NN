@@ -273,6 +273,7 @@ class SingleMode(ScratchTest):
         def runtime(number):
             store = RunStore(self.root / str(number) / "runtime", start=False)
             self.addCleanup(store.close)
+            check = self.enterContext(patch.object(store.training.readiness, "ensure", return_value={"state": "ready"}))
             rt = Runtime(config.ClusterSettings(True, self.root / str(number) / "keys"), store, store.training)
             self.addCleanup(rt.close)
             before = set(threading.enumerate())
@@ -286,6 +287,7 @@ class SingleMode(ScratchTest):
             opened.assert_not_called()
             inventory.assert_not_called()
             transfers.assert_not_called()
+            check.assert_not_called()
             self.assertEqual(before, set(threading.enumerate()))
             for name in ("inventory", "cache", "transfers", "provider", "listener", "thread", "control_thread"):
                 self.assertIsNone(getattr(rt, name), name)
@@ -443,6 +445,7 @@ class EnrollmentRecovery(ScratchTest):
 
         store = RunStore(self.root / "runtime", start=False)
         self.addCleanup(store.close)
+        self.enterContext(patch.object(store.training.readiness, "ensure", return_value={"state": "ready"}))
         rt = Runtime(config.ClusterSettings(True, self.root / "keys", .2), store, store.training)
         self.addCleanup(rt.close)
         rt.start()

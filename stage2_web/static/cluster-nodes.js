@@ -208,7 +208,9 @@
     const referenceStates = {ready: "준비됨", missing: "누락", unknown: "확인 필요"};
     const ref = c.reference_data;
     const resources = c.resources;
-    const waits = {target_resources: "계산 자원 부족", target_busy: "학습 큐 사용 중"};
+    const waits = {target_resources: "계산 자원 부족", target_busy: "학습 큐 사용 중", target_training_unavailable: "학습 불가"};
+    const training = c.training ? window.Stage9Training.errorText(c.training.reason) :
+      c.job_kinds?.some(kind => kind === "train_single" || kind === "train_group") ? "준비됨" : null;
     const kinds = {generate: "생성", training: "학습", evaluation: "실험 평가", sensor_replay: "센서 재평가"};
     const waiting = resources?.waiting.map(item => {
       const holders = item.holders.map(h => (kinds[h.kind] || h.kind) + " " + h.local_id).join(", ");
@@ -222,6 +224,7 @@
       ["last-seen", "조정자 마지막 수신", date(node.last_seen)], ["permissions", "권한", node.permissions.map(p => permissionNames[p]).join(" · ") || "없음"],
       ["versions", "앱 · 프로토콜 버전", c.app_version ? c.app_version + " · v" + c.protocol_version : "미상"],
       ["job-kinds", "지원 작업", c.job_kinds?.map(k => jobNames[k] || k).join(" · ")],
+      ["training-environment", "학습 실행 환경", training],
       ["generate-slots", "생성 슬롯 (사용 / 전체)", slot("generate")], ["train-slots", "학습 슬롯 (사용 / 전체)", slot("train")],
       ["eval-workers", "평가 워커 (사용 / 예약)", c.evaluation ? c.evaluation.used + " / " + c.evaluation.reserved : "미상"],
       ["cpu-budget", "CPU 예산 (예약 / 전체)", resources && resources.cpu_reserved + " / " + resources.cpu_total],

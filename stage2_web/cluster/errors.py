@@ -78,6 +78,8 @@ MESSAGES = {
     "operator_session_required": "로컬 운영자 로그인이 필요합니다.",
     "origin_rejected": "이 PC의 같은 출처 웹 페이지에서 요청하세요.",
     "invalid_training": "학습 설정과 입력 자산을 확인하세요.",
+    "training_unavailable": "이 노드의 실행 환경에서 학습을 시작할 수 없습니다.",
+    "target_training_unavailable": "대상 노드의 실행 환경에서 학습을 시작할 수 없습니다.",
     "target_resources": "대상 노드의 계산 자원이 부족합니다.",
     "resource_exceeds_budget": "작업이 노드의 전체 계산 자원 예산을 초과합니다.",
     "pretrained_mismatch": "사전학습 센서가 선택한 입력 또는 프로파일과 일치하지 않습니다.",

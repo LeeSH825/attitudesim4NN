@@ -3,6 +3,21 @@
 window.Stage9Training = (() => {
   const instances = new WeakMap();
   const names = {queued: "대기", running: "학습 중", done: "완료", failed: "실패", cancelled: "중단"};
+  const errors = {
+    torch_dll_failed: "학습 프로세스가 PyTorch를 불러오지 못했습니다(DLL 초기화 실패). Microsoft Visual C++ 재배포 가능 패키지(x64) 최신 버전을 설치한 뒤 앱을 다시 시작하세요.",
+    torch_missing: "학습 프로세스에서 PyTorch를 찾을 수 없습니다.",
+    torch_import_failed: "학습 프로세스가 학습에 필요한 모듈을 불러오지 못했습니다.",
+    check_timeout: "학습 실행 환경 확인 시간이 초과되었습니다.",
+    check_failed: "학습 실행 환경 확인 결과를 읽을 수 없습니다."
+  };
+  function errorText(error) {
+    if (typeof error !== "string") return error;
+    return error.split(" · ").map(token => {
+      if (Object.hasOwn(errors, token)) return errors[token];
+      const exit = /^exit_(-?\d+)$/.exec(token);
+      return exit ? "학습 프로세스 종료 코드 " + exit[1] : token;
+    }).join(" · ");
+  }
   const post = (url, body) => api(url, {method: "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body)});
   const field = (key, title, control) => `<label class="field" data-field="${key}"><span>${title}</span>${control}</label>`;
@@ -352,7 +367,8 @@ window.Stage9Training = (() => {
         const options = optionLabel(job.request);
         if (options) parts.push(options);
         if (job.evaluation && !evaluating) parts.push(evaluationText(job));
-        if (job.error) parts.push(job.error);
+        if (job.error) parts.push(errorText(job.error));
+        if (job.worker_log) parts.push("작업 기록 파일 · " + job.worker_log);
         role("progress").textContent = parts.join(" · ");
         input("job").selectedOptions[0].textContent = jobLabel(job);
         window.ModelEvaluation.actions(role("evaluation-actions"), [window.ModelEvaluation.forJob(job)], {refresh:() => inspect()});
@@ -448,6 +464,6 @@ window.Stage9Training = (() => {
   }
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
-    trainingRowLabels, evaluationText,
+    trainingRowLabels, evaluationText, errorText,
     checked, diagnostic, diagnosticNote, affineNote, magGateHints, calibrationDefaults, disturbanceHint, disturbanceLabel};
 })();

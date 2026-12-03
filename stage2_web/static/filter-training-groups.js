@@ -335,7 +335,8 @@ window.FilterTrainingGroups = (() => {
           const evaluating = ["queued","running"].includes(job.evaluation?.state);
           const state = evaluating ? window.Stage9Training.evaluationText(job) : statusLabel[job.status] || job.status;
           if (job.evaluation && !evaluating) notes.push(window.Stage9Training.evaluationText(job));
-          if (job.error) notes.push(job.error);
+          if (job.error) notes.push(window.Stage9Training.errorText(job.error));
+          if (job.worker_log) notes.push("작업 기록 파일 · " + job.worker_log);
           const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";
           const label = window.Stage9Training.filmMethod(job.method)
             ? method + " · " + window.Stage9Training.variantLabel(job.request) : method;

@@ -24,6 +24,13 @@ from stage2_web.cluster.ledger import read_ledger, verify_chain
 
 LOCAL = "127.0.0.1"
 PREFIX = "/api/cluster/"
+# The network fixtures exercise real workers, with the separate import check covered by its own tests.
+READY_TRAINING = """
+if any(flag == "-m" and module in ("stage2_web.server", "stage2_web")
+       for flag, module in zip(sys.orig_argv, sys.orig_argv[1:])):
+    from stage2_web.stage9_jobs import DEFAULT_READINESS
+    DEFAULT_READINESS._status = {"state": "ready"}
+"""
 # sitecustomize runs inside the actual '-m stage2_web.server' interpreter. Failing
 # preflight must stop Python, since Python normally ignores a sitecustomize exception.
 CHILD_SETUP = """
@@ -61,7 +68,7 @@ try:
 except BaseException:
     os.write(2, b"cluster test child preflight failed\\n")
     os._exit(74)
-"""
+""" + READY_TRAINING
 
 
 def wait_for(name, probe, timeout=12):

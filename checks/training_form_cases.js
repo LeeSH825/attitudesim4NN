@@ -14,6 +14,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   const remote = {node_id:"peer", label:"원격", display_no:2, state:"online", permissions:["execute"],
     compatible:true, capabilities:{protocol_version:1, job_kinds:["train_group","train_single","evaluate_valid","evaluate_model"], slots:{train:{used:0,total:1}}}};
   const expanded = [], jobs = [], singles = [], postedGroups = [];
+  const failedRun = {status:"failed", error:"torch_dll_failed · OSError · exit_1", worker_log:"worker.log"};
   const peerJob = {job_id:"e".repeat(32), kind:"train_group", issuer_node_id:"self", target_node_id:"peer",
     spec:{params:{name:"공유 센서 비교", methods:["c5"], training:{filter_variants:[
       {}, {feature_sources:["hidden","oracle_vector"], feature_control:"batch_roll", feature_norm:"spread", injection:"attention"}]}}},
@@ -39,7 +40,8 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     else if (url === "/api/stage9/source") data = source;
     else if (url === "/api/stage9/jobs" && payload) {
       singles.push(payload); data = {id:"single", name:"학습", status:"done", request:payload};
-    } else if (url === "/api/stage9/jobs/single") data = {id:"single", name:"학습", status:"done", request:singles.at(-1), evaluation};
+    } else if (url === "/api/stage9/jobs/single") data = {id:"single", name:"학습", status:"done", request:singles.at(-1), evaluation,
+      ...(singles.length === 1 ? failedRun : {})};
     else if (url === "/api/stage9/groups" && !payload) data = {methods, groups:[]};
     else if (url === "/api/stage9/groups/expand") {
       expanded.push(payload);
@@ -63,7 +65,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       data = {id:"view", name:"공유 센서", methods:["c4","c5"], source, profile:"p", filter_variants:[{}, variant], jobs:[
         {method:"c2", request:{}, status:"done"}, {method:"c4", request:{}, status:"done"},
         {method:"c5", request:{features:true}, status:"done"},
-        {method:"c5", request:{features:true, ...variant}, status:groupDone ? "done" : "running"}]};
+        {method:"c5", request:{features:true, ...variant}, ...(groupDone ? {status:"done"} : failedRun)}]};
     } else if (url === "/api/cluster/status") data = {network:true, enabled:true, session:true, node_id:"self", evaluation_version:1};
     else if (url === "/api/cluster/nodes") data = {nodes:[remote, {...remote, node_id:"peer2",label:"다른 노드"}, {...remote, node_id:"self",label:"이 PC"}, {...remote, node_id:"older", capabilities:{...remote.capabilities, job_kinds:["train_group","train_single"]}}]};
     else if (url === "/api/cluster/catalog") data = {assets:[...modelAssets,
@@ -213,6 +215,8 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert(await input("evaluate_valid").isChecked());
   await input("evaluate_valid").uncheck();
   await sendSingle();
+  const failureText = /DLL 초기화 실패.*OSError · 학습 프로세스 종료 코드 1 · 작업 기록 파일 · worker\.log/;
+  assert.match(await page.locator('#fw-training [data-role="progress"]').innerText(), failureText);
   assert.match(await page.evaluate(() => Stage9Training.optionLabel({options:{extra_option:"on"}})), /extra_option on/);
   const defaults = {source_kind:"collection", source_id:"source", profile:"p", mode:"joint", name:"",
     features:true, batch:128, threads:1, cache_mib:1024, pretrain_updates:300, passes:1, rounds:null, warmup:100, validate_every:200};
@@ -520,6 +524,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.equal(await page.locator("#ft-jobs tr").count(), 4);
   assert.match(await page.locator("#ft-jobs tr").nth(2).innerText(), /c5.*특징 은닉/);
   assert.match(await page.locator("#ft-jobs tr").nth(3).innerText(), /c5.*참값 벡터.*다른 창.*전달 이동.*진단용/);
+  assert.match(await page.locator("#ft-jobs tr").nth(3).innerText(), failureText);
   assert.match(await page.locator("#ft-progress").innerText(), /작업 3개 중 2개 완료/);
   assert(await page.locator("#ft-compare").isHidden());
   groupDone = true;
@@ -534,6 +539,14 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     "특징 은닉+참값 벡터 · 대조군 다른 창 · 정규화 창 전체 · 전달 어텐션 · 진단용"]);
   assert.match(await detail.locator('[data-help-key="job-state"]').innerText(), /실패/);
   assert.match(await detail.locator('[data-help-key="progress"]').innerText(), /이 노드에서 실행할 수 없는 작업 명세입니다\./);
+  const attempt = peerJob.attempts[0];
+  attempt.reason = "training_failed";
+  attempt.cause = "torch_dll_failed";
+  attempt.result = {node_id:"peer", local_id:"group", children:[{method:"c5", local_id:"child", status:"failed", error:failedRun.error}]};
+  await openPeerJob();
+  assert.match(await detail.locator('[data-help-key="progress"]').innerText(), /학습 실패 · 학습 프로세스가 PyTorch/);
+  assert.match(await detail.locator("tbody tr td:last-child").innerText(), /DLL 초기화 실패.*OSError · 학습 프로세스 종료 코드 1/);
+  delete attempt.result;
   peerJob.current_attempt = 2;
   peerJob.status = "succeeded";
   peerJob.attempts.push({number:2, attempt_id:"2".repeat(32), node_id:"peer", fence:2, state:"succeeded",

@@ -24,8 +24,10 @@ from srcs.training.options import (
 from .collections import CollectionConflictError
 from .runs import IDENTIFIER, PROJECT, inventory_changed, read_json, write_json
 from .stage9_sources import training_source
+from .training_readiness import IMPORT_CAUSES, TrainingReadiness
 
 
+DEFAULT_READINESS = TrainingReadiness()
 GROUP_METHODS = [
     {"id": "c2", "label": "C2 · 센서 NN + MEKF", "mode": "sensor", "features": False},
     {"id": "c3", "label": "C3 · 원시 센서 + Split", "mode": "raw", "features": False},
@@ -393,9 +395,44 @@ def _last_record(path):
     return {}
 
 
+class WorkerFailure(Exception):
+    def __init__(self, directory, code):
+        try:
+            detail = read_json(directory / "error.json")
+        except (OSError, ValueError):
+            detail = {}
+        if not isinstance(detail, dict):
+            detail = {}
+        self.message = detail.get("error") if isinstance(detail.get("error"), str) else None
+        self.cause = detail.get("cause") if detail.get("cause") in IMPORT_CAUSES else None
+        name = detail.get("exception")
+        self.exception = name if isinstance(name, str) and name.isidentifier() else None
+        self.exit_code = code
+        super().__init__(self.message if self.message is not None else f"학습 프로세스 종료 코드 {code}")
+
+
+def _failure_record(exc, clustered):
+    worker = isinstance(exc, WorkerFailure)
+    cause = exc.cause if worker else None
+    name = exc.exception if worker else type(exc).__name__
+    code = exc.exit_code if worker else None
+    failure = dict(error=str(exc), error_cause=cause, error_exception=name, exit_code=code)
+    if clustered:
+        from .cluster.artifact_scanners import _public_error
+        message = _public_error(exc.message if worker else str(exc))
+        if message in (None, "local_error"):
+            parts = [cause, name, f"exit_{code}" if code is not None else None]
+            message = " · ".join(part for part in parts if part)
+        failure["error"] = message
+        if getattr(exc, "reason", None) == "resource_exceeds_budget":
+            failure["reason"] = exc.reason
+    return failure
+
+
 class TrainingJobs:
     def __init__(self, store, output_root=None, *, start=True):
         self.store = store
+        self.readiness = DEFAULT_READINESS
         self.folder = layout_for(store).training_jobs
         self.folder.mkdir(exist_ok=True)
         self.group_folder = self.folder / "groups"
@@ -789,6 +826,10 @@ class TrainingJobs:
             val = _last_record(out / "validation.jsonl")
             record["progress"] = dict(pretrain_step=step.get("step", step.get("validation", {}).get("step")),
                                       round=training.get("round"), val_rms=val.get("mean_rms_deg"))
+        if record["status"] == "failed":
+            log = self.folder / key / "worker.log"
+            if log.is_file():
+                record["worker_log"] = str(log.absolute())
         return record
 
     @staticmethod
@@ -976,8 +1017,7 @@ class TrainingJobs:
                     process.wait()
                 raise
         if code:
-            error = directory / "error.json"
-            raise ValueError(read_json(error)["error"] if error.exists() else f"학습 프로세스 종료 코드 {code}")
+            raise WorkerFailure(directory, code)
 
     def _evaluate(self, job, params, source, root, roots, member_epochs, env, total):
         from .evaluation_process import evaluation_process
@@ -1096,6 +1136,8 @@ class TrainingJobs:
                 self._evaluate(job, params, source, root, roots, member_epochs, env, total)
         except Exception as exc:
             with self.lock:
+                if isinstance(exc, WorkerFailure) and exc.cause in IMPORT_CAUSES:
+                    self.readiness.unavailable(exc.cause)
                 status = self.records[key]["status"]
                 if "evaluation" in self.records[key]:
                     from .cluster.resources import ReservationCancelled
@@ -1103,13 +1145,8 @@ class TrainingJobs:
                     if not self.closing and status == "running" and not isinstance(exc, ReservationCancelled):
                         self._end_evaluation(key, "failed", "평가 입력 또는 결과를 확인할 수 없습니다.")
                 elif status != "cancelled" and not (self.closing and status == "queued"):
-                    if self.records[key].get("cluster"):
-                        from .cluster.artifact_scanners import _public_error
-                        reason = getattr(exc, "reason", None)
-                        detail = {"reason": reason} if reason == "resource_exceeds_budget" else {}
-                        self._update(key, status="failed", error=_public_error(str(exc)), **detail)
-                    else:
-                        self._update(key, status="failed", error=str(exc))
+                    detail = _failure_record(exc, "cluster" in self.records[key])
+                    self._update(key, status="failed", **detail)
         finally:
             with self.lock:
                 self.dispatching.discard(key)

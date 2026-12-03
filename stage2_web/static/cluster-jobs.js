@@ -6,6 +6,8 @@
     failed:"실패", cancelled:"취소", succeeded:"완료", unknown:"미확정", abandoned:"포기한 시도",
     waiting_claim:"대상 노드의 수령 대기", target_offline:"대상 오프라인", target_busy:"대상 작업 슬롯 사용 중", target_resources:"대상 계산 자원 부족",
     evaluate_model:"저장된 모델 평가", train_single:"단일 필터 학습", train_group:"여러 필터 학습", training_queue:"앞선 로컬 학습 대기",
+    training_failed:"학습 실패", training_unavailable:"학습 실행 환경을 사용할 수 없습니다.",
+    target_training_unavailable:"대상 노드에서 학습을 실행할 수 없습니다.", training_check:"학습 실행 환경 확인 중",
     unsupported_spec:"이 노드에서 실행할 수 없는 작업 명세입니다.",
     resource_wait:"계산 자원 대기", resource_exceeds_budget:"노드 자원 예산 초과", done:"완료",
     target_draining:"대상이 신규 작업 접수를 중지했습니다", target_not_permitted:"대상에 실행 권한 없음", target_incompatible:"대상 버전 또는 작업 종류 비호환",
@@ -137,7 +139,7 @@
       for (const value of [titles[index], r.dependency_only ? "예" : "—",
                            r.depends_on, label(r.status || attempt.state), r.round ?? r.pretrain_step ?? r.rounds,
                            r.val_rms_deg ?? r.best_rms_deg, r.selected_round ?? r.selected_step,
-                           r.checkpoint_sha256?.slice(0,16), r.result_asset_id, r.error]) {
+                           r.checkpoint_sha256?.slice(0,16), r.result_asset_id, window.Stage9Training.errorText(r.error)]) {
         row.insertCell().textContent = value ?? "—";
       }
       if (showEvaluation) row.insertCell().textContent = window.Stage9Training.evaluationText(r, result.node_id) || "—";
@@ -177,7 +179,9 @@
       line(row,"phase", "상태 · 단계",[a.state,a.phase].filter(Boolean).map(label).join(" · "));
       line(row,"lease", "임대 만료",new Date(a.lease_until * 1000).toLocaleString("ko-KR"));
       line(row,"run-id", "로컬 ID",a.local_id);
-      line(row,"progress", "진행률 · 이유",[a.progress == null ? "" : a.progress + "%",a.reason && label(a.reason)].filter(Boolean).join(" · "));
+      const cause = a.cause || (a.number === j.current_attempt && a.state === "failed" && j.summary?.cause);
+      line(row,"progress", "진행률 · 이유",[a.progress == null ? "" : a.progress + "%", a.reason && label(a.reason),
+        cause && window.Stage9Training.errorText(cause)].filter(Boolean).join(" · "));
       if (a.result) {
         line(row,"result-location", "결과 위치",a.result.node_id + " · " + a.result.local_id);
         const kinds = {model:"선택 모델", source:"학습 입력", generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적",collection:"데이터셋 묶음"};
@@ -213,7 +217,7 @@
       const rows = ev.summary?.children || [ev.summary?.training];
       const progress = rows.filter(r => r?.evaluation_done != null).map(r =>
         [r.method?.toUpperCase(), window.Stage9Training.evaluationText(r)].filter(Boolean).join(" · "));
-      line(part,"event",ev.seq,[label(ev.state),ev.phase && label(ev.phase),ev.stage,ev.reason,
+      line(part,"event",ev.seq,[label(ev.state),ev.phase && label(ev.phase),ev.stage,ev.reason && label(ev.reason),
         progress.length ? progress.join(", ") : ev.summary && JSON.stringify(ev.summary)].filter(Boolean).join(" · "));
     }
     return part;

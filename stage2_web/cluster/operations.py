@@ -53,8 +53,10 @@ def leave_blockers(agent):
 
 
 def local_status(runtime, state):
-    from .capabilities import _version
-    info = dict(app_version=_version(), protocol_version=1, job_kinds=["generate","generate_batch","train_single","train_group","evaluate_valid","evaluate_model"],
+    from ..training_readiness import node_readiness
+    from .capabilities import _version, job_kinds
+    readiness = node_readiness(runtime.store, runtime.training, start=False)
+    info = dict(app_version=_version(), protocol_version=1, job_kinds=job_kinds(readiness),
                 agent_schema=None, coordinator_schema=state.get("coordinator_schema"), local_drain=bool(state.get("local_drain")),
                 admin_drain=bool(state.get("admin_drain")), node_expires_at=expires(state.get("certificate")),
                 ca_expires_at=expires(state.get("ca_certificate")), tls_expires_at=state.get("tls_expires_at"),

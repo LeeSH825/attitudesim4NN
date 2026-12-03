@@ -386,8 +386,8 @@ def _public_error(value):
     # Exceptions can contain OS paths, credentials or an entire request. Publish a stable reason in that case.
     if not isinstance(value, str):
         return None
-    if re.search(r"(?:[A-Za-z]:|[/\\]|PRIVATE KEY|token|password|cookie|challenge|csrf|[A-Za-z0-9_-]{40,})",
-                 value, re.I):
+    if re.search(r"(?<![a-z0-9])[a-z]:[/\\]|[/\\]|PRIVATE KEY|token|password|cookie|challenge|csrf|"
+                 r"[a-z0-9_-]{40,}", value, re.I):
         return "local_error"
     return value[:400]
 

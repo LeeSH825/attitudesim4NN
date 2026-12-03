@@ -8,6 +8,7 @@ import threading
 import time
 from uuid import uuid4
 
+from ..training_readiness import node_readiness
 from . import db
 from .errors import ClusterError
 
@@ -212,9 +213,10 @@ class Execution:
         busy = self.runtime.store.generation_busy()
         from .resources import TRAINING_OVERHEAD_MIB
         training = getattr(self.runtime, "training", None)
+        readiness = node_readiness(self.runtime.store, training)
         ledger = getattr(self.runtime.store, "resources", None)
-        free_train = training is not None and ledger is not None and not training.training_busy() and ledger.available(
-            1, TRAINING_OVERHEAD_MIB)
+        free_train = (readiness["state"] != "unavailable" and training is not None and ledger is not None
+                      and not training.training_busy() and ledger.available(1, TRAINING_OVERHEAD_MIB))
         draining = self.runtime.agent.store.read().get("local_drain", False)
         response = self.runtime.agent.relay("/v1/claims", dict(protocol_version=1, session_id=self.session_id,
             cursor=cursor, active=active, free={"generate": int(not busy and not draining), "train": int(free_train and not draining)}))

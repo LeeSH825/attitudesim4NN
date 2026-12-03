@@ -13,7 +13,7 @@ from zipfile import ZipFile
 
 from checks.stage0_runtime import PROJECT, generation_payload, safe_state
 from checks.stage6_test_paths import check_paths
-from checks.test_stage1_cluster_e2e import Node, wait_for
+from checks.test_stage1_cluster_e2e import READY_TRAINING, Node, wait_for
 from checks.test_stage2_inventory_e2e import completed, isolate_caches, support_source
 from checks.test_stage3_transfer_e2e import PROVIDER
 from checks.test_stage4_jobs_e2e import short_generation
@@ -48,7 +48,7 @@ if os.environ.get('ORBIT_STUDIO_STATE_DIR') == os.environ.get('ORBIT_FIXTURE_STA
         while not marker.exists(): time.sleep(.1)
         _thread.interrupt_main()
     threading.Thread(target=stop,daemon=True).start()
-"""
+""" + READY_TRAINING
 
 
 def snapshot(folder):

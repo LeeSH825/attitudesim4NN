@@ -34,7 +34,7 @@ GROUPS = [
                "test_stage4_jobs_e2e test_stage4_ownership_e2e", False),
     ("stage6", "test_stage6_operations_logic test_stage6_preflight_logic test_stage6_restore_logic "
                "test_stage6_results_logic test_stage6_placement_logic test_stage6_browser_retry_logic", False),
-    ("stage5", "test_stage5_training_logic", False),
+    ("stage5", "test_stage5_training_logic test_training_readiness", False),
     ("stage7", "test_stage7_linux_logic test_stage7_provider_posix test_stage7_linux_e2e "
                "test_stage7_tools test_stage7_unit_runner_logic test_stage7_two_machine test_stage7_compare", False),
     ("stage8", "test_stage8_single_mode_logic test_stage8_single_mode_e2e", False),

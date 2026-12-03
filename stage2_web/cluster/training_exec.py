@@ -8,6 +8,7 @@ import time
 
 from srcs.training.options import option_fields, resolve_options
 
+from ..training_readiness import node_readiness
 from . import db, jobs
 from .errors import ClusterError
 
@@ -96,6 +97,12 @@ def _check_model(run, source, data, profile, training):
 
 
 def prepare(runtime, attempt):
+    readiness = node_readiness(runtime.store, runtime.training)
+    if readiness["state"] == "unavailable":
+        raise ClusterError("training_unavailable", cause=readiness["cause"])
+    if readiness["state"] in ("unchecked", "checking"):
+        return dict(phase="input_check", stage="waiting", reason="training_check")
+
     from ..stage9_checkpoints import stage9_asset
     from ..stage9_jobs import _settings, _group_plan
     from ..stage9_sources import training_source
@@ -170,7 +177,10 @@ def prepare(runtime, attempt):
                     runtime.training.submit(payload, job_id=attempt["local_id"], cluster=cluster, pretrained_asset=model)
                 runtime.training.retain_inputs(attempt["local_id"], pins)
         except (ValueError, TypeError, KeyError, FileNotFoundError) as err:
-            raise ClusterError("invalid_training", error=_public_error(str(err))) from None
+            message = _public_error(str(err))
+            if message == "local_error":
+                message = type(err).__name__
+            raise ClusterError("invalid_training", error=message) from None
     return None
 
 

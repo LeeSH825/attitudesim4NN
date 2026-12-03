@@ -196,7 +196,10 @@ def _supports_evaluation(target, kind=None):
 def _wait(conn, target, kind, now, interval, evaluate_valid=False):
     if target["revoked"] or "execute" not in json.loads(target["permissions"]):
         return "target_not_permitted"
-    if (evaluate_valid or kind == "evaluate_model") and not _supports_evaluation(target, kind):
+    caps = json.loads(target["capabilities"] or "{}")
+    # A node that cannot load PyTorch also drops its evaluation kinds; report that cause below instead.
+    unavailable = kind in TRAINING and caps.get("training", {}).get("state") == "unavailable"
+    if (evaluate_valid or kind == "evaluate_model") and not unavailable and not _supports_evaluation(target, kind):
         return "target_no_evaluation"
     if target["local_drain"] or target["admin_drain"]:
         return "target_draining"
@@ -205,7 +208,8 @@ def _wait(conn, target, kind, now, interval, evaluate_valid=False):
     clash = target["last_session_conflict_at"]
     if clash is not None and now - clash <= 3 * interval:
         return "target_session_conflict"
-    caps = json.loads(target["capabilities"] or "{}")
+    if unavailable:
+        return "target_training_unavailable"
     if caps.get("protocol_version") != 1 or kind not in caps.get("job_kinds", ()):
         return "target_incompatible"
     slot_name = "generate" if kind in GENERATION else "train"
@@ -227,7 +231,8 @@ def _reject_over_budget(conn, target, now, interval):
     """Reject a known impossible reservation even when this node cannot claim a minimal training job."""
     caps = json.loads(target["capabilities"] or "{}")
     resources = caps.get("resources")
-    if (not resources or caps.get("protocol_version") != 1 or target["revoked"] or
+    if (not resources or caps.get("training", {}).get("state") == "unavailable" or
+            caps.get("protocol_version") != 1 or target["revoked"] or
             "execute" not in json.loads(target["permissions"]) or target["last_seen"] is None or
             now - target["last_seen"] > 3 * interval):
         return
@@ -287,7 +292,10 @@ def submit(conn, node, body, now, interval):
             raise ClusterError("unknown_target")
         if target["revoked"]:
             raise ClusterError("target_revoked", 409)
-        if _evaluation_requested(spec) and not _supports_evaluation(target, spec["kind"]):
+        caps = json.loads(target["capabilities"] or "{}")
+        # Without PyTorch the node also drops its evaluation kinds; queue it like other training instead.
+        unavailable = caps.get("training", {}).get("state") == "unavailable"
+        if _evaluation_requested(spec) and not unavailable and not _supports_evaluation(target, spec["kind"]):
             raise ClusterError("target_no_evaluation", 409)
         if spec["kind"] == "evaluate_model" and not spec["params"].get("force"):
             from .evaluate_model import active_job, matching_asset
@@ -377,10 +385,15 @@ def detail(conn, jid, now, interval):
     attempts = [dict(a) for a in conn.execute("""
         SELECT a.*, (SELECT json_extract(e.payload, '$.stage') FROM attempt_events e
                      WHERE e.attempt_id=a.attempt_id AND json_type(e.payload, '$.stage')='text'
-                     ORDER BY e.event_seq DESC LIMIT 1) AS stage
-        FROM attempts a WHERE a.job_id=? ORDER BY a.number""", (jid,))]
+                     ORDER BY e.event_seq DESC LIMIT 1) AS stage,
+               json_extract(failure.payload, '$.summary.cause') AS cause
+        FROM attempts a LEFT JOIN attempt_events failure ON a.state='failed'
+            AND failure.attempt_id=a.attempt_id AND failure.event_seq=a.last_event_seq
+        WHERE a.job_id=? ORDER BY a.number""", (jid,))]
     events = []
     for attempt in attempts:
+        if attempt["cause"] is None:
+            del attempt["cause"]
         if attempt["result"]:
             attempt["result"] = json.loads(attempt["result"])
     if attempts:

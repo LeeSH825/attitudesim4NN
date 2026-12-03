@@ -138,6 +138,21 @@ async function run(name) {
         await assert.rejects(moduleUnderTest.intercept(submit,{}));
         assert.equal(p.dialog,undefined);
       }
+      Object.assign(remote, node("remote"), {duplicate_session:false, train_wait_reason:"target_training_unavailable"});
+      remote.capabilities.training = {state:"unavailable", reason:"torch_dll_failed"};
+      here.train_wait_reason = remote.train_wait_reason;
+      here.capabilities.training = remote.capabilities.training;
+      for (const kind of ["train_group", "train_single"]) {
+        const p = moduleUnderTest.mount(submit,kind); await p.ready;
+        assert.equal(moduleUnderTest.waitReason(remote,kind),"target_training_unavailable");
+        for (const option of p.target.children) {
+          assert.equal(option.disabled,true);
+          assert.match(option.text,/학습 불가 · 학습 프로세스가 PyTorch를 불러오지 못했습니다/);
+          p.target.value = option.value;
+          await assert.rejects(moduleUnderTest.intercept(submit,{}), /DLL 초기화 실패/);
+        }
+      }
+      assert.equal(moduleUnderTest.waitReason(remote,"generate"),null);
       assert.equal(posts.length,0);
       return;
     }

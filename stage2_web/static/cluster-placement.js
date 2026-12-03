@@ -6,8 +6,14 @@ window.ClusterPlacement = (() => {
   const reasons = {target_no_evaluation:"이 노드는 학습 뒤 평가를 지원하지 않습니다", target_offline:"오프라인", target_incompatible:"버전 또는 작업 종류 비호환",
     target_draining:"신규 접수 중지", target_busy:"작업 슬롯 사용 중", target_resources:"계산 자원 부족",
     target_not_permitted:"실행 권한 없음", target_session_conflict:"세션 충돌"};
-  const blocked = new Set(["target_no_evaluation","target_not_permitted","target_incompatible","target_draining","target_session_conflict"]);
+  const blocked = new Set(["target_no_evaluation","target_not_permitted","target_incompatible","target_draining","target_session_conflict","target_training_unavailable"]);
   const waiting = reason => reason && !blocked.has(reason) ? "지금은 대기합니다: " + (reasons[reason] || reason) : "";
+  function reasonText(reason, node) {
+    if (reason === "target_training_unavailable") {
+      return ["학습 불가", window.Stage9Training.errorText(node.capabilities?.training?.reason)].filter(Boolean).join(" · ");
+    }
+    return waiting(reason) || reasons[reason];
+  }
   const budgets = {rounds:"라운드", pretrain_updates:"사전학습 갱신", passes:"TRAIN 반복", batch:"배치",
     threads:"CPU 스레드", cache_mib:"캐시(MiB)", warmup:"warmup", validate_every:"검증 간격"};
   function element(tag, text) {
@@ -55,12 +61,15 @@ window.ClusterPlacement = (() => {
   }
   function waitReason(node, kind, evaluate = false) {
     if (!node?.permissions?.includes("execute")) return "target_not_permitted";
-    if (evaluate && !node.capabilities?.job_kinds?.includes("evaluate_valid")) return "target_no_evaluation";
+    // A node that cannot load PyTorch also drops its evaluation kinds; name the real cause.
+    const unavailable = node.train_wait_reason === "target_training_unavailable";
+    if (evaluate && !unavailable && !node.capabilities?.job_kinds?.includes("evaluate_valid")) return "target_no_evaluation";
     if (node.draining) return "target_draining";
     const caps = node.capabilities;
     if (node.duplicate_session) return "target_session_conflict";
     // A newly approved offline node has not advertised a protocol or job kinds yet.
     if (node.state !== "online" && caps?.protocol_version == null) return "target_offline";
+    if ((kind.startsWith("train_") || kind === "evaluate_model") && unavailable) return node.train_wait_reason;
     if (node.compatible === false || (caps && (caps.protocol_version !== 1 || !caps.job_kinds?.includes(kind)))) return "target_incompatible";
     if (node.state !== "online") return "target_offline";
     if (!caps) return "target_incompatible";
@@ -138,14 +147,16 @@ window.ClusterPlacement = (() => {
       function updateTargets() {
         for (const [node, option] of targets) {
           const reason = waitReason(node, kind, evaluate?.checked);
+          const unavailable = reason === "target_training_unavailable";
           if (node.node_id === data.self) {
-            option.text = ["이 PC", waiting(reason)].filter(Boolean).join(" · ");
+            option.text = ["이 PC", unavailable ? reasonText(reason, node) : waiting(reason)].filter(Boolean).join(" · ");
+            option.disabled = unavailable;
             continue;
           }
           option.text = [nodeLabel(node), node.state === "online" ? "온라인" : "오프라인",
-            node.capabilities?.protocol_version == null ? "호환 미확인" :
+            unavailable ? "" : node.capabilities?.protocol_version == null ? "호환 미확인" :
               node.compatible === false || reason === "target_no_evaluation" || !node.capabilities.job_kinds?.includes(kind) ? "비호환" : "호환",
-            node.draining ? "drain 켬" : "drain 끔", waiting(reason) || reasons[reason]].filter(Boolean).join(" · ");
+            node.draining ? "drain 켬" : "drain 끔", reasonText(reason, node)].filter(Boolean).join(" · ");
           option.disabled = blocked.has(reason);
         }
       }
@@ -309,7 +320,13 @@ window.ClusterPlacement = (() => {
   }
   function intercept(submit, request, info, groups) {
     const data = mounted.get(submit);
-    if (!data?.target || (!data.target.value && !info?.asset_id)) return null;
+    if (!data?.target) return null;
+    if (!data.target.value && !info?.asset_id) {
+      const node = data.nodes.get(data.self);
+      const reason = waitReason(node, data.kind);
+      if (reason === "target_training_unavailable") return Promise.reject(new Error(reasonText(reason, node)));
+      return null;
+    }
     if (data.preparing) return data.preparing;
     const route = location.hash;
     data.preparing = (async () => {
@@ -319,8 +336,9 @@ window.ClusterPlacement = (() => {
         data.kind.startsWith("train_") && window.Stage9Training?.loadOptionDefaults?.()]);
       data.assets = assets;
       data.nodes = new Map(nodes.map(n => [n.node_id,n]));
-      const reason = waitReason(data.nodes.get(target), data.kind, request.evaluate_valid);
-      if (blocked.has(reason)) throw new Error(reasons[reason]);
+      const node = data.nodes.get(target);
+      const reason = waitReason(node, data.kind, request.evaluate_valid);
+      if (blocked.has(reason)) throw new Error(reasonText(reason, node));
       const plan = await prepare(data, request, info, target);
       const plans = groups ? groups.map(group => {
         const {source_kind, source_id, request_id, ...settings} = group.payload;

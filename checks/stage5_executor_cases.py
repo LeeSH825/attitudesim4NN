@@ -68,6 +68,7 @@ class TrainingExecutorCases(unittest.TestCase):
         state = safe_state(fx.base / "receiver")
         self.enterContext(patch.dict(os.environ, ORBIT_STUDIO_STATE_DIR=str(state)))
         manager = fx.store.training
+        self.enterContext(patch("stage2_web.training_readiness.TrainingReadiness.ensure", return_value={"state": "ready"}))
         manager.output = state / "runs" / "web_stage9"
         self.enterContext(patch("stage2_web.stage9_checkpoints.RUNS", state / "runs"))
         self.inventory = Inventory(fx.agent, fx.store, manager, state_root=state)
@@ -146,6 +147,11 @@ class TrainingExecutorCases(unittest.TestCase):
             with self.assertRaises(ClusterError) as err:
                 training_exec.prepare(self.runtime, a)
         self.assertEqual((err.exception.reason, err.exception.details), ("training_mismatch", {"changed_keys":["rounds"]}))
+        with patch.object(training_exec, "_validate_data", side_effect=FileNotFoundError("C:/private/input")):
+            with self.assertRaises(ClusterError) as err:
+                training_exec.prepare(self.runtime, a)
+            self.assertEqual((err.exception.reason, err.exception.details),
+                             ("invalid_training", {"error": "FileNotFoundError"}))
         for case in ("width", "grid", "noise"):
             with self.subTest(case=case):
                 files = dict(self.fx.files)

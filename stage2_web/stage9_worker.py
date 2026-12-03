@@ -3,13 +3,26 @@
 import json
 from pathlib import Path
 import sys
-import traceback
+
+from .training_readiness import import_cause, load_training
 
 
 def run(directory):
+    importing = True
+    try:
+        api = load_training()
+        importing = False
+        _train(directory, *api)
+    except Exception as exc:
+        failure = dict(error=str(exc) or type(exc).__name__, exception=type(exc).__name__)
+        if importing:
+            failure["cause"] = import_cause(exc)
+        (directory / "error.json").write_text(json.dumps(failure, ensure_ascii=False), encoding="utf8")
+        raise
+
+
+def _train(directory, TrainingData, pretrain, train, option_fields):
     from srcs.datasets.metadata import write_json
-    from srcs.training import TrainingData, pretrain, train
-    from srcs.training.options import option_fields
 
     job = json.loads((directory / "worker.json").read_bytes())
     request = job["request"]
@@ -45,11 +58,4 @@ def run(directory):
 
 
 if __name__ == "__main__":
-    directory = Path(sys.argv[1])
-    try:
-        run(directory)
-    except Exception as exc:
-        from srcs.datasets.metadata import write_json
-        write_json(directory / "error.json", {"error": str(exc) or type(exc).__name__})
-        traceback.print_exc()
-        sys.exit(1)
+    run(Path(sys.argv[1]))

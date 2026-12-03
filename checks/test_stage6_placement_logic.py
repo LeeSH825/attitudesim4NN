@@ -23,10 +23,9 @@ class Placement(unittest.TestCase):
                 "('node.exe' if name == 'nt' else 'node'))")]
             node = subprocess.check_output(command, cwd=PROJECT, text=True).strip()
         case = (PROJECT / "checks/stage6_placement_cases.js").read_text(encoding="utf-8")
-        module = (PROJECT / "stage2_web/static/cluster-placement.js").read_text(encoding="utf-8")
-        if name in ("open-result", "result-variants"):
-            module = "\n".join((PROJECT / "stage2_web/static" / file).read_text(encoding="utf-8")
-                                for file in ("stage9-training.js", "cluster-results.js"))
+        view = "cluster-results.js" if name in ("open-result", "result-variants") else "cluster-placement.js"
+        module = "\n".join((PROJECT / "stage2_web/static" / file).read_text(encoding="utf-8")
+                            for file in ("stage9-training.js", view))
         source = case.replace("/* Load the placement module here. */", module)
         completed = subprocess.run([node, "--input-type=commonjs", "-", name], input=source,
                                    capture_output=True, cwd=PROJECT, text=True, encoding="utf-8")

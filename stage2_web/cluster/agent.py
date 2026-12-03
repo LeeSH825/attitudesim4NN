@@ -193,6 +193,7 @@ class Agent:
                     changes = dict(rejoining=True, witness_history=history, witness={}, witness_warning=None, certificate=None,
                                    permissions=[], next_key_name=None, next_certificate=None, next_csr=None)
                 state = self.store.update(**changes, role="agent", state="pending", label=label, endpoint=endpoint,
+                                          accepts_capabilities=[],
                                           key_name=name, ca_certificate=ca, ca_fingerprint=received,
                                           enrollment_id=result["enrollment_id"], public_key_sha256=
                                           pki.public_key_fingerprint(key.public_key()), reason=None)
@@ -365,15 +366,28 @@ class Agent:
             state = self.store.update(next_certificate=result["certificate"])
         report = operations.heartbeat(self, state) if state.get("operations_version") == 1 else None
         capabilities = self.capabilities()
+        if "training" in capabilities and "training" not in state.get("accepts_capabilities", []):
+            capabilities = dict(capabilities)
+            del capabilities["training"]
         cursor_version = self.inventory.cursor_version() if self.inventory is not None else None
-        result = self._request(state, "/v1/heartbeat", {
+        heartbeat = {
             "protocol_version": 1, "app_version": capabilities["app_version"],
             **({"operations": report} if report else {}),
             "capabilities": capabilities, "witness": state.get("witness") or None,
             "session_id": self.session_id,
             **({"attempts": self.execution.active()} if self.execution else {}),
             **({"provider": self.provider.advertised()} if self.provider is not None else {}),
-        }, use_next=renewing)
+        }
+        try:
+            result = self._request(state, "/v1/heartbeat", heartbeat, use_next=renewing)
+        except ClusterError as err:
+            if (err.reason, err.status) != ("invalid_request", 400) or "training" not in capabilities:
+                raise
+            # A coordinator may have been restored to an older version since the last heartbeat.
+            legacy = {key: value for key, value in capabilities.items() if key != "training"}
+            result = self._request(state, "/v1/heartbeat", dict(heartbeat, capabilities=legacy), use_next=renewing)
+            if "training" in (result.get("accepts_capabilities") or ()):
+                raise
         if result.get("state") in ("recovering", "reconciling"):
             self.control_epoch += 1
             if result["report_required"]:
@@ -401,6 +415,8 @@ class Agent:
             raise ClusterError("unreconciled", 503)
         self.store.accept_witness(result.get("witness"))
         fields = {"state": "active", "permissions": result["permissions"], "reason": None}
+        accepted = result.get("accepts_capabilities")
+        fields["accepts_capabilities"] = accepted if isinstance(accepted, list) else []
         fields.update(operations_version=result.get("operations_version"), admin_drain=result.get("admin_drain",False),
                       coordinator_schema=result.get("coordinator_schema"), tls_expires_at=result.get("tls_expires_at"))
         version = result.get("evaluation_version")

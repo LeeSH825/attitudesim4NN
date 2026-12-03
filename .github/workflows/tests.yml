@@ -60,7 +60,7 @@ jobs:
       - run: python -B -m checks.stage0_ci base-copies
       - run: python -B -m unittest checks.test_remote_eval_jobs checks.test_remote_eval_cluster checks.test_remote_eval_protocol
       - run: python -B -m unittest checks.test_stage8_single_mode_logic
-      - run: python -B -m unittest checks.test_stage5_training_logic
+      - run: python -B -m unittest checks.test_stage5_training_logic checks.test_training_readiness
       - run: python -B -m checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41
       - name: Collect small diagnostic files
         if: failure()

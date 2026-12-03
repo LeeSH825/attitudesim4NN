@@ -11,6 +11,9 @@ import sys
 
 from srcs.configs.paths import layout_for
 
+from ..training_readiness import node_readiness
+from .jobs import GENERATION
+
 
 def _reference_data():
     from srcs.configs.orbit import BEE1012_TLE_PATH
@@ -115,9 +118,18 @@ def _evaluation(manager):
     return {"used": used, "reserved": reserved}
 
 
-def collect(store, training):
+ADVERTISED = ("generate", "generate_batch", "train_single", "train_group", "evaluate_valid", "evaluate_model")
+
+
+def job_kinds(readiness):
+    # Evaluation loads PyTorch as well, so a node that cannot load it offers generation only.
+    return list(GENERATION if readiness["state"] == "unavailable" else ADVERTISED)
+
+
+def collect(store, training, *, start=True):
     import psutil
 
+    readiness = node_readiness(store, training, start=start)
     generating = store.generation_busy()
     busy = getattr(training, "training_busy", None)
     training_now = busy() if busy else any(r["status"] in ("queued", "running") for r in training.list())
@@ -127,7 +139,9 @@ def collect(store, training):
     free = min(shutil.disk_usage(volume).free for volume in volumes)
     return {
         "protocol_version": 1, "app_version": _version(),
-        "job_kinds": ["generate", "generate_batch", "train_single", "train_group", "evaluate_valid", "evaluate_model"],
+        "job_kinds": job_kinds(readiness),
+        **({"training": {"state": "unavailable", "reason": readiness["cause"]}}
+           if readiness["state"] == "unavailable" else {}),
         "slots": {"generate": {"total": 1, "used": int(generating)}, "train": {"total": 1, "used": int(training_now)}},
         "evaluation": _evaluation(store.experiments),
         **({"resources": store.resources.heartbeat()} if getattr(store, "resources", None) else {}),
