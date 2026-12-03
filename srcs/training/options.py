@@ -13,7 +13,7 @@ def _choice(*values):
     return lambda value: isinstance(value, str) and value in values
 
 
-GYRO_MODES = ("legacy", "affine", "affine_cnn")
+GYRO_MODES = ("legacy", "affine", "affine_cnn", "legacy_uncapped")
 MAG_MODES = ("legacy", "direction")
 MAG_DISTURBANCE_LOSSES = ("include", "exclude")
 FEATURE_SOURCES = ("hidden", "calibrator", "window", "physical", "oracle_vector", "oracle_magnitude", "mag_check")
@@ -105,6 +105,8 @@ def validate_feature_options(options, *, features, joint=None):
     values = resolve_options(options, features=features)
     if joint is False and values["mag_disturbance_loss"] == "exclude":
         raise ValueError("자력계 교란 초 제외는 센서와 이득망의 연계 학습에서만 선택할 수 있습니다.")
+    if values["gyro_nn"] == "legacy_uncapped" and "calibrator" in values["feature_sources"]:
+        raise ValueError("calibrator 특징에는 자이로 보정 상한 비율이 필요하므로 legacy_uncapped와 함께 쓸 수 없습니다.")
     if features and not values["feature_sources"]:
         raise ValueError("특징을 켜면 feature_sources에 한 종류 이상 필요합니다.")
     if not features and any(not is_default_option(k, values[k], features=False) for k in FEATURE_FIELDS):

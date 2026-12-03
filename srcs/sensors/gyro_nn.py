@@ -32,6 +32,8 @@ def _make_cnn():
 
 
 class _GyroCNN(nn.Module):
+    _use_residual_cap = True
+
     def forward(self, g, *, active_start=0, return_hidden=True, details=False):
         """선행 이력 뒤의 보정값과 선택한 은닉 특징을 반환한다.
 
@@ -59,12 +61,17 @@ class _GyroCNN(nn.Module):
                 # 왼쪽 패딩이 남은 중간층도 마지막 표본을 기준으로 입력 시각에 맞춘다.
                 hidden.append(x[..., -sample_count:].transpose(1, 2))
         delta = self.gyro_std * x[..., -sample_count:].transpose(1, 2)
-        ratio = torch.tanh(delta / self.residual_cap)
-        correction = self.residual_cap * ratio
+        if self._use_residual_cap:
+            ratio = torch.tanh(delta / self.residual_cap)
+            correction = self.residual_cap * ratio
+        else:
+            ratio = None
+            correction = delta
         corrected = base[:, -sample_count:] + correction
         features = torch.cat(hidden, dim=-1) if return_hidden else None
         if details:
-            return corrected, features, correction.detach(), ratio.detach().abs()
+            cap_fraction = ratio.detach().abs() if ratio is not None else None
+            return corrected, features, correction.detach(), cap_fraction
         return corrected, features
 
 
@@ -79,7 +86,8 @@ class GyroNet(_GyroCNN):
         for name, key in (("mean_u", "gmean"), ("std_u", "gstd")):
             value = torch.as_tensor(norm[key], dtype=torch.float64, device="cpu")
             self.register_buffer(name, value.detach().clone())
-        self.register_buffer("residual_cap", torch.tensor(float(norm["gyro_cap_rad_s"]), dtype=torch.float64, device="cpu"))
+        if self._use_residual_cap:
+            self.register_buffer("residual_cap", torch.tensor(float(norm["gyro_cap_rad_s"]), dtype=torch.float64, device="cpu"))
         self.register_buffer("gyro_Rot", torch.zeros(3, 3, **factory))
         # 원본의 축별 스케일은 float32에서 rad/s로 환산한 뒤 float64로 보관한다.
         self.register_buffer("gyro_std", torch.tensor([1, 2, 5], **factory) * math.pi / 180)
@@ -88,6 +96,12 @@ class GyroNet(_GyroCNN):
 
     def _prepare(self, g):
         return g, (g - self.mean_u) / self.std_u
+
+
+class UncappedGyroNet(GyroNet):
+    """CNN이 추정한 자이로 잔차를 상한 없이 더한다."""
+
+    _use_residual_cap = False
 
 
 class AffineGyro(nn.Module):

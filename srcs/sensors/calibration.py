@@ -5,7 +5,7 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
-from .gyro_nn import AffineGyro, AffineGyroCNN, GyroNet
+from .gyro_nn import AffineGyro, AffineGyroCNN, GyroNet, UncappedGyroNet
 from .mag_nn import MagHNN
 
 
@@ -29,7 +29,10 @@ class JointSensors(nn.Module):
     def __init__(self, norm):
         super().__init__()
         gyro_type = norm.get("gyro_nn", "legacy")
-        modules = {"legacy": GyroNet, "affine": AffineGyro, "affine_cnn": AffineGyroCNN}
+        modules = {
+            "legacy": GyroNet, "affine": AffineGyro, "affine_cnn": AffineGyroCNN,
+            "legacy_uncapped": UncappedGyroNet,
+        }
         if not isinstance(gyro_type, str) or gyro_type not in modules:
             raise ValueError(f"알 수 없는 자이로 보정 방식: {gyro_type}")
         self.gyro = modules[gyro_type](norm)

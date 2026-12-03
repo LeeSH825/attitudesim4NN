@@ -12,6 +12,8 @@ import warnings
 import numpy as np
 import torch
 
+from .options import GYRO_MODES
+
 if "." in __package__:
     from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
     from ..filters.mekf import sensor_variances
@@ -279,9 +281,9 @@ class _GyroAffineFit:
 
 def fit_norm(ds, *, gyro_nn="legacy"):
     """TRAIN 전체의 모집단 모멘트와 정규방정식을 창 단위로 누적한다."""
-    if gyro_nn not in ("legacy", "affine", "affine_cnn"):
+    if gyro_nn not in GYRO_MODES:
         raise ValueError(f"알 수 없는 자이로 보정 방식: {gyro_nn}")
-    affine_fit = None if gyro_nn == "legacy" else _GyroAffineFit()
+    affine_fit = _GyroAffineFit() if gyro_nn in ("affine", "affine_cnn") else None
     train_ids = ds.ids("TRAIN")
     if not train_ids:
         raise ValueError("정규화를 맞출 TRAIN 창이 필요합니다.")
@@ -323,4 +325,6 @@ def fit_norm(ds, *, gyro_nn="legacy"):
     }
     if affine_fit is not None:
         norm.update(affine_fit.result(gyro_nn))
+    elif gyro_nn == "legacy_uncapped":
+        norm["gyro_nn"] = gyro_nn
     return norm
