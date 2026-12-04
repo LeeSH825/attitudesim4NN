@@ -131,7 +131,7 @@ sys.stdout.buffer.write(json.dumps(_settings(request, source)).encode("ascii"))
         sensor_dir = out / sensor["case"] / "sensor"
         sensor_request = json.loads((sensor_dir / "worker.json").read_bytes())["request"]
         self.assertEqual(sensor_request["pretrain_updates"], 3)
-        self.assertEqual(len(runs), 8)
+        self.assertEqual(len(runs), 2 * len(INJECTIONS))
         self.assertEqual({(r["injection"], tuple(r["feature_sources"])) for r in runs},
                          {(mode, (source,)) for mode in INJECTIONS for source in ("hidden", "oracle_vector")})
         for row in runs:
@@ -148,7 +148,8 @@ sys.stdout.buffer.write(json.dumps(_settings(request, source)).encode("ascii"))
             self.assertEqual(saved["options"]["injection"], row["injection"])
             if row["feature_sources"] == ["hidden"]:
                 model = inspect_checkpoint(case / "split" / "model", identifier="model", web=False)
-                label = {"film": "FiLM", "shift": "이동만", "gain_scale": "이득 배율", "attention": "어텐션"}
+                label = {"film": "FiLM", "shift": "이동만", "gain_scale": "이득 배율", "attention": "어텐션",
+                         "gain_sigmoid": "이득 0–1"}
                 self.assertEqual(model.label, f"Split · 센서 고정 · {label[row['injection']]} (model)")
                 eval_args = Namespace(runtime=runtime, out=case / "eval_split", collection=collection,
                                       dataset=None, max_windows=4)
@@ -161,7 +162,7 @@ sys.stdout.buffer.write(json.dumps(_settings(request, source)).encode("ascii"))
         self.assertTrue(all(t["skipped"] for row in again["results"] for t in row["tasks"].values()))
         write_report(out, dict(report, resume_skipped=True))
         self.assertEqual(dict(report, resume_skipped=True), json.loads((out / "smoke.json").read_bytes()))
-        self.assertEqual(len((out / "smoke.tsv").read_text(encoding="utf-8").splitlines()), 19)
+        self.assertEqual(len((out / "smoke.tsv").read_text(encoding="utf-8").splitlines()), 3 + 2 * len(runs))
 
 
 if __name__ == "__main__":

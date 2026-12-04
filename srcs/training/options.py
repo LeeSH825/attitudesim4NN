@@ -15,11 +15,11 @@ def _choice(*values):
 
 GYRO_MODES = ("legacy", "affine", "affine_cnn")
 MAG_MODES = ("legacy", "direction")
-FEATURE_SOURCES = ("hidden", "calibrator", "window", "physical", "oracle_vector", "oracle_magnitude")
+FEATURE_SOURCES = ("hidden", "calibrator", "window", "physical", "oracle_vector", "oracle_magnitude", "mag_check")
 DIAGNOSTIC_SOURCES = frozenset(("oracle_vector", "oracle_magnitude"))
 FEATURE_CONTROLS = ("none", "batch_roll")
 FEATURE_NORMS = ("legacy", "spread")
-INJECTIONS = ("film", "shift", "gain_scale", "attention")
+INJECTIONS = ("film", "shift", "gain_scale", "attention", "gain_sigmoid")
 
 
 def canonical_feature_sources(sources):
@@ -126,13 +126,13 @@ def _sibling_config(path):
 
 
 def checkpoint_features(checkpoint, path=None, *, config=None):
-    """설정의 특징 사용 여부와 저장된 FiLM 층을 대조한다."""
+    """설정의 특징 사용 여부와 저장된 자력계 투영층을 대조한다."""
     if config is None:
         config = _sibling_config(path)
     gain = checkpoint.get("gain")
     if gain is not None and not isinstance(gain, Mapping):
         raise ValueError("체크포인트의 Split 이득 가중치 형식이 올바르지 않습니다.")
-    enabled = "split.mod_g.weight" in gain if gain is not None else None
+    enabled = "split.project_m.weight" in gain if gain is not None else None
     for cfg in (config, checkpoint.get("config")):
         if cfg is None:
             continue

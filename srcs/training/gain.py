@@ -45,9 +45,9 @@ def _gain_parameters(gain, branch):
     net = gain.split
     layers = [net.l1, net.GRU1, net.l2] if branch == 0 else [net.l3, net.GRU2, net.l4]
     if net.use_context:
-        if net.gmean.numel():
-            layers.append(net.project_g)
-        layers.extend((net.project_m, net.mod_g, net.mod_m))
+        layers.extend(layer for layer in (net.project_g, net.project_m, net.mod_g, net.mod_m) if layer is not None)
+        if net.injection == "gain_sigmoid":
+            layers.append(net.gate_m)
         if net.injection == "attention":
             layers.extend((net.query_g, net.key_g, net.value_g, net.query_m, net.key_m, net.value_m))
     parameters = [parameter for layer in layers for parameter in layer.parameters()]

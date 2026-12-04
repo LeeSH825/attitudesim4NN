@@ -22,6 +22,9 @@ from srcs.training.gain import _advance, _sensor_outputs
 from srcs.training.options import INJECTIONS
 
 
+UNSCALED_AT_INIT = ("film", "shift", "gain_scale", "attention")
+
+
 def _activate_heads(gain):
     generator = torch.Generator().manual_seed(211)
     for head in (gain.split.l2, gain.split.l4):
@@ -31,7 +34,7 @@ def _activate_heads(gain):
 def _activate_context(gain):
     generator = torch.Generator().manual_seed(215)
     for name, parameter in gain.split.named_parameters():
-        if name.startswith(("project_", "mod_", "query_", "key_", "value_", "lag_")):
+        if name.startswith(("project_", "mod_", "query_", "key_", "value_", "lag_", "gate_")):
             parameter.normal_(std=0.08, generator=generator)
 
 
@@ -130,7 +133,7 @@ class SplitInjection(unittest.TestCase):
             ids = self.ids if control == "batch_roll" else self.ids[:1]
             plain, sensor = self.models(mode=mode)
             initial = self.lane(plain, sensor, ids, seconds=34)
-            for method in INJECTIONS:
+            for method in UNSCALED_AT_INIT:
                 with self.subTest(injection=method, sources=sources, mode=mode, control=control):
                     gain, _ = self.models(method, sources, mode, control)
                     _compare_exact(self.lane(gain, sensor, ids, seconds=34), initial)
@@ -142,7 +145,7 @@ class SplitInjection(unittest.TestCase):
     def test_zero_initialization_sensitivity(self):
         plain, sensor = self.models()
         initial = self.lane(plain, sensor, self.ids[:1], seconds=3)
-        for method in INJECTIONS:
+        for method in UNSCALED_AT_INIT:
             for side in ("g", "m"):
                 with self.subTest(injection=method, side=side):
                     gain, _ = self.models(method)

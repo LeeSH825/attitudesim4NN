@@ -49,7 +49,7 @@ class InjectionTraining(unittest.TestCase):
         cls.ds = TrainingData(make_dataset(cls.root / "data", duration=100), PROFILE)
 
     def test_injection_validation(self):
-        self.assertEqual(INJECTIONS, ("film", "shift", "gain_scale", "attention"))
+        self.assertEqual(INJECTIONS, ("film", "shift", "gain_scale", "attention", "gain_sigmoid"))
         self.assertNotIn("injection", resolve_options())
         for value in INJECTIONS:
             self.assertEqual(validate_feature_options({"injection": value}, features=True)["injection"], value)
@@ -110,6 +110,11 @@ print(json.dumps(rows))
                 initial = load_checkpoint(path / "joint_initial.pt")["gain"]
                 final = dict(model.named_parameters())
                 checked = _context_parameters(model)
+                if method == "gain_sigmoid":
+                    for name in ("split.project_g.weight", "split.project_g.bias"):
+                        checked.remove(name)
+                        self.assertTrue(torch.equal(initial[name], final[name]))
+                        self.assertIsNone(final[name].grad)
                 if method == "attention":
                     # 모든 칸에 더하는 키 편향은 소프트맥스에서 상쇄된다.
                     for name in ("split.key_g.bias", "split.key_m.bias"):
@@ -221,7 +226,9 @@ print(json.dumps(rows))
                 self.assertEqual(loaded.split.use_context, enabled)
                 expected = model.split(f1, f2, j, projected=projected)
                 actual = loaded.split(f1, f2, j, projected=projected)
-                for left, right in zip(expected, actual, strict=True):
+                self.assertIsNone(expected.factor)
+                self.assertIsNone(actual.factor)
+                for left, right in zip(expected[:-1], actual[:-1], strict=True):
                     self.assertTrue(torch.equal(left, right))
                 if enabled:
                     save_checkpoint(path, dict(checkpoint, options={"injection": "shift"}))

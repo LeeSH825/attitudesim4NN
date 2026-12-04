@@ -39,8 +39,8 @@ FILTER_FIELDS = FEATURE_FIELDS
 SENSOR_FIELDS = tuple(key for key in FIELDS if key not in FILTER_FIELDS)
 MAX_FILTER_JOBS = 32
 SOURCE_LABELS = dict(hidden="은닉", calibrator="보정량", window="변동", physical="물리량",
-                     oracle_vector="참값 벡터", oracle_magnitude="참값 크기")
-INJECTION_LABELS = dict(shift="이동", gain_scale="이득 배율", attention="어텐션")
+                     oracle_vector="참값 벡터", oracle_magnitude="참값 크기", mag_check="자력계 검사")
+INJECTION_LABELS = dict(shift="이동", gain_scale="이득 배율", attention="어텐션", gain_sigmoid="이득 0–1")
 
 
 def _integer(params, key, minimum):

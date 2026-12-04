@@ -15,6 +15,7 @@ _BLOCK_WIDTHS = {
     "physical": (3, 2),
     "oracle_vector": (3, 3),
     "oracle_magnitude": (1, 1),
+    "mag_check": (0, 2),
 }
 _EMA_RATES = tuple(1 - math.exp(-1 / tau) for tau in (10, 60))
 
@@ -101,6 +102,15 @@ def context_blocks(sources, outputs, field, q, second, *, labels=None, window=No
             if "oracle_magnitude" in sources:
                 g["oracle_magnitude"] = torch.linalg.vector_norm(dg, dim=-1, keepdim=True)
                 m["oracle_magnitude"] = torch.linalg.vector_norm(dm, dim=-1, keepdim=True)
+        if "mag_check" in sources:
+            field_norm = torch.linalg.vector_norm(field, dim=-1)
+            if (field_norm == 0).any():
+                raise ValueError("자력계 검사값을 구하려면 영이 아닌 관성계 기준장이 필요합니다.")
+            direction = body(q, field) / field_norm.unsqueeze(-1)
+            magnitude_error = (torch.linalg.vector_norm(mag, dim=-1) - field_norm).abs()
+            perpendicular = mag - (mag * direction).sum(dim=-1, keepdim=True) * direction
+            direction_error = torch.linalg.vector_norm(perpendicular, dim=-1)
+            m["mag_check"] = torch.stack((torch.log1p(magnitude_error), torch.log1p(direction_error)), dim=-1)
     return g, m, window
 
 

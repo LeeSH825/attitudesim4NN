@@ -17,7 +17,8 @@ window.Stage9Training = (() => {
   const sources = {
     hidden:["보정 NN 은닉값 (기존)", "은닉"], calibrator:["보정량·불확실도", "보정량"],
     window:["최근 변동 통계", "변동"], physical:["회전량·자기장 신뢰도", "물리량"],
-    oracle_vector:["참값 오차 벡터", "참값 벡터"], oracle_magnitude:["참값 오차 크기", "참값 크기"]
+    oracle_vector:["참값 오차 벡터", "참값 벡터"], oracle_magnitude:["참값 오차 크기", "참값 크기"],
+    mag_check:["자력계 검사값(크기 차이·방향 차이)", "자력계 검사"]
   };
   const featureSettings = {
     feature_control:{label:"대조군", short:"대조군", choices:{
@@ -26,7 +27,8 @@ window.Stage9Training = (() => {
       legacy:["60~70초 구간 (기존)", "60~70초"], spread:["창 전체 8개 구간", "창 전체"]}},
     injection:{label:"전달 방식", short:"전달", choices:{
       film:["FiLM: 배율과 이동 (기존)", "FiLM"], shift:["이동만", "이동"],
-      gain_scale:["이득 배율", "이득 배율"], attention:["어텐션: 최근 32초 특징", "어텐션"]}}
+      gain_scale:["이득 배율", "이득 배율"], attention:["어텐션: 최근 32초 특징", "어텐션"],
+      gain_sigmoid:["이득 배율 0–1(sigmoid)", "이득 0–1"]}}
   };
   const featureDefaults = {feature_sources:null, feature_control:"none", feature_norm:"legacy", injection:"film"};
   const oracle = source => source === "oracle_vector" || source === "oracle_magnitude";

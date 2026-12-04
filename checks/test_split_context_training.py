@@ -40,6 +40,8 @@ def _reference_samples(sensor, inputs, labels):
     for k in range(1, 10):
         q = qnormalize(qmul(q, increments[:, :, k]))
     predicted = body(labels["q"][:, 1:].numpy(), field)
+    direction = predicted / np.linalg.norm(field, axis=-1, keepdims=True)
+    perpendicular = np.linalg.norm(np.cross(m, direction), axis=-1)
     # SVD의 우측 영공간에서 독립적으로 얻은 정규직교 기저다.
     _, _, vh = np.linalg.svd(predicted[..., None, :], full_matrices=True)
     basis = vh[..., 1:, :]
@@ -52,7 +54,7 @@ def _reference_samples(sensor, inputs, labels):
          qlog(q), gerr, np.linalg.norm(gerr, axis=-1, keepdims=True)],
         [outputs.hm.numpy(), np.concatenate([outputs.mu.numpy(), log_var, y[..., None]], axis=-1),
          np.stack([y, y], axis=-1), y.std(axis=-1, keepdims=True), confidence,
-         merr, np.linalg.norm(merr, axis=-1, keepdims=True)],
+         merr, np.linalg.norm(merr, axis=-1, keepdims=True), np.log1p(np.stack((abs(y), perpendicular), axis=-1))],
     )
 
 

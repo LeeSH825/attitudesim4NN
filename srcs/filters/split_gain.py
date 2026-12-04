@@ -25,6 +25,7 @@ class SplitGain(NamedTuple):
     gain: torch.Tensor
     h1: torch.Tensor
     h2: torch.Tensor
+    factor: torch.Tensor | None = None
 
 
 def _factor_head(factory_kwargs):
@@ -39,7 +40,8 @@ class SplitGainNet(nn.Module):
     """각 18차원 특징에서 3×3 인자 G1, G2를 추정한다.
 
     새 모델은 G1 = I, G2 = αI에서 시작한다. initial_gain_scale은 α이며,
-    데이터에서 구한 값이 없으면 기본값 1로 K = Jᵀ에서 시작한다.
+    데이터에서 구한 값이 없으면 α의 기본값은 1이다.
+    gain_sigmoid의 초기 이득은 특징을 끈 모델 이득의 sigmoid(2)배다.
     """
 
     _version = 2
@@ -80,9 +82,14 @@ class SplitGainNet(nn.Module):
                 torch.default_generator.manual_seed(seed + 10000)
                 self.project_g = nn.Linear(ng, 8, **factory_kwargs) if ng else None
                 self.project_m = nn.Linear(nm, 8, **factory_kwargs)
-                width = {"film": 960, "shift": 480, "gain_scale": 3, "attention": 960}[self.injection]
-                self.mod_g = nn.Linear(16 if self.injection == "attention" else 8, width, **factory_kwargs)
-                self.mod_m = nn.Linear(8 if self.injection == "gain_scale" else 16, width, **factory_kwargs)
+                if self.injection == "gain_sigmoid":
+                    self.mod_g = None
+                    self.mod_m = nn.Linear(8, 480, **factory_kwargs)
+                    self.gate_m = nn.Linear(44, 1, **factory_kwargs)
+                else:
+                    width = {"film": 960, "shift": 480, "gain_scale": 3, "attention": 960}[self.injection]
+                    self.mod_g = nn.Linear(16 if self.injection == "attention" else 8, width, **factory_kwargs)
+                    self.mod_m = nn.Linear(8 if self.injection == "gain_scale" else 16, width, **factory_kwargs)
                 if self.injection == "attention":
                     self.query_g = nn.Linear(36, 16, **factory_kwargs)
                     self.key_g = nn.Linear(8, 16, **factory_kwargs)
@@ -107,9 +114,10 @@ class SplitGainNet(nn.Module):
                 head[-1].weight.zero_()
                 head[-1].bias.copy_(scale * identity)
             if context:
-                for modulator in (self.mod_g, self.mod_m):
-                    modulator.weight.zero_()
-                    modulator.bias.zero_()
+                for modulator in (self.mod_g, self.mod_m, getattr(self, "gate_m", None)):
+                    if modulator is not None:
+                        modulator.weight.zero_()
+                        modulator.bias.zero_()
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
         # 기존 단독 Split 필터 이득망은 GRU·이득 파라미터와 초기 hidden만 저장했다.
@@ -147,6 +155,8 @@ class SplitGainNet(nn.Module):
         """두 가지의 첫 선형층 출력에 투영한 센서 특징을 반영한다."""
         if self.injection == "gain_scale":
             return a1, a2
+        if self.injection == "gain_sigmoid":
+            return a1, a2 + self.mod_m(zm)
         if self.injection == "attention":
             if context_history is None or context_count is None:
                 raise ValueError("어텐션에는 현재 초를 포함한 특징 이력과 채워진 칸 수가 필요합니다.")
@@ -192,11 +202,16 @@ class SplitGainNet(nn.Module):
         g1 = self.l2(y1[0]).reshape(-1, 3, 3)
         g2 = self.l4(y2[0]).reshape(-1, 3, 3)
         gain = g1 @ jacobian.transpose(-1, -2) @ g2
+        factor = None
         if self.use_context and self.injection == "gain_scale":
             row_scale = (3 * torch.tanh(self.mod_g(zg) / 3)).exp()
             col_scale = (3 * torch.tanh(self.mod_m(zm) / 3)).exp()
             gain = row_scale.unsqueeze(-1) * gain * col_scale.unsqueeze(-2)
-        return SplitGain(g1, g2, gain, h1, h2)
+        elif self.use_context and self.injection == "gain_sigmoid":
+            score = self.gate_m(torch.cat((y2[0], zm), dim=-1))
+            factor = torch.sigmoid(2.0 + 4.0 * score)
+            gain = factor.unsqueeze(-1) * gain
+        return SplitGain(g1, g2, gain, h1, h2, factor)
 
 
 def _bounded_feature(projected):

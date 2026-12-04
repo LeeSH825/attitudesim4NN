@@ -157,12 +157,15 @@ class SplitKalmanNet(nn.Module):
         if projected is None:
             zeros = q_prior.new_zeros((q_prior.size(0), 8))
             projected = (zeros, zeros)
-        return next_state, {
+        record = {
             "qprior": q_prior, "qpost": q_post,
             "innovation_normalized": innovation, "innovation_uT": innovation * self.mag_scale_uT,
             "gain_normalized": factors.gain, "gain_rad_per_uT": self.split.D[:, None] * factors.gain / self.mag_scale_uT,
             "correction_rad": correction_rad, "projected_gyro": projected[0], "projected_mag": projected[1],
         }
+        if factors.factor is not None:
+            record["gain_factor"] = factors.factor
+        return next_state, record
 
     def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, trace=False, outputs=None, labels=None):
         """연속한 T초를 처리하여 마지막 상태와 매초의 사후 자세 (B, T, 4)를 반환한다.

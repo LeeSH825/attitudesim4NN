@@ -156,12 +156,15 @@ class SplitContextMath(unittest.TestCase):
                     np.testing.assert_allclose(eig, confidence(q, field, s, -0.9), atol=1e-13)
                     self.assertTrue(np.all(eig[:, 0] <= eig[:, 1]))
                     expected_m += [ema_m, std_y, eig, dm, np.linalg.norm(dm, axis=1, keepdims=True)]
+                    direction = body(q, field) / np.linalg.norm(field, axis=1, keepdims=True)
+                    perpendicular = np.linalg.norm(np.cross(mag, direction), axis=1, keepdims=True)
+                    expected_m += [np.log1p(abs(y)), np.log1p(perpendicular)]
                     g, m, window = raw_context(FEATURE_SOURCES, out, self.field[:, j], self.q[:, j], j,
                                                 labels=self.labels, window=window)
                     np.testing.assert_allclose(g, np.concatenate(expected_g, axis=1), rtol=0, atol=1e-13)
                     np.testing.assert_allclose(m, np.concatenate(expected_m, axis=1), rtol=0, atol=1e-13)
                 widths = ((0, 192), (0, 7)) if mode == "affine" else ((240, 192), (6, 7))
-                widths += ((5, 3), (3, 2), (3, 3), (1, 1))
+                widths += ((5, 3), (3, 2), (3, 3), (1, 1), (0, 2))
                 self.assertEqual(tuple(block_widths(k, mode) for k in FEATURE_SOURCES), widths)
 
     def test_tangent_plane_degeneracy(self):

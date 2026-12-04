@@ -27,7 +27,8 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
-INJECTION_LABELS = {"film": "FiLM", "shift": "이동만", "gain_scale": "이득 배율", "attention": "어텐션"}
+INJECTION_LABELS = {"film": "FiLM", "shift": "이동만", "gain_scale": "이득 배율", "attention": "어텐션",
+                    "gain_sigmoid": "이득 0–1"}
 
 
 @dataclass(frozen=True)
