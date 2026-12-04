@@ -80,7 +80,8 @@ def model_fixtures(folder, rows):
             else:
                 features = job["request"]["features"]
                 cfg.update(sensor_nn=mode != "raw", features=features, joint=False, rounds=1)
-                gain = {"split.project_g.weight": torch.ones(1), "split.mod_g.weight": torch.ones(1)} if features else {}
+                gain = ({"split.project_g.weight": torch.ones(1), "split.project_m.weight": torch.ones(1),
+                         "split.mod_g.weight": torch.ones(1)} if features else {})
                 model = dict(sensor={} if cfg["sensor_nn"] else None, gain=gain, round=1)
                 name = "best.pt"
             dest = folder / job["id"]

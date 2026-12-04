@@ -21,7 +21,8 @@ BATCH_TESTS = "checks.test_batch_history checks.test_batch_delete checks.test_ba
 TRAINING_OPTION_MODULES = ("checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote "
                            "checks.test_experiment_calibration_csv",
                            "checks.test_split_context checks.test_split_context_training checks.test_split_context_web "
-                           "checks.test_split_injection checks.test_injection_training checks.test_web_training_options",
+                           "checks.test_split_injection checks.test_injection_training checks.test_web_training_options "
+                           "checks.test_mag_gate checks.test_mag_disturbance_loss checks.test_mag_gate_web",
                            "checks.test_compare_options_eval checks.test_compare_options_smoke checks.test_injection_tools")
 
 

@@ -63,7 +63,8 @@ def run(directory):
     else:
         config.update(sensor_nn=mode != "raw", features=request["features"], joint=mode == "joint",
                       rounds=request["rounds"], warmup=request["warmup"])
-        gain = {"split.project_g.weight": torch.ones(1), "split.mod_g.weight": torch.zeros(1)} if request["features"] else {}
+        gain = ({"split.project_g.weight": torch.ones(1), "split.project_m.weight": torch.ones(1),
+                 "split.mod_g.weight": torch.zeros(1)} if request["features"] else {})
         checkpoint = dict(sensor={} if config["sensor_nn"] else None, gain=gain, round=1)
         filename = "best.pt"
         result.update(best_round=1, best_rms_deg=0.25, rounds=request["rounds"])

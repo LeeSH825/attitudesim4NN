@@ -464,7 +464,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await page.locator("#ft-none").click();
   await method("c4").check();
   const lossChoices = page.locator("#ft-mag_disturbance_loss");
-  assert(await lossChoices.isDisabled());
+  assert(await lossChoices.locator('[value="exclude"]').isDisabled());
   await method("c6").check();
   await lossChoices.locator('[value="include"]').uncheck();
   await lossChoices.locator('[value="exclude"]').check();

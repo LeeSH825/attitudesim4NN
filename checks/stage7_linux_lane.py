@@ -41,7 +41,8 @@ GROUPS = [
     ("http", "test_experiment_routes test_web_stage3", False),
     ("options", "test_calibration_math test_calibration_options test_calibration_remote test_experiment_calibration_csv "
                 "test_split_context test_split_context_training test_split_context_web test_split_injection "
-                "test_injection_training test_web_training_options test_compare_options_eval "
+                "test_injection_training test_web_training_options test_mag_gate test_mag_disturbance_loss "
+                "test_mag_gate_web test_compare_options_eval "
                 "test_compare_options_smoke test_injection_tools", False),
     ("baseline", "test_stage0_baseline_real", True),
     ("training", "test_stage5_training_e2e", True),
