@@ -1,6 +1,7 @@
 """센서 사전학습의 회전 증분 손실, 자력계 NLL, 특징 정규화."""
 
 import copy
+from itertools import chain
 import math
 
 import numpy as np
@@ -8,12 +9,17 @@ import torch
 from torch.nn import functional as F
 
 from .data import make_batch
+from .options import DIAGNOSTIC_SOURCES
 
 if "." in __package__:
+    from ..filters.acquisition import RAW60_SECONDS
+    from ..filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, sensor_chunk
     from ..filters.split_context import context_blocks
     from ..filters.split_dynamics import qconj, qexp, qlog, qmul
     from ..sensors.calibration import SensorOutputs
 else:
+    from filters.acquisition import RAW60_SECONDS
+    from filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, sensor_chunk
     from filters.split_context import context_blocks
     from filters.split_dynamics import qconj, qexp, qlog, qmul
     from sensors.calibration import SensorOutputs
@@ -205,7 +211,31 @@ def _context_offsets(window_s, normalization):
     return np.linspace(60, window_s - 10, 8, dtype=int)
 
 
-def _normalization_samples(sources, outputs, inputs, labels):
+def _mag_check_priors(gain, sensor, ds, ids, end_s):
+    """원시 60초 자세에서 이어 전파한 각 측정 갱신 직전의 자세를 모은다."""
+    windows = [ds.measurements(i) for i in ids]
+    q60 = [ds.acquisition(i, measurements=w)["q60"] for i, w in zip(ids, windows)]
+    state = gain.initial_state(np.stack(q60))
+
+    def stack(key, end):
+        return torch.from_numpy(np.stack([window[key][:end] for window in windows]))
+
+    gyro = stack("gyro_raw_rad_s", end_s * SENSOR_NN_GYRO_HZ)
+    mag, field = stack("mag_raw_uT", end_s), stack("B_I_uT", end_s)
+    sources = gain.split.feature_sources
+    parts = []
+    for start in range(RAW60_SECONDS, end_s, 30):
+        stop = min(start + 30, end_s)
+        outputs = sensor_chunk(sensor, gyro, mag, start, stop, return_hidden="hidden" in sources, details=True)
+        # 초기 주입 가중치는 0이므로 진단용 특징의 잔차도 참값 없이 0으로 둘 수 있다.
+        labels = {"gyro": outputs.gyro, "mag": outputs.mag} if DIAGNOSTIC_SOURCES.intersection(sources) else None
+        state, _, records = gain(state, outputs.gyro, outputs.mag, field[:, start:stop], outputs.hg, outputs.hm,
+                                 outputs=outputs, labels=labels, trace=True)
+        parts.append(torch.stack([row["qprior"] for row in records], dim=1))
+    return torch.cat(parts, dim=1)
+
+
+def _normalization_samples(sources, outputs, inputs, labels, *, attitudes=None):
     """특징 순서대로 센서·블록별 통계에 포함할 표본을 낸다."""
     if "hidden" in sources:
         for side, hidden in enumerate((outputs.hg, outputs.hm)):
@@ -214,11 +244,13 @@ def _normalization_samples(sources, outputs, inputs, labels):
     selected = tuple(name for name in sources if name != "hidden")
     if not selected:
         return
+    if attitudes is None:
+        attitudes = labels["q"][:, 1:]
     rows = [[], []]
     window = None
     for t in range(outputs.mag.shape[1]):
-        gyro, mag, window = context_blocks(selected, outputs, inputs["BI"][:, t], labels["q"][:, t + 1],
-                                            t, labels=labels, window=window, statistics=True)
+        gyro, mag, window = context_blocks(selected, outputs, inputs["BI"][:, t], attitudes[:, t],
+                                           t, labels=labels, window=window, statistics=True)
         rows[0].append(gyro)
         rows[1].append(mag)
     for side, seconds in enumerate(rows):
@@ -235,19 +267,46 @@ def _normalization_samples(sources, outputs, inputs, labels):
 @torch.no_grad()
 def refit_context(gain, sensor, ds, *, mag_nn="legacy"):
     """최대 64개 TRAIN 창의 특징 모멘트와 첫 네 창의 손실 척도를 구한다."""
-    sensor.eval()
     chosen = _context_ids(ds)
     net = gain.split
     sources = net.feature_sources if net.use_context else ("hidden",)
+    offsets = _context_offsets(ds.window_s, net.feature_norm)
+    if "mag_check" not in sources:
+        sensor.eval()
+        return _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn)
+
+    modes = [(module, module.training) for model in (gain, sensor) for module in model.modules()]
+    try:
+        gain.eval()
+        sensor.eval()
+        lanes = np.array_split(chosen, math.ceil(len(chosen) / 16))
+        end_s = max(offsets) + 10
+        priors = torch.cat([_mag_check_priors(gain, sensor, ds, ids, end_s) for ids in lanes])
+    finally:
+        for module, training in modes:
+            module.training = training
+    # 기존 경로처럼 통계를 구한 뒤 센서 모델은 eval 상태로 둔다.
+    sensor.eval()
+    return _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors)
+
+
+def _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors=None):
+    other_sources = tuple(s for s in sources if s != "mag_check") if priors is not None else sources
     moments = {}
     for i in range(0, len(chosen), 4):
-        for k, off in enumerate(_context_offsets(ds.window_s, net.feature_norm)):
+        for k, off in enumerate(offsets):
             inputs, labels = make_batch(ds, chosen[i:i + 4], off, 10, sensor_only=not net.needs_details,
                                         include_qinit=False)
             outputs = sensor_outputs(sensor, inputs, return_hidden="hidden" in sources, details=net.needs_details)
             if i == 0 and k == 0:
                 scales = _scales(*_loss_terms(outputs, labels, mag_nn))
-            for key, active in _normalization_samples(sources, outputs, inputs, labels):
+            samples = _normalization_samples(other_sources, outputs, inputs, labels)
+            if priors is not None:
+                start = off - RAW60_SECONDS
+                attitudes = priors[i:i + 4, start:start + 10]
+                checks = _normalization_samples(("mag_check",), outputs, inputs, None, attitudes=attitudes)
+                samples = chain(samples, checks)
+            for key, active in samples:
                 if key not in moments:
                     zero = active.new_zeros(active.shape[-1])
                     moments[key] = [zero, zero.clone(), 0]

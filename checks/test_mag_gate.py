@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 import math
 from pathlib import Path
+import random
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -20,15 +21,30 @@ from srcs.filters.split_context import block_widths, context_blocks
 from srcs.filters.split_filter import run_split
 from srcs.filters.split_gain import build_gain, load_gain
 from srcs.sensors.calibration import build_sensor
-from srcs.training import runner
+from srcs.training import data as training_data, runner, sensors
 from srcs.training.artifacts import load_checkpoint
 from srcs.training.data import TrainingData, fit_norm
 from srcs.training.gain import _gain_parameters
 from srcs.training.options import checkpoint_features, checkpoint_options, resolve_options, validate_feature_options
+from srcs.training.sensors import refit_context
 
 
 OPTIONS = {"feature_sources": ["mag_check"], "injection": "gain_sigmoid"}
 NORM = {"alpha": 0.4, "fieldscale": 30.0}
+
+
+def _reference_module(name):
+    root = Path(__file__).resolve().parents[1] / ".tmp"
+    for commit in ("ca685e6", "f7ddfc3"):
+        base = root / f"base-{commit}"
+        try:
+            if not (base / "srcs/training/sensors.py").is_file():
+                continue
+        except PermissionError:
+            continue
+        with patch.object(sys, "path", [str(root), *sys.path]), patch.object(sys, "dont_write_bytecode", True):
+            return import_module(f"{base.name}.srcs.{name}")
+    raise unittest.SkipTest("기준 커밋 사본이 필요합니다.")
 
 
 class MagGateMath(unittest.TestCase):
@@ -134,12 +150,8 @@ class MagGateMath(unittest.TestCase):
 
     @torch.no_grad()
     def test_existing_modes_match_reference(self):
-        base = Path(__file__).resolve().parents[1] / ".tmp/base-f7ddfc3"
-        if not (base / "srcs/filters/split_gain.py").is_file():
-            self.skipTest("기준 커밋 사본이 필요합니다.")
-        with patch.object(sys, "path", [str(base.parent), *sys.path]), patch.object(sys, "dont_write_bytecode", True):
-            old_gain = import_module(f"{base.name}.srcs.filters.split_gain")
-            old_parameters = import_module(f"{base.name}.srcs.training.gain")._gain_parameters
+        old_gain = _reference_module("filters.split_gain")
+        old_parameters = _reference_module("training.gain")._gain_parameters
 
         def parameter_order(model, getter, branch):
             names = {id(p): name for name, p in model.named_parameters()}
@@ -212,6 +224,144 @@ class MagGateTraining(unittest.TestCase):
                 "h2": torch.stack(h2), "gain_factor": logged}
 
     @torch.no_grad()
+    def test_refit_and_tracking_ignore_true_attitude(self):
+        norm = fit_norm(self.ds)
+        sensor = build_sensor(norm)
+        changed = TrainingData(self.ds.path, PROFILE)
+        windows = {}
+        rng = np.random.default_rng(503)
+        for i in changed.ids("TRAIN") + changed.ids("VAL"):
+            window = changed.window(i)
+            q = rng.normal(size=window["q_true_wxyz"].shape)
+            windows[i] = dict(window, q_true_wxyz=q / np.linalg.norm(q, axis=-1, keepdims=True))
+        changed_data = dict(self.data, q_true_wxyz=windows[changed.validation_ids[0]]["q_true_wxyz"])
+
+        for sources in (["mag_check"], ["calibrator", "mag_check"]):
+            with self.subTest(sources=sources), patch.object(changed, "window", windows.__getitem__):
+                options = dict(OPTIONS, feature_sources=sources)
+                first, second = (build_gain(norm, True, options=options) for _ in range(2))
+                scales = refit_context(first, sensor, self.ds)
+                changed_scales = refit_context(second, sensor, changed)
+                self.assertNotEqual(scales[1], changed_scales[1])
+                for name in ("gmean", "gscale", "mmean", "mscale"):
+                    compare_values(getattr(first.split, name), getattr(second.split, name), name)
+
+                trajectories = []
+                for gain, data in ((first, self.data), (second, changed_data)):
+                    # 정규화 입력이 실제 배율과 자세에 반영되게 한다.
+                    gain.split.gate_m.weight[:, -8:].fill_(0.05)
+                    trace = run_split(data, self.ds.sigmas, gain, sensor, initial="raw60", trace=True)
+                    trajectories.append((torch.from_numpy(trace["qhat_wxyz"]),
+                                         torch.from_numpy(trace["trace"]["gain_factor"])))
+                self.assertGreater(trajectories[0][1].std().item(), 0)
+                compare_values(*trajectories, "참 자세를 바꾼 창의 추정 자세·이득 배율")
+
+    @torch.no_grad()
+    def test_refit_matches_reference_except_direction(self):
+        reference = _reference_module("training.sensors")
+        norm = fit_norm(self.ds)
+        sensor = build_sensor(norm)
+        legacy = ["hidden", "calibrator", "window", "physical"]
+        cases = [[s] for s in legacy] + [legacy, legacy + ["oracle_vector", "oracle_magnitude"],
+                                         ["mag_check"], ["calibrator", "mag_check"], ["physical", "mag_check"]]
+        for sources in cases:
+            with self.subTest(sources=sources):
+                self._compare_refits(reference, norm, sensor, sources)
+
+    def _compare_refits(self, reference, norm, sensor, sources):
+        options = dict(feature_sources=sources)
+        old, new = (build_gain(norm, True, options=options) for _ in range(2))
+        legacy_blocks = reference.context_blocks
+
+        def with_mag_check(selected, outputs, field, q, t, **kwargs):
+            other = tuple(s for s in selected if s != "mag_check")
+            gyro, mag, window = legacy_blocks(other, outputs, field, q, t, **kwargs)
+            _, check, _ = context_blocks(("mag_check",), outputs, field, q, t)
+            mag.update(check)
+            return gyro, mag, window
+
+        # 기준 코드에 없던 검사값만 같은 참 자세로 덧붙인다.
+        blocks = with_mag_check if "mag_check" in sources else legacy_blocks
+        with patch.object(reference, "context_blocks", blocks):
+            expected = reference.refit_context(old, sensor, self.ds)
+        with patch.object(sensors, "_mag_check_priors", wraps=sensors._mag_check_priors) as rollout:
+            actual = refit_context(new, sensor, self.ds)
+        self.assertEqual(rollout.called, "mag_check" in sources)
+        compare_values(expected, actual, "손실 척도")
+        for name in ("gmean", "gscale", "mmean", "mscale"):
+            a, b = getattr(old.split, name), getattr(new.split, name)
+            if name.startswith("m") and "mag_check" in sources:
+                self.assertNotEqual(a[-1].item(), b[-1].item(), name)
+                a, b = a[:-1], b[:-1]
+            compare_values(a, b, name)
+
+    def test_spread_uses_raw60_priors_and_preserves_state(self):
+        norm = fit_norm(self.ds)
+        gain = build_gain(norm, True, options=dict(OPTIONS, feature_norm="spread"))
+        sensor = build_sensor(norm)
+        gain.train()
+        gain.split.GRU1.eval()
+        sensor.train()
+        sensor.mag.axes[0].eval()
+        models = (gain, sensor)
+        flags = [m.training for model in models for m in model.modules()]
+        weights = [{k: v.clone() for k, v in model.state_dict().items()} for model in models]
+        cpu, numpy, python = torch.get_rng_state(), np.random.get_state(), random.getstate()
+        chunks = []
+
+        def record_chunk(_module, args):
+            self.assertFalse(torch.is_grad_enabled())
+            chunks.append(tuple(args[2].shape[:2]))
+
+        ids = self.ds.ids("TRAIN")
+        with (gain.register_forward_pre_hook(record_chunk),
+              patch.object(sensors, "context_blocks", wraps=context_blocks) as blocks):
+            refit_context(gain, sensor, self.ds)
+        self.assertEqual(chunks, [(len(ids), 30), (len(ids), 10)])
+        # 이득망의 상태는 되돌리고, 센서 모델은 기존 경로처럼 eval 상태로 남는다.
+        gain_flags = flags[:len(list(gain.modules()))]
+        self.assertEqual(gain_flags, [m.training for m in gain.modules()])
+        self.assertFalse(any(m.training for m in sensor.modules()))
+        compare_values(cpu, torch.get_rng_state(), "torch 난수 상태")
+        np.testing.assert_equal(numpy, np.random.get_state())
+        self.assertEqual(python, random.getstate())
+        for model, before in zip(models, weights):
+            for key, value in model.state_dict().items():
+                if model is sensor or key not in ("split.mmean", "split.mscale"):
+                    compare_values(before[key], value, key)
+
+        data = dict(self.ds.window(ids[1]), gyro_t_s=self.data["gyro_t_s"], mag_t_s=self.data["mag_t_s"])
+        trace = run_split(data, self.ds.sigmas, gain.eval(), sensor.eval(), initial="raw60", trace=True)["trace"]
+        calls = [c.args for c in blocks.call_args_list if c.args[0] == ("mag_check",)]
+        offsets = (60, 64, 68, 72, 77, 81, 85, 90)
+        self.assertEqual([args[4] for args in calls], list(range(10)) * len(offsets))
+        actual = torch.stack([args[3][1] for args in calls])
+        indices = [off - 60 + t for off in offsets for t in range(10)]
+        self.assertEqual(trace["time"][indices[0]], 61)
+        torch.testing.assert_close(actual, torch.from_numpy(trace["qprior"][indices]), atol=1e-12, rtol=0)
+
+    @torch.no_grad()
+    def test_initial_priors_ignore_normalization_buffers_and_truth_files(self):
+        norm = fit_norm(self.ds)
+        gain = build_gain(norm, True, options=dict(OPTIONS, feature_sources=["oracle_vector", "mag_check"]))
+        sensor = build_sensor(norm).eval()
+        fresh = TrainingData(self.ds.path, PROFILE)
+        read_arrays = training_data._verified_arrays
+
+        def observations_only(root, path, digest, names):
+            self.assertTrue(set(names).isdisjoint(("q_true_wxyz", "mag_true_B_uT", "gyro_true_rad_s")))
+            return read_arrays(root, path, digest, names)
+
+        with patch.object(training_data, "_verified_arrays", observations_only):
+            ids = fresh.ids("TRAIN")
+            before = sensors._mag_check_priors(gain, sensor, fresh, ids, 100)
+            rng = torch.Generator().manual_seed(691)
+            for name in ("gmean", "mmean", "gscale", "mscale"):
+                getattr(gain.split, name).uniform_(0.1, 2.0, generator=rng)
+            after = sensors._mag_check_priors(gain, sensor, fresh, ids, 100)
+        compare_values(before, after, "임의 정규화 버퍼를 넣은 초기 필터의 전파 자세")
+
+    @torch.no_grad()
     def test_chunk_boundaries(self):
         norm = fit_norm(self.ds)
         gain = build_gain(norm, True, options=OPTIONS)
@@ -234,6 +384,8 @@ class MagGateTraining(unittest.TestCase):
                                       rounds=20, validate_every=20, warmup=0, pretrain_updates=0,
                                       batch=2, passes=3, threads=1, options=OPTIONS)
                 self.assertEqual((result["rounds"], result["best_round"]), (20, 20))
+                config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(config["mag_check_normalization_attitude"], "raw60_initial_filter_qprior")
                 rows = (folder / "validation.jsonl").read_text(encoding="utf-8").splitlines()
                 self.assertEqual([json.loads(row)["round"] for row in rows], [20])
                 model = result["gain"]

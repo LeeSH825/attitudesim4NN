@@ -23,7 +23,7 @@ from srcs.training.options import FEATURE_SOURCES
 from srcs.training.sensors import loss_scales, refit_context, sensor_outputs
 
 
-def _reference_samples(sensor, inputs, labels):
+def _reference_samples(sensor, inputs, labels, qprior):
     outputs = sensor_outputs(sensor, inputs, details=True)
     dim = outputs.mag.shape[:2]
     g = outputs.gyro.numpy().reshape(*dim, 10, 3)
@@ -40,7 +40,7 @@ def _reference_samples(sensor, inputs, labels):
     for k in range(1, 10):
         q = qnormalize(qmul(q, increments[:, :, k]))
     predicted = body(labels["q"][:, 1:].numpy(), field)
-    direction = predicted / np.linalg.norm(field, axis=-1, keepdims=True)
+    direction = body(qprior, field) / np.linalg.norm(field, axis=-1, keepdims=True)
     perpendicular = np.linalg.norm(np.cross(m, direction), axis=-1)
     # SVD의 우측 영공간에서 독립적으로 얻은 정규직교 기저다.
     _, _, vh = np.linalg.svd(predicted[..., None, :], full_matrices=True)
@@ -94,6 +94,17 @@ class SplitContextTraining(unittest.TestCase):
     def test_normalization(self):
         norm, sensor = self.sensor("legacy")
         scales = loss_scales(sensor, self.ds)
+        ids = self.ds.ids("TRAIN")
+        reference = build_gain(norm, True, options=dict(feature_sources=list(FEATURE_SOURCES)))
+        seconds = self.ds.window_s
+        priors = []
+        for i in ids:
+            data = dict(self.ds.window(i), gyro_t_s=np.arange(1, 10 * seconds + 1) / 10,
+                        mag_t_s=np.arange(1, seconds + 1))
+            output = run_split(data, self.ds.sigmas, reference, sensor, initial="raw60", trace=True,
+                               allow_diagnostic=True)
+            priors.append(output["trace"]["qprior"])
+        qprior = np.stack(priors)
         for method in ("legacy", "spread"):
             with self.subTest(normalization=method):
                 options = dict(feature_sources=list(FEATURE_SOURCES), feature_norm=method)
@@ -103,8 +114,9 @@ class SplitContextTraining(unittest.TestCase):
                 # 창 길이 100초에서 floor(linspace(60, 90, 8))인 위치들.
                 offsets = [60] if method == "legacy" else [60, 64, 68, 72, 77, 81, 85, 90]
                 for off in offsets:
-                    args = make_batch(self.ds, self.ds.ids("TRAIN"), off, 10, include_qinit=False)
-                    for side, columns in enumerate(_reference_samples(sensor, *args)):
+                    args = make_batch(self.ds, ids, off, 10, include_qinit=False)
+                    prior = qprior[:, off - 60:off - 60 + 10]
+                    for side, columns in enumerate(_reference_samples(sensor, *args, prior)):
                         for k, column in enumerate(columns):
                             samples[side, k].append(column.reshape(-1, column.shape[-1]))
                 for side, (mean, scale) in enumerate(((net.split.gmean, net.split.gscale),

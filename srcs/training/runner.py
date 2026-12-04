@@ -72,6 +72,8 @@ def _config(ds, threads, batch, options, *, features):
                 or len(ds.validation_ids) % batch == 1):
             raise ValueError("batch_roll에는 모든 학습·검증 묶음마다 두 개 이상의 창이 필요합니다.")
     config.update(nondefault_options(options, features=features))
+    if "mag_check" in options["feature_sources"]:
+        config["mag_check_normalization_attitude"] = "raw60_initial_filter_qprior"
     return config
 
 

@@ -97,7 +97,7 @@ class TrainingData:
             raise ValueError(f"알 수 없는 분할: {split}")
         return sorted(i for i, label in self._splits.items() if label == split)
 
-    def _read_window(self, window_id):
+    def _read_window(self, window_id, *, include_truth=True):
         split = self._splits[window_id]
         if split not in {"TRAIN", "VAL"}:
             raise PermissionError(f"학습 중 {split} 창 {window_id}를 읽을 수 없습니다.")
@@ -109,8 +109,10 @@ class TrainingData:
         raw = _verified_arrays(root, profile_file["path"], profile_file["sha256"],
                                ("gyro_raw_rad_s", "mag_raw_uT", "gyro_t_s", "mag_t_s"))
         field = _verified_arrays(root, row["field"], row["field_sha256"], ("B_I_uT", "time_s"))
-        truth = _verified_arrays(root, row["truth"], row["truth_sha256"],
-                                 ("q_true_wxyz", "mag_true_B_uT", "gyro_true_rad_s"))
+        truth = {}
+        if include_truth:
+            truth = _verified_arrays(root, row["truth"], row["truth_sha256"],
+                                     ("q_true_wxyz", "mag_true_B_uT", "gyro_true_rad_s"))
         left = row["start_s"]
         if (not on_grid(raw["gyro_t_s"], left + self._gyro_t)
                 or not on_grid(raw["mag_t_s"], left + self._mag_t)
@@ -122,7 +124,7 @@ class TrainingData:
         shapes = {"gyro_raw_rad_s": (g, 3), "gyro_true_rad_s": (g, 3), "q_true_wxyz": (m + 1, 4),
                   "mag_raw_uT": (m, 3), "B_I_uT": (m, 3), "mag_true_B_uT": (m, 3)}
         for key, shape in shapes.items():
-            if arrays[key].shape != shape or not np.isfinite(arrays[key]).all():
+            if key in arrays and (arrays[key].shape != shape or not np.isfinite(arrays[key]).all()):
                 raise ValueError(f"창 {window_id}의 {key}에는 {shape} 모양의 유한한 배열이 필요합니다.")
         return arrays
 
@@ -131,10 +133,14 @@ class TrainingData:
         # fit은 Python int, NumPy 무작위 추출은 np.int64를 반환한다. LRU 키를 통일한다.
         return self._cached_window(index(window_id))
 
-    def acquisition(self, window_id):
+    def measurements(self, window_id):
+        """원시 자이로·자력계와 관성계 기준장만 검증하여 읽는다."""
+        return self._read_window(index(window_id), include_truth=False)
+
+    def acquisition(self, window_id, *, measurements=None):
         """현재 프로파일의 원시 센서로 계산한 q_prefix, q60, P60, bias60을 반환한다."""
         if window_id not in self._acquisitions:
-            data = self.window(window_id)
+            data = self.window(window_id) if measurements is None else measurements
             self._acquisitions[window_id] = initialize_raw60(
                 data["gyro_raw_rad_s"], data["mag_raw_uT"], data["B_I_uT"], self.sigmas,
                 gyro_t_s=self._gyro_t, mag_t_s=self._mag_t,
