@@ -236,7 +236,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.equal(singles[2].pretrained_sha256, old.checkpoint_sha256);
   const injections = ["film", "shift", "gain_scale", "attention"];
   assert.deepEqual(await input("injection").locator("option").allTextContents(),
-    ["FiLM: 배율과 이동 (기존)", "이동만", "이득 배율", "어텐션: 최근 32초 특징"]);
+    ["FiLM: 배율과 이동 (기존)", "이동만", "이득 배율", "어텐션: 최근 32초 특징", "이득 배율 0–1(sigmoid)"]);
   assert.equal(await input("injection").inputValue(), "film");
   for (const injection of injections.slice(1)) {
     await input("injection").selectOption(injection);
@@ -247,6 +247,39 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await feature("hidden").uncheck();
   assert(await form.locator("[type=submit]").isDisabled());
   assert.match(await form.locator('[data-role="feature-error"]').innerText(), /전달 특징/);
+  async function checkMagGateHints(container) {
+    for (const text of [/크기 차이.*예측한 방향과의 차이.*매초.*자력계 쪽에만/,
+      /0~1 사이의 값.*칼만 이득 전체.*0에 가까우면.*거의 반영하지 않습니다.*자력계 검사값과 함께/]) {
+      assert(await container.locator("p.hint").filter({hasText:text}).isVisible());
+    }
+  }
+  const magGate = {feature_sources:["mag_check"], injection:"gain_sigmoid"};
+  await checkMagGateHints(form);
+  await feature("mag_check").check();
+  await input("injection").selectOption("gain_sigmoid");
+  await sendSingle();
+  assert.deepEqual(singles.at(-1), {...singles[2], ...magGate});
+  const gateLabels = await page.evaluate(options => {
+    const run = {kind:"gain", sensor_nn:true, features:true, options};
+    return [Stage9Training.methodLabel(run, false), Stage9Training.methodLabel(run)];
+  }, magGate);
+  assert.deepEqual(gateLabels, ["Split 센서 고정 · 이득 배율 0–1(sigmoid)", "Split 센서 고정 · 특징 자력계 검사 · 전달 이득 0–1"]);
+  assert.match(await page.locator('#fw-training [name="job"] option:checked').innerText(), /특징 자력계 검사.*전달 이득 0–1/);
+  await input("features").selectOption("off");
+  for (const mode of ["joint", "raw"]) {
+    await input("mode").selectOption(mode);
+    assert(await feature("mag_check").isDisabled() && await input("injection").isDisabled());
+    assert.match(await form.locator('[data-role="mag-gate-unavailable"]').innerText(), /FiLM을 켜세요/);
+    await sendSingle();
+    assert(!singles.at(-1).features && !("feature_sources" in singles.at(-1)) && !("injection" in singles.at(-1)));
+  }
+  await input("mode").selectOption("joint");
+  await input("features").selectOption("on");
+  await feature("oracle_vector").check();
+  await sendSingle();
+  assert.deepEqual(singles.at(-1).feature_sources, ["oracle_vector","mag_check"]);
+  await feature("mag_check").uncheck();
+  await input("injection").selectOption("attention");
   await feature("physical").check();
   await feature("oracle_vector").check();
   await input("feature_norm").selectOption("spread");
@@ -399,6 +432,20 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.deepEqual(local.methods, ["c4", "c5"]);
   assert.deepEqual(local.seed, [11,12,13]);
   assert.deepEqual(expanded.at(-1), local);
+  await openGroup();
+  await checkMagGateHints(page.locator("#ft-form"));
+  await page.locator("#ft-none").click();
+  await method("c3").check();
+  await sourceBox(0,"hidden").uncheck();
+  await sourceBox(0,"mag_check").check();
+  await injectionBox("film").uncheck();
+  await injectionBox("gain_sigmoid").check();
+  await blocked(/FiLM 기법\(C5, C7\)/);
+  await method("c5").check();
+  await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/stage9/groups"
+    && r.request().method() === "POST"), start.click()]);
+  assert.deepEqual(postedGroups.at(-1).filter_variants, [magGate]);
+  assert.deepEqual(expanded.at(-1), postedGroups.at(-1));
   await openGroup();
   await seeds.fill("11, 12, 13");
   await page.locator("#ft-none").click();

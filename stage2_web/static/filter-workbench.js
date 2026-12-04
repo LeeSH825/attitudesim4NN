@@ -706,7 +706,9 @@ window.FilterWorkbench = (() => {
       ? vector(s.initial_q_wxyz) + " · " + sources[s.initial_source]
       : sources[s.initial_source]]);
     if (s.config.baseline === "split_kalmannet") {
-      pairs.push(["보정 특징 전달", s.film ? "FiLM" : "꺼짐"], ["Split 이득망", run ? "학습된 가중치" : selectedText("gain-mode")]);
+      const transfer = (run?.options || run)?.injection === "gain_sigmoid"
+        ? window.Stage9Training.featureSettings.injection.choices.gain_sigmoid[1] : "FiLM";
+      pairs.push(["보정 특징 전달", s.film ? transfer : "꺼짐"], ["Split 이득망", run ? "학습된 가중치" : selectedText("gain-mode")]);
       if (s.split_checkpoint && !run) pairs.push(["이득망 체크포인트", s.split_checkpoint]);
       if (s.mag_scale_uT != null) pairs.push(["자기장 척도", number(s.mag_scale_uT) + " µT"]);
       if (s.initial_gain_scale != null) pairs.push(["초기 이득 계수 α", number(s.initial_gain_scale)]);

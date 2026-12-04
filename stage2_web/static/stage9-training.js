@@ -35,6 +35,8 @@ window.Stage9Training = (() => {
   const diagnostic = options => options.feature_control === "batch_roll" || options.feature_sources?.some(oracle);
   const diagnosticNote = "이 모델은 필터 화면에서 쓸 수 없고 평가 도구로 평가합니다.";
   const affineNote = "척도·오프셋 보정에는 자이로 은닉값과 보정량이 없어 그 부분은 비워 둡니다.";
+  const magGateHints = `<p class="hint">자력계 검사값은 보정된 자력계 값과 기준 자기장의 크기 차이, 필터가 예측한 방향과의 차이를 매초 계산해 이득망의 자력계 쪽에만 전달합니다.</p>
+    <p class="hint">이득 배율 0–1을 선택하면 이득망이 0~1 사이의 값 하나를 더 내고, 그 값을 칼만 이득 전체에 곱합니다. 0에 가까우면 그 초의 자력계 관측을 거의 반영하지 않습니다. 자력계 검사값과 함께 쓰는 것을 권합니다.</p>`;
   const checked = (container, selector = "input:checked") => Array.from(container.querySelectorAll(selector), n => n.value);
   function sourceChecks(hiddenChecked) {
     function choices(isOracle) {
@@ -48,7 +50,9 @@ window.Stage9Training = (() => {
   }
   function sparseVariant(selected, control, norm, injection = featureDefaults.injection) {
     const options = {};
-    if (selected.length !== 1 || selected[0] !== "hidden") options.feature_sources = selected;
+    if (selected.length !== 1 || selected[0] !== "hidden") {
+      options.feature_sources = Object.keys(sources).filter(key => selected.includes(key));
+    }
     if (control !== featureDefaults.feature_control) options.feature_control = control;
     if (norm !== featureDefaults.feature_norm) options.feature_norm = norm;
     if (injection !== featureDefaults.injection) options.injection = injection;
@@ -130,8 +134,13 @@ window.Stage9Training = (() => {
   }
   function methodLabel(run, withOptions = true) {
     const mode = run.joint ? "연계 학습" : run.sensor_nn ? "센서 고정" : "원시 센서";
-    const name = run.kind === "sensor" ? "MEKF 센서 사전학습" : "Split " + mode + (run.features ? " · FiLM" : "");
-    if (!withOptions) return diagnostic(run.options || run) ? name + " · 진단용" : name;
+    const options = run.options || run;
+    let name = run.kind === "sensor" ? "MEKF 센서 사전학습" : "Split " + mode;
+    if (run.kind !== "sensor" && run.features) {
+      if (options.injection !== "gain_sigmoid") name += " · FiLM";
+      else if (!withOptions) name += " · " + featureSettings.injection.choices.gain_sigmoid[0];
+    }
+    if (!withOptions) return diagnostic(options) ? name + " · 진단용" : name;
     return [name, optionLabel(run)].filter(Boolean).join(" · ");
   }
   function evaluationText(record, node) {
@@ -187,9 +196,11 @@ window.Stage9Training = (() => {
             select(key, spec.label, Object.entries(spec.choices).map(([value, [label]]) =>
               `<option value="${value}">${label}</option>`).join(""))).join("")}</div>
           <p class="hint">이득 배율은 특징에 따라 이득 행렬의 행과 열을 키우거나 줄입니다. 어텐션은 최근 32초의 특징을 함께 봅니다.</p>
+          ${magGateHints}
           <p class="hint" data-role="diagnostic-note" hidden>${diagnosticNote}</p>
           <p class="hint" data-role="feature-error" role="status" hidden></p>
         </fieldset>
+        <p class="hint" data-role="mag-gate-unavailable" hidden>자력계 검사값과 이득 배율 0–1을 사용하려면 센서 고정 또는 연계 학습에서 FiLM을 켜세요.</p>
         <p class="hint" data-role="feature-note" hidden>${affineNote}</p>
         <p class="hint" data-role="mode"></p>
         <details class="s9-budget" open><summary>학습 예산</summary><div class="field-grid">
@@ -244,6 +255,7 @@ window.Stage9Training = (() => {
       const film = both && input("features").value === "on", variant = selectedVariant();
       role("feature-settings").disabled = !film;
       role("feature-settings").hidden = !film;
+      role("mag-gate-unavailable").hidden = film;
       role("feature-note").hidden = !(both && input("gyro_nn").value === "affine");
       role("diagnostic-note").hidden = !film || !diagnostic(variant);
       let featureError = "";
@@ -424,5 +436,5 @@ window.Stage9Training = (() => {
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
     trainingRowLabels, evaluationText,
-    checked, diagnostic, diagnosticNote, affineNote};
+    checked, diagnostic, diagnosticNote, affineNote, magGateHints};
 })();

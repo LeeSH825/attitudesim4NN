@@ -82,7 +82,8 @@ window.FilterTrainingGroups = (() => {
 
   async function builder(v, methods, sources, mode, id) {
     const {calibration, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
-      sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, batchRollError} = window.Stage9Training;
+      sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, magGateHints,
+      batchRollError} = window.Stage9Training;
     const calibrationFields = Object.entries(calibration).map(([key, spec]) =>
       `<fieldset id="ft-${key}" class="ft-calibration"><legend>${spec.label}</legend>
         ${Object.entries(spec.choices).map(([value, label]) => `<label class="exp-choice">
@@ -107,6 +108,7 @@ window.FilterTrainingGroups = (() => {
             <input type="checkbox" name="${key}" value="${value}" ${value === featureDefaults[key] ? "checked" : ""}>
             <span>${label}</span></label>`).join("")}</fieldset>`).join("")}</div>
       <p id="ft-affine-note" class="hint" hidden>${affineNote}</p>
+      ${magGateHints}
       <p id="ft-diagnostic-note" class="hint" hidden>${diagnosticNote}</p></section>
       <section class="card dc-card exp-section"><div class="section-bar"><h2>학습할 기법</h2>
         <div class="dc-actions"><button class="button secondary" type="button" id="ft-all">전체 선택</button>
