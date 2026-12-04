@@ -28,7 +28,7 @@ from srcs.sensors.calibration import load_sensor
 from srcs.training.artifacts import code_sha256
 from srcs.training.data import TrainingData, make_batch
 from srcs.training.gain import _advance, _sensor_outputs
-from srcs.training.options import DIAGNOSTIC_SOURCES, checkpoint_options, diagnostic_reason
+from srcs.training.options import DIAGNOSTIC_SOURCES, checkpoint_options, diagnostic_reason, options_for_record
 from srcs.training.sensors import sensor_outputs
 
 
@@ -387,7 +387,7 @@ def evaluate_job(job):
     stats = _measure(ds, ids, rows, gain=gain, sensor=sensor, norm=norm, folder=folder, compact=True,
                      mekf_processes=pool_size, member_roots=roots, progress=progress)
     files = ["attitude.npz"] + (["sensor.npz"] if sensor is not None else [])
-    result = dict(state="complete", profile=profile, method=method, options=options,
+    result = dict(state="complete", profile=profile, method=method, options=options_for_record(options),
                   checkpoint_sha256=digest, fingerprint=source["fingerprint"], source_kind=source["kind"],
                   manifest_sha256=ds.manifest_sha256, split_sha256=ds.split_sha256, window_ids=ids,
                   dataset_ids=[rows[i]["dataset_id"] for i in ids], epochs=[rows[i]["epoch_utc"] for i in ids],

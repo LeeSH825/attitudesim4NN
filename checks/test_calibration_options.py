@@ -34,7 +34,7 @@ class CalibrationOptionsTest(unittest.TestCase):
         self.assertEqual(Stage9Run(**supplied).public(), supplied)
 
     def test_field_table(self):
-        defaults = {"seed": 11, "gyro_nn": "legacy", "mag_nn": "legacy"}
+        defaults = {"seed": 11, "gyro_nn": "legacy", "mag_nn": "legacy", "mag_disturbance_loss": "include"}
         self.assertEqual(resolve_options(), defaults)
         self.assertEqual(nondefault_options(defaults), {})
         self.assertEqual(config_options({"rounds": 5, "seed": 0}), dict(defaults, seed=0))

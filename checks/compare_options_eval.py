@@ -44,7 +44,7 @@ from srcs.filters.split_gain import load_gain
 from srcs.sensors.calibration import load_sensor
 from srcs.training.artifacts import code_sha256
 from srcs.training.data import TrainingData
-from srcs.training.options import checkpoint_options, diagnostic_reason
+from srcs.training.options import checkpoint_options, diagnostic_reason, options_for_record
 
 
 def _digest(record):
@@ -124,7 +124,7 @@ def _evaluate(args, run, layout=None):
         if not ids or any(rows[i]["split"] != "VALID" for i in ids):
             raise ValueError("입력 투영에 평가할 VALID 창이 필요합니다.")
         source_fingerprint = source["fingerprint"]
-        metadata.update(profile=profile, method=method, options=options, fingerprint=source_fingerprint,
+        metadata.update(profile=profile, method=method, options=options_for_record(options), fingerprint=source_fingerprint,
                         source_kind=source["kind"],
                         input=str(input_dir.relative_to(out)), manifest_sha256=ds.manifest_sha256,
                         split_sha256=ds.split_sha256, window_ids=ids,

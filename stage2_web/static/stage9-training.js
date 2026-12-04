@@ -12,8 +12,13 @@ window.Stage9Training = (() => {
   const calibration = {
     gyro_nn: {label:"자이로 보정 NN", choices:{
       legacy:"잔차 CNN (기존)", affine:"척도·오프셋 보정 (학습 없음)", affine_cnn:"척도·오프셋 + 잔차 CNN"}},
-    mag_nn: {label:"자력계 보정 NN", choices:{legacy:"축별 잔차 손실 (기존)", direction:"방향 오차 손실 추가"}}
+    mag_nn: {label:"자력계 보정 NN", choices:{legacy:"축별 잔차 손실 (기존)", direction:"방향 오차 손실 추가"}},
+    mag_disturbance_loss: {label:"연계 학습의 자력계 교란 초", jointOnly:true,
+      choices:{include:"포함 (기존)", exclude:"보정 NN 손실에서 제외"}}
   };
+  const calibrationDefaults = {gyro_nn:"legacy", mag_nn:"legacy", mag_disturbance_loss:"include"};
+  const disturbanceHint = "연계 학습에서 보정 NN을 갱신할 때 자력계 교란이 들어간 초를 자력계·자세 손실에서 뺍니다. 이득망 학습에는 모든 초를 씁니다. 데이터 생성에서 센서 교란을 기록한 경우에만 효과가 있습니다.";
+  const disturbanceLabel = options => options?.mag_disturbance_loss === "exclude" ? "자력계 교란 초 제외" : "";
   const sources = {
     hidden:["보정 NN 은닉값 (기존)", "은닉"], calibrator:["보정량·불확실도", "보정량"],
     window:["최근 변동 통계", "변동"], physical:["회전량·자기장 신뢰도", "물리량"],
@@ -83,9 +88,9 @@ window.Stage9Training = (() => {
         nextVariant[row.method] = index + 1;
       }
       const method = title(row);
-      if (options) return [method, variantLabel(options)].filter(Boolean).join(" · ");
       const label = settings.features && variantLabel(settings, false);
-      return label ? [method, label].filter(Boolean).join(" · ") : method;
+      const joint = row.method ? ["c6", "c7"].includes(row.method) : settings.mode === "joint";
+      return [method, joint && disturbanceLabel(settings), options ? variantLabel(options) : label].filter(Boolean).join(" · ");
     });
   }
   const filterCounts = (methods, variants = [{}]) => Object.fromEntries(methods.filter(m => m !== "c2")
@@ -100,7 +105,7 @@ window.Stage9Training = (() => {
   const defaultSeed = 11, maxSeed = 2 ** 31 - 1;
   const validSeed = seed => Number.isInteger(seed) && seed >= 0 && seed <= maxSeed;
   const seedRange = `0 이상 ${maxSeed} 이하의 정수`;
-  const optionDefaults = {gyro_nn:"legacy", mag_nn:"legacy", seed:defaultSeed, ...featureDefaults};
+  const optionDefaults = {...calibrationDefaults, seed:defaultSeed, ...featureDefaults};
   let defaultsRequest;
   function loadOptionDefaults() {
     defaultsRequest ??= Promise.resolve().then(() => api("/api/stage9/options")).then(({defaults}) => {
@@ -113,7 +118,9 @@ window.Stage9Training = (() => {
     const parts = [];
     if (sensor) for (const [key, field] of Object.entries(calibration)) {
       const value = options[key] ?? optionDefaults[key];
-      if (defaults || value !== optionDefaults[key]) parts.push(field.choices[value] || value);
+      if (field.jointOnly) {
+        if (disturbanceLabel(options)) parts.push(disturbanceLabel(options));
+      } else if (defaults || value !== optionDefaults[key]) parts.push(field.choices[value] || value);
     }
     const seed = options.seed ?? optionDefaults.seed;
     if (defaults || seed !== optionDefaults.seed) parts.push("시드 " + seed);
@@ -163,7 +170,7 @@ window.Stage9Training = (() => {
   function jobLabel(job) {
     const variant = !job.method && job.request?.features ? variantLabel(job.request, false) : "";
     const state = ["queued","running"].includes(job.evaluation?.state) ? evaluationText(job) : names[job.status] || job.status;
-    return [job.name, variant, state].filter(Boolean).join(" · ");
+    return [job.name, !job.method && disturbanceLabel(job.request), variant, state].filter(Boolean).join(" · ");
   }
 
   function unmount(host) { instances.get(host)?.(); instances.delete(host); }
@@ -189,6 +196,7 @@ window.Stage9Training = (() => {
           ${num("seed","난수 시드",defaultSeed,0)}
           ${field("name","학습 이름",'<input name="name" maxlength="100" placeholder="선택 입력">')}
         </div>
+        <p class="hint" data-role="disturbance-hint">${disturbanceHint}</p>
         <p class="hint" data-role="seed-note" role="status" hidden>난수 시드는 ${seedRange}로 입력하세요.</p>
         <fieldset class="ft-calibration" data-role="feature-settings">
           <legend>전달 특징</legend>${sourceChecks(true)}
@@ -247,12 +255,17 @@ window.Stage9Training = (() => {
       const reuse = both && Boolean(input("pretrained").value);
       setField("features", both); setField("pretrained", both); setField("pretrain_updates", sensor && !reuse);
       const saved = reuse && info?.pretrained?.find(run => run.id === input("pretrained").value);
-      for (const key of Object.keys(calibration)) {
+      for (const [key, spec] of Object.entries(calibration)) {
+        if (spec.jointOnly) {
+          setField(key, mode === "joint");
+          continue;
+        }
         setField(key, sensor);
         if (saved) input(key).value = saved.options?.[key] ?? "legacy";
         input(key).disabled = !sensor || reuse;
       }
       const film = both && input("features").value === "on", variant = selectedVariant();
+      role("disturbance-hint").hidden = mode !== "joint";
       role("feature-settings").disabled = !film;
       role("feature-settings").hidden = !film;
       role("mag-gate-unavailable").hidden = film;
@@ -398,8 +411,8 @@ window.Stage9Training = (() => {
         features:!input("features").disabled && v("features") === "on", batch:n("batch"), threads:n("threads"), cache_mib:n("cache_mib")};
       if (payload.features) Object.assign(payload, selectedVariant());
       if (n("seed") !== defaultSeed) payload.seed = n("seed");
-      if (payload.mode !== "raw") for (const key of Object.keys(calibration)) {
-        if (v(key) !== "legacy") payload[key] = v(key);
+      if (payload.mode !== "raw") for (const [key, spec] of Object.entries(calibration)) {
+        if ((!spec.jointOnly || payload.mode === "joint") && v(key) !== calibrationDefaults[key]) payload[key] = v(key);
       }
       for (const key of ["pretrain_updates","passes","rounds","warmup","validate_every"]) {
         if (!input(key).disabled) payload[key] = v(key) === "" ? null : n(key);
@@ -436,5 +449,5 @@ window.Stage9Training = (() => {
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
     trainingRowLabels, evaluationText,
-    checked, diagnostic, diagnosticNote, affineNote, magGateHints};
+    checked, diagnostic, diagnosticNote, affineNote, magGateHints, calibrationDefaults, disturbanceHint, disturbanceLabel};
 })();

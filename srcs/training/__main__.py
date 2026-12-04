@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from .options import (FEATURE_CONTROLS, FEATURE_NORMS, FEATURE_SOURCES, FIELDS, GYRO_MODES, INJECTIONS,
-                      MAG_MODES, canonical_feature_sources, option_fields)
+                      MAG_DISTURBANCE_LOSSES, MAG_MODES, canonical_feature_sources, option_fields)
 
 
 def _parse_sources(text):
@@ -43,6 +43,8 @@ def main():
         sub.add_argument("--seed", type=int, default=FIELDS["seed"][0], help="학습 난수 시드 (기본 %(default)s)")
         sub.add_argument("--gyro-nn", choices=GYRO_MODES, default=FIELDS["gyro_nn"][0], help="자이로 보정 방식")
         sub.add_argument("--mag-nn", choices=MAG_MODES, default=FIELDS["mag_nn"][0], help="자력계 손실 방식")
+        sub.add_argument("--mag-disturbance-loss", choices=MAG_DISTURBANCE_LOSSES, default=argparse.SUPPRESS,
+                         help="연계 학습의 보정 NN 손실에서 자력계 교란 초를 포함하거나 제외")
         if name == "train":
             sub.add_argument("--sensor-nn", action="store_true", help="센서 보정 사용")
             sub.add_argument("--features", action="store_true", help="이득망에 센서 특징 전달")

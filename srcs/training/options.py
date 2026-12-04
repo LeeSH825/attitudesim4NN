@@ -15,6 +15,7 @@ def _choice(*values):
 
 GYRO_MODES = ("legacy", "affine", "affine_cnn")
 MAG_MODES = ("legacy", "direction")
+MAG_DISTURBANCE_LOSSES = ("include", "exclude")
 FEATURE_SOURCES = ("hidden", "calibrator", "window", "physical", "oracle_vector", "oracle_magnitude", "mag_check")
 DIAGNOSTIC_SOURCES = frozenset(("oracle_vector", "oracle_magnitude"))
 FEATURE_CONTROLS = ("none", "batch_roll")
@@ -38,6 +39,7 @@ FIELDS = {
     "seed": (11, _seed),
     "gyro_nn": ("legacy", _choice(*GYRO_MODES)),
     "mag_nn": ("legacy", _choice(*MAG_MODES)),
+    "mag_disturbance_loss": ("include", _choice(*MAG_DISTURBANCE_LOSSES)),
     "feature_sources": (None, _sources_valid),
     "feature_control": ("none", _choice(*FEATURE_CONTROLS)),
     "feature_norm": ("legacy", _choice(*FEATURE_NORMS)),
@@ -93,8 +95,16 @@ def nondefault_options(options=None, *, features=False):
             if not is_default_option(k, v, features=features)}
 
 
-def validate_feature_options(options, *, features):
+def options_for_record(options):
+    """기존 평가 기록에서는 기본 교란 손실 옵션을 생략한다."""
+    return {key: value for key, value in options.items()
+            if key != "mag_disturbance_loss" or value != "include"}
+
+
+def validate_feature_options(options, *, features, joint=None):
     values = resolve_options(options, features=features)
+    if joint is False and values["mag_disturbance_loss"] == "exclude":
+        raise ValueError("자력계 교란 초 제외는 센서와 이득망의 연계 학습에서만 선택할 수 있습니다.")
     if features and not values["feature_sources"]:
         raise ValueError("특징을 켜면 feature_sources에 한 종류 이상 필요합니다.")
     if not features and any(not is_default_option(k, values[k], features=False) for k in FEATURE_FIELDS):
@@ -155,7 +165,12 @@ def checkpoint_options(checkpoint, path=None, *, config=None):
     features = checkpoint_features(checkpoint, config=config)
     if not features and any(k in recorded_options for k in FEATURE_FIELDS):
         raise ValueError("특징을 끈 체크포인트에 특징 옵션이 기록되어 있습니다.")
-    options = validate_feature_options(recorded_options, features=features)
+    joint_flags = [cfg["joint"] for cfg in (checkpoint.get("config"), config)
+                   if cfg is not None and type(cfg.get("joint")) is bool]
+    joint = all(joint_flags) if joint_flags else None
+    if joint is None and checkpoint.get("kind") == "stage9_pretrained_sensor":
+        joint = False
+    options = validate_feature_options(recorded_options, features=features, joint=joint)
     norm_mode = checkpoint.get("norm", {}).get("gyro_nn", FIELDS["gyro_nn"][0])
     if options["gyro_nn"] != norm_mode:
         raise ValueError(f"체크포인트의 gyro_nn={options['gyro_nn']}과 norm의 gyro_nn={norm_mode}이 다릅니다.")

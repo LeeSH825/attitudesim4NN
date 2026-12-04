@@ -33,6 +33,8 @@ def _condition(options, features):
     for key in ("gyro_nn", "mag_nn"):
         if opts[key] != "legacy":
             fields.append(f"{key}={opts[key]}")
+    if opts.get("mag_disturbance_loss") == "exclude":
+        fields.append("mag_disturbance_loss=exclude")
     if features:
         fields.append("feature_sources=" + "+".join(opts["feature_sources"]))
         if opts["feature_control"] != "none":

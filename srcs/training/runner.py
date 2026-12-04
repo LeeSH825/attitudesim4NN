@@ -115,7 +115,7 @@ def _saved_options(options, config):
 def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=128, threads=1,
              on_pretrain_record=None, options=None):
     """프로파일의 센서를 한 번 학습하고, 다른 실행에 전달할 체크포인트 경로를 반환한다."""
-    options = validate_feature_options(options, features=False)
+    options = validate_feature_options(options, features=False, joint=False)
     _setup(threads, seed=options["seed"])
     config = _config(ds, threads, batch, options, features=False)
     config.update(_pretrain_config(ds, "inline", pretrain_updates, batch, threads))
@@ -133,7 +133,7 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     프로파일로 만든 pretrain_selected.pt를 넘긴다. 직접 사전학습하는 경우의 기본값은
     300회다. on_pretrain_record는 로그가 기록될 때마다 해당 행을 받는다.
     """
-    options = validate_feature_options(options, features=features)
+    options = validate_feature_options(options, features=features, joint=joint)
     changed = nondefault_options(options, features=features)
     if not sensor_nn and ("gyro_nn" in changed or "mag_nn" in changed):
         raise ValueError("gyro_nn 또는 mag_nn을 변경하려면 sensor_nn을 켜세요.")
@@ -289,6 +289,8 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
             save_checkpoint(out / "best.pt", _inference_weights(saved))
     schedule = training_schedule(ds.ids("TRAIN"), config["batch"], config["passes"], ds.window_s,
                                  seed=options["seed"])
+    exclude_mag = options["mag_disturbance_loss"] == "exclude"
+    lane_mask = None
     with (out / "training.jsonl").open("a+b") as train_log, (out / "validation.jsonl").open("a+b") as val_log:
         restore_log(train_log, train_pos)
         restore_log(val_log, val_pos)
@@ -299,10 +301,19 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
         for index, (ids, off) in enumerate(islice(schedule, completed, config["rounds"]), start=completed):
             if off == RAW60_SECONDS:
                 state = None
+                lane_mask = None
             inputs, labels = make_batch(ds, ids, off, SEGMENT_SECONDS, include_qinit=state is None)
+            mask = None
+            if exclude_mag and index >= config["warmup"]:
+                if lane_mask is None:
+                    lane_mask = torch.from_numpy(np.stack([ds.mag_disturbance_mask(i) for i in ids]))
+                    if lane_mask.shape != (len(ids), ds.window_s):
+                        raise ValueError("자력계 교란 마스크의 길이는 창의 측정 초 수와 같아야 합니다.")
+                mask = lane_mask[:, off:off + SEGMENT_SECONDS]
             state, phases = train_round(
                 gain, sensor, optimizers, inputs, labels, state,
                 index, config["joint"], config["warmup"], saved["scales"], mag_nn=options["mag_nn"],
+                mag_disturbance_mask=mask,
             )
             completed = index + 1
             log_record(train_log, dict(round=completed, round_index=index, ids=ids, offset=off, phases=phases))

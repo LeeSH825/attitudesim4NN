@@ -252,7 +252,7 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
         before = json.loads(json.dumps(request))
         entries = expand_group_payload(request)
         self.assertEqual(request, before)
-        expected = list(product((13, 11, 12), ("legacy", "affine", "affine_cnn"), ("legacy", "direction")))
+        expected = list(product((13, 11, 12), ("legacy", "affine", "affine_cnn"), ("legacy", "direction"), ("include",)))
         self.assertEqual([tuple(config_options(r).values()) for r in entries], expected)
         for item in entries:
             self.assertLessEqual(len(item["name"]), 100)

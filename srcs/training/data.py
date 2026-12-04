@@ -97,7 +97,7 @@ class TrainingData:
             raise ValueError(f"알 수 없는 분할: {split}")
         return sorted(i for i, label in self._splits.items() if label == split)
 
-    def _read_window(self, window_id, *, include_truth=True):
+    def _window_source(self, window_id):
         split = self._splits[window_id]
         if split not in {"TRAIN", "VAL"}:
             raise PermissionError(f"학습 중 {split} 창 {window_id}를 읽을 수 없습니다.")
@@ -105,6 +105,10 @@ class TrainingData:
         if row["split"] != split:
             raise ValueError(f"창 {window_id}의 manifest 분할이 split_lock.json과 다릅니다.")
         root = self.path if self._member_roots is None else Path(self._member_roots[row["source_dataset"]])
+        return row, root
+
+    def _read_window(self, window_id, *, include_truth=True):
+        row, root = self._window_source(window_id)
         profile_file = row["profiles"][self.profile]
         raw = _verified_arrays(root, profile_file["path"], profile_file["sha256"],
                                ("gyro_raw_rad_s", "mag_raw_uT", "gyro_t_s", "mag_t_s"))
@@ -136,6 +140,19 @@ class TrainingData:
     def measurements(self, window_id):
         """원시 자이로·자력계와 관성계 기준장만 검증하여 읽는다."""
         return self._read_window(index(window_id), include_truth=False)
+
+    def mag_disturbance_mask(self, window_id):
+        """현재 프로파일에서 자력계 교란 성분이 0이 아닌 초를 표시한다."""
+        row, root = self._window_source(index(window_id))
+        files = row["disturbance"]["files"] if "disturbance" in row else {}
+        if self.profile not in files:
+            return np.zeros(self.window_s, dtype=bool)
+        entry = files[self.profile]
+        key = "mag_disturbance_uT"
+        delta = _verified_arrays(root, entry["path"], entry["sha256"], (key,))[key]
+        if delta.shape != (self.window_s, 3) or not np.isfinite(delta).all():
+            raise ValueError(f"창 {window_id}의 자력계 교란은 매초 유한한 3축 성분이어야 합니다.")
+        return np.any(delta != 0, axis=1)
 
     def acquisition(self, window_id, *, measurements=None):
         """현재 프로파일의 원시 센서로 계산한 q_prefix, q60, P60, bias60을 반환한다."""

@@ -39,7 +39,12 @@ def _increment_loss(truth, predicted):
     return 1e6 * F.huber_loss(error, torch.zeros_like(error), delta=0.005)
 
 
-def losses_from_outputs(outputs, labels):
+def mean_or_zero(values):
+    """남은 표본이 없으면 기울기를 연결한 채 0을 반환한다."""
+    return values.mean() if values.numel() else values.sum()
+
+
+def losses_from_outputs(outputs, labels, *, keep_mag=None):
     """보정 gyro의 1·2초 비중첩 증분 손실과 Mag 잔차의 축별 Gaussian NLL."""
     q = labels["q"]
     batch, seconds = outputs.mag.shape[:2]
@@ -59,9 +64,11 @@ def losses_from_outputs(outputs, labels):
         lg = lg + 0.5 * _increment_loss(truth, predicted)
 
     residual_target = labels["mag"] - outputs.affine
-    log_var = outputs.log_variance
-    lm = ((residual_target - outputs.mu).square() * torch.exp(-log_var)
-          + log_var + 1e-4 * log_var.square()).mean()
+    mu, log_var = outputs.mu, outputs.log_variance
+    if keep_mag is not None:
+        residual_target, mu, log_var = residual_target[keep_mag], mu[keep_mag], log_var[keep_mag]
+    lm = mean_or_zero((residual_target - mu).square() * torch.exp(-log_var)
+                      + log_var + 1e-4 * log_var.square())
     return lg, lm
 
 
@@ -70,13 +77,15 @@ def sensor_losses(sensor, inputs, labels):
     return losses_from_outputs(sensor_outputs(sensor, inputs, return_hidden=False), labels)
 
 
-def direction_loss(corrected, truth):
+def direction_loss(corrected, truth, *, keep_mag=None):
     """자기장 벡터 사이 각도의 평균 제곱을 rad²로 계산한다."""
+    if keep_mag is not None:
+        corrected, truth = corrected[keep_mag], truth[keep_mag]
     cross = torch.linalg.vector_norm(torch.linalg.cross(corrected, truth, dim=-1), dim=-1)
     dot = (corrected * truth).sum(dim=-1)
     # 영벡터의 atan2(0, 0)은 값과 기울기를 모두 0으로 둔다.
     dot = torch.where((cross == 0) & (dot == 0), torch.ones_like(dot), dot)
-    return torch.atan2(cross, dot).square().mean()
+    return mean_or_zero(torch.atan2(cross, dot).square())
 
 
 def _loss_terms(outputs, labels, mag_nn):

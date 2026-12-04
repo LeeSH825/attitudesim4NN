@@ -4,7 +4,8 @@ import numpy as np
 import torch
 
 from .data import make_batch
-from .sensors import SensorOutputs, check_loss_scales, clip_gradients, direction_loss, losses_from_outputs, sensor_outputs
+from .sensors import (SensorOutputs, check_loss_scales, clip_gradients, direction_loss,
+                      losses_from_outputs, mean_or_zero, sensor_outputs)
 
 if "." in __package__:
     from ..filters.acquisition import RAW60_SECONDS
@@ -71,9 +72,11 @@ def _advance(gain, state, inputs, outputs, labels=None, *, trace=False):
                 outputs=outputs, labels=labels, trace=trace)
 
 
-def _attitude_loss(posterior, truth):
+def _attitude_loss(posterior, truth, *, keep_mag=None):
+    if keep_mag is not None:
+        posterior, truth = posterior[keep_mag], truth[keep_mag]
     error = qlog(qmul(qconj(posterior), truth))
-    return error.square().sum(dim=-1).mean()
+    return mean_or_zero(error.square().sum(dim=-1))
 
 
 def _step(optimizer, parameters, objective):
@@ -86,7 +89,7 @@ def _step(optimizer, parameters, objective):
 
 
 def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, joint, warmup, scales,
-                *, mag_nn="legacy"):
+                *, mag_nn="legacy", mag_disturbance_mask=None):
     """한 round의 (갱신한 모델로 재계산한 SplitState, 단계별 학습 기록)을 반환한다."""
     opt_gain, opt_sensor = optimizers
     if joint and (sensor is None or opt_sensor is None):
@@ -103,6 +106,13 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
     check_loss_scales(scales, mag_nn)
     s0, s1, s2 = scales[:3]
     update_sensor = joint and round_index >= warmup
+    keep_mag = None
+    if update_sensor and mag_disturbance_mask is not None:
+        if mag_disturbance_mask.dtype != torch.bool or mag_disturbance_mask.shape != inputs["m"].shape[:2]:
+            raise ValueError("자력계 교란 마스크에는 창과 측정 초에 맞는 불리언 배열이 필요합니다.")
+        excluded_mag_seconds = mag_disturbance_mask.sum().item()
+        if excluded_mag_seconds:
+            keep_mag = ~mag_disturbance_mask
     gain.eval().requires_grad_(False)
     if sensor is not None:
         sensor.eval().requires_grad_(update_sensor)
@@ -133,17 +143,19 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
         opt_gain.zero_grad(set_to_none=True)
         opt_sensor.zero_grad(set_to_none=True)
         _, posterior = _advance(gain, initial, inputs, sensor_graph, labels)
-        att = _attitude_loss(posterior, labels["q"][:, 1:])
-        lg, lm = losses_from_outputs(sensor_graph, labels)
+        att = _attitude_loss(posterior, labels["q"][:, 1:], keep_mag=keep_mag)
+        lg, lm = losses_from_outputs(sensor_graph, labels, keep_mag=keep_mag)
         objective = att / s0 + 0.1 * lg / s1 + 0.1 * lm / s2
         if len(scales) == 4:
-            ld = direction_loss(sensor_graph.mag, labels["mag"])
+            ld = direction_loss(sensor_graph.mag, labels["mag"], keep_mag=keep_mag)
             objective = objective + 0.1 * ld / scales[3]
         norm, coef = _step(opt_sensor, sensor.parameters(), objective)
         records.append(dict(phase="sensor", att=att.item(), lg=lg.item(), lm=lm.item(),
                             objective=objective.item(), gradient_norm=norm, clip=coef))
         if len(scales) == 4:
             records[-1]["ld"] = ld.item()
+        if mag_disturbance_mask is not None:
+            records[-1]["excluded_mag_seconds"] = excluded_mag_seconds
         del outputs, sensor_graph
         with torch.no_grad():
             outputs = _sensor_outputs(gain, sensor, inputs)

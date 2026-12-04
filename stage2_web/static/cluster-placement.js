@@ -252,7 +252,9 @@ window.ClusterPlacement = (() => {
           const counts = preview?.method_counts || window.Stage9Training.filterCounts(group.methods, group.filter_variants);
           const count = preview?.filter_count ?? Object.values(counts).reduce((a, b) => a + b, 0);
           const detail = Object.entries(counts).map(([m, n]) => m.toUpperCase() + " " + n).join(" + ");
-          const name = group.name || window.Stage9Training.optionLabel(group, true, showSensors);
+          const name = group.name
+            ? [group.name, window.Stage9Training.disturbanceLabel(group)].filter(Boolean).join(" · ")
+            : window.Stage9Training.optionLabel(group, true, showSensors);
           list.append(element("li", `${name} · 필터 학습 ${count}개` + (detail ? " · " + detail : "")));
         }
         dialog.append(list);

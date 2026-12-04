@@ -33,7 +33,8 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       localEvaluations.push(payload); data = {id:"evaluated", status:"running"};
     } else if (url === "/api/stage9") data = {sources:[source], jobs:[]};
     else if (url === "/api/stage9/options") data = {defaults:{
-      gyro_nn:"legacy", mag_nn:"legacy", seed:11, feature_sources:null, feature_control:"none", feature_norm:"legacy", injection:"film"}};
+      gyro_nn:"legacy", mag_nn:"legacy", mag_disturbance_loss:"include", seed:11,
+      feature_sources:null, feature_control:"none", feature_norm:"legacy", injection:"film"}};
     else if (url === "/api/stage9/sources") data = {sources:[source]};
     else if (url === "/api/stage9/source") data = source;
     else if (url === "/api/stage9/jobs" && payload) {
@@ -234,6 +235,19 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.equal(singles[2].seed, 12);
   assert.equal(singles[2].gyro_nn, "affine");
   assert.equal(singles[2].pretrained_sha256, old.checkpoint_sha256);
+  const lossOption = input("mag_disturbance_loss");
+  assert.equal(await lossOption.inputValue(), "include");
+  assert.match(await form.locator('[data-role="disturbance-hint"]').innerText(), /이득망 학습에는 모든 초/);
+  await lossOption.selectOption("exclude");
+  await sendSingle();
+  assert.deepEqual(singles.at(-1), {...singles[2], mag_disturbance_loss:"exclude"});
+  assert.match(await page.locator('#fw-training [name="job"] option:checked').innerText(), /자력계 교란 초 제외/);
+  await input("mode").selectOption("frozen");
+  assert(await lossOption.isDisabled());
+  await sendSingle();
+  assert(!("mag_disturbance_loss" in singles.at(-1)));
+  await input("mode").selectOption("joint");
+  await lossOption.selectOption("include");
   const injections = ["film", "shift", "gain_scale", "attention"];
   assert.deepEqual(await input("injection").locator("option").allTextContents(),
     ["FiLM: 배율과 이동 (기존)", "이동만", "이득 배율", "어텐션: 최근 32초 특징", "이득 배율 0–1(sigmoid)"]);
@@ -446,6 +460,19 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     && r.request().method() === "POST"), start.click()]);
   assert.deepEqual(postedGroups.at(-1).filter_variants, [magGate]);
   assert.deepEqual(expanded.at(-1), postedGroups.at(-1));
+  await openGroup();
+  await page.locator("#ft-none").click();
+  await method("c4").check();
+  const lossChoices = page.locator("#ft-mag_disturbance_loss");
+  assert(await lossChoices.isDisabled());
+  await method("c6").check();
+  await lossChoices.locator('[value="include"]').uncheck();
+  await lossChoices.locator('[value="exclude"]').check();
+  assert(await page.locator("#ft-form p.hint").filter({hasText:"연계 기법(C6, C7)에만 적용"}).isVisible());
+  await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/stage9/groups"
+    && r.request().method() === "POST"), start.click()]);
+  assert.deepEqual(postedGroups.at(-1).methods, ["c4","c6"]);
+  assert.equal(postedGroups.at(-1).mag_disturbance_loss, "exclude");
   await openGroup();
   await seeds.fill("11, 12, 13");
   await page.locator("#ft-none").click();

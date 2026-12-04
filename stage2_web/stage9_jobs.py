@@ -17,7 +17,7 @@ from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import (
-    FEATURE_FIELDS, FIELDS, GYRO_MODES, MAG_MODES, canonical_feature_sources, diagnostic_reason,
+    FEATURE_FIELDS, FIELDS, GYRO_MODES, MAG_DISTURBANCE_LOSSES, MAG_MODES, canonical_feature_sources, diagnostic_reason,
     nondefault_options, option_fields, resolve_options, validate_feature_options,
 )
 
@@ -51,7 +51,7 @@ def _integer(params, key, minimum):
 
 
 def validate_mode_options(options, *, mode, features):
-    values = validate_feature_options(options, features=features)
+    values = validate_feature_options(options, features=features, joint=mode == "joint")
     if mode == "raw" and any(values[k] != FIELDS[k][0] for k in ("gyro_nn", "mag_nn")):
         raise ValueError("원시 센서 기법에는 자이로·자력계 보정 옵션을 적용할 수 없습니다.")
 
@@ -59,7 +59,8 @@ def validate_mode_options(options, *, mode, features):
 def validate_group_options(options, methods):
     features = any(m["features"] for m in GROUP_METHODS if m["id"] in methods)
     raw_only = bool(methods) and all(method == "c3" for method in methods)
-    validate_mode_options(options, mode="raw" if raw_only else "frozen", features=features)
+    mode = "joint" if "c6" in methods or "c7" in methods else "raw" if raw_only else "frozen"
+    validate_mode_options(options, mode=mode, features=features)
 
 
 def _web_options(options, *, features, mode="frozen"):
@@ -215,6 +216,15 @@ def expand_group_payload(payload):
     if not _evaluate_valid(payload) and "evaluate_valid" in payload:
         payload = {k: v for k, v in payload.items() if k != "evaluate_valid"}
     methods = _group_methods(payload) if "methods" in payload else []
+    if "mag_disturbance_loss" in payload:
+        loss = payload["mag_disturbance_loss"]
+        values = loss if isinstance(loss, list) else [loss]
+        if not values or any(v not in MAG_DISTURBANCE_LOSSES for v in values) or len(set(values)) != len(values):
+            raise ValueError("mag_disturbance_loss에는 include 또는 exclude를 중복 없이 선택하세요.")
+        if values == ["include"] or not {"c6", "c7"}.intersection(methods):
+            payload = {k: v for k, v in payload.items() if k != "mag_disturbance_loss"}
+        elif len(values) == 1:
+            payload = dict(payload, mag_disturbance_loss=values[0])
     variants = group_filter_variants(payload, methods)
     if "filter_variants" in payload:
         payload = {k: v for k, v in payload.items() if k != "filter_variants"}
@@ -227,7 +237,7 @@ def expand_group_payload(payload):
         validate_group_options(options, methods)
         return [payload]
     choices = {}
-    orders = {"gyro_nn": GYRO_MODES, "mag_nn": MAG_MODES}
+    orders = {"gyro_nn": GYRO_MODES, "mag_nn": MAG_MODES, "mag_disturbance_loss": MAG_DISTURBANCE_LOSSES}
     count = 1
     for key, value in fields.items():
         values = value if key in axes else [value]
@@ -254,7 +264,7 @@ def expand_group_payload(payload):
     for selection in product(*choices.values()):
         options = resolve_options(dict(zip(choices, selection)))
         validate_group_options(options, methods)
-        fields_text = [f"{labels.get(k, k)} {options[k]}" for k in dict.fromkeys([*labels, *options])]
+        fields_text = [f"{label} {options[k]}" for k, label in labels.items()]
         suffix = " · " + " · ".join(fields_text)
         title = (name[:max(0, 100 - len(suffix))] + suffix)[:100]
         sparse = nondefault_options(options)
@@ -293,6 +303,8 @@ def _group_plan(payload, source):
     methods = _group_methods(payload)
     variants = group_filter_variants(payload, methods)
     options = nondefault_options(option_fields(payload))
+    if not {"c6", "c7"}.intersection(methods):
+        options.pop("mag_disturbance_loss", None)
     validate_group_options(options, methods)
     name = payload.get("name", "")
     if not isinstance(name, str) or len(name) > 100:
@@ -309,12 +321,17 @@ def _group_plan(payload, source):
         if tag not in methods and not shared_sensor:
             continue
         applied = {k: v for k, v in options.items() if mode != "raw" or k == "seed"}
+        if mode != "joint":
+            applied.pop("mag_disturbance_loss", None)
         for variant in variants if method["features"] else [{}]:
             suffix = f" · {label}"
+            if applied.get("mag_disturbance_loss") == "exclude":
+                suffix += " · 자력계 교란 초 제외"
             if variant:
                 suffix += " · " + _variant_label(variant)
+            child_name = (name[:max(0, 100 - len(suffix))] + suffix)[:100]
             params = _settings({**common, **applied, **variant, "mode": mode, "features": method["features"],
-                                "name": name[:100 - len(suffix)] + suffix}, source, auto_warmup=True)
+                                "name": child_name}, source, auto_warmup=True)
             job = _job(params, source)
             job.update(group_id=key, method=tag, dependency_only=tag not in methods,
                        depends_on=parent if mode in ("joint", "frozen") else None)

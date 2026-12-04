@@ -47,7 +47,7 @@ window.FilterTrainingGroups = (() => {
       const [data] = await Promise.all([api(root), window.Stage9Training.loadOptionDefaults()]);
       if (v !== visit) return;
       el("saved").replaceChildren(new Option("새 학습", ""), ...data.groups.map(group =>
-        new Option([group.name, statusLabel[group.status], new Date(group.created_at).toLocaleString("ko-KR")]
+        new Option([group.name, window.Stage9Training.disturbanceLabel(group.options), statusLabel[group.status], new Date(group.created_at).toLocaleString("ko-KR")]
           .filter(Boolean).join(" · "), group.id)));
       if (viewing) el("saved").value = id;
       el("saved").disabled = false;
@@ -83,11 +83,11 @@ window.FilterTrainingGroups = (() => {
   async function builder(v, methods, sources, mode, id) {
     const {calibration, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
       sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, magGateHints,
-      batchRollError} = window.Stage9Training;
+      batchRollError, calibrationDefaults, disturbanceHint} = window.Stage9Training;
     const calibrationFields = Object.entries(calibration).map(([key, spec]) =>
       `<fieldset id="ft-${key}" class="ft-calibration"><legend>${spec.label}</legend>
         ${Object.entries(spec.choices).map(([value, label]) => `<label class="exp-choice">
-          <input type="checkbox" name="${key}" value="${value}" ${value === "legacy" ? "checked" : ""}><span>${label}</span></label>`).join("")}</fieldset>`).join("");
+          <input type="checkbox" name="${key}" value="${value}" ${value === calibrationDefaults[key] ? "checked" : ""}><span>${label}</span></label>`).join("")}</fieldset>`).join("");
     el("content").innerHTML = `<form id="ft-form"><section class="card dc-card exp-section">
       <h2>공통 학습 설정</h2><div class="exp-fields">
         <label class="field"><span>학습 데이터 · 고정 분할</span><select id="ft-source" required></select></label>
@@ -98,6 +98,7 @@ window.FilterTrainingGroups = (() => {
         <label class="field"><span>난수 시드</span><input id="ft-seed" value="${defaultSeed}" required
           aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
       <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에는 시드만 적용됩니다.</p>
+      <p class="hint">${disturbanceHint} 묶음에서는 연계 기법(C6, C7)에만 적용합니다.</p>
       <h3>필터 조합</h3>
       <p class="hint">전달 특징·대조군·정규화·전달 방식은 같은 묶음 안의 FiLM 기법(C5, C7) 학습으로 들어가며 공통 센서를 함께 씁니다.</p>
       <div id="ft-feature-rows"></div>
@@ -171,9 +172,10 @@ window.FilterTrainingGroups = (() => {
     function combination(chosen) {
       const sensor = chosen.some(key => key !== "c3");
       const selected = {};
-      for (const key of Object.keys(calibration)) {
-        el(key).disabled = !sensor;
-        selected[key] = sensor ? Array.from(el(key).querySelectorAll(":checked"), node => node.value) : ["legacy"];
+      for (const [key, spec] of Object.entries(calibration)) {
+        const enabled = spec.jointOnly ? chosen.includes("c6") || chosen.includes("c7") : sensor;
+        el(key).disabled = !enabled;
+        selected[key] = enabled ? checked(el(key)) : [calibrationDefaults[key]];
       }
       const tokens = el("seed").value.split(",").map(value => value.trim());
       const seeds = tokens.map(Number);
@@ -183,18 +185,20 @@ window.FilterTrainingGroups = (() => {
       if (tokens.some((token, i) => !/^\d+$/.test(token) || !validSeed(seeds[i])))
         error = `난수 시드를 ${seedRange}로 적고 쉼표로 구분하세요.`;
       else if (new Set(seeds).size !== seeds.length) error = "난수 시드 목록에 같은 값이 있습니다.";
+      else if (!selected.mag_disturbance_loss.length) error = "자력계 교란 초 처리 방식을 하나 이상 선택하세요.";
       else if (!count) error = "자이로와 자력계 보정 NN을 하나 이상 선택하세요.";
       else if (count > 64) error = "한 번에 만들 수 있는 묶음은 최대 64개입니다.";
       const options = {};
       for (const [key, values] of Object.entries(selected)) {
         if (values.length > 1) options[key] = values;
-        else if (values[0] !== (key === "seed" ? defaultSeed : "legacy")) options[key] = values[0];
+        else if (values[0] !== (key === "seed" ? defaultSeed : calibrationDefaults[key])) options[key] = values[0];
       }
       const filters = filterCombinations(chosen);
       if (filters.nondefault) options.filter_variants = filters.variants;
       el("affine-note").hidden = !(selected.gyro_nn.includes("affine") && chosen.some(filmMethod));
       el("diagnostic-note").hidden = !filters.variants.some(diagnostic);
-      const label = `묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length}`;
+      const lossCount = selected.mag_disturbance_loss.length > 1 ? ` × 교란 초 처리 ${selected.mag_disturbance_loss.length}` : "";
+      const label = `묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length}${lossCount}`;
       return {count, error:error || filters.error, options, label:label + " · " + filters.label};
     }
     function update() {
@@ -335,7 +339,7 @@ window.FilterTrainingGroups = (() => {
           const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";
           const label = window.Stage9Training.filmMethod(job.method)
             ? method + " · " + window.Stage9Training.variantLabel(job.request) : method;
-          return `<tr><th scope="row">${esc(label)}</th><td>${esc(state)}</td>
+          return `<tr><th scope="row">${esc([label, window.Stage9Training.disturbanceLabel(job.request)].filter(Boolean).join(" · "))}</th><td>${esc(state)}</td>
             <td>${esc(notes.join(" · ") || "—")}</td></tr>`;
         }).join("");
         const models = jobs.map(job => window.ModelEvaluation.forJob(job, job.name || labels.get(job.method) || job.method));
