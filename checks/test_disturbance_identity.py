@@ -165,6 +165,9 @@ class WriterIdentity(unittest.TestCase):
         output.mkdir()
         env = {**os.environ, "TEMP": str(tmp), "TMP": str(tmp), "TMPDIR": str(tmp),
                "PYTHONPATH": "", "ORBIT_STUDIO_STATE_DIR": str(tmp / "state")}
+        # The probe keeps its scratch in its own tree. On hosted runners the guard would
+        # otherwise demand RUNNER_TEMP for these folders.
+        env.pop("RUNNER_ENVIRONMENT", None)
         script = ("import runpy,sys; from pathlib import Path; "
                   "runpy.run_path(sys.argv[1])['probe'](Path(sys.argv[2]), sys.argv[3])")
         result = subprocess.run([sys.executable, "-B", "-c", script, __file__, str(output), target],
