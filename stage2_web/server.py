@@ -201,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ClientError(400, "TLE 서버 주소 설정 형식을 확인하세요.")
                 return self._json(200, set_tle_server(body["server_url"]))
         if path.startswith("/api/filter/"):
-            if path == "/api/filter/run" and self.command == "POST" and self.storage:
+            if path in ("/api/filter/run", "/api/filter/internals") and self.command == "POST" and self.storage:
                 with self.server.storage_lock:
                     if self.server.restarting:
                         raise ClientError(409, "앱이 다시 시작되는 중입니다.")
@@ -337,6 +337,10 @@ class Handler(BaseHTTPRequestHandler):
     @contextmanager
     def _submitting(self):
         label = None
+        path = unquote(urlsplit(self.path).path)
+        if (self.storage and self.command in ("GET", "HEAD") and path.startswith("/api/experiments/")
+                and path.endswith("/internals")):
+            label = "필터 내부 값 계산"
         if self.storage and self.command == "DELETE":
             parts = urlsplit(self.path).path.split("/")
             if len(parts) == 4 and parts[:3] == ["", "api", "batches"] and IDENTIFIER.fullmatch(parts[3]):
@@ -511,7 +515,11 @@ class Handler(BaseHTTPRequestHandler):
         experiment_id = parts[2]
         action = parts[3] if len(parts) == 4 else None
         if self.command == "DELETE" and action is None:
-            return self._json(200, manager.delete(experiment_id))
+            from .filter_internals import delete_internals
+            with manager.lock:
+                delete_internals(self.store, experiment_id)
+                removed = manager.delete(experiment_id)
+            return self._json(200, removed)
         if self.command == "POST" and action in ("pause", "resume", "retry"):
             return self._json(200, manager.transition(experiment_id, action))
         if not read:
@@ -519,13 +527,20 @@ class Handler(BaseHTTPRequestHandler):
         experiment = manager.get(experiment_id)
         if action is None:
             return self._json(200, experiment)
-        if action in ("truth", "trace", "gyro", "mag"):
+        if action in ("truth", "trace", "gyro", "mag", "internals"):
             dataset_id = params.get("dataset_id", "")
             window = params.get("window_id", "")
             if not dataset_id or not window.isdecimal():
                 raise ValueError("저장된 데이터셋과 시간창 번호를 선택하세요.")
             if action == "truth":
                 return self._json(200, window_truth(self.store, experiment, dataset_id, int(window)))
+            if action == "internals":
+                from .filter_internals import experiment_internals
+                hidden = params.get("hidden", "false")
+                if not params.get("condition_id") or hidden not in ("true", "false"):
+                    raise ValueError("실험 조건과 은닉 상태 표시 여부를 확인하세요.")
+                return self._json(200, experiment_internals(manager, experiment_id, dataset_id, int(window),
+                                                            params["condition_id"], hidden=hidden == "true"))
             if action == "mag":
                 condition_id = params.get("condition_id")
                 if condition_id is None:
@@ -567,10 +582,20 @@ class Handler(BaseHTTPRequestHandler):
     def _stage9_request(self, path, query):
         manager = self.store.training
         read = self.command in ("GET", "HEAD")
+        if read and path.startswith("/api/stage9/runs/") and path.endswith("/curve"):
+            from .training_curves import MAX_POINTS, run_curve
+            identifier = path[len("/api/stage9/runs/"):-len("/curve")]
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=1)
+            points = params.get("max_points", [str(MAX_POINTS)])[0]
+            if params.keys() - {"max_points"} or not points.isdecimal():
+                raise ValueError("곡선의 최대 표본 수를 정수로 지정하세요.")
+            return self._json(200, run_curve(self.store, identifier, max_points=int(points)))
         if read and path == "/api/stage9/options":
             return self._json(200, {"defaults": {key: None if key == "start" else FIELDS[key][0] for key in WEB_FIELDS}})
         if read and path == "/api/stage9":
-            return self._json(200, {"sources": training_sources(self.store), "jobs": manager.list()})
+            from .training_curves import imported_curve_runs
+            return self._json(200, {"sources": training_sources(self.store), "jobs": manager.list(),
+                                    "imported_runs": imported_curve_runs(self.store)})
         if read and path == "/api/stage9/sources":
             return self._json(200, {"sources": training_sources(self.store)})
         if read and path == "/api/stage9/source":
@@ -654,11 +679,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ClientError(400, "저장된 창 번호를 선택하세요.")
                 params["window"] = int(params["window"])
             dataset_id = params.get("dataset")
-        elif self.command == "POST" and path == "/api/filter/run":
+        elif self.command == "POST" and path in ("/api/filter/run", "/api/filter/internals"):
             params = self._json_object()
-            metrics_only = params.pop("metrics_only", False)
-            if type(metrics_only) is not bool:
-                raise ClientError(400, "metrics_only에는 true 또는 false를 지정하세요.")
+            if path == "/api/filter/internals":
+                hidden = params.pop("hidden", False)
+                if type(hidden) is not bool:
+                    raise ClientError(400, "hidden에는 true 또는 false를 지정하세요.")
+            else:
+                metrics_only = params.pop("metrics_only", False)
+                if type(metrics_only) is not bool:
+                    raise ClientError(400, "metrics_only에는 true 또는 false를 지정하세요.")
             if type(params.get("window")) is not int:
                 raise ClientError(400, "저장된 창 번호를 선택하세요.")
             dataset_id = params.get("dataset")
@@ -701,6 +731,9 @@ class Handler(BaseHTTPRequestHandler):
                         result = filter_settings(manifest, config=config)
                         if "profile" in params and not config.calibrated and not result["available"]:
                             raise ValueError(result["unavailable_reason"])
+                    elif path == "/api/filter/internals":
+                        from .filter_internals import workbench_internals
+                        result = workbench_internals(folder, manifest, config, hidden=hidden, store=self.store)
                     else:
                         result = analyze_window(folder, manifest, config=config, metrics_only=metrics_only)
                 if collection is not None:

@@ -242,7 +242,7 @@ function drawTimeTicks(ctx, x, xx, width, bottom, clock, style) {
   const ticks = indices.map((index) => {
     const stamp = formatMissionTime(clock.epochMs, x[index], clock.mode);
     const [date, time] = stamp ? stamp.split(" ") : [];
-    const label = time
+    const label = clock.formatX ? clock.formatX(x[index]) : time
       ? time + (width >= 300 ? " " + zone : "")
       : x[index].toLocaleString("ko-KR", { maximumFractionDigits: digits }) + " s";
     const position = xx(x[index]);
@@ -315,7 +315,7 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
   if (!leftRange && !rightRange) return;
   const bounds = {
     l: 60,
-    r: w - (rightRange ? 60 : 13),
+    r: w - (rightRange || clock.reserveRightAxis ? 60 : 13),
     t: rightRange && clock.rightAxisLabel ? 24 : 15,
     b: h - (formatMissionTime(clock.epochMs, minT, clock.mode) ? 39 : 26),
   };
@@ -334,6 +334,7 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
   }
   function tickLabel(range, fraction) {
     const span = range[1] - range[0], value = range[0] + span * fraction;
+    if (clock.formatY) return clock.formatY(value);
     const digits = Math.max(span < 0.01 ? 5 : span < 1 ? 3 : 1, Math.ceil(-Math.log10(span / 3)));
     return digits <= 12 ? value.toFixed(digits) : String(value);
   }
@@ -360,10 +361,46 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
   ctx.beginPath();
   ctx.rect(bounds.l, bounds.t, bounds.r - bounds.l, bounds.b - bounds.t);
   ctx.clip();
-  for (const { key, color, times, wrap, axis, dashed = false } of series) {
+  for (const {key, fillTo, color, times} of series) {
+    if (!fillTo || !leftRange) continue;
+    const upper = preview[key], lower = preview[fillTo];
+    ctx.fillStyle = color;
+    ctx.globalAlpha = 0.15;
+    for (let i = 1; i < times.length; i++) {
+      if (![upper[i-1], upper[i], lower[i-1], lower[i]].every(Number.isFinite)) continue;
+      ctx.beginPath();
+      ctx.moveTo(xx(times[i-1]), yy(upper[i-1], leftRange));
+      ctx.lineTo(xx(times[i]), yy(upper[i], leftRange));
+      ctx.lineTo(xx(times[i]), yy(lower[i], leftRange));
+      ctx.lineTo(xx(times[i-1]), yy(lower[i-1], leftRange));
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+  if (Number.isFinite(clock.selectedX)) {
+    ctx.strokeStyle = style.getPropertyValue("--plot-violet");
+    ctx.setLineDash([6, 3]);
+    ctx.beginPath();
+    ctx.moveTo(xx(clock.selectedX), bounds.t);
+    ctx.lineTo(xx(clock.selectedX), bounds.b);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  for (const { key, color, times, wrap, axis, dashed = false, points = false } of series) {
     const values = preview[key];
     const range = axis === "right" ? rightRange : leftRange;
     if (!values || !range) continue;
+    if (points) {
+      ctx.fillStyle = color;
+      values.forEach((value, index) => {
+        if (!Number.isFinite(value)) return;
+        ctx.beginPath();
+        ctx.arc(xx(times[index]), yy(value, range), 3, 0, 2 * Math.PI);
+        ctx.fill();
+      });
+      continue;
+    }
     if (dashed) ctx.setLineDash([6, 4]);
     ctx.beginPath();
     values.forEach((value, index) => {

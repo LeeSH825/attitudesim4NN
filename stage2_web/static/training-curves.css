@@ -1,0 +1,19 @@
+.curve-overlay { --curve-lightness: 35%; }
+:root[data-theme="dark"] .curve-overlay { --curve-lightness: 70%; }
+.curve-panels { --curve-direction: #a43868; }
+:root[data-theme="dark"] .curve-panels { --curve-direction: #ff91be; }
+.curve-controls, .curve-legend { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem 1rem; }
+.curve-controls { margin: 1rem 0; }
+.curve-controls label, .curve-legend span { display: inline-flex; align-items: center; gap: .35rem; }
+.curve-panel { min-width: 0; margin: 1rem 0; }
+.curve-panel h4 { margin: 0 0 .4rem; }
+.curve-legend, .curve-axis { font-size: .82rem; color: var(--plot-axis); }
+.curve-legend i { width: 1.3rem; border-top: 2px solid; }
+.curve-legend .dashed, .curve-legend .selected { border-top-style: dashed; }
+.curve-legend .selected { color: var(--plot-violet); }
+.curve-legend .band { border-width: 6px; opacity: .45; }
+.curve-legend .point { width: .45rem; height: .45rem; background: currentColor; border: 0; border-radius: 50%; }
+.curve-panel canvas { width: 100%; height: 180px; display: block; cursor: crosshair; touch-action: pan-y; }
+.curve-panel canvas[hidden] { display: none; }
+.curve-axis { text-align: center; }
+.curve-readout { min-height: 1.4em; }

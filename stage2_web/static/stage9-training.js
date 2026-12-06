@@ -258,6 +258,7 @@ window.Stage9Training = (() => {
         <div class="dc-actions"><button type="button" class="button secondary" data-action="refresh">목록 새로고침</button>
         <button type="button" class="button secondary" data-action="cancel" hidden>학습 중단</button></div>
         <p role="status" class="hint" data-role="progress"></p><div class="dc-actions" data-role="evaluation-actions"></div>
+        <div data-role="curve"></div><button type="button" class="button secondary" data-action="import-curve" hidden>곡선만 가져오기</button>
       </div></details>`;
     const q = selector => host.querySelector(selector);
     const form = q("form"), box = q(".s9-box"), submit = q('[type="submit"]');
@@ -268,7 +269,8 @@ window.Stage9Training = (() => {
     const setField = (key, show) => { q(`[data-field="${key}"]`).hidden = !show; input(key).disabled = !show; };
     input("seed").max = maxSeed;
     let info, timer, generation = 0, jobRequest = 0, reloadRequest = 0, stopped = false, sending = false;
-    let sources = [], jobs = [], loaded = false;
+    let sources = [], jobs = [], imported = [], loaded = false;
+    let curveRun, curveRequest = 0;
     const notified = new Set();
     const active = () => !stopped && host.isConnected && box.open && host.getClientRects().length > 0;
     const notice = msg => { role("notice").textContent = msg; };
@@ -369,12 +371,40 @@ window.Stage9Training = (() => {
         reusable(previousWeights, digest); state();
       } catch (e) { if (seq === generation && !stopped) role("source").textContent = e.message; }
     }
+    async function showCurve(id, seq, pending = false) {
+      if (!id || stopped || seq !== jobRequest) return;
+      const request = ++curveRequest;
+      const host = role("curve");
+      if (curveRun !== id) host.textContent = "학습 곡선을 읽고 있습니다.";
+      curveRun = id;
+      try {
+        const curve = await window.TrainingCurves.load(id);
+        if (stopped || seq !== jobRequest || request !== curveRequest) return;
+        window.TrainingCurves.show(host, curve, id);
+        button("import-curve").hidden = !(curve.source === "imported" && curve.curve_available === false &&
+          imported.some(run => run.id === id && run.asset_id));
+      } catch (error) {
+        if (!stopped && seq === jobRequest && request === curveRequest)
+          host.textContent = pending && error.status === 404 ? "첫 학습 기록을 기다립니다." : error.message;
+      }
+    }
     async function inspect(notify = false) {
       clearTimeout(timer);
       const seq = ++jobRequest, id = input("job").value;
       button("cancel").hidden = true;
+      button("import-curve").hidden = true;
+      if (input("job").dataset.view !== id) {
+        input("job").dataset.view = id;
+        curveRun = null;
+        role("curve").replaceChildren();
+      }
       role("evaluation-actions").replaceChildren();
       if (!id) { role("progress").textContent = "저장된 학습 기록이 없습니다."; return; }
+      if (imported.some(run => run.id === id)) {
+        role("progress").textContent = "노드에서 가져온 학습 실행";
+        await showCurve(id, seq);
+        return;
+      }
       try {
         const job = await api("/api/stage9/jobs/" + encodeURIComponent(id));
         if (job.evaluation?.node_id) await window.ModelEvaluation.loadNodeNames();
@@ -399,6 +429,8 @@ window.Stage9Training = (() => {
         button("cancel").hidden = !pending;
         button("cancel").dataset.job = evaluating && job.evaluation_job_id || job.id;
         button("cancel").textContent = evaluating ? "평가 중단" : "학습 중단";
+        if (job.run_id && job.kind !== "evaluate_model") await showCurve(job.run_id, seq, pending);
+        if (stopped || seq !== jobRequest) return;
         if (pending && active()) timer = setTimeout(() => inspect(true), 1800);
         if (job.status === "done" && notify && !notified.has(job.id)) {
           notified.add(job.id);
@@ -421,8 +453,10 @@ window.Stage9Training = (() => {
         if (all.includes(preferredKey)) input("source").value = preferredKey;
         else if (old || (follow && loaded)) unavailable(input("source"), "선택한 데이터가 없습니다 · 다시 선택");
         else if (all.includes("dataset:project-600s")) input("source").value = "dataset:project-600s";
-        input("job").replaceChildren(...jobs.map(j => new Option(jobLabel(j), j.id)));
-        if (jobs.some(j => j.id === job)) input("job").value = job;
+        imported = data.imported_runs || [];
+        input("job").replaceChildren(...jobs.map(j => new Option(jobLabel(j), j.id)),
+          ...imported.map(r => new Option((r.name || r.id) + " · 노드에서 가져옴", r.id)));
+        if (jobs.some(j => j.id === job) || imported.some(r => r.id === job)) input("job").value = job;
         loaded = true;
         await Promise.all([loadSource(), inspect(true)]);
       } catch(e) {
@@ -437,6 +471,22 @@ window.Stage9Training = (() => {
     input("job").onchange = () => inspect(true);
     button("follow").onclick = () => reload(true);
     button("refresh").onclick = () => reload();
+    button("import-curve").onclick = async () => {
+      const run = imported.find(r => r.id === input("job").value);
+      if (!run) return;
+      const seq = jobRequest, control = button("import-curve");
+      control.disabled = true;
+      try {
+        const {csrf} = await api("/api/cluster/session");
+        const result = await api("/api/cluster/import", {method:"POST",
+          headers:{"Content-Type":"application/json", "X-Orbit-CSRF":csrf},
+          body:JSON.stringify({kind:"training_result", asset_id:run.asset_id, curve_only:true})});
+        if (seq !== jobRequest || stopped) return;
+        if (result.curve_available) await inspect();
+        else role("progress").textContent = "원본 노드에 게시된 학습 곡선이 없습니다.";
+      } catch (error) { if (seq === jobRequest && !stopped) role("progress").textContent = error.message; }
+      finally { control.disabled = false; }
+    };
     button("cancel").onclick = async () => {
       try { await post("/api/stage9/jobs/" + encodeURIComponent(button("cancel").dataset.job) + "/cancel", {}); await inspect(); }
       catch(e) { notice(e.message); }

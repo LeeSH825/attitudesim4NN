@@ -104,7 +104,8 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     window.ClusterHelp = {mark(node, key) { node.dataset.helpKey = key; return node; },
       reading:() => false, refreshContents:(node, content) => node.replaceChildren(content)};
   });
-  if (mode !== "base") await page.addScriptTag({path:path.resolve(__dirname, "../stage2_web/static/model-evaluation.js")});
+  if (mode !== "base") for (const file of ["model-evaluation.js", "visuals.js", "training-curves.js"])
+    await page.addScriptTag({path:path.resolve(__dirname, "../stage2_web/static", file)});
   for (const file of ["stage9-training.js", "cluster-placement.js", "filter-training-groups.js", "cluster-jobs.js"]) {
     await page.addScriptTag({path:path.resolve(__dirname, staticDir, file)});
   }

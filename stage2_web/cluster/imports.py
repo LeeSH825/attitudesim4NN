@@ -15,6 +15,7 @@ import shutil
 import threading
 import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
+from urllib.parse import urlencode
 
 from . import artifacts, db
 from .errors import ClusterError
@@ -27,6 +28,7 @@ CREATE TABLE cluster_imports(asset_id TEXT PRIMARY KEY, kind TEXT NOT NULL, requ
 KINDS = ("collection", "training_result", "evaluation_result", "dataset")
 _SUFFIX = " · 가져옴"
 _evaluation_lock = threading.RLock()
+_COORDINATOR_OFFLINE = ("coordinator_unreachable", "coordinator_unavailable", "coordinator_reconnecting")
 
 
 def local_collection_id(asset_id):
@@ -195,7 +197,6 @@ def _evaluation(runtime, asset_id, root, info, deps):
 
 
 def _latest_evaluation(runtime, model):
-    from urllib.parse import urlencode
     query = dict(kind="evaluation_result", training_result=model, limit=200)
     choice, rank = None, None
     while True:
@@ -210,21 +211,103 @@ def _latest_evaluation(runtime, model):
         query["cursor"] = page["next_cursor"]
 
 
+def _curve_id(runtime, model):
+    # Two training jobs can publish identical model files but different training histories.
+    # Prefer the exact origin bound to the imported checkpoint by the verified cache.
+    origin = {}
+    try:
+        with runtime.cache.lease(model, "training_result") as (_, info, _):
+            origin = info["origin"]
+    except FileNotFoundError:
+        pass
+    query = dict(kind="training", asset=model, limit=200)
+    curves = set()
+    while True:
+        page = runtime.action("catalog", {"query": urlencode(query)})
+        for history in page["histories"]:
+            if history.get("result_asset_id") != model:
+                continue
+            aid = history.get("curve_asset_id")
+            if (history["origin_node_id"] == origin.get("node_id")
+                    and "web_stage9/" + history["local_run_id"] == origin.get("run_id")):
+                return aid
+            if aid:
+                curves.add(aid)
+        if not page.get("next_cursor"):
+            break
+        query["cursor"] = page["next_cursor"]
+    if len(curves) > 1:
+        raise ClusterError("source_mismatch", 409)
+    return next(iter(curves), None)
+
+
+def _curve_digest(data):
+    row = dict(path="curve.json", bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    manifest = artifacts.asset_manifest("training_curve", "orbit-studio-training-curve/1", [row])
+    return hashlib.sha256(manifest).hexdigest()
+
+
+def _import_curve(runtime, model):
+    from srcs.configs.paths import layout_for
+    from ..training_curves import parse_curve_asset
+    from .result_views import curve_file
+
+    path = layout_for(runtime.store).runs / local_run_id(model) / "curve.json"
+    if path.resolve() != path or not path.parent.is_dir():
+        raise ClusterError("import_failed", 409)
+    aid = _curve_id(runtime, model)
+    if not aid:
+        return False
+    if path.exists() and _curve_digest(path.read_bytes()) == aid:
+        return True
+    data = curve_file(runtime, aid)
+    if _curve_digest(data) != aid:
+        raise ClusterError("hash_mismatch", 409)
+    try:
+        parse_curve_asset(data)
+    except ValueError:
+        raise ClusterError("protocol_error", 409) from None
+    staging = path.with_name(".curve-" + uuid4().hex)
+    try:
+        staging.write_bytes(data)
+        staging.replace(path)
+    finally:
+        staging.unlink(missing_ok=True)
+    return True
+
+
 def bring(runtime, body):
+    if isinstance(body, dict) and "curve_only" in body:
+        if (set(body) != {"asset_id", "kind", "curve_only"} or body["curve_only"] is not True
+                or body["kind"] != "training_result" or not artifacts.is_digest(body["asset_id"])):
+            raise ClusterError("invalid_request")
+        model = body["asset_id"]
+        row = _row(runtime, model)
+        if not row or row["kind"] != "training_result" or row["local_id"] != local_run_id(model):
+            raise ClusterError("unknown_asset", 404)
+        return dict(state="imported", kind="training_result", local_id=row["local_id"],
+                    curve_available=_import_curve(runtime, model))
     result = _bring(runtime, body)
-    if (body["kind"] == "training_result" and result["state"] in ("local", "imported")
-            and runtime.agent.store.read().get("evaluation_version") == 1):
-        # A later import of an already present model picks up evaluations published since then.
+    if body["kind"] == "training_result" and result["state"] in ("local", "imported"):
+        # Cached files can still be imported when this node has no grant to read remote results.
+        state = runtime.agent.store.read()
         try:
-            evaluation = _latest_evaluation(runtime, body["asset_id"])
+            evaluation = (_latest_evaluation(runtime, body["asset_id"])
+                          if state.get("evaluation_version") == 1 else None)
         except ClusterError as exc:
-            if exc.reason not in ("coordinator_unreachable", "coordinator_unavailable", "coordinator_reconnecting"):
+            if exc.reason not in _COORDINATOR_OFFLINE:
                 raise
             return result
         if evaluation:
             other = _bring(runtime, {**body, "asset_id": evaluation, "kind": "evaluation_result"})
             if other["state"] not in ("local", "imported"):
                 return {**other, "kind": body["kind"]}
+        if result["state"] == "imported" and "read" in state.get("permissions", ()):
+            try:
+                _import_curve(runtime, body["asset_id"])
+            except ClusterError as exc:
+                if exc.reason not in _COORDINATOR_OFFLINE:
+                    raise
     return result
 
 

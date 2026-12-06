@@ -506,7 +506,7 @@ class Driver:
             curve = body.get_by_role("heading",name="학습 곡선 · " + lid, exact=True).locator("..")
             path = jid + "/result/" + lid + "/"
             self.result_part(page,curve,"VALID 곡선",path + "curve")
-            chart = curve.locator("svg").first
+            chart = curve.locator(".curve-panel canvas:visible").first
             expect(chart).to_be_visible()
             chart.scroll_into_view_if_needed()
             self.shot(page,"group-" + method + "-curve")
@@ -561,9 +561,9 @@ class Driver:
             self.result_part(page,body,"학습 설정",jid + "/result/config")
             expect(body.locator("pre")).to_contain_text("config")
             self.result_part(page,body,"VALID 곡선",jid + "/result/curve")
-            expect(body.locator("svg").first).to_be_visible()
+            expect(body.locator(".curve-panel canvas:visible").first).to_be_visible()
             label = "모델 다운로드"
-        body.locator("canvas" if kind == "generation" else "svg").first.scroll_into_view_if_needed()
+        body.locator("canvas:visible").first.scroll_into_view_if_needed()
         self.shot(page,kind + "-result-" + key)
         summary = page.get_by_role("heading",name="중앙 요약").locator("..")
         aid = summary.get_by_text(re.compile("^시도 ID · ")).inner_text().split(" · ")[1]

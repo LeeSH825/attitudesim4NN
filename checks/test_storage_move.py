@@ -117,6 +117,9 @@ class MoveTest(unittest.TestCase):
         state, old, dest = self.prepare()
         rt = state/"runtime"
         db = rt/"experiments.sqlite3"
+        cache = rt / "internals" / ("a" * 32) / "window.npz"
+        cache.parent.mkdir(parents=True)
+        cache.write_bytes(b"cached observations")
         target = self.base/"analysis"
         with closing(sqlite3.connect(db)) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -130,6 +133,8 @@ class MoveTest(unittest.TestCase):
                     move, "_backup", wraps=move._backup) as backup:
                 layout = manager.start()
             self.assertEqual(backup.call_count, 1)
+            self.assertEqual((target / cache.relative_to(rt)).read_bytes(), b"cached observations")
+            self.assertFalse(cache.exists())
             with closing(sqlite3.connect(layout.experiments)) as copied:
                 self.assertEqual(copied.execute("PRAGMA integrity_check").fetchone(), ("ok",))
                 self.assertEqual(copied.execute("SELECT value FROM evidence").fetchall(), [(73,)])

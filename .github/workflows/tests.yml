@@ -58,7 +58,7 @@ jobs:
       - run: python -B -m checks.stage0_ci batch-base
       - run: python -B -m unittest checks.test_batch_history checks.test_batch_delete checks.test_batch_web checks.test_batch_scale_history
       - run: python -B -m checks.stage0_ci base-copies
-      - run: python -B -m unittest checks.test_remote_eval_jobs checks.test_remote_eval_cluster checks.test_remote_eval_protocol
+      - run: python -B -m unittest checks.test_remote_eval_jobs checks.test_remote_eval_cluster checks.test_remote_eval_protocol checks.test_training_curves checks.test_filter_internals
       - run: python -B -m unittest checks.test_stage8_single_mode_logic
       - run: python -B -m unittest checks.test_stage5_training_logic checks.test_training_readiness
       - run: python -B -m checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41
@@ -202,6 +202,8 @@ jobs:
         run: python -B -m checks.stage0_ci support-data
       - run: |
           $env:ORBIT_STUDIO_BROWSER_PYTHON = (Get-Command python).Source
+          python -B -m unittest checks.test_training_curves_browser checks.test_filter_internals_browser
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ($IsLinux) { python -B -m unittest checks.test_batch_browser }
           else { python -B -m unittest checks.test_batch_browser checks.test_storage_browser checks.test_stage8_browser_e2e }
       - run: python -B -m unittest checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic

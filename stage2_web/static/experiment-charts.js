@@ -27,7 +27,9 @@ window.ExperimentCharts = (() => {
   const valueFormat = new Intl.NumberFormat("ko-KR",{maximumFractionDigits:7});
   let record, members, available, focusData, scenarioTraces, truthCache, observer;
   let generation = 0, loadTicket = 0, adding = false;
+  let internals;
   function leave() {
+    internals?.clear(); internals = null;
     generation++; loadTicket++;
     observer?.disconnect(); observer = null;
     focusData = null; scenarioTraces = []; truthCache = new Map(); adding = false;
@@ -89,7 +91,7 @@ window.ExperimentCharts = (() => {
           <tbody id="ec-values"></tbody></table></div>
         <div id="ec-error-block"><h3 id="ec-error-heading">자세 오차 (°)</h3>
           <canvas id="ec-error" class="exp-chart" role="img" aria-labelledby="ec-error-heading"></canvas>
-          <p id="ec-error-note" class="hint"></p></div></div></section>
+          <p id="ec-error-note" class="hint"></p></div><div id="ec-internals"></div></div></section>
       <section class="card dc-card exp-section"><h2>시나리오별 Truth 비교</h2>
         <p class="hint">추가한 시간창의 참자세를 비교합니다.</p>
         <div class="exp-fields"><label class="field"><span>자세 성분</span><select id="ec-truth-component"></select></label>
@@ -241,6 +243,7 @@ window.ExperimentCharts = (() => {
     el("window").replaceChildren(...(member()?.windows || []).map(w => option(`창 ${w.id} · ${w.start_s}–${w.end_s}초`,String(w.id))));
   }
   function selectionChanged() {
+    internals?.clear(); internals = null;
     loadTicket++;
     focusData = null;
     el("plots").hidden = true;
@@ -309,6 +312,13 @@ window.ExperimentCharts = (() => {
       resetScale();
       focusData.sampleTime = traces[0]?.data.time_s[0] ?? reference.time_s[0];
       focusData.sampled = [reference,...traces.map(t => t.data)].some(d => d.source_samples > d.time_s.length);
+      internals?.clear();
+      const valid = available.get(m.id + "/" + w.id);
+      const conditions = [...ids, ...record.conditions.map(c => c.id).filter(id => valid?.has(id) && !ids.includes(id))];
+      internals = FilterInternals.mount(el("internals"), conditions.map(id => ({
+        label: record.conditions.find(c => c.id === id).label,
+        load: hidden => api(endpoint("internals",m.id,w.id,id) + "&hidden=" + hidden),
+      })), seconds => selectTime(seconds, true), draw);
       el("plots").hidden = false;
       const kind = components[Number(el("component").value)][1];
       if (sensorType(kind)) loadSensor(kind);
@@ -550,7 +560,9 @@ window.ExperimentCharts = (() => {
     el("attitude").hidden = !display.length;
     focusData.cursorGrid = grid?.length ? grid : overlay?.times;
     focusData.truthGrid = matching?.times ?? overlay?.times;
-    const clock = {shadeUntil:record.common_start_s,xRange:focusData.xRange,cursorTime:focusData.sampleTime};
+    const clock = {shadeUntil:record.common_start_s,xRange:focusData.xRange,cursorTime:focusData.sampleTime,
+      reserveRightAxis:internals?.open};
+    internals?.sync(clock.xRange,clock.cursorTime);
     focusData.layouts = {
       attitude: plot(el("attitude"),plotted,{...clock,yRange:focusData.yRange,
         rightYRange:focusData.rightRange,rightAxisLabel:overlay?.axisLabel}),

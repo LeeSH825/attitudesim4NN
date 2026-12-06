@@ -13,6 +13,7 @@ window.FilterWorkbench = (() => {
   let settings = null;
   let charts = {};
   let chartTimes = null;
+  let internals, chartLayout, lastWindowRun;
   let rawInitial = "direct";
   let stage9Initial = "raw60";
   let stage9Runs = [];
@@ -193,6 +194,7 @@ window.FilterWorkbench = (() => {
             <input id="fw-sample" type="range" min="0" value="0" step="1">
             <output id="fw-time" for="fw-sample"></output></div>
           <dl class="trace-legend" id="fw-values"></dl>
+          <div id="fw-internals"></div>
         </div>
         <details class="run-settings"><summary>최종 필터 상태</summary>
           <dl class="fw-settings-list" id="fw-final"></dl></details>
@@ -273,6 +275,12 @@ window.FilterWorkbench = (() => {
     el("axis").addEventListener("change", () => { setSensorAxis(); drawChart(); });
     el("truth").addEventListener("change", drawChart);
     el("sample").addEventListener("input", drawChart);
+    el("canvas").addEventListener("click", event => {
+      if (!chartLayout) return;
+      const {left,right,minT,maxT} = chartLayout;
+      const offset = event.clientX - el("canvas").getBoundingClientRect().left - el("canvas").clientLeft;
+      selectSample(minT + Math.min(1, Math.max(0,(offset-left)/(right-left))) * (maxT-minT));
+    });
     new ResizeObserver(drawChart).observe(el("canvas"));
     window.addEventListener("themechange", drawChart);
     paintIcons(host);
@@ -389,6 +397,7 @@ window.FilterWorkbench = (() => {
   }
 
   function clearResult() {
+    internals?.clear(); internals = null; chartLayout = null;
     charts = {};
     chartTimes = null;
     el("results").hidden = true;
@@ -846,7 +855,7 @@ window.FilterWorkbench = (() => {
         body: JSON.stringify(payload),
       });
       if (ticket !== request) return;
-      renderResults(data);
+      renderResults(data, payload);
       finish("필터 실행을 완료했습니다.");
       if (!get("filter-workbench").hidden) el("results").scrollIntoView({ block: "start" });
     } catch (error) {
@@ -957,9 +966,20 @@ window.FilterWorkbench = (() => {
     }
   }
 
-  function renderResults({ settings: s, metrics: m, series: v, calibration }) {
+  function renderResults({ settings: s, metrics: m, series: v, calibration }, payload) {
     const model = s.stage9_run ? window.Stage9Training.methodLabel(s.stage9_run) : baselineText();
     el("selection").textContent = [selectedText("dataset"), selectedText("window"), model].join(" · ");
+    const signature = JSON.stringify(payload);
+    const windowKey = JSON.stringify([payload.dataset,payload.window]);
+    const current = {signature,windowKey, label:model + " · " + selectedText("initial"),
+      load:hidden => api("/api/filter/internals",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({...payload,hidden})})};
+    const choices = [current];
+    if (lastWindowRun?.windowKey === windowKey && lastWindowRun.signature !== signature) {
+      choices.push({...lastWindowRun,label:"직전 실행 · " + lastWindowRun.label});
+    }
+    lastWindowRun = current;
+    internals = FilterInternals.mount(el("internals"), choices, selectSample, drawChart);
     el("applied-settings").innerHTML = rows(selectionRows(s));
     el("metrics").innerHTML = rows([
       ["추적 자세 오차 RMS", number(m.tracking_rmse_deg) + " °"],
@@ -1124,12 +1144,26 @@ window.FilterWorkbench = (() => {
     drawChart();
   }
 
+  function selectSample(seconds) {
+    if (!chartTimes?.length) return;
+    let low = 0, high = chartTimes.length - 1;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (chartTimes[mid] < seconds) low = mid + 1;
+      else high = mid;
+    }
+    const nearest = low && seconds-chartTimes[low-1] < chartTimes[low]-seconds ? low-1 : low;
+    el("sample").value = nearest;
+    drawChart();
+  }
+
   function drawChart() {
     const c = charts[el("chart").value];
     if (!c || get("filter-workbench").hidden) return;
     const i = el("sample").valueAsNumber;
     const lines = el("truth").checked ? c.lines : c.lines.filter(l => !l.truth);
-    drawTrace(el("canvas"), c.data, lines, { sampleIndex: i });
+    chartLayout = drawTrace(el("canvas"), c.data, lines, { sampleIndex:i, reserveRightAxis:internals?.open });
+    internals?.sync([c.data.t_s[0],c.data.t_s.at(-1)],c.data.t_s[i]);
     const time = "창 시작 후 " + number(c.data.t_s[i]) + " s";
     el("time").value = time;
     const values = lines.filter(({ key }) => Number.isFinite(c.data[key][i]));

@@ -331,7 +331,40 @@ window.FilterTrainingGroups = (() => {
       <div class="exp-table-scroll"><table class="exp-table"><thead><tr><th scope="col">기법</th><th scope="col">상태</th>
         <th scope="col">학습 기록</th></tr></thead><tbody id="ft-jobs"></tbody></table></div>
       <div class="dc-actions ft-actions"><a class="button" id="ft-compare" hidden>이 필터로 실험 비교</a>
-        <span id="ft-evaluations"></span><button type="button" class="button secondary" id="ft-cancel" hidden>남은 학습 중단</button></div></section>`;
+        <span id="ft-evaluations"></span><button type="button" class="button secondary" id="ft-cancel" hidden>남은 학습 중단</button></div></section>
+      <details class="card dc-card exp-section" id="ft-curves" hidden><summary>학습 곡선</summary>
+        <p class="hint" id="ft-curve-status" role="status"></p><div id="ft-overlay"></div>
+        <label class="field"><span>자세히 볼 실행</span><select id="ft-curve-run"></select></label>
+        <div id="ft-curve-detail"></div></details>`;
+    const cached = new Map();
+    let curveJobs = [], curveTicket = 0;
+    function curveDetail() {
+      const id = el("curve-run").value, row = cached.get(id);
+      if (row?.data) window.TrainingCurves.show(el("curve-detail"), row.data, id);
+      else el("curve-detail").textContent = row?.error || "학습 곡선을 읽고 있습니다.";
+    }
+    async function refreshCurves() {
+      const n = ++curveTicket;
+      if (!el("curves").open || !curveJobs.length) return;
+      const rows = [];
+      el("curve-status").textContent = "학습 곡선을 읽고 있습니다.";
+      for (const job of curveJobs) {
+        let row = cached.get(job.run_id);
+        if (!row?.data || row.status !== job.status || ["queued","running"].includes(job.status)) {
+          try { row = {data:await window.TrainingCurves.load(job.run_id), status:job.status}; }
+          catch (e) { row = {error:e.message}; }
+          if (v !== visit || n !== curveTicket) return;
+          cached.set(job.run_id, row);
+        }
+        rows.push({label:job.label, data:row.data || {}, error:row.error});
+      }
+      if (v !== visit || n !== curveTicket) return;
+      window.TrainingCurves.overlay(el("overlay"), rows);
+      curveDetail();
+      el("curve-status").textContent = "";
+    }
+    el("curves").ontoggle = refreshCurves;
+    el("curve-run").onchange = curveDetail;
     async function refresh() {
       const n = ++ticket;
       clearTimeout(timer);
@@ -350,6 +383,7 @@ window.FilterTrainingGroups = (() => {
         const variants = group.filter_variants ? ` · 필터 조합 ${group.filter_variants.length}개` : "";
         el("scope").textContent = `${group.source.label} · ${group.profile} · ${group.source.window_s}초 창 · ${settings}${variants}`;
         el("progress").textContent = `선택한 학습 작업 ${requestedJobs.length}개 중 ${done}개 완료`;
+        curveJobs = [];
         el("jobs").innerHTML = jobs.map(job => {
           const p = job.progress || {}, r = job.result || {}, notes = [];
           if (p.round != null) notes.push(`이득 학습 ${p.round}/${job.request.rounds}라운드`);
@@ -366,9 +400,15 @@ window.FilterTrainingGroups = (() => {
           const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";
           const label = window.Stage9Training.filmMethod(job.method)
             ? method + " · " + window.Stage9Training.variantLabel(job.request) : method;
-          return `<tr><th scope="row">${esc([label, window.Stage9Training.sensorStartLabel(job.request, job.method !== "c3"), window.Stage9Training.disturbanceLabel(job.request)].filter(Boolean).join(" · "))}</th><td>${esc(state)}</td>
+          const condition = [label, window.Stage9Training.sensorStartLabel(job.request, job.method !== "c3"), window.Stage9Training.disturbanceLabel(job.request)].filter(Boolean).join(" · ");
+          if (job.run_id) curveJobs.push({run_id:job.run_id, status:job.status, label:condition});
+          return `<tr><th scope="row">${esc(condition)}</th><td>${esc(state)}</td>
             <td>${esc(notes.join(" · ") || "—")}</td></tr>`;
         }).join("");
+        const choice = el("curve-run").value;
+        el("curves").hidden = !curveJobs.length;
+        el("curve-run").replaceChildren(...curveJobs.map(j => new Option(j.label, j.run_id)));
+        if (curveJobs.some(j => j.run_id === choice)) el("curve-run").value = choice;
         const models = jobs.map(job => window.ModelEvaluation.forJob(job, job.name || labels.get(job.method) || job.method));
         for (const [i, row] of Array.from(el("jobs").rows).entries())
           window.ModelEvaluation.actions(row.cells[2], [models[i]], {refresh});
@@ -379,6 +419,8 @@ window.FilterTrainingGroups = (() => {
         if (!el("compare").hidden) el("experiments").href = el("compare").getAttribute("href");
         el("cancel").hidden = !pending;
         el("cancel").disabled = cancelling;
+        await refreshCurves();
+        if (v !== visit || n !== ticket) return;
         if ((pending || jobs.some(j => ["queued","running"].includes(j.evaluation?.state))) && !cancelling) timer = setTimeout(refresh, 2000);
       } catch (error) {
         if (v !== visit || n !== ticket) return;

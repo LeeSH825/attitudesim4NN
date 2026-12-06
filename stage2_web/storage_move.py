@@ -100,7 +100,7 @@ def make_items(before, after):
         for src, dst in zip(source_group, managed(after)[kind]):
             if src == dst or not os.path.lexists(src):
                 continue
-            role = "database" if kind == "analysis" else "files"
+            role = "database" if src == before.experiments else "files"
             rows.append((kind, src, dst, role))
             if role == "database":
                 for ext in SIDECARS:
@@ -170,8 +170,8 @@ def _allowed(item, before, after):
         return False
     for old, new in zip(managed(before)[kind], managed(after)[kind]):
         if (src, dst) == (old, new):
-            return item["role"] == ("database" if kind == "analysis" else "files")
-        if kind == "analysis" and item["role"] == "sidecar":
+            return item["role"] == ("database" if old == before.experiments else "files")
+        if old == before.experiments and item["role"] == "sidecar":
             if any((str(src), str(dst)) == (str(old) + ext, str(new) + ext) for ext in SIDECARS):
                 return True
     if kind not in CACHE_KINDS or item["role"] != "cache":

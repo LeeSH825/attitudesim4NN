@@ -93,27 +93,6 @@ window.ClusterResults = (() => {
       drawTrace(canvas,p,key,{mode:"elapsed"});
     }
   }
-  function curve(container, data) {
-    const ns = "http://www.w3.org/2000/svg";
-    for (const [rows, xKey, yKey, label] of [[data.pretrain,"step","validation","사전학습 VALID"],
-      [data.training,"round","loss","라운드별 학습 손실"],[data.validation,"round","mean_rms_deg","라운드별 VALID RMS (도)"]]) {
-      const points = (rows || []).map(r => [r[xKey],r[yKey]]).filter(pair => pair.every(Number.isFinite));
-      if (!points.length) continue;
-      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
-      for (const [x,y] of points) { x0 = Math.min(x0,x); x1 = Math.max(x1,x); y0 = Math.min(y0,y); y1 = Math.max(y1,y); }
-      const chart = document.createElementNS(ns,"svg"); chart.setAttribute("viewBox","0 0 500 150");
-      chart.setAttribute("role","img"); chart.setAttribute("aria-label",label);
-      const coords = points.map(([x,y]) => [18 + 464 * (x-x0)/(x1-x0 || 1),132 - 114 * (y-y0)/(y1-y0 || 1)]);
-      const shape = document.createElementNS(ns,points.length === 1 ? "circle" : "polyline");
-      if (points.length === 1) {
-        shape.setAttribute("cx",coords[0][0]); shape.setAttribute("cy",coords[0][1]); shape.setAttribute("r","3");
-      } else { shape.setAttribute("points",coords.map(p => p.join(",")).join(" ")); shape.setAttribute("fill","none"); }
-      shape.setAttribute("stroke","currentColor"); shape.setAttribute("stroke-width","2");
-      chart.append(shape);
-      container.append(el("h3",label),chart,el("p",xKey + " " + x0 + "–" + x1 + " · " + y0.toPrecision(4) + "–" + y1.toPrecision(4)));
-    }
-    if (!container.childElementCount) container.append(el("p","기록된 곡선 표본이 없습니다."));
-  }
   function content(job, assets, base, signal, outputs) {
     const card = section("body", "결과 본문");
     const current = new Set();
@@ -144,7 +123,7 @@ window.ClusterResults = (() => {
               const document = await fetchPart(path + part,signal);
               output.replaceChildren();
               if (part === "summary") graph(output,document);
-              else if (part === "curve") curve(output,document);
+              else if (part === "curve") window.TrainingCurves.show(output, document);
               else output.append(el("pre",JSON.stringify(document,null,2)));
             } catch (e) { if (!signal.aborted) output.textContent = e.message; }
             finally { control.disabled = !asset.available; }

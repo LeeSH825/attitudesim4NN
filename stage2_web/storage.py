@@ -110,7 +110,8 @@ def display_root(layout, kind):
 
 def managed(layout):
     return dict(generation=(layout.jobs, layout.uploads, layout.batches, layout.collections),
-                training=(layout.training_jobs, layout.runs), analysis=(layout.experiments,))
+                training=(layout.training_jobs, layout.runs),
+                analysis=(layout.experiments, layout.experiments.parent / "internals"))
 
 
 def _normalize(runtime, state, values):
