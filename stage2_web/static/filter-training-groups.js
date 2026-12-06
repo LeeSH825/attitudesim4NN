@@ -401,7 +401,8 @@ window.FilterTrainingGroups = (() => {
           const label = window.Stage9Training.filmMethod(job.method)
             ? method + " · " + window.Stage9Training.variantLabel(job.request) : method;
           const condition = [label, window.Stage9Training.sensorStartLabel(job.request, job.method !== "c3"), window.Stage9Training.disturbanceLabel(job.request)].filter(Boolean).join(" · ");
-          if (job.run_id) curveJobs.push({run_id:job.run_id, status:job.status, label:condition});
+          if (job.run_id) curveJobs.push({run_id:job.run_id, status:job.status,
+            label:[label, window.Stage9Training.disturbanceLabel(job.request)].filter(Boolean).join(" · ")});
           return `<tr><th scope="row">${esc(condition)}</th><td>${esc(state)}</td>
             <td>${esc(notes.join(" · ") || "—")}</td></tr>`;
         }).join("");

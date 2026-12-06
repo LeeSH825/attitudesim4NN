@@ -42,11 +42,21 @@ class ReplayIdentity(unittest.TestCase):
             self.assertEqual(list(pool.map(request, ["workbench", "experiment"])), [2, 2])
         self.assertEqual(store.resources.heartbeat()["cpu_reserved"], 0)
 
-    def test_implementation_matches_merge_base(self):
-        # Fix only the package-version strings so the baseline digest works on every supported Python lane.
-        with patch.object(experiments, "version", return_value="pinned"):
-            self.assertEqual(experiments._implementation_hash(),
-                             "7956f666ce245789be1be07a30990027d9d52b70ab98e6b001ae15eac45a3a47")
+    def test_internals_modules_stay_out_of_the_experiment_fingerprint(self):
+        # Viewing internals or curves must never invalidate stored experiments.
+        hashed = []
+        original = experiments.sha256_file
+
+        def record(path):
+            hashed.append(Path(path).name)
+            return original(path)
+
+        with patch.object(experiments, "sha256_file", record):
+            experiments._implementation_hash()
+        self.assertIn("filter_analysis.py", hashed)
+        self.assertIn("stage9_checkpoints.py", hashed)
+        for name in ("filter_internals.py", "filter_internals_worker.py", "training_curves.py"):
+            self.assertNotIn(name, hashed)
 
     def test_angular_bound_and_equivalent_quaternion_signs(self):
         saved = dict(time_s=np.array([1.]), q_est_wxyz=np.array([[1., 0., 0., 0.]]))
