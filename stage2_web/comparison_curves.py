@@ -140,4 +140,3 @@ def _calibrates_gyro(condition):
     if "stage9" in condition:
         return bool(condition["stage9"]["sensor_nn"])
     return config.get("gyro_model", "none") != "none" or config.get("method") == "sensor_nn_mekf"
-

@@ -63,4 +63,3 @@ class ComparisonCurves(unittest.TestCase):
             spec["conditions"][0]["stage9"]["sensor_nn"] = False
             raw_only = comparison_curves(store, spec, "dataset", 0, {"view":"rate", "condition_id":"nn"})
             self.assertEqual([s["key"] for s in raw_only["lines"]], ["estimate"])
-

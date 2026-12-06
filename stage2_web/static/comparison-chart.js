@@ -96,4 +96,3 @@ window.ComparisonChart = (() => {
   }
   return {plot, summary, format};
 })();
-

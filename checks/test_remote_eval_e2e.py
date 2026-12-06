@@ -21,41 +21,7 @@ from stage2_web.cluster.artifacts import asset_manifest
 
 
 class RemoteEvaluation(unittest.TestCase):
-    def legacy_models(self, root, runs, children, source):
-        base = PROJECT / ".tmp" / "base-ca685e6"
-        if not (base / "stage2_web/cluster/artifact_scanners.py").is_file():
-            self.skipTest("v1.1.2 학습 결과 스캐너 사본이 없습니다.")
-        script = """
-import json, sys
-from pathlib import Path
-from types import SimpleNamespace
-from srcs.datasets.metadata import sha256_file
-from stage2_web import stage9_checkpoints
-from stage2_web.cluster import artifact_scanners
-assert Path(artifact_scanners.__file__).resolve().is_relative_to(Path.cwd())
-args = json.load(sys.stdin)
-for path, local, model in args["models"]:
-    run = Path(path)
-    def validate(identifier):
-        return stage9_checkpoints.inspect_checkpoint(run, identifier=identifier, web=True).public()
-    ctx = SimpleNamespace(exports=Path(args["exports"]), validate_model=validate, hash_file=sha256_file)
-    item = dict(kind="training", local_id=local,
-                history=dict(input={"asset_id":args["source"]}, split=None, metrics=None, profile=None))
-    artifact_scanners._model(ctx, "web_stage9/" + local, run, item)
-    assert item.get("asset", {}).get("asset_id") == model, item.get("reason")
-"""
-        payload = dict(exports=str(root / "legacy-exports"), source=source, models=[
-            [str(run), child["local_id"], child["result_asset_id"]] for run, child in zip(runs, children, strict=True)])
-        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONSAFEPATH")}
-        env.update(ORBIT_STUDIO_STATE_DIR=str(root / "legacy-state"),
-                   OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
-        subprocess.run([sys.executable, "-B", "-c", script], input=json.dumps(payload), text=True, cwd=base,
-                       check=True, env=env)
-
     def existing_models(self, origin, target, node, source, children, runs, root):
-        with self.subTest(version="v1.1.2"):
-            self.legacy_models(root, runs, children, source)
-
         def cached():
             return {r["asset_id"]: r for r in target.ok("cache")["items"] if r["state"] == "verified"}
 

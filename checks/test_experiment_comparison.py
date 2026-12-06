@@ -18,11 +18,22 @@ def span(start, end):
 
 
 class ExperimentComparisonTest(unittest.TestCase):
-    def test_integration_baseline_evaluation_hash(self):
-        # Reference d21b47d8. Holding package versions constant makes the source
-        # fingerprint comparison meaningful on both platforms and in future environments.
-        with patch("stage2_web.experiments.version", return_value="comparison-fixture"):
-            self.assertEqual(_implementation_hash(), "d7eeaf11ead9f69445f97dbb3e507b20aed6d8e935ec59879dc940eb2bf3b8cd")
+    def test_comparison_modules_stay_out_of_the_experiment_fingerprint(self):
+        # Opening the comparison view must never invalidate stored experiments.
+        from stage2_web import experiments
+
+        hashed = []
+        original = experiments.sha256_file
+
+        def record(path):
+            hashed.append(Path(path).name)
+            return original(path)
+
+        with patch.object(experiments, "sha256_file", record):
+            _implementation_hash()
+        self.assertIn("filter_analysis.py", hashed)
+        for name in ("experiment_comparison.py", "comparison_curves.py", "experiment_view.py", "disturbance_views.py"):
+            self.assertNotIn(name, hashed)
 
     def test_summary_per_window_rms_and_clean_pair(self):
         t = np.arange(1, 321)

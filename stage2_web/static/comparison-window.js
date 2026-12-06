@@ -381,4 +381,3 @@
   }
   window.WindowComparison = {mount};
 })();
-

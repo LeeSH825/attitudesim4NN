@@ -755,6 +755,8 @@ async function workbenchStarts(page) {
 async function experimentStarts(page) {
   await page.evaluate(() => {
     document.body.innerHTML = '<div id="filter-experiments"></div>';
+    // The form labels lists with disturbed-window counts; this case has none.
+    window.Disturbances = {badge: () => ""};
     const collection = {id:"data", name:"비교", version:1, members:[{split:"VALID", window_s:600,
       windows:[{id:0}], sensor_profiles:{gyro:["p", "q"], mag:["p"]}}]};
     const base = {id:"mekf-raw60-raw", label:"MEKF · raw60", config:{initial:"raw60", baseline:"mekf",
