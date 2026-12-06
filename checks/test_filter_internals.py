@@ -55,8 +55,20 @@ class ReplayIdentity(unittest.TestCase):
             experiments._implementation_hash()
         self.assertIn("filter_analysis.py", hashed)
         self.assertIn("stage9_checkpoints.py", hashed)
+        self.assertIn("data.py", hashed)
         for name in ("filter_internals.py", "filter_internals_worker.py", "training_curves.py"):
             self.assertNotIn(name, hashed)
+
+    def test_filter_changes_invalidate_experiment_identity(self):
+        from srcs.datasets.metadata import sha256_file
+
+        current = experiments._implementation_hash()
+        for changed in ("filter_options.py", "filter_analysis.py"):
+            def digest(path):
+                return "0" * 64 if path.name == changed else sha256_file(path)
+
+            with self.subTest(changed=changed), patch.object(experiments, "sha256_file", side_effect=digest):
+                self.assertNotEqual(experiments._implementation_hash(), current)
 
     def test_angular_bound_and_equivalent_quaternion_signs(self):
         saved = dict(time_s=np.array([1.]), q_est_wxyz=np.array([[1., 0., 0., 0.]]))
@@ -118,7 +130,9 @@ class FilterInternals(unittest.TestCase):
         corrected = dict(gyro_profile=PROFILE, mag_profile=PROFILE, initial="raw60",
                          gyro_model="PROPOSED", mag_model="PROPOSED")
         split = dict(corrected, baseline="split_kalmannet", split_gain="checkpoint", split_model="PROPOSED", film=True)
-        cls.params = {"raw": raw, "corrected": corrected, "split": split}
+        cls.params = {"raw": raw, "corrected": corrected, "split": split,
+                      "calibrated_mekf": dict(corrected, initial="calibrated60"),
+                      "calibrated_split": dict(split, initial="calibrated60")}
         cls.payload = dict(collection_id=collection["id"], split="VALID", workers=1, reference_id="raw",
                            conditions=[dict(id=k, label=k, config=v) for k, v in cls.params.items()])
         cls.manager = experiments.ExperimentManager(cls.store)
@@ -142,6 +156,14 @@ class FilterInternals(unittest.TestCase):
     def read(self, condition, *, hidden=False, experiment=None):
         return internals.experiment_internals(self.manager, experiment or self.experiment,
                                              "sample-600s", 0, condition, hidden=hidden)
+
+    def test_calibrated_replay_matches_saved_experiment(self):
+        for name in ("calibrated_mekf", "calibrated_split"):
+            with self.subTest(condition=name):
+                response = self.read(name)
+                self.assertEqual(response["time_s"], list(range(61, 601)))
+                self.assertLessEqual(response["max_difference_rad"], 1e-8)
+                print(f"600 s {name} replay: {response['max_difference_rad']:.16g} rad")
 
     def test_replay_and_cache_content(self):
         for name, start in (("raw", 1), ("corrected", 61), ("split", 61)):

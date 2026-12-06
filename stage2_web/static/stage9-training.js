@@ -37,6 +37,11 @@ window.Stage9Training = (() => {
   const disturbanceLabel = options => options?.mag_disturbance_loss === "exclude" ? "자력계 교란 초 제외" : "";
   const startChoices = {raw60:"원시 60초 초기화 (기존 방식)", calibrated60:"보정값 60초 초기화", direct:"0초 직접 시작"};
   const startLabel = (value = "raw60") => startChoices[value] || value;
+  function startWarning(run, initial) {
+    const trained = run?.options?.start ?? "raw60";
+    return run && initial !== trained
+      ? `학습과 추론의 초기화 방식이 다릅니다. 모델 학습은 ‘${startLabel(trained)}’, 현재 추론은 ‘${startLabel(initial)}’입니다.` : "";
+  }
   const startNote = "센서 고정 Split(C4, C5)에서 초기화 방식을 바꿀 수 있습니다. C2, C3, C6, C7은 원시 60초 초기화 (기존 방식)로 실행합니다.";
   const uncappedNote = "잔차 CNN (상한 없음)은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.";
   function sensorStartLabel(record = {}, sensor = true) {
@@ -538,6 +543,6 @@ window.Stage9Training = (() => {
   }
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
-    trainingRowLabels, startChoices, startLabel, sensorStartLabel, startNote, uncappedNote, evaluationText, errorText,
+    trainingRowLabels, startChoices, startLabel, startWarning, sensorStartLabel, startNote, uncappedNote, evaluationText, errorText,
     checked, diagnostic, diagnosticNote, affineNote, magGateHints, calibrationDefaults, disturbanceHint, disturbanceLabel};
 })();

@@ -49,7 +49,7 @@ window.ExperimentReport = (() => {
         <div class="exp-fields"><label class="field"><span>비교 기준</span><select id="er-reference"></select></label></div>
         <p id="er-summary-note" class="hint"></p>
         <div class="exp-table-scroll"><table class="dc-counts exp-table"><thead><tr>
-          <th scope="col">기법</th><th scope="col">추적 RMSE (°)</th>${trained.length ? '<th scope="col">창 전체 RMSE (°)</th>' : ""}
+          <th scope="col">기법</th><th scope="col">평가 초기화</th><th scope="col">추적 RMSE (°)</th>${trained.length ? '<th scope="col">창 전체 RMSE (°)</th>' : ""}
           <th scope="col">기준 대비 Δ (°)</th><th scope="col">Δ 95% 구간 (°)</th>
           <th scope="col">개선 시나리오</th><th scope="col">60초 오차 (°)</th><th scope="col">창 P95 평균 (°)</th><th scope="col">최종 오차 (°)</th>
           <th scope="col">성공 / 시도</th><th scope="col">실패율</th><th scope="col">추적 표본 없음</th>
@@ -83,10 +83,14 @@ window.ExperimentReport = (() => {
       const intervalNote = report.ci_unavailable_reason ||
         `95% 구간은 독립 그룹 ${report.ci_min_groups || 10}개 이상에서 산출합니다.`;
       el("summary-note").textContent = `전체 기법의 공통 추적 창 ${fmt(report.common_windows)}개 · 시나리오 그룹 ${fmt(report.summary[0]?.group_count)}개 · 시나리오 동일 가중 평균 · Δ = 후보 − 기준 (음수면 개선). ${intervalNote}`;
-      const labels = new Map(r.conditions.map(c => [c.id, c.label]));
+      const configs = new Map(r.conditions.map(c => [c.id, c]));
       el("summary").innerHTML = report.summary.map(item => {
         const interval = item.ci95_deg ? item.ci95_deg.map(signed).join(" ~ ") : "—";
-        return `<tr><th scope="row"><button class="exp-link" data-condition="${esc(item.condition_id)}">${esc(labels.get(item.condition_id) ?? item.label)}</button></th>
+        const config = configs.get(item.condition_id);
+        const initial = config?.config?.initial ?? (config?.stage9 ? "raw60" : null);
+        const warning = window.Stage9Training.startWarning(config?.stage9, initial);
+        return `<tr><th scope="row"><button class="exp-link" data-condition="${esc(item.condition_id)}">${esc(config?.label ?? item.label)}</button></th>
+          <td>${initial ? esc(window.Stage9Training.startLabel(initial)) : "—"}${warning ? `<p class="hint">${esc(warning)}</p>` : ""}</td>
           <td>${fmt(item.rmse_deg)}</td>${trained.length ? `<td>${fmt(item.window_rmse_deg)}</td>` : ""}<td>${signed(item.delta_deg)}</td><td>${interval}</td>
           <td>${Number.isFinite(item.improved_fraction) ? fmt(100 * item.improved_fraction) + "%" : "—"} / ${fmt(item.scenario_count)}개</td>
           <td>${fmt(item.error_at_60_deg)}</td><td>${fmt(item.p95_deg)}</td><td>${fmt(item.final_deg)}</td>

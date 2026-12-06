@@ -671,6 +671,7 @@ async function main() {
     } else {
       await test(page);
       await workbenchStarts(page);
+      await experimentStarts(page);
     }
   } finally {
     await browser.close();
@@ -690,12 +691,13 @@ async function workbenchStarts(page) {
     const choice = id => [{id, label:id, available:true}];
     const runs = ["old", "direct", "calibrated60"].map(id => ({id, kind:"split", profile:"p", sensor_nn:true,
       checkpoint_sha256:"a".repeat(64), ...(id === "old" ? {} : {options:{start:id, gyro_nn:"legacy_uncapped"}})}));
+    runs.push({id:"raw", kind:"split", profile:"p", sensor_nn:false, checkpoint_sha256:"b".repeat(64)});
     const data = {id:"data", label:"검증 창", source:"workbench", environment:{}, profiles:["p"],
       window_s:600, windows:[{id:0, label:"0"}]};
     window.api = async url => {
       if (url === "/api/filter/datasets") return {datasets:[data], options:{stage9_runs:runs,
         initial_q_wxyz:[1,0,0,0], initial_gain_scale:1, filter_noise_defaults:{gyro_sigma_rad_s:1, mag_sigma_uT:1},
-        models:choice("none"), weights_sets:choice("600s"), baselines:choice("split_kalmannet"),
+         models:choice("none").concat(choice("PROPOSED")), weights_sets:choice("600s"), baselines:choice("split_kalmannet"),
         split_gain_modes:choice("checkpoint"), film_modes:choice("off"), split_models:choice("RAW_SPLIT")}};
       if (url === "/api/collections") return {collections:[]};
       if (url === "/api/filter/datasets/data") return data;
@@ -716,22 +718,118 @@ async function workbenchStarts(page) {
   await page.locator("#fw-tab-filter").click();
   const model = page.locator("#fw-stage9-run"), initial = page.locator("#fw-initial");
   const description = page.locator("#fw-stage9-description"), warning = page.locator("#fw-start-warning");
-  assert.deepEqual(await initial.locator("option").evaluateAll(items => items.map(i => i.value)), ["direct", "raw60"]);
+  assert.deepEqual(await initial.locator("option").evaluateAll(items => items.map(i => i.value)), ["direct", "raw60", "calibrated60"]);
+  const calibrated = initial.locator('option[value="calibrated60"]');
+  assert(await calibrated.isDisabled());
+  assert.match(await page.locator("#fw-initial-note").innerText(), /보정 NN이 필요/);
   await model.selectOption("direct");
-  assert.equal(await initial.inputValue(), "raw60");
+  assert.equal(await initial.inputValue(), "direct");
   assert.match(await description.innerText(), /학습 초기화 · 0초 직접 시작/);
-  assert.match(await warning.innerText(), /학습과 추론의 초기화 방식이 다릅니다.*0초 직접 시작.*첫 60초/);
-  await initial.selectOption("direct");
   assert(await warning.isHidden());
+  await initial.selectOption("raw60");
+  assert.match(await warning.innerText(), /학습과 추론의 초기화 방식이 다릅니다.*0초 직접 시작.*원시 60초/);
   await model.selectOption("calibrated60");
-  assert.match(await warning.innerText(), /보정값 60초 초기화.*첫 60초/);
+  assert.equal(await initial.inputValue(), "calibrated60");
+  assert(await warning.isHidden());
   await initial.selectOption("direct");
   assert.match(await warning.innerText(), /보정값 60초 초기화.*직접 시작/);
   await model.selectOption("old");
+  assert.equal(await initial.inputValue(), "raw60");
   assert.match(await description.innerText(), /학습 초기화 · 원시 60초 초기화 \(기존 방식\)/);
   assert(await warning.isHidden());
   await initial.selectOption("direct");
   assert.match(await warning.innerText(), /원시 60초 초기화 \(기존 방식\).*직접 시작/);
+  await model.selectOption("raw");
+  assert(await calibrated.isDisabled());
+  await model.selectOption("");
+  await page.locator("#fw-tab-sensors").click();
+  await page.locator("#fw-gyro-model").selectOption("PROPOSED");
+  await page.locator("#fw-tab-filter").click();
+  await initial.selectOption("calibrated60");
+  await page.locator("#fw-tab-sensors").click();
+  await page.locator("#fw-gyro-model").selectOption("none");
+  assert(await page.locator("#fw-run").isDisabled());
+  assert.match(await page.locator("#fw-status").innerText(), /보정 NN이 필요/);
+}
+
+async function experimentStarts(page) {
+  await page.evaluate(() => {
+    document.body.innerHTML = '<div id="filter-experiments"></div>';
+    const collection = {id:"data", name:"비교", version:1, members:[{split:"VALID", window_s:600,
+      windows:[{id:0}], sensor_profiles:{gyro:["p", "q"], mag:["p"]}}]};
+    const base = {id:"mekf-raw60-raw", label:"MEKF · raw60", config:{initial:"raw60", baseline:"mekf",
+      gyro_model:"none", mag_model:"none"}};
+    const models = [{id:"old", sensor_nn:false}, {id:"new", sensor_nn:true, options:{start:"calibrated60"}}];
+    const builtin = {id:"mekf-calibrated60-both", label:"MEKF · 보정값 60초 초기화",
+      config:{initial:"calibrated60", baseline:"mekf", gyro_model:"PROPOSED", mag_model:"PROPOSED"}};
+    const conditions = [base, builtin, ...models.flatMap(model => (model.sensor_nn ? ["direct", "raw60", "calibrated60"] : ["direct", "raw60"])
+      .map(initial => ({id:model.id + "-" + initial, stage9:{...model, kind:"split", profile:"p", checkpoint_sha256:"a".repeat(64)},
+        config:{stage9_run:model.id, stage9_sha256:"a".repeat(64), initial}})))];
+    window.api = async (url, init) => {
+      if (url === "/api/experiments") return {experiments:[]};
+      if (url === "/api/collections") return {collections:[collection]};
+      if (url === "/api/collections/data") return collection;
+      if (url === "/api/stage9/groups/group") return {id:"group", name:"학습 비교", profile:"p",
+        source:{kind:"collection", id:collection.id, label:collection.name}};
+      if (url === "/api/experiments/old") return {id:"old", status:"done", name:"저장된 실험", collection_id:"data",
+        completed:1, total:1, failed:0, reference_id:base.id,
+        conditions:[base, {...conditions.find(c => c.id === "new-direct"), label:"Split 센서 고정"}]};
+      if (url.startsWith("/api/experiments/old/results?")) return {rows:[], strata:[], scenarios:[],
+        summary:[{condition_id:base.id}, {condition_id:"new-direct"}]};
+      if (url.startsWith("/api/experiments/matrix?")) return {conditions};
+      if (url === "/api/experiments/preview") {
+        window.previewBody = JSON.parse(init.body);
+        return {available_total:1};
+      }
+      throw new Error(url);
+    };
+  });
+  await page.addScriptTag({path:path.join(__dirname, "../stage2_web/static/filter-experiments.js")});
+  await page.evaluate(() => FilterExperiments.open("collection", "data"));
+  const enabled = id => page.locator(`[data-model][value="${id}"]`);
+  const choice = id => page.locator(`[data-condition][value="${id}"]`);
+  const warning = page.locator("#exp-matrix .alert:visible");
+  assert(await choice("mekf-raw60-raw").isChecked());
+  assert.equal(await choice("mekf-calibrated60-both").isChecked(), false);
+  assert(await choice("new-calibrated60").isChecked());
+  assert(await choice("new-calibrated60").isDisabled());
+  assert(await choice("old-raw60").isChecked());
+  assert.equal(await choice("old-calibrated60").count(), 0);
+  await enabled("new").check();
+  assert(await choice("new-calibrated60").isEnabled());
+  assert.equal(await warning.count(), 0);
+  await choice("new-calibrated60").uncheck();
+  await choice("new-direct").check();
+  assert.match(await warning.innerText(), /보정값 60초 초기화.*0초 직접 시작/);
+  await page.locator("#exp-gyro").selectOption("q");
+  await choice("new-direct").waitFor();
+  assert(await enabled("new").isChecked());
+  assert(await choice("new-direct").isChecked());
+  assert.equal(await choice("new-calibrated60").isChecked(), false);
+  await page.locator("#exp-preview").click();
+  await page.waitForFunction(() => window.previewBody);
+  const payload = await page.evaluate(() => window.previewBody.conditions);
+  assert.deepEqual(payload.map(c => c.id), ["mekf-raw60-raw", "new-direct"]);
+  assert.match(payload[1].label, /평가 0초 직접 시작/);
+  await page.locator('[data-preset="stage9"]').click();
+  assert(await enabled("old").isChecked());
+  assert(await choice("old-raw60").isChecked());
+  assert(await choice("new-calibrated60").isChecked());
+  assert.equal(await choice("new-direct").isChecked(), false);
+  assert.equal(await warning.count(), 0);
+  await page.evaluate(() => FilterExperiments.open("group", "group"));
+  assert(await enabled("old").isChecked());
+  assert(await choice("old-raw60").isChecked());
+  assert(await enabled("new").isChecked());
+  assert(await choice("new-calibrated60").isChecked());
+  await page.addScriptTag({path:path.join(__dirname, "../stage2_web/static/experiment-report.js")});
+  await page.evaluate(() => {
+    window.ExperimentCharts = {leave() {}, mount(host, record) { window.chartConditions = record.conditions; }};
+    return FilterExperiments.open("run", "old");
+  });
+  await page.waitForFunction(() => window.chartConditions?.length);
+  assert.match(await page.locator("#er-summary").innerText(), /학습과 추론의 초기화 방식이 다릅니다/);
+  assert.match(await page.evaluate(() => window.chartConditions[1].label), /평가 0초 직접 시작/);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

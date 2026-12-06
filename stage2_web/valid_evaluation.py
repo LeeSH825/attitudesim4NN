@@ -237,7 +237,9 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     selected = set(ids)
     arrays, metrics = defaultdict(list), defaultdict(list)
     agreement = {}
-    lanes = roll_lanes(ids, rows) if rolled else [work[off:off + 4] for off in range(0, len(work), 4)]
+    # 보정값 60초 평가는 작업대와 같은 단일 창 텐서로 계산해 배치 크기에 따른 반올림 차이를 없앤다.
+    lane_size = 1 if start == "calibrated60" else 4
+    lanes = roll_lanes(ids, rows) if rolled else [work[off:off + lane_size] for off in range(0, len(work), lane_size)]
     tasks = []
     done = 0
     for lane in lanes:

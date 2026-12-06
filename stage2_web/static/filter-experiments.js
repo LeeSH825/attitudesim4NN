@@ -231,7 +231,8 @@ window.FilterExperiments = (() => {
         ${[["all","전체 조합"],["baseline","기준 필터"],["initial","초기화"],["sensor","센서 보정"],["film","FiLM 전달"],["stage9","학습된 모델 비교"]].map(([id,title]) =>
           `<button type="button" class="button secondary" data-preset="${id}">${title}</button>`).join("")}</div>
       <p class="hint" id="exp-stage9-note"></p>
-      <div id="exp-matrix" class="exp-matrix"></div>
+      <p class="hint" id="exp-initial-note">보정값 60초 초기화는 처음 60초의 측정값에 센서 보정을 적용합니다. 자이로나 자력계에 보정 NN을 쓰는 조건에서 선택할 수 있습니다.</p>
+      <div id="exp-matrix" class="exp-matrix" aria-describedby="exp-initial-note"></div>
       <div class="exp-fields">${field("reference", "차이를 계산할 기준 기법")}</div>
       <p class="hint" id="exp-plan" role="status"></p><ul id="exp-warnings" class="dc-warnings" hidden></ul>
       <div class="dc-actions">${button("preview","실행 가능 여부 확인")}
@@ -245,15 +246,18 @@ window.FilterExperiments = (() => {
     el("presets").onclick = event => {
       const key = event.target.closest("[data-preset]")?.dataset.preset;
       if (!key) return;
-      for (const input of el("matrix").querySelectorAll("input")) {
+      for (const toggle of el("matrix").querySelectorAll("[data-model]")) {
+        toggle.checked = key === "all" || key === "stage9";
+      }
+      for (const input of el("matrix").querySelectorAll("[data-condition]")) {
         const item = matrix.find(item => item.id === input.value);
         const c = item.config;
-        if (key === "stage9") {
-          input.checked = c.initial === "raw60" && (Boolean(c.stage9_run) || item.id === "mekf-raw60-raw");
+        if (c.stage9_run) {
+          if (key === "all" || key === "stage9") input.checked = key === "all" || c.initial === (item.stage9.options?.start ?? "raw60");
           continue;
         }
-        if (c.stage9_run) {
-          input.checked = key === "all";
+        if (key === "stage9") {
+          input.checked = item.id === "mekf-raw60-raw";
           continue;
         }
         const raw = c.gyro_model === "none" && c.mag_model === "none";
@@ -287,7 +291,10 @@ window.FilterExperiments = (() => {
   function resetMatrix() {
     if (matrix.length) {
       savedSelection = {
-        ids: new Map(conditions().map(c => [c.id, c.config.stage9_sha256])),
+        starts: new Map(Array.from(el("matrix").querySelectorAll("[data-condition]"), input =>
+          [input.value, {checked:input.checked, digest:input.dataset.digest}])),
+        models: new Map(Array.from(el("matrix").querySelectorAll("[data-model]"), input =>
+          [input.value, {checked:input.checked, digest:input.dataset.digest}])),
         reference: el("reference").value,
       };
     }
@@ -366,34 +373,43 @@ window.FilterExperiments = (() => {
       } else {
         workers.replaceChildren(option("서버 재시작 후 설정 가능", ""));
       }
-      const trained = matrix.filter(c => c.config.stage9_run);
-      const hasStage9 = trained.length > 0;
+      const trained = new Map();
+      for (const item of matrix.filter(c => c.stage9)) {
+        const id = item.stage9.id;
+        if (!trained.has(id)) trained.set(id, []);
+        trained.get(id).push(item);
+      }
+      const hasStage9 = trained.size > 0;
       el("presets").querySelector('[data-preset="stage9"]').disabled = !hasStage9;
       const noise = data.comparison_sigmas;
-      const commonNoise = noise ? ` 공통 필터 잡음은 Gyro ${noise.gyro_rad_s} rad/s, Mag ${noise.mag_uT} µT입니다.` : "";
+      const commonNoise = noise ? ` 공통 필터 잡음은 Gyro ${noise.gyro_rad_s} rad/s, Mag ${noise.mag_uT} µT입니다. 초기화 방식과 관계없이 모든 조건에 같은 잡음을 씁니다.` : "";
       const gyro = el("gyro").value, mag = el("mag").value;
-      const crossProfiles = [...new Set(trained.map(c => c.stage9.profile))].filter(p => p !== gyro || p !== mag);
+      const crossProfiles = [...new Set(Array.from(trained.values(), items => items[0].stage9.profile))].filter(p => p !== gyro || p !== mag);
       const transfer = crossProfiles.length ? ` ${crossProfiles.join(", ")}에서 학습한 가중치도 같은 평가 입력에 적용합니다.` : "";
       el("stage9-note").textContent = (hasStage9
-        ? `학습된 모델 비교를 선택하면 raw60에서 원시 MEKF와 저장된 모델을 평가합니다. 평가 입력은 Gyro ${gyro}, Mag ${mag}입니다.${transfer}`
+        ? `학습된 모델 비교를 선택하면 원시 MEKF와 각 모델의 학습 초기화로 비교합니다. 모델별로 평가할 초기화를 바꾸거나 여러 개 고를 수 있습니다. 평가 입력은 Gyro ${gyro}, Mag ${mag}입니다.${transfer}`
         : (data.stage9_profiles?.length === 0 ? "비교할 학습 가중치가 없습니다."
           : "다른 프로파일에서 학습한 가중치까지 비교하려면 Orbit Studio 서버를 최신 버전으로 다시 시작하세요.")) + commonNoise;
       if (trainingGroup) {
-        el("stage9-note").textContent = `학습 데이터 ${trainingGroup.source.label} · 학습 프로파일 ${trainingGroup.profile}. 같은 raw60 초기화로 원시 MEKF와 선택한 모델 ${trained.length}개를 비교합니다.${commonNoise}`;
+        el("stage9-note").textContent = `학습 데이터 ${trainingGroup.source.label} · 학습 프로파일 ${trainingGroup.profile}. 원시 MEKF와 학습 모델 ${trained.size}개를 비교합니다. 모델별로 평가할 초기화를 바꾸거나 여러 개 고를 수 있습니다.${commonNoise}`;
       }
-      el("matrix").innerHTML = (trainingGroup ? ["raw60"] : ["direct", "raw60"]).map(initial => {
-        const group = matrix.filter(item => item.config.initial === initial);
-        const choice = item => {
-          const checked = savedSelection ? savedSelection.ids.has(item.id) &&
-            savedSelection.ids.get(item.id) === item.config.stage9_sha256 : Boolean(trainingGroup) || !item.config.stage9_run;
-          const checkpoint = item.stage9;
-          const title = checkpoint ? ` title="${esc(`학습 프로파일 ${checkpoint.profile} · SHA-256 ${checkpoint.checkpoint_sha256}`)}"` : "";
-          return `<label class="exp-choice"${title}><input type="checkbox" value="${esc(item.id)}" ${checked ? "checked" : ""}><span>${esc(item.label)}</span></label>`;
-        };
-        return `<fieldset class="fw-model-group"><legend>${initial === "direct" ? "직접 초기화" : "raw60 초기화"}</legend>
-          <h3>기본 제공 설정</h3>${group.filter(c => !c.config.stage9_run).map(choice).join("")}
-          ${hasStage9 ? "<h3>학습된 모델 비교</h3>" + group.filter(c => c.config.stage9_run).map(choice).join("") : ""}</fieldset>`;
-      }).join("");
+      const builtins = ["direct", "raw60", "calibrated60"].map(initial => {
+        const group = matrix.filter(item => !item.stage9 && item.config.initial === initial);
+        return group.length ? `<fieldset class="fw-model-group"><legend>${window.Stage9Training.startLabel(initial)}</legend>
+          ${group.map(item => startChoice(item, item.label, initial !== "calibrated60")).join("")}</fieldset>` : "";
+      });
+      const models = Array.from(trained.values(), items => {
+        const {stage9:run, label} = items[0], digest = run.checkpoint_sha256;
+        const previous = savedSelection?.models.get(run.id);
+        const checked = previous?.digest === digest ? previous.checked : Boolean(trainingGroup);
+        const title = `학습 프로파일 ${run.profile} · SHA-256 ${digest}`;
+        return `<fieldset class="fw-model-group"><legend><label class="exp-choice" title="${esc(title)}">
+          <input type="checkbox" data-model value="${esc(run.id)}" data-digest="${esc(digest)}" ${checked ? "checked" : ""}>
+          <span>${esc(label)}</span></label></legend>
+          ${items.map(item => startChoice(item, window.Stage9Training.startLabel(item.config.initial),
+            item.config.initial === (run.options?.start ?? "raw60"))).join("")}</fieldset>`;
+      });
+      el("matrix").innerHTML = builtins.concat(models).join("");
       notice(trainingGroup ? "" : (data.stage9_warnings || []).join(" "));
       syncSelection();
       if (savedSelection && conditions().some(c => c.id === savedSelection.reference)) {
@@ -403,31 +419,44 @@ window.FilterExperiments = (() => {
       if (ticket === matrixRequest) notice(error.message, true);
     }
   }
+  function startChoice(item, label, defaultChecked) {
+    const digest = item.config.stage9_sha256 || "";
+    const previous = savedSelection?.starts.get(item.id);
+    const checked = previous?.digest === digest ? previous.checked : defaultChecked;
+    const warning = window.Stage9Training.startWarning(item.stage9, item.config.initial);
+    return `<div><label class="exp-choice"><input type="checkbox" data-condition value="${esc(item.id)}" data-digest="${esc(digest)}"
+      aria-describedby="exp-initial-note" ${checked ? "checked" : ""}><span>${esc(label)}</span></label>
+      ${warning ? `<p class="alert" role="status" hidden>${esc(warning)}</p>` : ""}</div>`;
+  }
   function conditions() {
-    const selected = new Set(Array.from(el("matrix").querySelectorAll(":checked"), node => node.value));
+    const selected = new Set(Array.from(el("matrix").querySelectorAll("[data-condition]:checked:enabled"), node => node.value));
     return matrix.filter(item => selected.has(item.id));
   }
   function namedConditions(items) {
-    // Outside the separate initialization panels, distinguish repeated methods in a single list.
-    const totals = new Map(), perStart = new Map();
+    const perStart = new Map();
     const names = items.map(c => c.stage9 ? window.Stage9Training.methodLabel(c.stage9) : c.label);
     items.forEach((c, i) => {
       if (!c.stage9) return;
       const name = names[i], key = name + "/" + c.config.initial;
-      totals.set(name, (totals.get(name) || 0) + 1);
       perStart.set(key, (perStart.get(key) || 0) + 1);
     });
     return items.map((c, i) => {
       if (!c.stage9) return c;
       const name = names[i];
-      let label = name;
-      if (totals.get(name) > 1) label += " · " + c.config.initial;
+      let label = name + " · 평가 " + window.Stage9Training.startLabel(c.config.initial);
       if (perStart.get(name + "/" + c.config.initial) > 1)
         label += ` · ${c.stage9.profile} · ${c.stage9.checkpoint_sha256.slice(0, 8)}`;
       return {...c, label};
     });
   }
   function syncSelection() {
+    for (const toggle of el("matrix").querySelectorAll("[data-model]")) {
+      const group = toggle.closest("fieldset");
+      group.disabled = !toggle.checked;
+      for (const warning of group.querySelectorAll(".alert")) {
+        warning.hidden = !toggle.checked || !warning.parentElement.querySelector("input").checked;
+      }
+    }
     const selected = conditions(), previous = el("reference").value;
     el("reference").replaceChildren(...namedConditions(selected).map(item => option(item.label,item.id)));
     if (selected.some(item => item.id === previous)) el("reference").value = previous;
@@ -445,7 +474,7 @@ window.FilterExperiments = (() => {
     return {collection_id: snapshot.id, split: el("split").value,
       name: el("name").value.trim() || `${snapshot.name} · ${el("split").value} 비교`,
       ...(el("workers").disabled ? {} : {workers:Number(el("workers").value)}),
-      conditions: conditions(), reference_id: el("reference").value};
+      conditions: namedConditions(conditions()), reference_id: el("reference").value};
   }
   async function preview() {
     if (el("preview").disabled) return;

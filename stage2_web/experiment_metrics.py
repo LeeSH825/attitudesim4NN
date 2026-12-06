@@ -64,9 +64,11 @@ def build_matrix(options):
         raise ValueError("600초 또는 3600초 가중치를 선택하세요.")
     selections = {"raw": "보정 없음", "gyro": "Gyro 보정", "mag": "Mag 보정", "both": "양 센서 보정"}
     matrix = []
-    for initial in ("direct", "raw60"):
+    for initial in ("direct", "raw60", "calibrated60"):
         for baseline, name in (("mekf", "MEKF"), ("split_kalmannet", "Split-KalmanNet")):
             for mode, correction in selections.items():
+                if initial == "calibrated60" and mode == "raw":
+                    continue
                 config = {
                     "initial": initial, "baseline": baseline, "film": False,
                     "gyro_profile": gyro, "mag_profile": mag,
@@ -99,18 +101,21 @@ def _group_runs(group):
 
 
 def matrix_response(options, *, training_group=None):
-    """기존 조합과 같은 입력·필터 잡음으로 평가할 수 있는 학습 체크포인트를 덧붙인다."""
+    """선택한 센서 입력에서 비교할 학습 체크포인트와 초기화 조합을 덧붙인다."""
     conditions = build_matrix(options)
     if training_group is not None:
         conditions = [c for c in conditions if c["id"] == "mekf-raw60-raw"]
-        runs, warnings, starts = _group_runs(training_group), [], ("raw60",)
+        runs, warnings = _group_runs(training_group), []
     elif options.get("include_stage9") == "true":
         catalog = filter_options()
-        runs, warnings, starts = catalog["stage9_runs"], catalog["stage9_warnings"], ("direct", "raw60")
+        runs, warnings = catalog["stage9_runs"], catalog["stage9_warnings"]
     else:
         return {"conditions": conditions}
     for run in runs:
-        for initial in starts:
+        for initial in ("direct", "raw60", "calibrated60"):
+            if initial == "calibrated60" and not run["sensor_nn"]:
+                continue
+            # 모든 조건이 같은 비교 잡음을 쓴다. 초기화 방식이 달라도 필터 잡음은 바꾸지 않는다.
             config = {"initial": initial, "stage9_run": run["id"], "stage9_sha256": run["checkpoint_sha256"],
                       "gyro_profile": options["gyro_profile"], "mag_profile": options["mag_profile"],
                       "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
@@ -129,7 +134,7 @@ def _rms(errors):
 def evaluate_window(window_dir, manifest, config, common_start_s, *, prepared=None):
     """Score at native cadence and return NumPy traces for optional stored-window inspection."""
     config = parse_filter_config(config, manifest["window_s"])
-    native_start = RAW60_SECONDS if config.initial == "raw60" else 0
+    native_start = config.tracking_start_s
     if not isfinite(common_start_s) or common_start_s < native_start:
         raise ValueError("공통 추적 구간은 모든 필터의 초기화가 끝난 후에 시작해야 합니다.")
     series = analyze_window(window_dir, manifest, config=config, attitude_only=True, prepared=prepared)

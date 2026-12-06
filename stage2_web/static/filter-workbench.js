@@ -25,7 +25,8 @@ window.FilterWorkbench = (() => {
   let splitModels = [];
   const el = (name) => document.getElementById("fw-" + name);
   const components = ["w", "x", "y", "z"];
-  const modes = { direct: "직접 시작 (0초)", raw60: "첫 60초로 초기화 (raw60)" };
+  const modes = { direct: "직접 시작 (0초)", raw60: "첫 60초로 초기화 (raw60)", calibrated60: "보정값 60초 초기화" };
+  const calibrationRequired = "보정값 60초 초기화에는 자이로 또는 자력계 보정 NN이 필요합니다.";
   const stage9Run = () => stage9Runs.find((run) => run.id === el("stage9-run").value);
   const isSplit = () => stage9Run() ? stage9Run().kind === "split" : el("baseline").value === "split_kalmannet";
   const baselineText = () => stage9Run() ? (isSplit() ? "Split-KalmanNet" : "MEKF") : selectedText("baseline");
@@ -101,7 +102,7 @@ window.FilterWorkbench = (() => {
               </details>
               <label class="field" id="fw-baseline-field"><span>기준 필터 (Baseline)</span><select id="fw-baseline"></select></label>
               <label class="field"><span>초기화</span><select id="fw-initial" aria-describedby="fw-initial-note fw-start-warning">
-                ${opt("direct", modes.direct, "direct")}${opt("raw60", modes.raw60, "direct")}
+                ${Object.entries(modes).map(([id, label]) => opt(id, label, "direct")).join("")}
               </select></label>
             </div>
             <p class="alert" id="fw-start-warning" role="status" hidden></p>
@@ -326,9 +327,8 @@ window.FilterWorkbench = (() => {
     const trainingStart = run?.options?.start ?? "raw60";
     const initial = el("initial").value;
     const startWarning = el("start-warning");
-    startWarning.hidden = !run || initial === trainingStart;
-    startWarning.textContent = startWarning.hidden ? "" :
-      `학습과 추론의 초기화 방식이 다릅니다. 모델 학습은 ‘${window.Stage9Training.startLabel(trainingStart)}’, 현재 추론은 ‘${modes[initial]}’입니다.`;
+    startWarning.textContent = window.Stage9Training.startWarning(run, initial);
+    startWarning.hidden = !startWarning.textContent;
     if (preset) {
       const summary = run ? ["학습 프로파일 " + run.profile, "학습 초기화 · " + window.Stage9Training.startLabel(trainingStart),
         "체크포인트 " + run.checkpoint_sha256.slice(0, 12)].join(" · ")
@@ -376,10 +376,14 @@ window.FilterWorkbench = (() => {
     el("stop").hidden = busy !== "batch";
     el("refresh").disabled = busy;
     const duration = detail?.window_s;
-    el("initial-note").textContent = !detail || detail.mekf_input_reason ? "" : !direct
-      ? "처음 60초의 자이로와 자기장으로 자세를 구한 뒤 추적을 시작합니다."
-      : "본체→관성 자세를 단위 쿼터니언으로 정규화해 적용합니다. 기본 자세에서는 두 좌표축이 일치합니다." +
-        (duration < 60 ? " 이 시간창은 raw60에 필요한 60초보다 짧습니다." : "");
+    const initialNotes = {
+      direct: "본체→관성 자세를 단위 쿼터니언으로 정규화해 적용합니다. 기본 자세에서는 두 좌표축이 일치합니다.",
+      raw60: "처음 60초의 원시 자이로와 자기장으로 자세를 구한 뒤 추적을 시작합니다.",
+      calibrated60: "선택한 보정 NN을 처음 60초의 센서 측정값에 적용해 자세를 구한 뒤 추적을 시작합니다.",
+    };
+    el("initial-note").textContent = !detail || detail.mekf_input_reason ? "" : initialNotes[initial] +
+      (hasCalibration(run) ? "" : " " + calibrationRequired) +
+      (duration < 60 ? " 이 시간창은 60초 초기화에 필요한 시간보다 짧습니다." : "");
   }
 
   function begin(message, phase = true) {
@@ -593,9 +597,17 @@ window.FilterWorkbench = (() => {
   }
 
   function changeStage9Run() {
-    stage9Initial = "raw60";
+    stage9Initial = stage9Run()?.options?.start ?? "raw60";
+    el("initial").value = stage9Run() ? stage9Initial : rawInitial;
     if (detail?.windows.length) loadSettings();
     else controls();
+  }
+
+  function hasCalibration(run) {
+    return run ? run.sensor_nn : sensors.some(({key}) => {
+      const model = el(key + "-model").value;
+      return model && model !== "none";
+    });
   }
 
   function setGainModels() {
@@ -719,7 +731,7 @@ window.FilterWorkbench = (() => {
       }
     }
     pairs.push(["기준 필터", s.config.baseline === "split_kalmannet" ? "Split-KalmanNet" : "MEKF"], ["초기화", modes[s.initial]]);
-    const sources = { default: "기본값", user: "직접 입력", raw60: "처음 60초 관측" };
+    const sources = { default: "기본값", user: "직접 입력", raw60: "처음 60초 관측", calibrated60: "처음 60초 보정 관측" };
     pairs.push(["자세 q [w, x, y, z]", s.initial_q_wxyz
       ? vector(s.initial_q_wxyz) + " · " + sources[s.initial_source]
       : sources[s.initial_source]]);
@@ -731,7 +743,7 @@ window.FilterWorkbench = (() => {
       if (s.mag_scale_uT != null) pairs.push(["자기장 척도", number(s.mag_scale_uT) + " µT"]);
       if (s.initial_gain_scale != null) pairs.push(["초기 이득 계수 α", number(s.initial_gain_scale)]);
     }
-    if (s.config.baseline === "mekf" || (run && s.initial === "raw60")) {
+    if (s.config.baseline === "mekf" || (run && s.initial !== "direct")) {
       for (const {label, sigma, unit} of sensors) pairs.push([label + " 가정 σ", String(s[sigma]) + " " + unit]);
     }
     return pairs;
@@ -818,8 +830,15 @@ window.FilterWorkbench = (() => {
       return;
     }
     const raw60Option = el("initial").querySelector('[value="raw60"]');
+    const calibratedOption = el("initial").querySelector('[value="calibrated60"]');
     raw60Option.disabled = detail.window_s < 60 && !run;
-    el("initial").value = run ? stage9Initial : raw60Option.disabled ? "direct" : rawInitial;
+    calibratedOption.disabled = !hasCalibration(run) || detail.window_s < 60;
+    const requested = run ? stage9Initial : rawInitial;
+    el("initial").value = !run && raw60Option.disabled && requested === "raw60" ? "direct" : requested;
+    if (requested === "calibrated60" && calibratedOption.disabled) {
+      finish(!hasCalibration(run) ? calibrationRequired : "보정값 60초 초기화에는 60초 이상의 시간창이 필요합니다.", true);
+      return;
+    }
     if (run) {
       const missing = sensors.filter(({ key }) => !(detail.sensor_profiles?.[key] || detail.profiles).includes(inputProfile(key)));
       if (missing.length) {
@@ -998,12 +1017,13 @@ window.FilterWorkbench = (() => {
     const split = s.tracking_start_s;
     const trackCount = v.tracking_time_s.length;
     const raw = s.initial === "raw60";
+    const acquisition = s.initial !== "direct";
     charts = {
       error: { title: "자세 오차 (°)", unit: "°",
-        note: "추정 자세와 참값 사이의 최소 회전각입니다." + (raw ? ` ${split}초까지는 초기화 구간입니다.` : ""),
+        note: "추정 자세와 참값 사이의 최소 회전각입니다." + (acquisition ? ` ${split}초까지는 초기화 구간입니다.` : ""),
         data: { t_s: v.time_s, angle: v.attitude_error_deg }, lines: [attitude] },
     };
-    if (raw) {
+    if (acquisition) {
       const error = charts.error;
       error.lines = [{ key: "initial", label: "초기화", color: "--plot-orange" }];
       error.data.initial = v.attitude_error_deg.map((a, i) => v.time_s[i] <= split ? a : null);

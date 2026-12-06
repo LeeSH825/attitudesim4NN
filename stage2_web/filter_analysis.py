@@ -57,7 +57,7 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
     """워크벤치에 표시할 잡음과 초기 상태. 주파수는 선택한 데이터셋의 저장값이다."""
     legacy = config is None
     config = _config_for(manifest, config, profile, initial, method, weights_set)
-    raw60 = config.initial == "raw60"
+    start_s = config.tracking_start_s
     mekf = config.baseline == "mekf"
     validate_input_profiles(manifest, config.gyro.profile, config.mag.profile)
     run = get_stage9_run(config.stage9_run, config.stage9_sha256) if config.stage9_run else None
@@ -82,8 +82,9 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
     reason = config.unavailable_reason or nn_reason
     if run is not None and run.kind == "split":
         reason = diagnostic_reason(run.options) or reason
-    if not reason and raw60 and manifest["window_s"] < RAW60_SECONDS:
-        reason = "raw60 초기화에는 60초 이상의 데이터 창이 필요합니다."
+    if not reason and manifest["window_s"] < start_s:
+        label = "보정값 60초" if config.initial == "calibrated60" else "raw60"
+        reason = f"{label} 초기화에는 60초 이상의 데이터 창이 필요합니다."
     if not reason and mag_hz != 1:
         reason = "자세 필터에는 1 Hz 자력계 데이터가 필요합니다."
     split_checkpoint = None
@@ -112,8 +113,8 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
         "sensor_nn_available": (not nn_reason and (run is None or run.sensor_nn)),
         "sensor_nn_reason": nn_reason,
         "initial": config.initial,
-        "initial_source": "raw60" if raw60 else ("user" if config.q0 is not None else "default"),
-        "tracking_start_s": RAW60_SECONDS if raw60 else 0,
+        "initial_source": config.initial if start_s else ("user" if config.q0 is not None else "default"),
+        "tracking_start_s": start_s,
         "gyro_rate_hz": gyro_hz,
         "mag_rate_hz": mag_hz,
         "gyro_sigma_rad_s": gyro_sigma,
@@ -121,10 +122,10 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
         "Q": gyro_variance / gyro_hz if mekf else None,
         "R": mag_variance if mekf else None,
         "Qb": 0.0 if mekf else None,
-        "initial_q_wxyz": None if raw60 else list(config.q0 or DEFAULT_INITIAL_Q_WXYZ),
+        "initial_q_wxyz": None if start_s else list(config.q0 or DEFAULT_INITIAL_Q_WXYZ),
         "initial_bias_rad_s": [0.0, 0.0, 0.0] if mekf else None,
-        "initial_attitude_sigma_rad": 0.01 if mekf and not raw60 else None,
-        "initial_bias_sigma_rad_s": (gyro_sigma if raw60 else 0.001) if mekf else None,
+        "initial_attitude_sigma_rad": 0.01 if mekf and not start_s else None,
+        "initial_bias_sigma_rad_s": (gyro_sigma if start_s else 0.001) if mekf else None,
         "split_checkpoint": split_checkpoint,
         "mag_scale_uT": config.mag_scale_uT,
         "initial_gain_scale": config.initial_gain_scale,
@@ -241,17 +242,53 @@ def _calibration_series(times, raw, corrected, truth, start_s):
     }
 
 
+class _AcquisitionSensors:
+    """초기 자세를 계산하면서 실제로 사용된 보정 표본도 보관한다."""
+
+    def __init__(self, sensor):
+        self.sensor = sensor
+        self.gyro = []
+        self.mag = []
+
+    def correct_interval(self, packet, start_s, stop_s, active_start, *, return_hidden):
+        if self.sensor.shared_model is not None:
+            # 학습 평가의 JointSensors와 같은 전체 이력에서 활성 구간을 자른다.
+            gyro, _, mag, _ = self.sensor.shared_model(packet)
+            gyro = gyro[:, active_start:]
+        else:
+            gyro, _, mag, _ = self.sensor.correct_interval(packet, start_s, stop_s, active_start,
+                                                          return_hidden=False)
+        self.gyro.append(gyro[0].numpy().copy())
+        self.mag.append(mag[0].numpy().copy())
+        return gyro, None, mag, None
+
+
+def _filter_start(data, sigmas, config, sensor, prepared):
+    if config.initial == "calibrated60":
+        from srcs.training.data import calibrated_acquisition
+        key = (sensor.gyro, sensor.mag, sigmas["gyro_rad_s"], sigmas["mag_uT"])
+        cache = prepared.initializations if prepared is not None else {}
+        if key not in cache:
+            prefix = _AcquisitionSensors(sensor)
+            state = calibrated_acquisition(data, sigmas, prefix)
+            state.update(gyro_prefix=np.concatenate(prefix.gyro), mag_prefix=np.concatenate(prefix.mag))
+            cache[key] = state
+        return cache[key]
+    if config.initial == "raw60" and prepared is not None:
+        return prepared.raw60(sigmas)
+    return config.initial
+
+
 def _run_mekf(data, settings, config, *, trace=True, prepared=None, gyro_diagnostics=False):
     sigmas = {"gyro_rad_s": settings["gyro_sigma_rad_s"], "mag_uT": settings["mag_sigma_uT"]}
-    state = config.initial
-    if state == "direct":
+    sensor = _selected_sensor(config, prepared) if config.calibrated else None
+    state = _filter_start(data, sigmas, config, sensor, prepared)
+    if config.initial == "direct":
         variances = [settings["initial_attitude_sigma_rad"]**2] * 3 + [settings["initial_bias_sigma_rad_s"]**2] * 3
         state = {"q0": settings["initial_q_wxyz"], "b0": settings["initial_bias_rad_s"], "P0": np.diag(variances)}
-    elif prepared is not None:
-        state = prepared.raw60(sigmas)
-    if config.calibrated:
+    if sensor is not None:
         from srcs.filters import run_sensor_nn_mekf
-        return run_sensor_nn_mekf(data, sigmas, _selected_sensor(config, prepared), trace=trace, initial=state,
+        return run_sensor_nn_mekf(data, sigmas, sensor, trace=trace, initial=state,
                                   gyro_diagnostics=gyro_diagnostics)
     return run_mekf_window(data, sigmas, initial=state, trace=trace, gyro_diagnostics=gyro_diagnostics)
 
@@ -289,7 +326,7 @@ def _run_split(data, settings, config, *, trace=True, prepared=None):
     sigmas = {"gyro_rad_s": settings["gyro_sigma_rad_s"], "mag_uT": settings["mag_sigma_uT"]}
     if not config.stage9_run and config.calibrated:
         sensor = _selected_sensor(config, prepared)
-    initial = prepared.raw60(sigmas) if prepared is not None and config.initial == "raw60" else config.initial
+    initial = _filter_start(data, sigmas, config, sensor, prepared)
     run = run_split_window(data, sigmas, gain, initial=initial, q0=config.q0, sensor=sensor, trace=trace)
     settings["mag_scale_uT"] = gain.mag_scale_uT.item()
     return run
@@ -320,9 +357,18 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
         raise ValueError("선택한 데이터와 잡음 설정에서 자세 필터의 행렬 계산을 완료할 수 없습니다.") from exc
     except RuntimeError as exc:
         if isinstance(exc.__cause__, InsufficientGeometryError):
-            raise ValueError("첫 60초의 자기장 방향 변화가 부족해 raw60 초기 자세를 구할 수 없습니다.") from exc
+            label = "보정값 60초" if config.initial == "calibrated60" else "raw60"
+            raise ValueError(f"첫 60초의 자기장 방향 변화가 부족해 {label} 초기 자세를 구할 수 없습니다.") from exc
         raise
 
+    if config.initial == "calibrated60":
+        # 추적기는 61초부터 보정한다. 앞부분에는 같은 자세 초기화에 사용한 측정값을 표시한다.
+        initial = run["initial"]
+        gyro_prefix, mag_prefix = initial["gyro_prefix"], initial["mag_prefix"]
+        run["gyro_used_rad_s"][:len(gyro_prefix)] = gyro_prefix
+        run["mag_used_uT"][:len(mag_prefix)] = mag_prefix
+        if "gyro_rate_rad_s" in run:
+            run["gyro_rate_rad_s"][:len(gyro_prefix)] = gyro_prefix
     q_true = prepared.truth if prepared is not None else None
     need_calibration = config.calibrated and not attitude_only
     if q_true is None or need_calibration:
@@ -355,7 +401,9 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
         # The propagation rate, posterior bias, and magnetometer input have distinct clocks.
         mekf = config.baseline == "mekf"
         mag_used = run.get("mag_used_uT", data["mag_raw_uT"])
-        first_corrected = settings["tracking_start_s"] if config.mag.model != "none" else len(times)
+        first_corrected = len(times)
+        if config.mag.model != "none":
+            first_corrected = RAW60_SECONDS if config.initial == "raw60" else 0
         return {"time_s": times, "q_est_wxyz": q_est, "q_true_wxyz": q_true, "attitude_error_deg": error_deg,
                 "gyro_time_s": data["gyro_t_s"], "rate_est_rad_s": run["gyro_rate_rad_s" if mekf else "gyro_used_rad_s"],
                 "bias_time_s": run["trace_mag_t_s"] if mekf else np.empty(0),
@@ -367,12 +415,11 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
     if config.baseline == "mekf":
         tracking_times = run["trace_mag_t_s"]
         initial = run["initial"]
-        settings["initial_q_wxyz"] = qnormalize(initial["q60"] if config.initial == "raw60" else initial["q0"]).tolist()
+        settings["initial_q_wxyz"] = qnormalize(initial["q60"] if config.tracking_start_s else initial["q0"]).tolist()
         final_q = run["final_q"]
     else:
         tracking_times = trace.get("time", np.empty(0))
         settings["initial_q_wxyz"] = run["initial"]["q_wxyz"].tolist()
-        settings["initial_source"] = run["initial"]["source"]
         final_q = q_est[-1]
     innovations = np.linalg.norm(trace["innovation_uT"], axis=1) if trace else np.empty(0)
     metrics = {

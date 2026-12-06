@@ -29,6 +29,21 @@ def rotating_window(folder, seconds):
 
 
 class FilterAnalysisTest(unittest.TestCase):
+    def test_calibrated_start_requires_sensor_correction(self):
+        params = dict(gyro_profile="test", mag_profile="test", initial="calibrated60")
+        for baseline in ("mekf", "split_kalmannet"):
+            with self.subTest(baseline=baseline), self.assertRaisesRegex(ValueError, "보정"):
+                parse_filter_config(dict(params, baseline=baseline), window_s=64)
+            for selected in ("gyro_model", "mag_model"):
+                with self.subTest(baseline=baseline, selected=selected):
+                    config = parse_filter_config(dict(params, baseline=baseline, **{selected: "PROPOSED"}), window_s=64)
+                    self.assertEqual(config.initial, "calibrated60")
+                    self.assertTrue(config.calibrated)
+        with self.assertRaisesRegex(ValueError, "보정"):
+            parse_filter_config(dict(profile="test", method="raw_mekf", initial="calibrated60"), window_s=64)
+        with self.assertRaisesRegex(ValueError, "q0"):
+            parse_filter_config(dict(params, gyro_model="PROPOSED", q0=[1., 0., 0., 0.]), window_s=64)
+
     def test_single_sensor_dataset_is_browsable_but_mekf_needs_both(self):
         for kind, sigma_key, missing in (("gyro", "gyro_rad_s", "자력계"), ("mag", "mag_uT", "자이로")):
             with self.subTest(kind=kind):

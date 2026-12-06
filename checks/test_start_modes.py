@@ -4,6 +4,7 @@ from argparse import Namespace
 from copy import deepcopy
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -27,11 +28,15 @@ from srcs.filters.split_filter import run_split
 from srcs.filters.split_gain import build_gain
 from srcs.sensors.calibration import build_sensor
 from srcs.training import runner, sensors
+from srcs.training.artifacts import save_checkpoint
 from srcs.training.data import TrainingData, acquisition_for_start, fit_norm, make_batch
 from srcs.training.gain import _advance, _sensor_outputs, training_schedule, validate
 from srcs.training.options import nondefault_options, option_fields, resolve_options
-from stage2_web import stage9_checkpoints, valid_evaluation
+from stage2_web import filter_analysis, stage9_checkpoints, valid_evaluation
 from stage2_web.cluster import imports
+from stage2_web.experiment_metrics import matrix_response
+from stage2_web.filter_data import prepare_window
+from stage2_web.filter_options import DEFAULT_GYRO_SIGMA_RAD_S, DEFAULT_MAG_SIGMA_UT, parse_filter_config
 from stage2_web.stage9_jobs import _group_plan
 from stage2_web.stage9_worker import run as run_worker
 
@@ -100,10 +105,10 @@ class StartTrajectoryTest(unittest.TestCase):
         window = cls.ds.window(cls.window_id)
         cls.data = dict(window, mag_t_s=np.arange(1, cls.ds.window_s + 1),
                         gyro_t_s=np.arange(1, 10 * cls.ds.window_s + 1) / 10)
-        norm = fit_norm(cls.ds)
+        cls.norm = fit_norm(cls.ds)
         torch.manual_seed(29)
-        cls.sensor = build_sensor(norm).eval()
-        cls.gain = build_gain(norm, context=True).eval()
+        cls.sensor = build_sensor(cls.norm).eval()
+        cls.gain = build_gain(cls.norm, context=True).eval()
         with torch.no_grad():
             cls.sensor.gyro.cnn[-1].weight.normal_(std=0.005)
             for axis in cls.sensor.mag.axes:
@@ -152,6 +157,74 @@ class StartTrajectoryTest(unittest.TestCase):
 
     def test_raw60_validation(self):
         self._compare_trajectory("raw60", self.ds.acquisition, self.ds.acquisition(self.window_id))
+
+    def test_filter_analysis_matches_valid_window_attitudes_bitwise(self):
+        ids = self.ds.ids("VALID")
+        rows = {i: dict(dataset_id="fixture", epoch_utc="2025-01-01T00:00:00Z") for i in ids}
+        manifest = json.loads((self.ds.path / "manifest.json").read_bytes())
+        options = dict(gyro_profile=PROFILE, mag_profile=PROFILE, gyro_model="PROPOSED", mag_model="PROPOSED",
+                       gyro_sigma_rad_s=self.ds.sigmas["gyro_rad_s"], mag_sigma_uT=self.ds.sigmas["mag_uT"])
+        configs = {"mekf": options, "split": dict(options, baseline="split_kalmannet", split_model="PROPOSED", film=True)}
+        with TemporaryDirectory(dir=TMP) as temp, patch.dict(os.environ, BEE1012_WEIGHTS_DIR=temp):
+            root = Path(temp)
+            checkpoint = root / "600s" / PROFILE / "PROPOSED.pt"
+            checkpoint.parent.mkdir(parents=True)
+            save_checkpoint(checkpoint, dict(norm=self.norm, gain=self.gain.state_dict(), sensor=self.sensor.state_dict()))
+            for start in ("raw60", "calibrated60", "direct"):
+                expected = {"mekf": [], "split": []}
+                stored = {"mekf": [], "split": []}
+
+                def capture(target, run):
+                    def evaluate(*args, **kwargs):
+                        result = run(*args, **kwargs)
+                        target.append(result["qhat_wxyz"])
+                        return result
+                    return evaluate
+
+                split_lane = valid_evaluation._split_lane
+
+                def capture_lane(*args, **kwargs):
+                    result = split_lane(*args, **kwargs)
+                    stored["split"].extend(result)
+                    return result
+
+                # 저장용 자세와 VALID 내부 검증용 단일 창 자세를 각각 보관한다.
+                with (patch.object(valid_evaluation, "_split_lane", capture_lane),
+                      patch.object(valid_evaluation, "run_mekf_window",
+                                   capture(stored["mekf"], valid_evaluation.run_mekf_window)),
+                      patch.object(valid_evaluation, "run_split", capture(expected["split"], valid_evaluation.run_split)),
+                      patch.object(valid_evaluation, "run_sensor_nn_mekf",
+                                   capture(expected["mekf"], valid_evaluation.run_sensor_nn_mekf))):
+                    stats = valid_evaluation._measure(self.ds, ids, rows, gain=self.gain, sensor=self.sensor,
+                                                     norm=self.norm, folder=root, start=start)
+                with np.load(root / "attitude.npz") as archive:
+                    errors = {method: archive[method + "_err_deg"] for method in configs}
+                if start == "calibrated60":
+                    print(f"VALID calibrated60 batch-to-window max rad: {stats['agreement_by_method_rad']}")
+                for pos, window_id in enumerate(ids):
+                    folder, meta = prepare_window(self.ds.path, manifest, PROFILE, window_id)
+                    prepared = filter_analysis.EvaluationWindow()
+                    for method, params in configs.items():
+                        with self.subTest(start=start, method=method, window=window_id):
+                            config = parse_filter_config(dict(params, initial=start), self.ds.window_s)
+                            result = filter_analysis.analyze_window(folder, meta, config=config, attitude_only=True,
+                                                                    prepared=prepared)
+                            actual, reference = result["q_est_wxyz"], expected[method][pos]
+                            self.assertEqual(actual.shape, (self.ds.window_s, 4))
+                            self.assertEqual(actual.dtype, reference.dtype)
+                            np.testing.assert_array_equal(actual.view(np.uint64), reference.view(np.uint64))
+                            if start == "calibrated60":
+                                np.testing.assert_array_equal(actual.view(np.uint64), stored[method][pos].view(np.uint64))
+                                truth = self.ds.window(window_id)["q_true_wxyz"][1:]
+                                error_deg = np.rad2deg(qangle(actual, truth))
+                                np.testing.assert_array_equal(error_deg.view(np.uint64), errors[method][pos].view(np.uint64))
+                                self.assertEqual(result["correction_time_s"][0], 1)
+                                workbench = filter_analysis.analyze_window(folder, meta, config=config)
+                                self.assertEqual(workbench["settings"]["initial_source"], start)
+                                workbench_q = np.asarray(workbench["series"]["q_est_wxyz"])
+                                np.testing.assert_array_equal(workbench_q.view(np.uint64), actual.view(np.uint64))
+                            print(f"VALID {start} {method} window {window_id}: "
+                                  f"max |Δq| = {np.max(np.abs(actual - reference)):.16g}")
 
     @torch.no_grad()
     def test_mag_check_raw60_bitwise_against_9ac2fff(self):
@@ -242,6 +315,32 @@ class StartWorkerRecordsTest(unittest.TestCase):
 
 
 class StartEvaluationTest(unittest.TestCase):
+    def _compare_experiment_conditions(self, base, ds, saved):
+        # Split 학습에 전달한 사전학습 센서와 선택된 Split을 실험 화면과 같은 목록에서 읽는다.
+        options = dict(gyro_profile=PROFILE, mag_profile=PROFILE, include_stage9="true")
+        with patch.object(stage9_checkpoints, "RUNS", base):
+            conditions = matrix_response(options)["conditions"]
+            selected = {c["config"]["stage9_run"]: c["config"] for c in conditions
+                        if c["config"].get("stage9_run") in ("sensor", "calibrated60")
+                        and c["config"]["initial"] == "calibrated60"}
+            self.assertEqual(set(selected), {"sensor", "calibrated60"})
+            window_id = int(saved["window_ids"][0])
+            manifest = json.loads((ds.path / "manifest.json").read_bytes())
+            folder, meta = prepare_window(ds.path, manifest, PROFILE, window_id)
+            truth = ds.window(window_id)["q_true_wxyz"][1:]
+            for run, metric in (("sensor", "mekf_err_deg"), ("calibrated60", "split_err_deg")):
+                # 실험 비교는 모든 조건에 공통 비교 잡음을 쓴다. VALID와 같은 계산인지 보려고 잡음만 VALID 값으로 바꾼다.
+                self.assertEqual((selected[run]["gyro_sigma_rad_s"], selected[run]["mag_sigma_uT"]),
+                                 (DEFAULT_GYRO_SIGMA_RAD_S, DEFAULT_MAG_SIGMA_UT))
+                params = dict(selected[run], gyro_sigma_rad_s=ds.sigmas["gyro_rad_s"], mag_sigma_uT=ds.sigmas["mag_uT"])
+                config = parse_filter_config(params, ds.window_s)
+                result = filter_analysis.analyze_window(folder, meta, config=config, attitude_only=True)
+                error_deg = np.rad2deg(qangle(result["q_est_wxyz"], truth))
+                reference = saved[metric][0]
+                np.testing.assert_array_equal(error_deg.view(np.uint64), reference.view(np.uint64))
+                print(f"VALID matrix {metric} window {window_id}: max error difference = "
+                      f"{np.max(np.abs(error_deg - reference)):.16g} deg")
+
     def test_full_window_evaluation(self):
         torch.set_num_threads(1)
         TMP.mkdir(exist_ok=True)
@@ -290,6 +389,7 @@ class StartEvaluationTest(unittest.TestCase):
                         if mode == "calibrated60":
                             np.testing.assert_array_equal(attitude["split_err_deg"][:, :60],
                                                           attitude["mekf_err_deg"][:, :60])
+                            self._compare_experiment_conditions(base, ds, attitude)
                     with np.load(dest / "sensor.npz") as metrics:
                         if mode == "direct":
                             first_metrics = {key: metrics[key] for key in metrics.files}

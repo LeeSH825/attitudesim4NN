@@ -74,11 +74,20 @@ class ExperimentHttpTest(unittest.TestCase):
         options = request("/matrix?" + urlencode(dict(gyro_profile=profile, mag_profile=profile)))
         limits = options["worker_limits"]
         matrix = options["conditions"]
-        self.assertEqual(len(matrix), 18)
+        self.assertEqual(len(matrix), 25)
         raw = [item for item in matrix if item["id"] in ("mekf-direct-raw", "mekf-raw60-raw")]
         spec = {"name": "HTTP 비교", "collection_id": collection["id"], "split": "VALID",
                 "conditions": raw, "reference_id": raw[0]["id"]}
         preview = request("/preview", spec)
+        calibrated = next(c for c in matrix if c["id"] == "mekf-calibrated60-both")
+        calibrated_spec = {**spec, "conditions": [calibrated], "reference_id": calibrated["id"]}
+        self.assertEqual(request("/preview", calibrated_spec)["common_start_s"], 60)
+        invalid = {**raw[0], "config": {**raw[0]["config"], "initial": "calibrated60"}}
+        for route in ("/preview", ""):
+            with self.subTest(route=route), self.assertRaises(HTTPError) as rejected:
+                request(route, {**spec, "conditions": [invalid]})
+            self.assertEqual(rejected.exception.code, 400)
+            self.assertIn("보정", json.load(rejected.exception)["error"])
         self.assertEqual(preview["workers"], limits["default_workers"])
         spec["workers"] = min(2, limits["max_workers"])
         with self.assertRaises(HTTPError) as invalid_workers:

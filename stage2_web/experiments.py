@@ -19,7 +19,6 @@ from srcs.datasets.collection_split import SPLITS, fingerprint
 from srcs.configs.paths import RUNTIME_DIR, layout_for, set_layout, storage_layout
 from srcs.datasets.metadata import sha256_file
 from srcs.datasets.windows import profile_filename
-from srcs.filters.acquisition import RAW60_SECONDS
 
 from .collections import CollectionConflictError, get_collection, verify_member, verify_window_inputs
 from .experiment_limits import parse_worker_count, worker_limits
@@ -62,7 +61,8 @@ def _implementation_hash():
     files = [Path(__file__), Path(__file__).with_name("filter_analysis.py"),
              Path(__file__).with_name("experiment_metrics.py"), Path(__file__).with_name("filter_options.py"),
              Path(__file__).with_name("stage9_checkpoints.py"), Path(__file__).with_name("experiment_worker.py"),
-             PROJECT / "srcs/attitude/quaternion.py", PROJECT / "srcs/datasets/windows.py"]
+             PROJECT / "srcs/attitude/quaternion.py", PROJECT / "srcs/datasets/windows.py",
+             PROJECT / "srcs/training/data.py"]
     for directory in ("filters", "sensors"):
         files.extend(sorted((PROJECT / "srcs" / directory).glob("*.py")))
     versions = {}
@@ -207,7 +207,8 @@ class ExperimentManager:
                 run = get_stage9_run(params["stage9_run"], params.get("stage9_sha256"))
                 # 등록 시의 학습 구성과 가중치를 함께 고정한다. 이후 결과 조회에는 파일이 필요 없다.
                 condition["stage9"] = run.public()
-                condition["config"] = {**params, "stage9_sha256": run.checkpoint_sha256}
+                condition["config"] = {"initial": run.options.get("start", "raw60"), **params,
+                                       "stage9_sha256": run.checkpoint_sha256}
         profile_pairs = set()
         weights = {}
         configs = {}
@@ -223,7 +224,7 @@ class ExperimentManager:
         if len(profile_pairs) != 1:
             raise ValueError("짝지은 비교에는 모든 조건에 동일한 자이로·자력계 입력 프로파일이 필요합니다.")
         gyro, mag = profile_pairs.pop()
-        common_start = RAW60_SECONDS if any(c.initial == "raw60" for c in configs[members[0]["window_s"]]) else 0
+        common_start = max(c.tracking_start_s for c in configs[members[0]["window_s"]])
         warnings = {}
         available_by_condition = dict.fromkeys((c["id"] for c in conditions), 0)
         for member in members:

@@ -162,7 +162,7 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
                 "split": experiment["split"], "common_start_s": experiment["common_start_s"],
                 "reference_id": reference_id, "gyro_profile": experiment["gyro_profile"],
                 "mag_profile": experiment["mag_profile"]}
-    fields = ["condition_id", "scenario_id", "group_id"]
+    fields = ["condition_id", "initial", "scenario_id", "group_id"]
     paired_reference = {}
     successes = defaultdict(set)
     if kind == "windows":
@@ -182,6 +182,7 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
     def flat(row):
         item = {**row}
         condition = conditions[item["condition_id"]]
+        item["initial"] = condition["config"].get("initial", "raw60")
         if "stage9" in condition:
             run = condition["stage9"]
             item.update(stage9_run=run["id"], stage9_label=run["label"], stage9_training_profile=run["profile"],

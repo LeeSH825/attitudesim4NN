@@ -113,7 +113,8 @@ class Stage9GroupTest(unittest.TestCase):
         job = next(j for j in group["jobs"] if j["method"] == "c5")
         digest = "d" * 64
         job.update(status="done", result={"checkpoint_sha256": digest})
-        run = {"id": job["run_id"], "label": "C5", "profile": "test", "checkpoint_sha256": digest}
+        run = {"id": job["run_id"], "label": "C5", "profile": "test", "checkpoint_sha256": digest,
+               "sensor_nn": True, "options": {"start": "calibrated60"}}
         with patch("stage2_web.experiment_metrics.get_stage9_run") as lookup:
             lookup.return_value.public.return_value = run
             matrix = matrix_response(options, training_group=group)["conditions"]
@@ -121,9 +122,13 @@ class Stage9GroupTest(unittest.TestCase):
             lookup.side_effect = ValueError("체크포인트 변경")
             with self.assertRaisesRegex(ValueError, "체크포인트 변경"):
                 matrix_response(options, training_group=group)
-        self.assertEqual([c["id"] for c in matrix], ["mekf-raw60-raw", f"stage9-raw60-{run['id']}"])
-        self.assertEqual(matrix[1]["config"], dict(initial="raw60", stage9_run=run["id"],
-            stage9_sha256=digest, **options, gyro_sigma_rad_s=DEFAULT_GYRO_SIGMA_RAD_S, mag_sigma_uT=DEFAULT_MAG_SIGMA_UT))
+        self.assertEqual(matrix[0]["id"], "mekf-raw60-raw")
+        for item, start in zip(matrix[1:], ("direct", "raw60", "calibrated60"), strict=True):
+            self.assertEqual(item["id"], f"stage9-{start}-{run['id']}")
+            self.assertEqual(item["stage9"]["options"]["start"], "calibrated60")
+            expected = dict(initial=start, stage9_run=run["id"], stage9_sha256=digest, **options,
+                            gyro_sigma_rad_s=DEFAULT_GYRO_SIGMA_RAD_S, mag_sigma_uT=DEFAULT_MAG_SIGMA_UT)
+            self.assertEqual(item["config"], expected)
 
     def test_comparison_includes_each_film_job_in_order(self):
         group = self.manager.create_group({**self.payload, "methods": ["c5"],
@@ -134,13 +139,15 @@ class Stage9GroupTest(unittest.TestCase):
             job.update(status="done", result={"checkpoint_sha256": str(index) * 64})
 
         def lookup(run_id, digest):
-            run = dict(id=run_id, label="FiLM", profile="test", checkpoint_sha256=digest)
+            run = dict(id=run_id, label="FiLM", profile="test", checkpoint_sha256=digest, sensor_nn=True)
             return SimpleNamespace(public=lambda: run)
 
         with patch("stage2_web.experiment_metrics.get_stage9_run", side_effect=lookup):
             conditions = matrix_response(dict(gyro_profile="test", mag_profile="test"),
                                          training_group=group)["conditions"]
-        self.assertEqual([row["stage9"]["id"] for row in conditions[1:]], [job["run_id"] for job in jobs])
+        for start in ("direct", "raw60", "calibrated60"):
+            self.assertEqual([row["stage9"]["id"] for row in conditions[1:] if row["config"]["initial"] == start],
+                             [job["run_id"] for job in jobs])
 
 
 if __name__ == "__main__":

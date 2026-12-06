@@ -45,7 +45,8 @@ class ExperimentCalibrationCSV(unittest.TestCase):
                    pretrain_updates=1, selected_step=1, best_round=1, checkpoint_sha256="d" * 64)
         conditions = [dict(id="old", config={}, stage9=run)]
         for start in ("raw60", "calibrated60", "direct"):
-            conditions.append(dict(id=start, config={}, stage9=dict(run, options=dict(start=start, gyro_nn="legacy_uncapped"))))
+            conditions.append(dict(id=start, config={"initial": "calibrated60"},
+                                   stage9=dict(run, options=dict(start=start, gyro_nn="legacy_uncapped"))))
         experiment = dict(id="e", collection_id="test", split="VALID", common_start_s=60,
                           gyro_profile="profile", mag_profile="profile", conditions=conditions)
         rows = [dict(condition_id=c["id"], dataset_id="data", window_id=1, status="done") for c in conditions]
@@ -54,6 +55,7 @@ class ExperimentCalibrationCSV(unittest.TestCase):
                 stream = StringIO()
                 write_experiment_csv(stream, experiment, rows, kind, "old")
                 stream.seek(0)
-                values = [(r["stage9_start"], r["stage9_gyro_nn"]) for r in csv.DictReader(stream)]
-                self.assertEqual(values, [("raw60", "legacy"), ("raw60", "legacy_uncapped"),
-                                          ("calibrated60", "legacy_uncapped"), ("direct", "legacy_uncapped")])
+                values = [(r["initial"], r["stage9_start"], r["stage9_gyro_nn"]) for r in csv.DictReader(stream)]
+                self.assertEqual(values, [("raw60", "raw60", "legacy"), ("calibrated60", "raw60", "legacy_uncapped"),
+                                          ("calibrated60", "calibrated60", "legacy_uncapped"),
+                                          ("calibrated60", "direct", "legacy_uncapped")])

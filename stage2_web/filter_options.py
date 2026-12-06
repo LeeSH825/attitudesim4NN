@@ -5,7 +5,7 @@ from math import isfinite
 
 from srcs.attitude.quaternion import qnormalize
 from srcs.datasets.windows import profile_filename
-from srcs.filters.acquisition import DEFAULT_INITIAL_Q_WXYZ
+from srcs.filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS
 from .stage9_checkpoints import get_stage9_run, stage9_catalog
 
 
@@ -74,6 +74,14 @@ class FilterConfig:
     @property
     def calibrated(self):
         return self.gyro.model != "none" or self.mag.model != "none"
+
+    def __post_init__(self):
+        if self.initial == "calibrated60" and not self.calibrated:
+            raise ValueError("보정값 60초 초기화에는 자이로 또는 자력계의 보정 NN이 필요합니다.")
+
+    @property
+    def tracking_start_s(self):
+        return 0 if self.initial == "direct" else RAW60_SECONDS
 
     @property
     def unavailable_reason(self):
@@ -172,9 +180,9 @@ def parse_filter_config(params, window_s):
     if params.keys() - (common | allowed):
         raise ValueError("학습 실행, 센서별 설정 또는 기존 단일 프로파일 설정 중 한 형식으로 요청하세요.")
     initial = params.get("initial", "raw60" if preset else None)
-    if initial not in ("direct", "raw60"):
+    if initial not in ("direct", "raw60", "calibrated60"):
         raise ValueError("필터 초기화 방식을 선택하세요.")
-    if initial == "raw60" and "q0" in params:
+    if initial != "direct" and "q0" in params:
         raise ValueError("초기 자세 q0를 직접 지정하려면 기본 초기값으로 시작을 선택하세요.")
     q0 = _direct_q0(params["q0"]) if "q0" in params else None
     if preset:

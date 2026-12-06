@@ -51,8 +51,10 @@ class ExperimentMetricsTest(unittest.TestCase):
     def test_matrix_varies_film_alone(self):
         conditions = build_matrix({"gyro_profile": "a", "mag_profile": "b", "weights_set": "3600s"})
         by_id = {c["id"]: c["config"] for c in conditions}
-        self.assertEqual(len(by_id), 18)
-        for initial in ("direct", "raw60"):
+        self.assertEqual(len(by_id), 25)
+        self.assertNotIn("mekf-calibrated60-raw", by_id)
+        self.assertNotIn("split_kalmannet-calibrated60-raw", by_id)
+        for initial in ("direct", "raw60", "calibrated60"):
             cfg = by_id[f"split_kalmannet-{initial}-both"]
             self.assertEqual(by_id[f"split_kalmannet-{initial}-both-film"], {**cfg, "film": True})
             self.assertEqual(cfg["split_model"], "PROPOSED")

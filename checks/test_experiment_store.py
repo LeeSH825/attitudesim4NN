@@ -100,6 +100,13 @@ class ExperimentStoreTest(unittest.TestCase):
         with self.assertRaises(CollectionConflictError):
             self.manager.create({**request, "name": "새 이름"})
 
+    def test_rejects_raw_condition_with_calibrated_start(self):
+        allowed = self.payload["conditions"][0]
+        invalid = dict(allowed, id="b", config=dict(allowed["config"], initial="calibrated60"))
+        with self.assertRaisesRegex(ValueError, "보정"):
+            self.manager.create(dict(self.payload, conditions=[allowed, invalid]))
+        self.assertEqual(self.manager.list(), [])
+
     def test_offline_worker_only_runs_selected_experiment(self):
         first = self.manager.create(self.payload)["id"]
         second = self.manager.create(self.payload)["id"]
