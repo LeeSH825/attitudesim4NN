@@ -10,6 +10,7 @@ from checks.stage0_runtime import PROJECT
 
 
 JOB = "d" * 32
+CLEAN = "c" * 32
 
 
 def build_result(layout):
@@ -25,7 +26,7 @@ def build_result(layout):
          "start_s": 52, "duration_s": 30, "vector": [2, 3, 4]}]}
     manifest = write_dataset(directory / "data/stage3", truth_window, 120, window_s=120, seed=42,
                              epoch_utc="2026-10-01T00:00:00Z", window_policy="scenario_group",
-                             profiles=model, disturbances=settings)
+                             profiles=model, disturbances=settings, physical_parent_id="browser-scenario")
     document(directory / "summary.json", {"duration_s": 120, "environment_samples": 121,
              "attitude_samples": 121, "gyro_samples": 1200, "mag_samples": 120, "truth_chunks": 1,
              "stage3": {"window_s": 120, "profiles": ["test"], "saved_windows": 1,
@@ -86,11 +87,41 @@ def drive(port):
             expect(card.locator("polyline[data-component]")).to_have_count(6)
             card.locator("[data-component-toggle]").uncheck()
             expect(card.locator("polyline[data-component]")).to_have_count(0)
-            for filename in ("disturbances.json", "disturbances.csv"):
+            for filename in ("disturbances.json", "disturbances.csv", "disturbances.zip"):
                 link = card.locator(f'a[download="{filename}"]')
                 with page.expect_download() as received:
                     link.click()
                 assert received.value.suggested_filename == filename
+
+            page.goto(origin + "#history/" + CLEAN)
+            expect(page.locator("#result-card")).to_contain_text("이 데이터로 필터 분석")
+            expect(page.locator('#result-card a[download="disturbances.zip"]')).to_have_count(0)
+            page.goto(origin + "#collections")
+            badge = "교란 포함 (교란 창 1개)"
+            expect(page.locator("#dc-sources")).to_contain_text(badge)
+            expect(page.locator("#dc-detail table.dc-counts").first).to_contain_text(badge)
+            page.goto(origin + "#experiments")
+            for key in ("exp-collection", "exp-split", "exp-saved"):
+                expect(page.locator("#" + key)).to_contain_text(badge)
+            run_id = page.locator("#exp-saved option").last.get_attribute("value")
+            with page.expect_response(lambda response: response.url.endswith("/api/experiments/" + run_id)):
+                page.locator("#exp-saved").select_option(run_id)
+            expect(page.locator("#exp-saved option:checked")).to_contain_text(badge)
+            with page.expect_response(lambda response: response.url.endswith("/api/experiments/" + run_id)):
+                pass  # The queued experiment refreshes its status automatically.
+            expect(page.locator("#exp-saved option:checked")).to_contain_text(badge)
+
+            page.goto(origin + "#filter/" + JOB)
+            page.locator("#fw-run").click()
+            canvas = page.locator("#fw-canvas")
+            expect(canvas).to_be_visible()
+            expect(page.locator("#fw-chart-note")).to_contain_text("지상국 통과 기록 없음")
+            box = canvas.bounding_box()
+            x = 60 + (box["width"] - 73) * 70 / 120
+            canvas.hover(position={"x": x, "y": box["height"] / 2})
+            tooltip = page.locator("#fw-canvas + .dist-band-tooltip")
+            expect(tooltip).to_contain_text("외부 자기장 · 자력계 · test")
+            expect(tooltip).to_contain_text("61–81 s")
         finally:
             browser.close()
 
@@ -98,15 +129,29 @@ def drive(port):
 @unittest.skipUnless(os.environ.get("ORBIT_STUDIO_BROWSER_PYTHON"), "브라우저 시험용 Python이 필요합니다.")
 class Browser(unittest.TestCase):
     def test_required_choices_and_generated_results(self):
-        from checks.batch_fixtures import isolated_layout, serve
+        from checks.batch_fixtures import document, isolated_layout, job, serve
         from checks.stage0_runtime import sanitize_diagnostic
         from stage2_web.runs import RunStore
 
         with isolated_layout() as layout:
             build_result(layout)
+            job(layout, CLEAN, name="깨끗한 센서", ready=True)
+            document(layout.jobs / CLEAN / "summary.json", {"duration_s": 120, "stage3": {
+                "window_s": 60, "profiles": ["MTI2_COMMON_SPEC"], "saved_windows": 2}})
             store = RunStore(layout.runtime, start=False, layout=layout)
             try:
                 with serve(store) as service:
+                    code, collection = service.request("POST", "/api/collections", {
+                        "name": "센서 교란 포함 시험", "dataset_ids": [JOB],
+                        "ratios": {"TRAIN": 0, "VALID": 100, "TEST": 0}})
+                    self.assertEqual(code, 201, collection)
+                    code, matrix = service.request("GET", "/api/experiments/matrix?gyro_profile=test&mag_profile=test")
+                    self.assertEqual(code, 200, matrix)
+                    raw = next(row for row in matrix["conditions"] if row["id"] == "mekf-direct-raw")
+                    code, run = service.request("POST", "/api/experiments", {
+                        "collection_id": collection["id"], "split": "VALID", "conditions": [raw],
+                        "reference_id": raw["id"], "workers": 1})
+                    self.assertEqual(code, 202, run)
                     result = subprocess.run([browser_python(), "-B", "-m", "checks.test_disturbance_browser",
                                              str(service.port)], cwd=PROJECT, env=browser_environment(),
                                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=150)

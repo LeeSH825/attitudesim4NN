@@ -181,7 +181,7 @@ class EvaluationAssets(unittest.TestCase):
         self.assertIsNotNone(inv.lookup_asset("training", self.key))
         self.assertIsNone(inv.lookup_asset("evaluation", self.key))
         history = inv.lookup_item("training", self.key)["history"]
-        self.assertEqual(set(history), catalog.HISTORY_KEYS - {"stage3_published", "include_in_zip"})
+        self.assertEqual(set(history), catalog.HISTORY_KEYS - {"stage3_published", "include_in_zip", "start", "gyro_nn"})
         without = self.case.catalog()["assets"]
         self.assertFalse(any(a["kind"] == "evaluation_result" for a in without))
         for version in (1, None, 1):
@@ -437,6 +437,7 @@ class EvaluationSize(unittest.TestCase):
             truth = np.tile([1., 0., 0., 0.], (width + 1, 1))
             ds = SimpleNamespace(manifest_sha256=file_digest(root / "manifest.json"),
                                  split_sha256=file_digest(root / "split_lock.json"), ids=lambda split: ids,
+                                 acquisition=lambda _: None,
                                  window=lambda _: dict(mag_raw_uT=mag, q_true_wxyz=truth))
             fp = "3" * 64
             source = dict(kind="collection", fingerprint=fp)

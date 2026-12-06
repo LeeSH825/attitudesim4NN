@@ -54,8 +54,12 @@ window.FilterExperiments = (() => {
       throw error;
     }
     if (v !== visit) return;
-    el("saved").replaceChildren(option("새 실험", ""), ...data.experiments.map(r =>
-      option(`${r.name} · ${r.split} · ${statusName(r.status)}`, r.id)));
+    el("saved").replaceChildren(option("새 실험", ""), ...data.experiments.map(r => {
+      const badge = Disturbances.badge(r.disturbance_windows);
+      const item = option(`${r.name} · ${r.split} · ${statusName(r.status)}${badge}`, r.id);
+      item.dataset.disturbanceBadge = badge;
+      return item;
+    }));
     el("saved").value = selected || "";
   }
   async function open(mode, id) {
@@ -76,7 +80,8 @@ window.FilterExperiments = (() => {
       trainingGroup = group;
       builder();
       remoteInputs(v);
-      el("collection").replaceChildren(...collections.map(c => option(`${c.name} · v${c.version}`, c.id)));
+      el("collection").replaceChildren(...collections.map(c => option(
+        `${c.name} · v${c.version}${Disturbances.badge(c.disturbance_windows)}`, c.id)));
       if (!collections.length) {
         notice("평가할 묶음이 없습니다. 데이터셋 관리에서 평가용 묶음과 분할을 저장한 뒤 이 화면을 새로고침하세요.");
         return;
@@ -322,7 +327,8 @@ window.FilterExperiments = (() => {
       const splitOrder = trainingGroup ? ["TEST","VALID","TRAIN"] : ["VALID","TEST","TRAIN"];
       const splits = splitOrder.map(split => [split,
         data.members.filter(m => m.split === split).reduce((sum,m) => sum + m.windows.length, 0)]);
-      el("split").replaceChildren(...splits.filter(([,count]) => count).map(([s,n]) => option(`${s} · ${n}창`, s)));
+      el("split").replaceChildren(...splits.filter(([,count]) => count).map(([s,n]) =>
+        option(`${s} · ${n}창${Disturbances.badge(data.disturbance_windows_by_split?.[s])}`, s)));
       splitChanged();
     } catch (error) {
       if (ticket === scopeRequest) notice(error.message, true);
@@ -590,7 +596,8 @@ window.FilterExperiments = (() => {
       el("count").textContent = `${statusName(record.status)} · 처리 ${record.completed.toLocaleString()} / ${record.total.toLocaleString()} · 실패 ${record.failed.toLocaleString()}`;
       el("run-error").textContent = record.error || "";
       const saved = el("saved").selectedOptions[0];
-      if (saved?.value === record.id) saved.textContent = `${record.name} · ${record.split} · ${statusName(record.status)}`;
+      if (saved?.value === record.id) saved.textContent =
+        `${record.name} · ${record.split} · ${statusName(record.status)}${saved.dataset.disturbanceBadge || ""}`;
       const active = ["queued","running"].includes(record.status);
       el("action").hidden = record.status === "done" && !record.failed;
       el("action").disabled = false;

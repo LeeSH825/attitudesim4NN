@@ -29,3 +29,15 @@
 .dist-legend span:nth-child(1) { color: #3681ba; }
 .dist-legend span:nth-child(2) { color: #ce702d; }
 .dist-legend span:nth-child(3) { color: #2e9678; }
+.dist-band-tooltip {
+  position: fixed;
+  z-index: 20;
+  pointer-events: none;
+  max-width: min(32rem, 95vw);
+  padding: .4rem .65rem;
+  background: #24282e;
+  color: white;
+  border-radius: .3rem;
+  white-space: pre-line;
+  font-size: .82rem;
+}

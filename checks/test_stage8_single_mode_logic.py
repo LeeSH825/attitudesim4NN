@@ -398,6 +398,17 @@ class HelpCopy(unittest.TestCase):
             permissions = re.search(r"const permissionNames = \{([^}]+)\}", source)
             if permissions:
                 used.update(re.findall(quoted + r"\s*:", permissions.group(1)))
+        # The comparison and dataset panels put help keys on the controls themselves.
+        for filename in ("comparison-window.js", "disturbances.js"):
+            source = (SOURCE.parent / filename).read_text(encoding="utf-8")
+            used.update(re.findall(r"\bdata-help-key=" + quoted, source))
+            # A factory inserts the first argument into the control's data-help-key.
+            # Derive its prefix from that attribute, then check its rendered calls.
+            template = (r'const (\w+) = \((\w+),[^\n]*?=>[^\n]*?'
+                        r'data-help-key="([a-z-]*)\$\{\2\}"')
+            for factory, _, prefix in re.findall(template, source):
+                calls = r"\$\{" + re.escape(factory) + r"\(\s*" + quoted + r"\s*,"
+                used.update(prefix + key for key in re.findall(calls, source))
         copy = entries()
         self.assertTrue(copy)
         self.assertEqual(sorted(copy.keys() - used), [], "화면에서 사용하지 않는 도움말 키")

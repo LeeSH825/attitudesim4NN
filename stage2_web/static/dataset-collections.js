@@ -158,7 +158,7 @@ window.DatasetCollections = (() => {
     const profiles = [["자이로", sensors.gyro], ["자력계", sensors.mag]]
       .filter(([, values]) => values?.length).map(([label, values]) => label + " " + values.join(", "));
     return `<label class="dc-source"><input type="checkbox" data-source value="${esc(source.id)}" ${selected.has(source.id) ? "checked" : ""}>
-      <span><strong>${esc(source.label || source.id)}</strong>
+      <span><strong>${esc(source.label || source.id)}${Disturbances.badge(source.disturbance_windows)}</strong>
         <small>${esc(metadata.join(" · "))}</small>
         ${profiles.length ? `<small>${esc(profiles.join(" · "))}</small>` : ""}
       </span><span class="dc-windows">시간창 ${fmt(source.window_count)}개
@@ -226,14 +226,14 @@ window.DatasetCollections = (() => {
       const count = manifest.counts[split];
       return `<tr><th scope="row"><span class="dc-split dc-${split.toLowerCase()}">${split}</span></th>
         <td>${fmt(manifest.ratios[split])}%</td><td>${fmt(count.groups)}</td>
-        <td>${fmt(count.datasets)}</td><td>${fmt(count.windows)}</td></tr>`;
+        <td>${fmt(count.datasets)}</td><td>${fmt(count.windows)}${Disturbances.badge(manifest.disturbance_windows_by_split?.[split])}</td></tr>`;
     }).join("");
     const members = new Map(manifest.members.map((item) => [item.id, item]));
     const groups = manifest.groups.map((group) => {
       const runs = group.dataset_ids.map((id) => {
         const member = members.get(id);
         const result = showAssetResults && /^asset:[a-f0-9]{64}$/.test(id) ? `<details data-result-asset="${id.slice(6)}"><summary>센서 교란 기록 보기</summary><div aria-live="polite"></div></details>` : "";
-        return `<li>${esc(member?.label || id)} <small>· ${esc(id)}</small>${result}</li>`;
+        return `<li>${esc(member?.label || id)}${Disturbances.badge(member?.disturbance_windows)} <small>· ${esc(id)}</small>${result}</li>`;
       }).join("");
       return `<li class="dc-group"><span class="dc-split dc-${esc(group.split.toLowerCase())}">${esc(group.split)}</span><ul>${runs}</ul></li>`;
     }).join("");
@@ -290,7 +290,7 @@ window.DatasetCollections = (() => {
 
   function renderVersions(id) {
     el("versions-field").hidden = !versions.length;
-    el("versions").innerHTML = versions.map((version) => `<option value="${esc(version.id)}">${esc(version.name)} · v${esc(version.version)}${version.source_batch_id ? " · 일괄 생성" : ""}</option>`).join("");
+    el("versions").innerHTML = versions.map((version) => `<option value="${esc(version.id)}">${esc(version.name)} · v${esc(version.version)}${version.source_batch_id ? " · 일괄 생성" : ""}${Disturbances.badge(version.disturbance_windows)}</option>`).join("");
     if (versions.some((version) => version.id === id)) el("versions").value = id;
   }
 

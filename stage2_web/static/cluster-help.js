@@ -2,6 +2,21 @@
   "use strict";
 
   const entries = {
+    "cv-prev": {"screen": "실험 비교", "item": "이전 창", "text": "현재 목록에서 앞의 평가 창을 엽니다. 통과 창만 골랐다면 그 목록을 따릅니다."},
+    "cv-next": {"screen": "실험 비교", "item": "다음 창", "text": "현재 목록에서 다음 평가 창을 엽니다. 보는 값과 선택한 조건을 유지합니다."},
+    "cv-range-event": {"screen": "실험 비교", "item": "교란 주변", "text": "교란 시작 180초 전부터 끝난 뒤 420초까지 봅니다. 처음 60초에 교란이 걸치면 처음 900초를 봅니다."},
+    "cv-range-pass": {"screen": "실험 비교", "item": "통과 주변", "text": "첫 지상국 통과 시작 180초 전부터 마지막 통과 종료 180초 뒤까지 봅니다."},
+    "cv-range-all": {"screen": "실험 비교", "item": "창 전체", "text": "선택한 평가 창의 전체 시간 범위를 봅니다."},
+    "cv-download": {"screen": "실험 비교", "item": "요약 표 CSV", "text": "현재 시드의 조건별 요약 값과 창 수, 수렴 제외 시간, 짝 실험 이름을 내려받습니다."},
+    "cv-view": {"screen": "실험 비교", "item": "보는 값", "text": "비교할 물리량을 고릅니다. 선택한 조건은 물리량마다 따로 기억합니다."},
+    "cv-axis": {"screen": "실험 비교", "item": "축", "text": "선택한 물리량의 성분을 고릅니다."},
+    "cv-seed": {"screen": "실험 비교", "item": "학습 시드", "text": "체크포인트 학습 설정이 같은 조건끼리 시드를 바꿉니다. 시드가 하나인 계열은 그 조건을 계속 표시합니다."},
+    "cv-version": {"screen": "실험 비교", "item": "교란", "text": "조건과 평가 창의 참값이 같은 실험 사이를 전환합니다. 같은 생성 시드에서 교란만 바꿔 데이터를 만들고 같은 조건으로 평가하면 짝을 만들 수 있습니다."},
+    "cv-cutoff": {"screen": "실험 비교", "item": "수렴 제외 시간", "text": "교란 구간과 통과 안팎을 비교할 때 제외할 창 시작 후 시간을 초 단위로 입력하세요."},
+    "cv-scale": {"screen": "실험 비교", "item": "세로축", "text": "선형 또는 로그 눈금을 고릅니다. 로그 눈금에는 양수만 표시합니다."},
+    "cv-pass-only": {"screen": "실험 비교", "item": "지상국 통과가 든 창만", "text": "창 목록을 지상국 통과가 있는 창으로 좁힙니다. 요약 표에는 실험 전체의 창이 쓰입니다."},
+    "cv-window": {"screen": "실험 비교", "item": "평가 창", "text": "창 시작 시각, 첫 교란, 통과 구간 수를 보고 비교할 창을 고릅니다."},
+    "dist-record-zip": {"screen": "데이터셋 결과", "item": "교란 기록 내려받기", "text": "교란 설정과 실현 기록, CSV 목록, 창별 교란 배열과 매니페스트의 교란 요약을 ZIP으로 내려받습니다."},
     "login-code": {"screen": "노드 · 로그인과 참가", "item": "일회용 로그인 주소 또는 코드", "text": "Windows 설치본은 실행기로 앱을 열면 자동으로 로그인합니다. 로그인이 풀렸으면 실행 중인 앱을 실행기로 다시 여세요. Windows 설치본의 로그인 파일은 설치 폴더(기본 %LOCALAPPDATA%\\OrbitStudio)의 state\\cluster-keys\\operator-login.txt이고, 소스 실행과 Linux 노드에서는 각각 실행 환경과 node.env의 ORBIT_STUDIO_CLUSTER_KEY_DIR로 지정한 폴더에 있습니다. 파일의 주소를 브라우저 주소창이나 아래 입력란에 붙여 넣으세요. 서버가 시작될 때마다 파일을 새로 쓰고, 로그인하면 파일의 주소가 바뀝니다."},
     "login": {"screen": "노드 · 로그인과 참가", "item": "로그인", "text": "입력한 일회용 코드로 이 브라우저에서 노드 네트워크를 관리합니다."},
     "network-name": {"screen": "노드 · 로그인과 참가", "item": "네트워크 이름", "text": "참가한 PC에 표시할 네트워크 이름을 입력하세요. 예를 들어 연구실 이름을 쓸 수 있습니다."},
@@ -283,7 +298,7 @@
       row.className = "cluster-help-row";
       node.replaceWith(row);
       row.append(node, icon);
-    } else if (label || node.matches("button, a, input, code, progress")) {
+    } else if (label || node.matches("button, a, input, select, textarea, code, progress")) {
       const action = label || node;
       const pair = document.createElement("span");
       pair.className = "cluster-help-pair";

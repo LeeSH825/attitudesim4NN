@@ -497,7 +497,8 @@ window.Disturbances = (function disturbanceControls() {
       const breakdown=Object.entries(count.by_kind).map(([k,n])=>`${kinds[k]} ${n}개`).join(" · ");
       block.innerHTML=`<h3>센서 교란</h3><p>교란 ${esc(count.count)}개 · 교란이 든 저장 창 ${esc(count.windows)}개</p>
         <p>${esc(policyText(record.settings))}</p>${breakdown?`<p>${esc(breakdown)}</p>`:""}
-        <div class="dist-actions"><a class="button secondary" href="${path}disturbances.json" download="disturbances.json">교란 기록 JSON</a>
+        <div class="dist-actions"><a class="button secondary" data-help-key="dist-record-zip" href="${path}disturbances.zip" download="disturbances.zip">${ico("download")}교란 기록 내려받기</a>
+        <a class="button secondary" href="${path}disturbances.json" download="disturbances.json">교란 기록 JSON</a>
         <a class="button secondary" href="${path}disturbances.csv" download="disturbances.csv">교란 목록 CSV</a></div>
         <h4>교란 타임라인</h4><p class="hint">막대와 스파이크 표식을 선택하면 상세를 봅니다. 회색은 저장하지 않은 구간입니다.</p>
         <div data-timeline class="dist-timeline"></div><div data-detail aria-live="polite"></div><h4>교란 표</h4>${table(record)}
@@ -507,6 +508,7 @@ window.Disturbances = (function disturbanceControls() {
         <label><input type="checkbox" data-component-toggle> 교란 성분</label></div>
         <div class="dist-legend"><span>X</span><span>Y</span><span>Z</span> · 실선 측정값 · 점선 교란 성분</div><div data-plots aria-live="polite"></div>`;
       const win=block.querySelector("[data-window]"),profile=block.querySelector("[data-profile]"),toggle=block.querySelector("[data-component-toggle]");
+      paintIcons(block);
       const plots=block.querySelector("[data-plots]"),detail=block.querySelector("[data-detail]");
       const first = winIds.find(id => record.windows[id].length);
       if (first != null) {
@@ -569,5 +571,8 @@ window.Disturbances = (function disturbanceControls() {
       const el=document.createElement("p"); el.setAttribute("role","alert"); el.textContent=error.message; block.append(el);
     }
   }
-  return {html,mount,attach,notice,confirmRequest,preview,result,assetResult};
+  function badge(count) {
+    return Number.isInteger(count) ? ` · 교란 포함 (교란 창 ${count}개)` : "";
+  }
+  return {html,mount,attach,notice,confirmRequest,preview,result,assetResult,badge};
 })();

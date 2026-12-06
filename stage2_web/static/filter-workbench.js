@@ -13,6 +13,7 @@ window.FilterWorkbench = (() => {
   let settings = null;
   let charts = {};
   let chartTimes = null;
+  let windowOverlays = null;
   let internals, chartLayout, lastWindowRun;
   let rawInitial = "direct";
   let stage9Initial = "raw60";
@@ -985,7 +986,8 @@ window.FilterWorkbench = (() => {
     }
   }
 
-  function renderResults({ settings: s, metrics: m, series: v, calibration }, payload) {
+  function renderResults({ settings: s, metrics: m, series: v, calibration, overlays }, payload) {
+    windowOverlays = overlays;
     const model = s.stage9_run ? window.Stage9Training.methodLabel(s.stage9_run) : baselineText();
     el("selection").textContent = [selectedText("dataset"), selectedText("window"), model].join(" · ");
     const signature = JSON.stringify(payload);
@@ -1160,7 +1162,9 @@ window.FilterWorkbench = (() => {
     }
     if (c === charts.quaternion) setQuaternionComponent();
     if (c.sensor) setSensorAxis();
-    el("chart-note").textContent = c.note;
+    const passes = windowOverlays?.passes_known === false ? "지상국 통과 기록 없음" :
+      windowOverlays?.passes_known ? `지상국 통과 ${windowOverlays.passes.length}개` : "";
+    el("chart-note").textContent = [c.note, passes].filter(Boolean).join(" · ");
     drawChart();
   }
 
@@ -1182,7 +1186,8 @@ window.FilterWorkbench = (() => {
     if (!c || get("filter-workbench").hidden) return;
     const i = el("sample").valueAsNumber;
     const lines = el("truth").checked ? c.lines : c.lines.filter(l => !l.truth);
-    chartLayout = drawTrace(el("canvas"), c.data, lines, { sampleIndex:i, reserveRightAxis:internals?.open });
+    chartLayout = drawTrace(el("canvas"), c.data, lines, { sampleIndex:i, reserveRightAxis:internals?.open,
+      overlays:windowOverlays });
     internals?.sync([c.data.t_s[0],c.data.t_s.at(-1)],c.data.t_s[i]);
     const time = "창 시작 후 " + number(c.data.t_s[i]) + " s";
     el("time").value = time;

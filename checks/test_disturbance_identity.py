@@ -172,7 +172,7 @@ class WriterIdentity(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-3500:])
         return output
 
-    def compare_commits(self, target, *commits):
+    def compare_commits(self, target, *commits, candidate=PROJECT):
         current = None
         for commit in commits:
             with self.subTest(commit=commit):
@@ -180,17 +180,23 @@ class WriterIdentity(unittest.TestCase):
                 if not (base / "srcs/datasets/writer.py").is_file():
                     self.skipTest(f"{commit} 기준 사본이 필요합니다.")
                 if current is None:
-                    current = self.run_probe(PROJECT, target)
+                    current = self.run_probe(candidate, target)
                 self.compare_trees(self.run_probe(base, target), current)
 
     def test_develop_writer(self):
-        self.compare_commits("both", "0e1f2d8")
+        self.compare_commits("both", "0e1f2d8", candidate=PROJECT / ".tmp/base-166a9d9")
 
     def test_earlier_writer(self):
-        self.compare_commits("native", "584ecf2")
+        self.compare_commits("native", "584ecf2", candidate=PROJECT / ".tmp/base-166a9d9")
 
     def test_web_generation_and_batch_token(self):
-        self.compare_commits("web", "0e1f2d8", "274c176")
+        self.compare_commits("web", "0e1f2d8", "274c176", candidate=PROJECT / ".tmp/base-166a9d9")
+
+    def test_current_generation_against_integration(self):
+        # Generator receipts include the sensor NN sources, which changed between the two releases.
+        for target in ("both", "web"):
+            with self.subTest(target=target):
+                self.compare_commits(target, "d21b47d")
 
     def test_enabled_empty_realization(self):
         for model in (True, False):

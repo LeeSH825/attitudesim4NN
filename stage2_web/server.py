@@ -10,6 +10,7 @@ import mimetypes
 import os
 from pathlib import Path
 import shutil
+from socket import SOMAXCONN
 import sys
 from threading import RLock
 from tempfile import TemporaryFile
@@ -32,7 +33,7 @@ from .batches import (cancel_batch, create_batch, get_batch, list_batches, pause
 from .cluster.config import read_cluster_settings
 from .cluster.resources import ResourceUnavailable
 from .collections import (
-    CollectionConflictError, create_collection, get_collection, list_collections,
+    CollectionConflictError, collection_display, create_collection, experiment_list_display, get_collection, list_collections,
     list_sources, preview_collection, read_collection, verify_member, verify_window_inputs,
 )
 from .configuration import options
@@ -499,7 +500,7 @@ class Handler(BaseHTTPRequestHandler):
         read = self.command in ("GET", "HEAD")
         if len(parts) == 2:
             if read:
-                return self._json(200, {"experiments": manager.list()})
+                return self._json(200, {"experiments": experiment_list_display(self.store, manager.list())})
             if self.command == "POST":
                 payload = self._json_object()
                 with self.store.registration():
@@ -527,11 +528,22 @@ class Handler(BaseHTTPRequestHandler):
         experiment = manager.get(experiment_id)
         if action is None:
             return self._json(200, experiment)
-        if action in ("truth", "trace", "gyro", "mag", "internals"):
+        if action in ("comparison", "comparison-summary", "comparison-summary.csv"):
+            from .experiment_comparison import comparison_metadata, comparison_summary, write_summary_csv
+            if action == "comparison":
+                return self._json(200, comparison_metadata(self.store, experiment))
+            summary = comparison_summary(self.store, experiment, params)
+            if action.endswith(".csv"):
+                return self._csv(f"comparison-{experiment_id}.csv", write_summary_csv, summary)
+            return self._json(200, summary)
+        if action in ("truth", "trace", "gyro", "mag", "internals", "comparison-curves"):
             dataset_id = params.get("dataset_id", "")
             window = params.get("window_id", "")
             if not dataset_id or not window.isdecimal():
                 raise ValueError("저장된 데이터셋과 시간창 번호를 선택하세요.")
+            if action == "comparison-curves":
+                from .comparison_curves import comparison_curves
+                return self._json(200, comparison_curves(self.store, experiment, dataset_id, int(window), params))
             if action == "truth":
                 return self._json(200, window_truth(self.store, experiment, dataset_id, int(window)))
             if action == "internals":
@@ -622,7 +634,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST" and path == "/api/stage9/jobs":
             return self._json(202, submit_training(self.store, self._json_object()))
         if path == "/api/stage9/groups/expand" and self.command == "POST":
-            return self._json(200, preview_group_payload(self.store, self._json_object(), cluster=self.cluster))
+            runtime = self.cluster.runtime if self.cluster is not None else None
+            return self._json(200, preview_group_payload(self.store, self._json_object(), cluster=runtime))
         if path == "/api/stage9/groups":
             if read:
                 return self._json(200, {"groups": manager.list_groups(), "methods": GROUP_METHODS})
@@ -651,12 +664,12 @@ class Handler(BaseHTTPRequestHandler):
             if collection_id.endswith("/training-index.csv"):
                 return self._training_index(collection_id.removesuffix("/training-index.csv"))
             if IDENTIFIER.fullmatch(collection_id):
-                return self._json(200, get_collection(self.store, collection_id))
+                return self._json(200, collection_display(self.store, get_collection(self.store, collection_id)))
         elif self.command == "POST":
             if path == "/api/collections/preview":
-                return self._json(200, preview_collection(self.store, self._json_object()))
+                return self._json(200, preview_collection(self.store, self._json_object(), display=True))
             if path == "/api/collections":
-                return self._json(201, create_collection(self.store, self._json_object()))
+                return self._json(201, create_collection(self.store, self._json_object(), display=True))
         raise ClientError(404, "요청한 데이터셋 관리 주소를 찾을 수 없습니다.")
 
     def _filter_request(self, path, query):
@@ -736,6 +749,11 @@ class Handler(BaseHTTPRequestHandler):
                         result = workbench_internals(folder, manifest, config, hidden=hidden, store=self.store)
                     else:
                         result = analyze_window(folder, manifest, config=config, metrics_only=metrics_only)
+                        if not metrics_only:
+                            from .disturbance_views import window_overlays
+                            row = next(r for r in manifest["records"] if r["id"] == params["window"])
+                            profiles = {"gyro": config.gyro.profile, "mag": config.mag.profile}
+                            result["overlays"] = window_overlays(self.store, dataset_id, manifest, row, profiles, root=root)
                 if collection is not None:
                     result.update(collection_id=collection_id, split=split)
         except FileNotFoundError:
@@ -750,7 +768,7 @@ class Handler(BaseHTTPRequestHandler):
             if settings["configuration"] is None and settings["request"] is None:
                 raise ClientError(404, "이 실행에 저장된 생성 설정이 없습니다.")
             self._json(200, settings)
-        elif kind in ("disturbances.json", "disturbances.csv", "disturbance-window"):
+        elif kind in ("disturbances.json", "disturbances.csv", "disturbances.zip", "disturbance-window"):
             if job["status"] != "done":
                 raise ClientError(409, "생성이 끝난 후 센서 교란을 조회할 수 있습니다.")
             from .disturbance_views import result_response
@@ -803,6 +821,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class _AppServer(ThreadingHTTPServer):
+    # Chromium opens several connections while loading the page's scripts and styles.
+    request_queue_size = SOMAXCONN
     # On Windows SO_REUSEADDR lets a second program bind the same port and receive its connections.
     allow_reuse_address = os.name != "nt"
 

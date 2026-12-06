@@ -315,7 +315,7 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
   if (!leftRange && !rightRange) return;
   const bounds = {
     l: 60,
-    r: w - (rightRange || clock.reserveRightAxis ? 60 : 13),
+    r: w - (clock.labelWidth || (rightRange || clock.reserveRightAxis ? 60 : 13)),
     t: rightRange && clock.rightAxisLabel ? 24 : 15,
     b: h - (formatMissionTime(clock.epochMs, minT, clock.mode) ? 39 : 26),
   };
@@ -326,6 +326,9 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
     ctx.fillStyle = style.getPropertyValue("--plot-shade");
     ctx.fillRect(bounds.l, bounds.t, xx(Math.min(clock.shadeUntil, maxT)) - bounds.l, bounds.b - bounds.t);
   }
+  if (clock.overlays) DisturbanceOverlay.draw(canvas, {
+    left: bounds.l, right: bounds.r, top: bounds.t, bottom: bounds.b, minT, maxT
+  }, clock.overlays.disturbances, clock.overlays.passes);
   ctx.font = "10px Consolas, monospace";
   ctx.fillStyle = style.getPropertyValue("--plot-axis");
   if (rightRange && clock.rightAxisLabel) {
@@ -443,5 +446,5 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
     }
   }
   ctx.restore();
-  return {left:bounds.l, right:bounds.r, minT, maxT};
+  return {left:bounds.l, right:bounds.r, top:bounds.t, bottom:bounds.b, leftRange, minT, maxT};
 }

@@ -161,6 +161,8 @@ def _sources(store):
         try:
             with open_dataset(store, candidate["id"]) as opened:
                 member = _read_member(*opened)
+                if opened[1].get("disturbances"):
+                    member["disturbance_windows"] = opened[1]["disturbances"]["windows"]
         except (OSError, KeyError, ValueError):
             # 하나의 이전/불완전한 실행 때문에 나머지 완료된 실행까지 목록에서 사라지면 안 된다.
             continue
@@ -172,7 +174,7 @@ def _sources(store):
     return sources
 
 
-def _preview(store, payload, stack):
+def _preview(store, payload, stack, disturbance_counts=None):
     if not isinstance(payload, dict):
         raise ValueError("데이터셋 묶음 설정을 확인하세요.")
     name = payload.get("name", "")
@@ -185,7 +187,12 @@ def _preview(store, payload, stack):
     if len(set(dataset_ids)) != len(dataset_ids):
         raise ValueError("같은 데이터셋이 두 번 포함되어 있습니다.")
     ratios, seed, overlaps = split_options(payload)
-    members = [_read_member(*stack.enter_context(open_dataset(store, key))) for key in sorted(dataset_ids)]
+    members = []
+    for key in sorted(dataset_ids):
+        opened = stack.enter_context(open_dataset(store, key))
+        members.append(_read_member(*opened))
+        if disturbance_counts is not None and opened[1].get("disturbances"):
+            disturbance_counts[key] = opened[1]["disturbances"]["windows"]
     # The grouping algorithm uses IDs to order equal UTC intervals and warning pairs.
     # Preserve the origin's ordering when reading the same members from a cache.
     aliases = {(m.get("origin") or {}).get("local_id") or m["id"]: m["id"] for m in members}
@@ -223,14 +230,17 @@ def _preview(store, payload, stack):
     return {**result, "name": name.strip(), "preview_token": fingerprint(result)}
 
 
-def preview_collection(store, payload):
+def preview_collection(store, payload, *, display=False):
     with getattr(store, "registration", nullcontext)(), ExitStack() as stack:
-        return _preview(store, payload, stack)
+        counts = {} if display else None
+        version = _preview(store, payload, stack, counts)
+        return collection_display(store, version, counts) if display else version
 
 
-def create_collection(store, payload, *, source_batch_id=None):
+def create_collection(store, payload, *, source_batch_id=None, display=False):
     with getattr(store, "registration", nullcontext)(), ExitStack() as stack:
-        preview = _preview(store, payload, stack)
+        counts = {} if display else None
+        preview = _preview(store, payload, stack, counts)
         if not preview["name"]:
             raise ValueError("확정할 데이터셋 묶음의 이름을 입력하세요.")
         if "preview_token" in payload and payload["preview_token"] != preview["preview_token"]:
@@ -254,11 +264,46 @@ def create_collection(store, payload, *, source_batch_id=None):
                         raise CollectionConflictError("삭제 중인 묶음입니다")
         version = publish_version(layout, preview, source_batch_id=source_batch_id)
     inventory_changed(store, "collection", version["id"])
-    return version
+    return collection_display(store, version, counts) if display else version
 
 
 _LISTED = {}
 _LISTED_LOCK = Lock()
+
+
+def collection_display(store, version, counts=None):
+    """Add live display fields to a response without changing the saved split or its digest."""
+    members = []
+    by_split = {}
+    for entry in version["members"]:
+        if counts is None:
+            try:
+                with open_dataset(store, entry["id"]) as (_, manifest, _):
+                    count = (manifest.get("disturbances") or {}).get("windows")
+            except (OSError, KeyError, ValueError):
+                count = None
+        else:
+            count = counts.get(entry["id"])
+        if count is not None:
+            entry = dict(entry, disturbance_windows=count)
+            split = entry["split"]
+            by_split[split] = by_split.get(split, 0) + count
+        members.append(entry)
+    if not by_split:
+        return version
+    return dict(version, members=members, disturbance_windows=sum(by_split.values()),
+                disturbance_windows_by_split=by_split)
+
+
+def experiment_list_display(store, items):
+    if not items:
+        return items
+    splits = {v["id"]: v.get("disturbance_windows_by_split", {}) for v in list_collections(store)}
+    for item in items:
+        count = splits.get(item["collection_id"], {}).get(item["split"])
+        if count is not None:
+            item["disturbance_windows"] = count
+    return items
 
 
 def list_collections(store):
@@ -282,8 +327,11 @@ def list_collections(store):
                 with _LISTED_LOCK:
                     cached = _LISTED.get(manifest)
                 if cached is None or cached[0] != signature:
-                    version = read_version(layout, path.name)
+                    version = collection_display(store, read_version(layout, path.name))
                     item = {key: version[key] for key in ("id", "name", "version", "created_at", "counts")}
+                    if "disturbance_windows" in version:
+                        item.update(disturbance_windows=version["disturbance_windows"],
+                                    disturbance_windows_by_split=version["disturbance_windows_by_split"])
                     item["source_batch_id"] = version.get("source_batch_id")
                     cached = signature, item
                     with _LISTED_LOCK:

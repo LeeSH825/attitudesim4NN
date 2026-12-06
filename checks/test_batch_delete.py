@@ -31,7 +31,7 @@ SECOND = run_id(BATCH, 1, 1)
 RUN_IDS = {MEMBER, PREVIOUS, SECOND}
 SPLIT = dict(name="시험 분할", dataset_ids=[MEMBER, SECOND], group_overlaps=False,
              ratios=dict(TRAIN=50, VALID=50, TEST=0))
-TRAIN = dict(name="시험 학습", source_kind="dataset", source_id=MEMBER, mode="raw", features=False,
+TRAIN = dict(name="시험 학습", source_kind="dataset", source_id=MEMBER, mode="raw", features=False, start="raw60",
              profile="MTI2_COMMON_SPEC", batch=1, threads=1, cache_mib=0, passes=1, rounds=1,
              validate_every=1, pretrain_updates=1)
 

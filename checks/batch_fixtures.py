@@ -1,7 +1,6 @@
 """Small on-disk batch records and readable sensor manifests for service and HTTP tests."""
 from contextlib import contextmanager
 from functools import partial
-from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -61,13 +60,13 @@ def batch(layout, key, total, *, created="2026-11-01T00:00:00Z", ready=False, **
 
 @contextmanager
 def serve(store):
-    from stage2_web.server import Handler
+    from stage2_web.server import Handler, _AppServer
 
     class QuietHandler(Handler):
         def log_message(self, *_):
             pass
 
-    class TestServer(ThreadingHTTPServer):
+    class TestServer(_AppServer):
         # Closing waits for requests still in progress (a browser may leave a long source listing
         # running), so no handler holds a file open while the temporary folder is removed.
         daemon_threads = False

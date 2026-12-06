@@ -160,7 +160,8 @@ def drive():
             page.evaluate("() => FilterTrainingGroups.open('group', 'g')")
             page.locator("#ft-curves summary").click()
             legends = page.locator("#ft-overlay .curve-legend span")
-            expect(legends).to_have_text(["센서 고정", "연계 학습"])
+            options = "원시 60초 초기화 (기존 방식) · 자이로 보정 NN 잔차 CNN (기존)"
+            expect(legends).to_have_text([f"센서 고정 · {options}", f"연계 학습 · {options}"])
             assert len(set(legends.locator("i").evaluate_all("ns => ns.map(n=>getComputedStyle(n).color)"))) == 2
             page.locator("#ft-curve-run").select_option(jobs[1]["run_id"])
             expect(page.locator("#ft-curve-detail .curve-panel")).to_have_count(3)

@@ -498,7 +498,9 @@ class Driver:
             group[field] = summary.get_by_text(re.compile("^" + caption + " · ")).inner_text().split(" · ")[1]
         self.shot(page,"group-summary")
         for method in ("c2","c4","c5"):
-            row = summary.locator("tbody tr").filter(has=page.get_by_text(method.upper(),exact=True))
+            title = re.compile(rf"^{method.upper()}(?: · |$)")
+            row = summary.locator("tbody tr").filter(has=page.get_by_role("cell", name=title))
+            expect(row).to_have_count(1)
             cells = row.locator("td").all_inner_texts()
             lid, asset, expected_sha = cells[1], cells[7], cells[6]
             if not JOB.fullmatch(lid) or not ASSET.fullmatch(asset) or not ASSET.fullmatch(expected_sha):

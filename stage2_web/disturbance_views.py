@@ -2,8 +2,12 @@
 
 from bisect import bisect_right
 import csv
+from io import StringIO
 import json
+from tempfile import TemporaryFile
 from urllib.parse import parse_qs
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+import shutil
 
 import numpy as np
 
@@ -95,6 +99,84 @@ def _values(value):
     return str(value)
 
 
+def read_overlay_records(store, dataset_id, manifest, root):
+    """Read the saved event and pass records once for the windows of one dataset."""
+    from .filter_data import saved_file
+
+    events = {}
+    if manifest.get("disturbances"):
+        history = json.loads(saved_file(root / "disturbances.json").read_bytes())
+        events = {event["id"]: event for event in history["disturbances"]}
+    # The generation manifest stays beside the local sensor output. A received asset
+    # contains the sensor manifest only, so never infer passes from another run.
+    passes = None
+    if root.name == "stage3":
+        generation = saved_file(root.parent / "manifest.json")
+        if generation.is_file():
+            attitude = json.loads(generation.read_bytes()).get("attitude", {})
+            passes = (attitude.get("station_visibility") or {}).get("intervals_s")
+        if passes is None and getattr(store, "jobs", None) and root.parent.parent.parent == store.jobs:
+            summary = saved_file(root.parent.parent / "summary.json")
+            if summary.is_file():
+                visibility = json.loads(summary.read_bytes()).get("station_visibility") or {}
+                passes = visibility.get("intervals_s")
+    return events, passes
+
+
+def overlays_for_row(records, row, profiles):
+    events, intervals = records
+    start, stop = row["start_s"], row["end_s"]
+    passes = [{"start_s": max(a, start) - start, "end_s": min(b, stop) - start}
+              for a, b in (intervals or ()) if a < stop and b > start]
+    disturbances = []
+    for event_id in row.get("disturbance", {}).get("ids", ()):
+        event = events[event_id]
+        sensor = event["sensor"]
+        profile = profiles.get(sensor)
+        if profile not in event["profiles"]:
+            continue
+        # Sensor windows own samples in (start, stop], including the last sample.
+        first = start + 1 / (stage3.GYRO_HZ if sensor == "gyro" else stage3.MAG_HZ)
+        magnitude = next((event[k] for k in ("vector", "magnitude", "rate", "factor", "limit") if k in event), None)
+        unit = UNITS.get(event.get("unit"), "")
+        size = f"{_values(magnitude)} {unit}".strip() if magnitude is not None else "직전 출력 유지"
+        for span in event["applied_intervals"]:
+            a, b = max(first, span["start_s"]), min(stop, span["end_s"])
+            if a <= b:
+                disturbances.append(dict(id=event_id, kind=event["kind"], sensor=sensor, profile=profile,
+                                         magnitude=magnitude, unit=unit, size=size, label=KINDS[event["kind"]],
+                                         start_s=round(a - start, 9), end_s=round(b - start, 9)))
+    return {"disturbances": sorted(disturbances, key=lambda d: (d["start_s"], d["id"])),
+            "passes": passes, "passes_known": intervals is not None}
+
+
+def window_overlays(store, dataset_id, manifest, row, profiles, *, root):
+    return overlays_for_row(read_overlay_records(store, dataset_id, manifest, root), row, profiles)
+
+
+def write_record_zip(stream, root):
+    from .cluster.disturbance_files import summary_entry, window_entries
+    from .collections import verified_input_file
+    from .filter_data import saved_file
+
+    manifest = json.loads(saved_file(root / "manifest.json").read_bytes())
+    if not manifest.get("disturbances"):
+        raise FileNotFoundError("이 데이터셋에 저장된 교란 기록이 없습니다.")
+    name, digest = summary_entry(manifest)
+    history = verified_input_file(root / name, digest)
+    with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+        archive.write(history, name)
+        csv_text = StringIO(newline="")
+        write_records_csv(csv_text, json.loads(history.read_bytes()))
+        archive.writestr("disturbances.csv", csv_text.getvalue().encode("utf-8-sig"))
+        archive.writestr("manifest-summary.json",
+                         json.dumps(manifest["disturbances"], ensure_ascii=False, indent=2).encode("utf-8"))
+        for row in manifest["records"]:
+            if row.get("disturbance"):
+                for name, digest in window_entries(row):
+                    archive.write(verified_input_file(root / name, digest), name, compress_type=ZIP_STORED)
+
+
 def write_records_csv(stream, record):
     writer = csv.writer(stream)
     writer.writerow(["종류", "센서", "프로파일", "축", "시작 (s)", "끝 (s)", "크기", "저장 창 활성 표본 수 (교란 전체)"])
@@ -169,7 +251,8 @@ def asset_response(handler, path, query):
 
     parts = path.split("/")
     if (len(parts) != 5 or not is_digest(parts[3])
-            or parts[4] not in ("disturbance-summary", "disturbances.json", "disturbances.csv", "disturbance-window")):
+            or parts[4] not in ("disturbance-summary", "disturbances.json", "disturbances.csv",
+                                "disturbances.zip", "disturbance-window")):
         raise FileNotFoundError("센서 데이터의 결과를 찾을 수 없습니다.")
     with open_dataset(handler.store, "asset:" + parts[3]) as (root, manifest, _):
         if parts[4] == "disturbance-summary":
@@ -186,6 +269,18 @@ def result_response(handler, root, kind, query):
         raise FileNotFoundError("이 실행에 저장된 센서 교란 기록이 없습니다.")
     if kind == "disturbances.json":
         return handler._file(file, download_name="disturbances.json")
+    if kind == "disturbances.zip":
+        with TemporaryFile() as archive:
+            write_record_zip(archive, root)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/zip")
+            handler.send_header("Content-Disposition", 'attachment; filename="disturbances.zip"')
+            handler.send_header("Content-Length", str(archive.tell()))
+            handler.end_headers()
+            if handler.command != "HEAD":
+                archive.seek(0)
+                shutil.copyfileobj(archive, handler.wfile, 256 * 1024)
+        return
     if kind == "disturbance-window":
         try:
             return handler._json(200, sensor_window(root, query))

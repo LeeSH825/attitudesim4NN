@@ -104,7 +104,11 @@ class ServiceTest(unittest.TestCase):
                 if "zip_sha256" in snapshot:
                     self.assertEqual(sha256(body).hexdigest(), snapshot["zip_sha256"])
                 else:
-                    self.assertEqual(body, json_bytes(snapshot["json"]))
+                    response = snapshot["json"]
+                    if url == "/api/stage9":
+                        # This store predates imported training-curve assets.
+                        response = {**response, "imported_runs": []}
+                    self.assertEqual(body, json_bytes(response))
         recovered = json.loads((self.store.jobs / INTERRUPTED / "job.json").read_bytes())
         self.assertTrue(recovered["interrupted"])
         self.assertEqual((recovered["status"], recovered["stage"]), ("failed", "failed"))

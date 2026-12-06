@@ -51,6 +51,7 @@ class SampleRules(unittest.TestCase):
                 record, state = setup([event], injection=injection)
                 after, ids, files = apply(state, times, before)
                 np.testing.assert_array_equal(after[:, 0], delta)
+                np.testing.assert_array_equal(after[:, 1:].view(np.uint64), before[:, 1:].view(np.uint64))
                 np.testing.assert_array_equal(files["mag_disturbance_uT"], after - before)
                 self.assertEqual(ids, [1])
                 mask = files["mag_disturbance_ids"][:, 0] == 0
@@ -73,6 +74,17 @@ class SampleRules(unittest.TestCase):
             values.extend(after.tolist())
         np.testing.assert_array_equal(np.asarray(values)[:, 0], [0, 0, 1, 2, 3, 3, 3, 3, 3])
         np.testing.assert_array_equal(np.asarray(values)[:, 1], [1, 2, 3, 3, 3, 3, 3, 3, 3])
+
+    def test_overlapping_stuck_axes_preserve_original_anchor(self):
+        along_xy = [float(2**-.5), float(2**-.5), 0.]
+        _, state = setup([row("stuck", axis="x", start_s=2, duration_s=5),
+                          row("stuck", axis=along_xy, start_s=3, duration_s=2)])
+        times = np.arange(1, 9)
+        before = np.column_stack((times, times, times)).astype(float)
+        after, _, _ = apply(state, times, before)
+        # The oblique hold changes x while active. The first hold still owns its original anchor.
+        self.assertNotEqual(after[3, 0], after[0, 0])
+        np.testing.assert_array_equal(after[4:6, 0], [1., 1.])
 
     def test_initialization_mask_and_new_stuck_anchor(self):
         events = [

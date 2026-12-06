@@ -17,6 +17,12 @@ from checks.stage7_test_units import NO_USER_MANAGER
 
 # (name, unittest modules, full-only)
 GROUPS = [
+    ("disturbance", "test_disturbance_config test_disturbance_apply test_disturbance_field test_disturbance_identity "
+                    "test_disturbance_web test_disturbance_readers test_disturbance_assets", False),
+    ("disturbance-node", "test_disturbance_node_e2e", False),
+    ("disturbance-browser", "test_disturbance_browser", True),
+    ("comparison", "test_experiment_comparison test_comparison_curves test_disturbance_compare_views", False),
+    ("comparison-browser", "test_comparison_browser", True),
     ("batch-management", "test_batch_history test_batch_delete test_batch_web test_batch_scale_history", False),
     ("batch-browser", "test_batch_browser", True),
     ("filter-browser", "test_training_curves_browser test_filter_internals_browser", True),

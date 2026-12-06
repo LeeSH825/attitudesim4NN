@@ -17,7 +17,7 @@ from .gyro_euler import euler_rates_at_attitude
 from .mag_frame import magnetic_frames
 
 
-def attitude_curves(trace):
+def attitude_curves(trace, *, full=False):
     times = np.asarray(trace["time_s"])
     truth = qnormalize(trace["q_true_wxyz"])
     if times.ndim != 1 or not len(times) or truth.shape != (len(times), 4):
@@ -30,7 +30,7 @@ def attitude_curves(trace):
     if anchor[np.argmax(np.abs(anchor))] < 0:
         truth *= -1
     indices = np.arange(len(times))
-    if len(times) > 4096:
+    if not full and len(times) > 4096:
         indices = np.unique(np.r_[np.linspace(0, len(times) - 1, 4092, dtype=int),
                                   np.flatnonzero((times == 60) | (times == 61))])
     result = {"time_s": times[indices].tolist(), "source_samples": len(times),
@@ -44,7 +44,7 @@ def attitude_curves(trace):
     return result
 
 
-def window_truth(store, experiment, dataset_id, window_id):
+def window_truth(store, experiment, dataset_id, window_id, *, full=False):
     collection = get_collection(store, experiment["collection_id"])
     with open_dataset(store, dataset_id) as (root, manifest, _):
         member = verify_member(collection, dataset_id, manifest, root, window_id, experiment["split"])
@@ -54,7 +54,7 @@ def window_truth(store, experiment, dataset_id, window_id):
             truth = saved["q_true_wxyz"]
         if len(truth) != row["end_s"] - row["start_s"] + 1:
             raise ValueError("저장된 참 자세의 길이가 선택한 시간창과 다릅니다.")
-        return {**attitude_curves({"time_s": np.arange(len(truth)), "q_true_wxyz": truth}),
+        return {**attitude_curves({"time_s": np.arange(len(truth)), "q_true_wxyz": truth}, full=full),
                 "dataset_id": dataset_id, "window_id": window_id, "scenario_id": member["scenario_id"],
                 "truth_sha256": row["truth_sha256"], "epoch_utc": member["epoch_utc"], "start_s": row["start_s"]}
 

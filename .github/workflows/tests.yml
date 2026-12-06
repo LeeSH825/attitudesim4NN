@@ -58,6 +58,8 @@ jobs:
       - run: python -B -m checks.stage0_ci batch-base
       - run: python -B -m unittest checks.test_batch_history checks.test_batch_delete checks.test_batch_web checks.test_batch_scale_history
       - run: python -B -m checks.stage0_ci base-copies
+      - run: python -B -m unittest checks.test_disturbance_config checks.test_disturbance_apply checks.test_disturbance_field checks.test_disturbance_identity checks.test_disturbance_web checks.test_disturbance_readers checks.test_disturbance_assets
+      - run: python -B -m unittest checks.test_experiment_comparison checks.test_comparison_curves checks.test_disturbance_compare_views
       - run: python -B -m unittest checks.test_remote_eval_jobs checks.test_remote_eval_cluster checks.test_remote_eval_protocol checks.test_training_curves checks.test_filter_internals
       - run: python -B -m unittest checks.test_stage8_single_mode_logic
       - run: python -B -m unittest checks.test_stage5_training_logic checks.test_training_readiness
@@ -146,6 +148,7 @@ jobs:
       - run: python -B -m unittest checks.test_storage_e2e
       - run: python -B -m unittest checks.test_stage5_training_e2e
       - run: python -B -m checks.stage0_ci base-copies
+      - run: python -B -m unittest checks.test_disturbance_node_e2e
       - run: python -B -m unittest checks.test_remote_eval_e2e checks.test_existing_model_evaluation
       - run: python -B -m unittest checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e
       - name: Collect small diagnostic files
@@ -208,6 +211,9 @@ jobs:
           else { python -B -m unittest checks.test_batch_browser checks.test_storage_browser checks.test_stage8_browser_e2e }
       - run: python -B -m unittest checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic
         if: runner.os == 'Windows'
+      - run: |
+          $env:ORBIT_STUDIO_BROWSER_PYTHON = (Get-Command python).Source
+          python -B -m unittest checks.test_disturbance_browser checks.test_comparison_browser
       - run: python -B -m checks.stage0_ci base-copies
         if: runner.os == 'Windows'
       - run: python -B -m unittest checks.test_training_forms_browser

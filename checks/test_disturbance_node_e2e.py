@@ -1,9 +1,12 @@
 """두 노드에서 교란 배치 결과를 전송하고 받은 묶음으로 학습한다."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from http.client import HTTPConnection
+from io import BytesIO
 import json
 import os
 import secrets
 import unittest
+from zipfile import ZipFile
 
 import numpy as np
 
@@ -118,6 +121,7 @@ class DisturbanceNodeTests(unittest.TestCase):
             local_id = wait_for("묶음 가져오기", imported, 180)["local_id"]
             collection = receiver.ok("/api/collections/" + local_id)
             dependencies = listing["dependencies"]
+            self.assertEqual(collection["disturbance_windows_by_split"], {"TRAIN": 1, "VALID": 1})
             self.assertEqual({m["id"] for m in collection["members"]}, {"asset:" + d for d in dependencies.values()})
             source = producer.ok(source_url("collection", remote["collection_id"]))
             imported_source = receiver.ok(source_url("collection", local_id))
@@ -144,6 +148,15 @@ class DisturbanceNodeTests(unittest.TestCase):
                 summary = receiver.ok(endpoint + "/disturbance-summary")
                 self.assertEqual(summary["disturbances"], read(cache / member_asset / "manifest.json")["disturbances"])
                 self.assertEqual(receiver.ok(endpoint + "/disturbances.json"), read(cache / member_asset / "disturbances.json"))
+                with closing(HTTPConnection("localhost", receiver.port, timeout=30)) as connection:
+                    connection.request("GET", endpoint + "/disturbances.zip")
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    with ZipFile(BytesIO(response.read())) as archive:
+                        for name in archive.namelist():
+                            if name == "disturbances.json" or name.endswith(".npz"):
+                                self.assertEqual(archive.read(name), (cache / member_asset / name).read_bytes())
+                        self.assertEqual(json.loads(archive.read("manifest-summary.json")), summary["disturbances"])
                 self.check_dataset(producer.state / "runtime/jobs" / row["id"] / "data/stage3",
                                    cache / dependencies[row["id"]],
                                    receiver.state / "runtime/jobs" / copy["id"] / "data/stage3", seed)

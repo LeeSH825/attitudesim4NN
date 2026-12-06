@@ -27,8 +27,9 @@ window.ExperimentCharts = (() => {
   const valueFormat = new Intl.NumberFormat("ko-KR",{maximumFractionDigits:7});
   let record, members, available, focusData, scenarioTraces, truthCache, observer;
   let generation = 0, loadTicket = 0, adding = false;
-  let internals;
+  let internals, comparison;
   function leave() {
+    comparison?.leave(); comparison = null;
     internals?.clear(); internals = null;
     generation++; loadTicket++;
     observer?.disconnect(); observer = null;
@@ -45,7 +46,8 @@ window.ExperimentCharts = (() => {
       if (!available.has(key)) available.set(key,new Set());
       available.get(key).add(r.condition_id);
     }
-    host.innerHTML = `<section class="card dc-card exp-section" id="ec-panel"><h2>시간창 자세 그래프</h2>
+    host.innerHTML = `<details class="exp-scenes" open><summary>좌표계 상세와 시나리오별 참값 비교</summary>
+      <section class="card dc-card exp-section" id="ec-panel"><h2>시간창 자세 그래프 · 좌표계 상세</h2>
       <div class="exp-fields">
         <label class="field"><span>센서 데이터셋</span><select id="ec-member"></select></label>
         <label class="field"><span>시간창</span><select id="ec-window"></select></label>
@@ -98,7 +100,7 @@ window.ExperimentCharts = (() => {
           <label class="field"><span>시간축</span><select id="ec-time"><option value="elapsed">창 시작 후 경과 초</option><option value="utc">UTC</option></select></label></div>
         <div class="exp-legend" id="ec-truth-legend"></div>
         <canvas id="ec-truth" class="exp-chart" role="img" hidden aria-label="선택한 시나리오들의 자세 참값"></canvas>
-        <p class="history-notice" id="ec-truth-notice" role="status"></p></section>`;
+        <p class="history-notice" id="ec-truth-notice" role="status"></p></section></details>`;
     el("member").replaceChildren(...members.map(m => option(`${m.label} · ${m.epoch_utc || m.id}`,m.id)));
     el("truth-component").replaceChildren(...components.filter(c => !sensorType(c[1])).map((c,i) => option(componentTitle(c),String(i))));
     el("truth-component").onchange = draw;
@@ -178,6 +180,17 @@ window.ExperimentCharts = (() => {
     selectionChanged();
     observer = new ResizeObserver(() => draw());
     observer.observe(host);
+    let firstComparisonWindow = true;
+    comparison = WindowComparison.mount(host, run, rows, (dataset, id, conditionIds) => {
+      const keepOpen = firstComparisonWindow && el("member").value === dataset && el("window").value === String(id)
+        && (focusData || el("load").disabled);
+      firstComparisonWindow = false;
+      if (keepOpen) return;
+      el("member").value = dataset; populateWindows();
+      el("window").value = String(id);
+      for (const node of el("methods").querySelectorAll("input")) node.checked = conditionIds.includes(node.value);
+      selectionChanged();
+    });
   }
   function member() { return members.find(m => m.id === el("member").value); }
   function win() { return member()?.windows.find(w => w.id === Number(el("window").value)); }
@@ -257,6 +270,7 @@ window.ExperimentCharts = (() => {
     el("notice").textContent = valid.size ? "" : "이 창에는 완료된 필터 기록이 없어 Truth만 표시할 수 있습니다.";
   }
   function selectWindow(dataset, id, selected) {
+    if (comparison) { comparison.selectWindow(dataset,id,selected); return; }
     el("member").value = dataset; populateWindows();
     el("window").value = String(id);
     for (const node of el("methods").querySelectorAll("input")) node.checked = selected.includes(node.value);
