@@ -347,6 +347,7 @@ class Driver:
         toggle = form.get_by_label("학습이 끝나면 VALID 전체 평가")
         expect(toggle).to_be_checked()
         toggle.uncheck()
+        form.locator("[name=start]").select_option("raw60")
         for key,value in {"rounds":1,"passes":1,"batch":1,"threads":1,"cache_mib":16,"validate_every":1}.items():
             form.locator(f"[name={key}]").fill(str(value))
         form.get_by_role("button", name="학습 시작").click()
@@ -362,6 +363,7 @@ class Driver:
         toggle = page.locator("#ft-evaluate")
         expect(toggle).to_be_checked()
         toggle.uncheck()
+        page.locator('#ft-start-options [value="raw60"]').check()
         for method in ("c4","c5"):
             page.locator(f'input[name=method][value={method}]').check()
         page.get_by_text("학습 예산",exact=True).filter(visible=True).click()
@@ -650,6 +652,11 @@ def off_forms(browser, config, *, observations=None):
                 route.abort()
             elif url.path == "/api/cluster/status" and unavailable:
                 route.fulfill(status=503, json={})
+            elif url.path == "/api/stage9/groups/expand" and req.method == "POST":
+                payload = req.post_data_json
+                preview = dict(payload=payload, name="C3", filter_count=1,
+                               jobs=[dict(method="c3", start="raw60", gyro_nn="legacy", dependency_only=False)])
+                route.fulfill(json={"groups": [preview]})
             elif req.method == "POST":
                 if observations is not None:
                     observations.append((url.path, req.post_data_buffer))
@@ -686,6 +693,7 @@ def off_forms(browser, config, *, observations=None):
         page.locator("#fw-tab-training").click()
         form = page.locator("#fw-training form")
         form.locator("[name=mode]").select_option("raw")
+        form.locator("[name=start]").select_option("raw60")
         form.locator("[name=rounds]").fill("1")
         expect(form.get_by_label("실행 위치")).to_have_count(0)
         if observations is not None:
@@ -693,29 +701,34 @@ def off_forms(browser, config, *, observations=None):
         toggle = form.get_by_label("학습이 끝나면 VALID 전체 평가")
         expect(toggle).to_be_checked()
         form.get_by_role("button", name="학습 시작").click()
+        page.get_by_role("dialog", name="학습 요청 확인").get_by_role("button", name="학습 시작").click()
         expect(form.locator("[data-role=notice]")).to_contain_text("로컬 제출")
         enabled = posts[-1][1]
         toggle.uncheck()
         form.get_by_role("button", name="학습 시작").click()
+        page.get_by_role("dialog", name="학습 요청 확인").get_by_role("button", name="학습 시작").click()
         expect(form.locator("[data-role=notice]")).to_contain_text("로컬 제출")
         fixed = dict(source_kind="dataset",source_id="sample",profile="MTI2_COMMON_SPEC",name="",
-                     batch=128,threads=1,cache_mib=1024,passes=1,validate_every=200)
+                     batch=128,threads=1,cache_mib=1024,passes=1,validate_every=200,start="raw60")
         if enabled != dict(posts[-1][1], evaluate_valid=True) or posts[-1] != (
                 "/api/stage9/jobs",dict(fixed,rounds=1,mode="raw",features=False)):
             raise AssertionError("single_training_post_changed")
         page.goto(base + "/#filters")
         expect(page.get_by_label("실행 위치")).to_have_count(0)
+        page.locator('#ft-start-options [value="raw60"]').check()
         if observations is not None:
             expect(page.locator("#ft-start")).to_be_enabled()
             observations.append(page.locator("#ft-form").evaluate("el => el.outerHTML"))
         toggle = page.locator("#ft-evaluate")
         expect(toggle).to_be_checked()
         page.locator("#ft-start").click()
+        page.get_by_role("dialog", name="학습 요청 확인").get_by_role("button", name="학습 시작").click()
         expect(page.locator("#ft-create-error")).to_contain_text("로컬 제출")
         enabled = dict(posts[-1][1])
         enabled.pop("request_id")
         toggle.uncheck()
         page.locator("#ft-start").click()
+        page.get_by_role("dialog", name="학습 요청 확인").get_by_role("button", name="학습 시작").click()
         expect(page.locator("#ft-create-error")).to_contain_text("로컬 제출")
         path, request = posts[-1]
         if path != "/api/stage9/groups" or not JOB.fullmatch(request.pop("request_id", "")):

@@ -45,7 +45,7 @@ async function run(name) {
     const variants = [{}, {feature_sources:["oracle_vector"], feature_norm:"spread", injection:"attention"}];
     const children = ["c2", "c5", "c5", "c7", "c7"].map((method, index) => ({method, local_id:String(index)}));
     const job = {kind:"train_group", job_id:"job", status:"succeeded", attempts:[{result:{children}}],
-      spec:{params:{training:{filter_variants:variants}}}};
+      spec:{params:{training:{filter_variants:variants, start:"calibrated60", gyro_nn:"legacy_uncapped"}}}};
     global.fetch = async () => ({ok:true, json:async () => ({job, assets:[]})});
     await window.ClusterResults.open(root, "job", controller.signal);
     controller.abort();
@@ -53,10 +53,12 @@ async function run(name) {
     const rows = summary.children.find(n => n.tag === "table").children[1].children;
     assert.deepEqual(rows.map(r => r.children[1].textContent), ["0", "1", "2", "3", "4"]);
     const titles = rows.map(r => r.children[0].textContent);
+    const actualStarts = ["원시 60초 초기화 (기존 방식)", "보정값 60초 초기화", "보정값 60초 초기화",
+      "원시 60초 초기화 (기존 방식)", "원시 60초 초기화 (기존 방식)"];
     assert.deepEqual(titles, [
       "C2", "C5 · 특징 은닉 · 대조군 없음 · 정규화 60~70초 · 전달 FiLM", "C5 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 전달 어텐션 · 진단용",
       "C7 · 특징 은닉 · 대조군 없음 · 정규화 60~70초 · 전달 FiLM", "C7 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 전달 어텐션 · 진단용"
-    ]);
+    ].map((title, i) => title + " · " + actualStarts[i] + " · 자이로 보정 NN 잔차 CNN (상한 없음)"));
     return;
   }
   if (name === "open-result") {
@@ -175,7 +177,8 @@ async function run(name) {
       const notice = "지금은 대기합니다: " + label;
       assert.ok(option.text.includes(notice));
       p.target.value = option.value;
-      await moduleUnderTest.intercept(submit,{source_kind:"dataset"}, {asset_id:asset.asset_id,alias});
+      const request = name === "local-input" ? {source_kind:"dataset", mode:"frozen", start:"direct", profile:"common"} : {source_kind:"dataset"};
+      await moduleUnderTest.intercept(submit,request, {asset_id:asset.asset_id,alias});
       assert.equal(p.dialog.open,true);
       assert.ok(p.dialog.children.some(c => c.textContent === notice));
       await p.dialog.children.find(c => c.textContent === "제출").onclick();

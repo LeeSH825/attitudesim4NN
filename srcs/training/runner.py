@@ -15,9 +15,9 @@ import torch
 
 from .artifacts import (code_sha256, load_checkpoint, log_record, restore_log,
                         save_checkpoint, start_run, write_json)
-from .data import fit_norm, make_batch
+from .data import acquisition_for_start, fit_norm, make_batch, start_offset
 from .gain import SEGMENT_SECONDS, make_optimizers, train_round, training_schedule, validate
-from .options import (checkpoint_features, checkpoint_options, config_options, nondefault_options,
+from .options import (WEB_RECORDED, checkpoint_features, checkpoint_options, config_options, nondefault_options,
                       validate_feature_options)
 from .sensors import ATTITUDE_LOSS_SCALE, loss_scales, pretrain_sensor, refit_context
 
@@ -56,12 +56,14 @@ def _runtime(ds):
                                  ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")})
 
 
-def _config(ds, threads, batch, options, *, features):
+def _config(ds, threads, batch, options, *, features, record_web_options):
     if type(batch) is not int or batch < 1:
         raise ValueError("배치는 양의 정수여야 합니다.")
     if not len(ds.ids("TRAIN")) or not len(ds.validation_ids):
         raise ValueError("TRAIN 창과 잠금 파일에서 선택한 VAL 창이 모두 필요합니다.")
     if ds.window_s < RAW60_SECONDS + SEGMENT_SECONDS:
+        if options["start"] == "direct":
+            raise ValueError("센서 손실 척도와 특징 정규화에는 70초 이상의 창이 필요합니다.")
         raise ValueError("raw60과 학습 구간을 포함해 한 창이 70초 이상이어야 합니다.")
     source = {"training_source": ds.training_source} if hasattr(ds, "training_source") else {}
     config = dict(dataset=_dataset_key(ds), seed=options["seed"], threads=threads, batch=batch,
@@ -71,9 +73,9 @@ def _config(ds, threads, batch, options, *, features):
         if (batch < 2 or len(ds.ids("TRAIN")) % batch == 1 or len(ds.validation_ids) < 2
                 or len(ds.validation_ids) % batch == 1):
             raise ValueError("batch_roll에는 모든 학습·검증 묶음마다 두 개 이상의 창이 필요합니다.")
-    config.update(nondefault_options(options, features=features))
+    config.update(nondefault_options(options, features=features, keep=WEB_RECORDED if record_web_options else ()))
     if "mag_check" in options["feature_sources"]:
-        config["mag_check_normalization_attitude"] = "raw60_initial_filter_qprior"
+        config["mag_check_normalization_attitude"] = f"{options['start']}_initial_filter_qprior"
     return config
 
 
@@ -108,16 +110,19 @@ def _prepare_sensor(ds, norm, out, config, on_pretrain_record):
 
 
 def _saved_options(options, config):
-    values = nondefault_options(options, features=config.get("features", False))
+    keep = [key for key in WEB_RECORDED if key in config]
+    values = nondefault_options(options, features=config.get("features", False), keep=keep)
     return {"options": values} if values else {}
 
 
 def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=128, threads=1,
-             on_pretrain_record=None, options=None):
+             on_pretrain_record=None, options=None, record_web_options=False):
     """프로파일의 센서를 한 번 학습하고, 다른 실행에 전달할 체크포인트 경로를 반환한다."""
     options = validate_feature_options(options, features=False, joint=False)
+    if options["start"] != "raw60":
+        raise ValueError("필터 시작 방식은 센서를 고정하는 Split 학습에서만 변경할 수 있습니다.")
     _setup(threads, seed=options["seed"])
-    config = _config(ds, threads, batch, options, features=False)
+    config = _config(ds, threads, batch, options, features=False, record_web_options=record_web_options)
     config.update(_pretrain_config(ds, "inline", pretrain_updates, batch, threads))
     out = start_run(out_dir, config)
     _prepare_sensor(ds, fit_norm(ds, gyro_nn=options["gyro_nn"]), out, config, on_pretrain_record)
@@ -126,7 +131,8 @@ def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=12
 
 def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=None,
           pretrain_updates=None, warmup=None, batch=128, passes=1, threads=1,
-          validate_every=200, pretrained=None, on_pretrain_record=None, pretrained_sha256=None, options=None):
+          validate_every=200, pretrained=None, on_pretrain_record=None, pretrained_sha256=None, options=None,
+          record_web_options=False):
     """정해진 예산을 모두 실행하고 마지막 모델과 선택된 round·VAL 평균 RMS를 반환한다.
 
     rounds는 전체 일정의 앞부분만 실행할 때 지정한다. pretrained에는 같은 데이터셋과
@@ -135,6 +141,8 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     """
     options = validate_feature_options(options, features=features, joint=joint)
     changed = nondefault_options(options, features=features)
+    if options["start"] != "raw60" and (not sensor_nn or joint):
+        raise ValueError("필터 시작 방식을 변경하려면 센서를 고정하세요 (sensor_nn=True, joint=False).")
     if not sensor_nn and ("gyro_nn" in changed or "mag_nn" in changed):
         raise ValueError("gyro_nn 또는 mag_nn을 변경하려면 sensor_nn을 켜세요.")
     if (features or joint or pretrained is not None) and not sensor_nn:
@@ -142,7 +150,7 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     if pretrained_sha256 is not None and pretrained is None:
         raise ValueError("SHA-256을 확인할 사전학습 가중치가 필요합니다.")
     _setup(threads, seed=options["seed"])
-    config = _config(ds, threads, batch, options, features=features)
+    config = _config(ds, threads, batch, options, features=features, record_web_options=record_web_options)
     if pretrain_updates is not None and (type(pretrain_updates) is not int or pretrain_updates < 0):
         raise ValueError("사전학습 횟수는 0 이상의 정수여야 합니다.")
     if type(passes) is not int or passes < 1 or type(validate_every) is not int or validate_every < 1:
@@ -154,9 +162,9 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     if not joint and warmup:
         warnings.warn("센서 연계 갱신이 꺼져 있어 warmup은 0으로 기록합니다.", stacklevel=2)
         warmup = 0
-    segments, remainder = divmod(ds.window_s - RAW60_SECONDS, SEGMENT_SECONDS)
+    segments, remainder = divmod(ds.window_s - start_offset(options["start"]), SEGMENT_SECONDS)
     if remainder:
-        raise ValueError("raw60 이후의 창 길이는 10초의 배수여야 합니다.")
+        raise ValueError(f"{options['start']} 이후의 창 길이는 10초의 배수여야 합니다.")
     total = math.ceil(len(ds.ids("TRAIN")) / batch) * passes * segments
     if rounds is None:
         rounds = total
@@ -205,7 +213,7 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         sensor = _prepare_sensor(ds, norm, out, config, on_pretrain_record) if sensor_nn else None
     gain = build_gain(norm, context=features, initial_gain_scale=norm["alpha"], seed=options["seed"],
                       options=options)
-    scales = (refit_context(gain, sensor, ds, mag_nn=options["mag_nn"]) if sensor is not None
+    scales = (refit_context(gain, sensor, ds, mag_nn=options["mag_nn"], start=options["start"]) if sensor is not None
               else (ATTITUDE_LOSS_SCALE, 1., 1.))
     initial = dict(norm=norm, gain=gain.state_dict(), sensor=sensor.state_dict() if sensor is not None else None,
                    scales=scales, round=0, **_saved_options(options, config))
@@ -265,6 +273,9 @@ def _record_resume(ds, out, saved):
 
 def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
     options = config_options(config)
+    start = options["start"]
+    first = start_offset(start)
+    acquisition = acquisition_for_start(ds, start, sensor)
     optimizers = make_optimizers(gain, sensor)
     completed = saved["round"]
     state, best_value, best_round = None, None, None
@@ -288,7 +299,7 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
         if best_round == completed:
             save_checkpoint(out / "best.pt", _inference_weights(saved))
     schedule = training_schedule(ds.ids("TRAIN"), config["batch"], config["passes"], ds.window_s,
-                                 seed=options["seed"])
+                                 seed=options["seed"], start=start)
     exclude_mag = options["mag_disturbance_loss"] == "exclude"
     lane_mask = None
     with (out / "training.jsonl").open("a+b") as train_log, (out / "validation.jsonl").open("a+b") as val_log:
@@ -299,10 +310,11 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
         elif not resuming and completed == 0:
             save_checkpoint(out / "resume.pt", dict(saved, config=config))
         for index, (ids, off) in enumerate(islice(schedule, completed, config["rounds"]), start=completed):
-            if off == RAW60_SECONDS:
+            if off == first:
                 state = None
                 lane_mask = None
-            inputs, labels = make_batch(ds, ids, off, SEGMENT_SECONDS, include_qinit=state is None)
+            inputs, labels = make_batch(ds, ids, off, SEGMENT_SECONDS, include_qinit=state is None,
+                                        acquisition=acquisition)
             mask = None
             if exclude_mag and index >= config["warmup"]:
                 if lane_mask is None:
@@ -319,7 +331,8 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
             log_record(train_log, dict(round=completed, round_index=index, ids=ids, offset=off, phases=phases))
             validation_due = completed % config["validate_every"] == 0 or completed == config["rounds"]
             if validation_due:
-                value, values = validate(gain, sensor, ds, ds.validation_ids, batch=config["batch"])
+                value, values = validate(gain, sensor, ds, ds.validation_ids, batch=config["batch"],
+                                         start=start, acquisition=acquisition)
                 eligible = not config["joint"] or completed > config["warmup"]
                 if eligible and (best_value is None or value < best_value):
                     best_value, best_round = value, completed

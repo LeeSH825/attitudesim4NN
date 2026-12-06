@@ -124,7 +124,7 @@ def _evaluate(args, run, layout=None):
         if not ids or any(rows[i]["split"] != "VALID" for i in ids):
             raise ValueError("입력 투영에 평가할 VALID 창이 필요합니다.")
         source_fingerprint = source["fingerprint"]
-        metadata.update(profile=profile, method=method, options=options_for_record(options), fingerprint=source_fingerprint,
+        metadata.update(profile=profile, method=method, options=options_for_record(options, config=config), fingerprint=source_fingerprint,
                         source_kind=source["kind"],
                         input=str(input_dir.relative_to(out)), manifest_sha256=ds.manifest_sha256,
                         split_sha256=ds.split_sha256, window_ids=ids,
@@ -141,7 +141,8 @@ def _evaluate(args, run, layout=None):
                 print(f"완료된 평가를 건너뜁니다. {folder}")
                 return old
         write_json(marker, dict(metadata, state="running"))
-        stats = _measure(ds, ids, rows, gain=gain, sensor=sensor, norm=norm, folder=folder)
+        stats = _measure(ds, ids, rows, gain=gain, sensor=sensor, norm=norm, folder=folder,
+                         start=options.get("start", "raw60"))
         files = ["attitude.npz"]
         if sensor is not None or config is None:
             files.append("sensor.npz")

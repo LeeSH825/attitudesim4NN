@@ -335,7 +335,7 @@ if "stage2_web.valid_evaluation_worker" in sys.orig_argv and (root / "hold-model
 
             try:
                 node.start("off")
-                train = node.ok("/api/stage9/jobs", dict(name="기존 모델", source_kind="collection", source_id=collection,
+                train = node.ok("/api/stage9/jobs", dict(name="기존 모델", start="raw60", source_kind="collection", source_id=collection,
                                 profile=PROFILE, mode="raw", features=False, batch=1, threads=1, cache_mib=0,
                                 passes=1, rounds=1, validate_every=1))
                 original = complete(train["id"])

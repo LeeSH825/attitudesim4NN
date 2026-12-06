@@ -34,7 +34,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       localEvaluations.push(payload); data = {id:"evaluated", status:"running"};
     } else if (url === "/api/stage9") data = {sources:[source], jobs:[]};
     else if (url === "/api/stage9/options") data = {defaults:{
-      gyro_nn:"legacy", mag_nn:"legacy", mag_disturbance_loss:"include", seed:11,
+      start:null, gyro_nn:"legacy", mag_nn:"legacy", mag_disturbance_loss:"include", seed:11,
       feature_sources:null, feature_control:"none", feature_norm:"legacy", injection:"film"}};
     else if (url === "/api/stage9/sources") data = {sources:[source]};
     else if (url === "/api/stage9/source") data = source;
@@ -46,16 +46,23 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     else if (url === "/api/stage9/groups/expand") {
       expanded.push(payload);
       const seeds = Array.isArray(payload.seed) ? payload.seed : [payload.seed ?? 11];
-      const groups = seeds.map((seed, i) => {
-        const request_id = String(i + 1).repeat(32), name = "묶음 · 시드 " + seed;
+      const starts = Array.isArray(payload.start) ? payload.start : [payload.start];
+      const groups = seeds.flatMap((seed, i) => starts.map((start, j) => {
+        const request_id = String(i * starts.length + j + 1).repeat(32), name = "묶음 · 시드 " + seed;
         const method_counts = Object.fromEntries(payload.methods.filter(method => method !== "c2")
           .map(method => [method, ["c5","c7"].includes(method) ? (payload.filter_variants?.length ?? 1) : 1]));
         const filter_count = Object.values(method_counts).reduce((a, b) => a + b, 0);
-        const entry = {...payload, request_id, name};
+        const entry = {...payload, start, request_id, name};
+        const plannedMethods = [...payload.methods];
+        if (!plannedMethods.includes("c2") && plannedMethods.some(m => m !== "c3")) plannedMethods.unshift("c2");
+        const jobs = plannedMethods.flatMap(method => Array.from({length:method_counts[method] ?? 1}, () => ({
+          method, dependency_only:!payload.methods.includes(method),
+          start:["c4","c5"].includes(method) ? start : "raw60", gyro_nn:method === "c3" ? "legacy" : payload.gyro_nn ?? "legacy"
+        })));
         if (seed === 11) delete entry.seed;
         else entry.seed = seed;
-        return {request_id, name, options:seed === 11 ? {} : {seed}, filter_count, method_counts, payload:entry};
-      });
+        return {request_id, name, options:seed === 11 ? {} : {seed}, filter_count, method_counts, jobs, payload:entry};
+      }));
       data = {count:groups.length, groups};
     } else if (url === "/api/stage9/groups" && payload) {
       postedGroups.push(payload);
@@ -104,8 +111,17 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await page.evaluate(() => Stage9Training.mount(get("fw-training"), {getSource:() => ({collection_id:"source"})}));
   const form = page.locator(".s9-form");
   const input = name => form.locator('[name="' + name + '"]');
-  const sendSingle = async () => {
-    await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/stage9/jobs"), form.locator("[type=submit]").click()]);
+  const localDialog = page.getByRole("dialog", {name:"학습 요청 확인"});
+  const submitLocal = async (button, path, check) => {
+    await button.click();
+    await localDialog.waitFor();
+    if (check) await check(localDialog);
+    await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === "POST"),
+      localDialog.getByRole("button", {name:"학습 시작"}).click()]);
+  };
+  const sendSingle = async check => {
+    if (mode === "base") await form.locator("[type=submit]").click();
+    else await submitLocal(form.locator("[type=submit]"), "/api/stage9/jobs", check);
     await page.waitForFunction(() => !document.querySelector(".s9-form [type=submit]").disabled);
   };
   if (mode !== "options") {
@@ -114,6 +130,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     await page.evaluate(() => crypto.getRandomValues = bytes => bytes.fill(42));
     const toggle = form.getByLabel("학습이 끝나면 VALID 전체 평가");
     if (!legacy) {
+      await input("start").selectOption("raw60");
       assert(await toggle.isChecked());
       if (!enabled) await toggle.uncheck();
     }
@@ -122,13 +139,16 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       await page.evaluate(() => FilterTrainingGroups.open("collection","source"));
       const groupToggle = page.locator("#ft-evaluate");
       if (!legacy) {
+        await page.locator('#ft-start-options [value="raw60"]').check();
         assert(await groupToggle.isChecked());
         const older = page.locator('#ft-form [name="cluster_target"] option[value=older]');
         assert(await older.isDisabled());
         assert.match(await older.innerText(), /이 노드는 학습 뒤 평가를 지원하지 않습니다/);
         if (!enabled) { await groupToggle.uncheck(); assert(await older.isEnabled()); }
       }
-      await page.locator("#ft-start").click();
+      const button = page.locator("#ft-start");
+      if (legacy) await button.click();
+      else await submitLocal(button, "/api/stage9/groups");
     }]]) {
       const request = page.waitForRequest(r => new URL(r.url()).pathname === where && r.method() === "POST");
       await click(); result.push((await request).postData());
@@ -214,11 +234,16 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   }
   assert(await input("evaluate_valid").isChecked());
   await input("evaluate_valid").uncheck();
-  await sendSingle();
+  assert.equal(await input("start").inputValue(), "");
+  assert(await form.locator("[type=submit]").isDisabled());
+  assert.equal(await input("gyro_nn").inputValue(), "legacy");
+  assert.equal(await input("gyro_nn").locator('[value="legacy_uncapped"]').textContent(), "잔차 CNN (상한 없음)");
+  await input("start").selectOption("raw60");
+  await sendSingle(async dialog => assert.match(await dialog.innerText(), /원시 60초 초기화 \(기존 방식\).*잔차 CNN \(기존\)/));
   const failureText = /DLL 초기화 실패.*OSError · 학습 프로세스 종료 코드 1 · 작업 기록 파일 · worker\.log/;
   assert.match(await page.locator('#fw-training [data-role="progress"]').innerText(), failureText);
   assert.match(await page.evaluate(() => Stage9Training.optionLabel({options:{extra_option:"on"}})), /extra_option on/);
-  const defaults = {source_kind:"collection", source_id:"source", profile:"p", mode:"joint", name:"",
+  const defaults = {source_kind:"collection", source_id:"source", profile:"p", mode:"joint", start:"raw60", name:"",
     features:true, batch:128, threads:1, cache_mib:1024, pretrain_updates:300, passes:1, rounds:null, warmup:100, validate_every:200};
   assert.deepEqual(singles[0], defaults);
   await input("seed").fill("2147483648");
@@ -281,7 +306,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     const run = {kind:"gain", sensor_nn:true, features:true, options};
     return [Stage9Training.methodLabel(run, false), Stage9Training.methodLabel(run)];
   }, magGate);
-  assert.deepEqual(gateLabels, ["Split 센서 고정 · 이득 배율 0–1(sigmoid)", "Split 센서 고정 · 특징 자력계 검사 · 전달 이득 0–1"]);
+  assert.deepEqual(gateLabels, ["Split 센서 고정 · 이득 배율 0–1(sigmoid)", "Split 센서 고정 · 원시 60초 초기화 (기존 방식) · 자이로 보정 NN 잔차 CNN (기존) · 특징 자력계 검사 · 전달 이득 0–1"]);
   assert.match(await page.locator('#fw-training [name="job"] option:checked').innerText(), /특징 자력계 검사.*전달 이득 0–1/);
   await input("features").selectOption("off");
   for (const mode of ["joint", "raw"]) {
@@ -331,6 +356,24 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert(await input("gyro_nn").isHidden() && await input("mag_nn").isHidden());
   await sendSingle();
   assert(!("gyro_nn" in singles.at(-1)) && !("mag_nn" in singles.at(-1)) && singles.at(-1).seed === 12);
+  await input("mode").selectOption("frozen");
+  await input("features").selectOption("on");
+  await input("pretrained").selectOption("");
+  await input("start").selectOption("direct");
+  await input("gyro_nn").selectOption("legacy_uncapped");
+  await feature("calibrator").check();
+  assert(await form.locator("[type=submit]").isDisabled());
+  assert.match(await form.locator('[data-role="feature-error"]').innerText(), /상한 없음.*calibrator/);
+  await feature("calibrator").uncheck();
+  await sendSingle(async dialog => assert.match(await dialog.innerText(), /0초 직접 시작.*잔차 CNN \(상한 없음\)/));
+  assert.equal(singles.at(-1).start, "direct");
+  assert.equal(singles.at(-1).gyro_nn, "legacy_uncapped");
+  await input("mode").selectOption("raw");
+  assert.equal(await input("start").inputValue(), "direct");
+  assert(await form.locator("[type=submit]").isDisabled());
+  assert.match(await form.locator('[data-role="start-error"]').innerText(), /초기화 방식을 다시 선택하세요/);
+  assert(await input("start").locator('[value="direct"]').isDisabled());
+  await input("start").selectOption("raw60");
   await input("source").selectOption(remoteSource);
   await input("mode").selectOption("joint");
   await input("features").selectOption("on");
@@ -341,14 +384,23 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert(await form.locator("[type=submit]").isEnabled());
   await page.evaluate(() => Stage9Training.unmount(get("fw-training")));
 
-  const openGroup = () => page.evaluate(() => FilterTrainingGroups.open("collection","source"));
-  await openGroup();
   const start = page.locator("#ft-start"), seeds = page.locator("#ft-seed");
+  const startBox = key => page.locator(`#ft-start-options [value=${key}]`);
+  const openGroup = async () => {
+    await page.evaluate(() => FilterTrainingGroups.open("collection","source"));
+    assert.equal(await page.locator("#ft-start-options input:checked").count(), 0);
+    assert(await start.isDisabled());
+    assert.match(await page.locator("#ft-plan").innerText(), /초기화 방식을 하나 이상 선택하세요/);
+    await startBox("raw60").check();
+  };
+  await openGroup();
+  assert.deepEqual(await page.locator("#ft-gyro_nn input:checked").evaluateAll(nodes => nodes.map(n => n.value)), ["legacy"]);
+  assert.deepEqual(await page.locator("#ft-mag_nn input:checked").evaluateAll(nodes => nodes.map(n => n.value)), ["legacy"]);
   assert(await page.locator("#ft-evaluate").isChecked());
   await page.locator("#ft-evaluate").uncheck();
-  await start.click();
+  await submitLocal(start, "/api/stage9/groups");
   await page.waitForFunction(() => location.hash === "#filters/group/one");
-  const reference = {source_kind:"collection", source_id:"source", profile:"p", methods:methods.map(m => m.id), name:"",
+  const reference = {source_kind:"collection", source_id:"source", profile:"p", methods:methods.map(m => m.id), start:"raw60", name:"",
     batch:128, threads:1, cache_mib:1024, pretrain_updates:300, passes:1, rounds:null, warmup:null, validate_every:200};
   const {request_id, ...settings} = postedGroups[0];
   assert.match(request_id, /^[a-f0-9]{32}$/);
@@ -366,10 +418,39 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert(await start.isDisabled());
   await seeds.fill("12, 13");
   assert.match(await page.locator("#ft-plan").innerText(), /묶음 2개/);
-  await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/stage9/groups"
-    && r.request().method() === "POST"), start.click()]);
+  await submitLocal(start, "/api/stage9/groups");
   assert.deepEqual(postedGroups[1].seed, [12, 13]);
-  assert.equal(postedGroups[1].request_id, expanded[0].request_id);
+  assert.equal(postedGroups[1].request_id, expanded.at(-1).request_id);
+  await openGroup();
+  await startBox("raw60").uncheck();
+  await startBox("direct").check();
+  await startBox("calibrated60").check();
+  assert.match(await page.locator("#ft-plan").innerText(), /묶음 2개 = .*초기화 2/);
+  await page.locator('#ft-gyro_nn [value="legacy"]').uncheck();
+  await page.locator('#ft-gyro_nn [value="legacy_uncapped"]').check();
+  const calibrator = page.locator('#ft-feature-rows [value="calibrator"]');
+  await calibrator.check();
+  assert(await start.isDisabled());
+  assert.match(await page.locator("#ft-plan").innerText(), /상한 없음.*calibrator/);
+  await calibrator.uncheck();
+  await start.click();
+  const primaryRows = localDialog.locator(":scope > ol > li");
+  await localDialog.waitFor();
+  assert.equal(await primaryRows.count(), 2);
+  for (const [index, label] of ["보정값 60초 초기화", "0초 직접 시작"].entries()) {
+    const rows = await primaryRows.nth(index).locator("ol > li").allTextContents();
+    assert.equal(rows.length, 6);
+    for (const row of rows) {
+      assert(row.includes(/^C[45]/.test(row) ? label : "원시 60초 초기화 (기존 방식)"));
+      assert(row.includes(row.startsWith("C3") ? "자이로 보정 NN 미사용" : "잔차 CNN (상한 없음)"));
+    }
+  }
+  await localDialog.getByRole("button", {name:"취소"}).click();
+  assert.equal(postedGroups.length, 2);
+  await page.locator('#ft-methods [value="c4"]').uncheck();
+  await page.locator('#ft-methods [value="c5"]').uncheck();
+  assert(await start.isDisabled() && await startBox("direct").isChecked());
+  assert.match(await page.locator("#ft-plan").innerText(), /센서 고정 Split.*원시 60초/);
   await openGroup();
   await page.locator("#ft-none").click();
   const method = key => page.locator(`#ft-methods [value=${key}]`);
@@ -443,8 +524,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   const variants = [{}, {feature_control:"batch_roll"}, {feature_sources:["window"]},
     {feature_sources:["window"], feature_control:"batch_roll"}, {feature_sources:["oracle_vector"]},
     {feature_sources:["oracle_vector"], feature_control:"batch_roll"}];
-  await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/stage9/groups"
-    && r.request().method() === "POST"), start.click()]);
+  await submitLocal(start, "/api/stage9/groups");
   const local = postedGroups.at(-1);
   assert.deepEqual(local.filter_variants, variants);
   assert.deepEqual(local.methods, ["c4", "c5"]);
@@ -460,8 +540,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await injectionBox("gain_sigmoid").check();
   await blocked(/FiLM 기법\(C5, C7\)/);
   await method("c5").check();
-  await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/stage9/groups"
-    && r.request().method() === "POST"), start.click()]);
+  await submitLocal(start, "/api/stage9/groups");
   assert.deepEqual(postedGroups.at(-1).filter_variants, [magGate]);
   assert.deepEqual(expanded.at(-1), postedGroups.at(-1));
   await openGroup();
@@ -473,8 +552,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await lossChoices.locator('[value="include"]').uncheck();
   await lossChoices.locator('[value="exclude"]').check();
   assert(await page.locator("#ft-form p.hint").filter({hasText:"연계 기법(C6, C7)에만 적용"}).isVisible());
-  await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/stage9/groups"
-    && r.request().method() === "POST"), start.click()]);
+  await submitLocal(start, "/api/stage9/groups");
   assert.deepEqual(postedGroups.at(-1).methods, ["c4","c6"]);
   assert.equal(postedGroups.at(-1).mag_disturbance_loss, "exclude");
   await openGroup();
@@ -494,6 +572,10 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await controlBox("batch_roll").uncheck();
   for (const injection of injections.slice(1)) await injectionBox(injection).check();
   assert.match(await plan.innerText(), /묶음 3개.*묶음마다 필터 학습 8개 = C5 8/);
+  await startBox("raw60").uncheck();
+  await startBox("calibrated60").check();
+  await page.locator('#ft-gyro_nn [value="legacy"]').uncheck();
+  await page.locator('#ft-gyro_nn [value="legacy_uncapped"]').check();
   await page.locator('#ft-form [name="cluster_target"]').selectOption("peer");
   await start.click();
   const dialog = page.locator("dialog[open]");
@@ -503,12 +585,14 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.match(confirmation, /묶음 · 시드 12/);
   assert.match(confirmation, /묶음 · 시드 13/);
   assert.match(confirmation, /필터 학습 8개/);
+  assert.match(confirmation, /C2 · 공유 센서 사전학습 · 원시 60초 초기화/);
+  assert.match(confirmation, /C5 .*보정값 60초 초기화.*잔차 CNN \(상한 없음\)/);
   for (const name of ["FiLM", "이동", "이득 배율", "어텐션"]) assert(confirmation.includes("전달 " + name));
   assert.match(confirmation, /참값 벡터.*진단용/);
   assert.equal(jobs.length, 0);
   await dialog.locator('[data-help-key="confirm-submit"]').click();
   await page.waitForFunction(() => location.hash === "#cluster/jobs/remote1");
-  assert.deepEqual(expanded[0].seed, [12,13]);
+  assert(expanded.some(group => JSON.stringify(group.seed) === "[12,13]"));
   assert.deepEqual(jobs.map(j => j.params.seed ?? 11), [11,12,13]);
   assert.deepEqual(jobs.map(j => j.request_id), ["1".repeat(32), "2".repeat(32), "3".repeat(32)]);
   const remoteVariants = [{}, {injection:"shift"}, {injection:"gain_scale"}, {injection:"attention"},
@@ -517,6 +601,8 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   for (const job of jobs) {
     assert.equal(job.params.source.asset_id, remoteAsset);
     assert.equal(job.params.evaluate_valid, true);
+    assert.equal(job.params.start, "calibrated60");
+    assert.equal(job.params.gyro_nn, "legacy_uncapped");
     assert(!("injection" in job.params));
     assert.deepEqual(job.params.filter_variants, remoteVariants);
   }
@@ -556,7 +642,9 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       {method:"c5", local_id:"second", status:"done", depends_on:"sensor"}]}});
   await openPeerJob();
   const childNames = await detail.locator("tbody tr td:first-child").allTextContents();
-  assert.deepEqual(childNames, ["C2 · 센서 NN + MEKF", ...variantLabels.map(label => "C5 · 센서 고정 + Split FiLM · " + label)]);
+  const legacyOptions = " · 원시 60초 초기화 (기존 방식) · 자이로 보정 NN 잔차 CNN (기존)";
+  assert.deepEqual(childNames, ["C2 · 센서 NN + MEKF" + legacyOptions,
+    ...variantLabels.map(label => "C5 · 센서 고정 + Split FiLM · " + label + legacyOptions)]);
   await page.evaluate(() => ClusterJobs.leave());
   assert.deepEqual(errors, []);
 }
@@ -575,11 +663,74 @@ async function main() {
         assert.equal(enabled[i].includes('"evaluate_valid":true'), true);
         assert.equal(enabled[i].replace(',"evaluate_valid":true', ''), off[i]);
       }
-      if (process.argv[4]) assert.deepEqual(off, await test(await browser.newPage(), "base", process.argv[4]));
-    } else await test(page);
+      if (process.argv[4]) {
+        const legacy = await test(await browser.newPage(), "base", process.argv[4]);
+        assert.deepEqual(off.map(body => body.replace(',"start":"raw60"', "")), legacy);
+      }
+    } else {
+      await test(page);
+      await workbenchStarts(page);
+    }
   } finally {
     await browser.close();
   }
+}
+
+async function workbenchStarts(page) {
+  await page.goto("http://127.0.0.1/");
+  await page.evaluate(() => {
+    document.body.innerHTML = '<div id="filter-workbench"></div>';
+    window.get = id => document.getElementById(id);
+    window.esc = String;
+    window.ico = () => "";
+    window.paintIcons = () => {};
+    window.labels = {};
+    window.opt = (id, label, selected) => `<option value="${id}" ${id === selected ? "selected" : ""}>${label}</option>`;
+    const choice = id => [{id, label:id, available:true}];
+    const runs = ["old", "direct", "calibrated60"].map(id => ({id, kind:"split", profile:"p", sensor_nn:true,
+      checkpoint_sha256:"a".repeat(64), ...(id === "old" ? {} : {options:{start:id, gyro_nn:"legacy_uncapped"}})}));
+    const data = {id:"data", label:"검증 창", source:"workbench", environment:{}, profiles:["p"],
+      window_s:600, windows:[{id:0, label:"0"}]};
+    window.api = async url => {
+      if (url === "/api/filter/datasets") return {datasets:[data], options:{stage9_runs:runs,
+        initial_q_wxyz:[1,0,0,0], initial_gain_scale:1, filter_noise_defaults:{gyro_sigma_rad_s:1, mag_sigma_uT:1},
+        models:choice("none"), weights_sets:choice("600s"), baselines:choice("split_kalmannet"),
+        split_gain_modes:choice("checkpoint"), film_modes:choice("off"), split_models:choice("RAW_SPLIT")}};
+      if (url === "/api/collections") return {collections:[]};
+      if (url === "/api/filter/datasets/data") return data;
+      const query = new URL(url, location.origin);
+      if (query.pathname !== "/api/filter/settings") throw new Error(url);
+      return {available:true, initial:query.searchParams.get("initial"),
+        stage9_run:runs.find(r => r.id === query.searchParams.get("stage9_run")),
+        config:{baseline:"split_kalmannet", gyro:{profile:"p"}, mag:{profile:"p"}}};
+    };
+  });
+  for (const file of ["stage9-training.js", "filter-workbench.js"]) {
+    await page.addScriptTag({path:path.join(__dirname, "../stage2_web/static", file)});
+  }
+  await page.evaluate(() => {
+    Stage9Training.mount = () => {};
+    return FilterWorkbench.open("data");
+  });
+  await page.locator("#fw-tab-filter").click();
+  const model = page.locator("#fw-stage9-run"), initial = page.locator("#fw-initial");
+  const description = page.locator("#fw-stage9-description"), warning = page.locator("#fw-start-warning");
+  assert.deepEqual(await initial.locator("option").evaluateAll(items => items.map(i => i.value)), ["direct", "raw60"]);
+  await model.selectOption("direct");
+  assert.equal(await initial.inputValue(), "raw60");
+  assert.match(await description.innerText(), /학습 초기화 · 0초 직접 시작/);
+  assert.match(await warning.innerText(), /학습과 추론의 초기화 방식이 다릅니다.*0초 직접 시작.*첫 60초/);
+  await initial.selectOption("direct");
+  assert(await warning.isHidden());
+  await model.selectOption("calibrated60");
+  assert.match(await warning.innerText(), /보정값 60초 초기화.*첫 60초/);
+  await initial.selectOption("direct");
+  assert.match(await warning.innerText(), /보정값 60초 초기화.*직접 시작/);
+  await model.selectOption("old");
+  assert.match(await description.innerText(), /학습 초기화 · 원시 60초 초기화 \(기존 방식\)/);
+  assert(await warning.isHidden());
+  await initial.selectOption("direct");
+  assert.match(await warning.innerText(), /원시 60초 초기화 \(기존 방식\).*직접 시작/);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

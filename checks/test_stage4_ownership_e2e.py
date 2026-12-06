@@ -160,7 +160,7 @@ class OwnershipProcessesTest(unittest.TestCase):
         condition = next(c for c in matrix if c["id"] == "mekf-direct-raw")
         experiment = dict(collection_id=collection, split="VALID", conditions=[condition],
                           reference_id=condition["id"], workers=1)
-        train = dict(source_kind="collection", source_id=collection, profile=profile, batch=1, passes=1, threads=1,
+        train = dict(start="raw60", source_kind="collection", source_id=collection, profile=profile, batch=1, passes=1, threads=1,
                      cache_mib=16, rounds=1, validate_every=1, mode="raw", features=False)
         gen = {"duration_s": 2, "orbit_source": "elements"}
         hold = node.root / "hold-workers"

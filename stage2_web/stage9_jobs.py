@@ -17,7 +17,7 @@ from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import (
-    FEATURE_FIELDS, FIELDS, GYRO_MODES, MAG_DISTURBANCE_LOSSES, MAG_MODES, canonical_feature_sources, diagnostic_reason,
+    FEATURE_FIELDS, FIELDS, GYRO_MODES, MAG_DISTURBANCE_LOSSES, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
     nondefault_options, option_fields, resolve_options, validate_feature_options,
 )
 
@@ -52,17 +52,30 @@ def _integer(params, key, minimum):
     return value
 
 
-def validate_mode_options(options, *, mode, features):
-    values = validate_feature_options(options, features=features, joint=mode == "joint")
-    if mode == "raw" and any(values[k] != FIELDS[k][0] for k in ("gyro_nn", "mag_nn")):
+def require_web_start(payload):
+    if "start" not in payload:
+        raise ValueError("초기화 방식을 선택하세요.")
+
+
+def _validate_training_options(options, *, features, frozen, joint, raw_only):
+    values = validate_feature_options(options, features=features, joint=joint)
+    if not frozen and values["start"] != "raw60":
+        raise ValueError("초기화 방식은 센서 고정 Split(C4, C5)에서만 변경할 수 있습니다.")
+    if raw_only and any(values[k] != FIELDS[k][0] for k in ("gyro_nn", "mag_nn")):
         raise ValueError("원시 센서 기법에는 자이로·자력계 보정 옵션을 적용할 수 없습니다.")
+
+
+def validate_mode_options(options, *, mode, features):
+    _validate_training_options(options, features=features, frozen=mode == "frozen", joint=mode == "joint",
+                               raw_only=mode == "raw")
 
 
 def validate_group_options(options, methods):
     features = any(m["features"] for m in GROUP_METHODS if m["id"] in methods)
     raw_only = bool(methods) and all(method == "c3" for method in methods)
-    mode = "joint" if "c6" in methods or "c7" in methods else "raw" if raw_only else "frozen"
-    validate_mode_options(options, mode=mode, features=features)
+    frozen = not methods or any(m in ("c4", "c5") for m in methods)
+    _validate_training_options(options, features=features, frozen=frozen, joint=bool({"c6", "c7"}.intersection(methods)),
+                               raw_only=raw_only)
 
 
 def _web_options(options, *, features, mode="frozen"):
@@ -73,7 +86,7 @@ def _web_options(options, *, features, mode="frozen"):
             raise ValueError("전달 특징 목록에 중복이 있습니다.")
         options = dict(options, feature_sources=canonical)
     validate_mode_options(options, mode=mode, features=features)
-    return nondefault_options(options, features=features)
+    return nondefault_options(options, features=features, keep=WEB_RECORDED if "start" in options else ())
 
 
 def filter_method_counts(methods, variants):
@@ -137,7 +150,7 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
         raise ValueError("센서 NN과 Split 이득망을 함께 쓸 때 FiLM을 선택할 수 있습니다.")
     if "filter_variants" in payload:
         raise ValueError("단일 학습의 필터 옵션은 요청에 직접 지정하세요.")
-    options = _web_options(option_fields(payload), features=features, mode=mode)
+    options = _web_options(option_fields(payload, keep_start=True), features=features, mode=mode)
     params = dict(name=name.strip() or f"{source['label']} · {profile}", mode=mode, profile=profile,
                   features=features, source_kind=source["kind"], source_id=source["id"],
                   batch=_integer(payload, "batch", 1), threads=_integer(payload, "threads", 1),
@@ -179,7 +192,8 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
                                   if mode != "raw" and pretrained is None else None)
     if mode != "sensor":
         passes = _integer(payload, "passes", 1)
-        total = math.ceil(source["train_windows"] / params["batch"]) * ((source["window_s"] - 60) // 10) * passes
+        first = 0 if options.get("start") == "direct" else 60
+        total = math.ceil(source["train_windows"] / params["batch"]) * ((source["window_s"] - first) // 10) * passes
         rounds = total if payload.get("rounds") is None else _integer(payload, "rounds", 1)
         warmup = 0
         if mode == "joint":
@@ -232,14 +246,15 @@ def expand_group_payload(payload):
         payload = {k: v for k, v in payload.items() if k != "filter_variants"}
         if variants != [{}]:
             payload["filter_variants"] = variants
-    fields = option_fields(payload)
+    fields = option_fields(payload, keep_start=True)
     axes = _option_lists(payload)
     if not axes:
         options = resolve_options(fields)
         validate_group_options(options, methods)
         return [payload]
     choices = {}
-    orders = {"gyro_nn": GYRO_MODES, "mag_nn": MAG_MODES, "mag_disturbance_loss": MAG_DISTURBANCE_LOSSES}
+    orders = {"gyro_nn": GYRO_MODES, "mag_nn": MAG_MODES, "mag_disturbance_loss": MAG_DISTURBANCE_LOSSES,
+              "start": ("raw60", "calibrated60", "direct")}
     count = 1
     for key, value in fields.items():
         values = value if key in axes else [value]
@@ -262,6 +277,8 @@ def expand_group_payload(payload):
         raise ValueError("학습 묶음 이름은 문자열이어야 합니다.")
     name = name.strip() or str(base.get("profile", "학습 묶음"))
     labels = {"gyro_nn": "자이로", "mag_nn": "자력계", "seed": "시드"}
+    if "start" in fields:
+        labels["start"] = "초기화"
     result = []
     for selection in product(*choices.values()):
         options = resolve_options(dict(zip(choices, selection)))
@@ -269,12 +286,13 @@ def expand_group_payload(payload):
         fields_text = [f"{label} {options[k]}" for k, label in labels.items()]
         suffix = " · " + " · ".join(fields_text)
         title = (name[:max(0, 100 - len(suffix))] + suffix)[:100]
-        sparse = nondefault_options(options)
+        sparse = nondefault_options(options, keep=WEB_RECORDED if "start" in fields else ())
         result.append(dict(base, **sparse, name=title, request_id=fingerprint([request_id, sparse])[:32]))
     return result
 
 
 def preview_group_payload(store, payload, *, cluster=None):
+    require_web_start(payload)
     entries = expand_group_payload(payload)
     kind, key = payload.get("source_kind"), payload.get("source_id")
     groups = []
@@ -290,7 +308,10 @@ def preview_group_payload(store, payload, *, cluster=None):
             variants = plan.get("filter_variants", [{}])
             counts = filter_method_counts(plan["methods"], variants)
             row = dict(name=plan["name"], request_id=plan["id"], options=plan.get("options", {}),
-                       filter_count=sum(counts.values()), method_counts=counts, payload=request)
+                       filter_count=sum(counts.values()), method_counts=counts, payload=request,
+                       jobs=[dict(method=job["method"], dependency_only=job["dependency_only"],
+                                  start=job["request"]["start"], gyro_nn=job["request"]["gyro_nn"])
+                             for job in plan["jobs"]])
             if "filter_variants" in plan:
                 row["filter_variants"] = variants
             groups.append(row)
@@ -304,7 +325,7 @@ def _group_name(name, source, payload):
 def _group_plan(payload, source):
     methods = _group_methods(payload)
     variants = group_filter_variants(payload, methods)
-    options = nondefault_options(option_fields(payload))
+    options = nondefault_options(option_fields(payload, keep_start=True), keep=WEB_RECORDED if "start" in payload else ())
     if not {"c6", "c7"}.intersection(methods):
         options.pop("mag_disturbance_loss", None)
     validate_group_options(options, methods)
@@ -325,6 +346,8 @@ def _group_plan(payload, source):
         applied = {k: v for k, v in options.items() if mode != "raw" or k == "seed"}
         if mode != "joint":
             applied.pop("mag_disturbance_loss", None)
+        if "start" in options and mode != "frozen":
+            applied["start"] = "raw60"
         for variant in variants if method["features"] else [{}]:
             suffix = f" · {label}"
             if applied.get("mag_disturbance_loss") == "exclude":
@@ -629,6 +652,8 @@ class TrainingJobs:
             return self._create_group(payload, cluster=cluster)
 
     def _create_group(self, payload, *, cluster=None):
+        if cluster is None:
+            require_web_start(payload)
         multiple = bool(_option_lists(payload))
         if multiple and cluster is not None:
             raise ValueError("원격 학습 요청 하나에는 조합 하나만 지정하세요.")
@@ -912,6 +937,8 @@ class TrainingJobs:
             return self._submit(payload, job_id=job_id, cluster=cluster, pretrained_asset=pretrained_asset)
 
     def _submit(self, payload, *, job_id=None, cluster=None, pretrained_asset=None):
+        if cluster is None:
+            require_web_start(payload)
         if job_id is not None or cluster is not None:
             if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
                 raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")

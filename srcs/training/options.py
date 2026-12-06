@@ -15,6 +15,12 @@ def _choice(*values):
 
 GYRO_MODES = ("legacy", "affine", "affine_cnn", "legacy_uncapped")
 MAG_MODES = ("legacy", "direction")
+START_MODES = ("raw60", "direct", "calibrated60")
+START_LABELS = {
+    "raw60": "원시 60초 초기화 (기존 방식)",
+    "calibrated60": "보정값 60초 초기화",
+    "direct": "0초 직접 시작",
+}
 MAG_DISTURBANCE_LOSSES = ("include", "exclude")
 FEATURE_SOURCES = ("hidden", "calibrator", "window", "physical", "oracle_vector", "oracle_magnitude", "mag_check")
 DIAGNOSTIC_SOURCES = frozenset(("oracle_vector", "oracle_magnitude"))
@@ -39,6 +45,7 @@ FIELDS = {
     "seed": (11, _seed),
     "gyro_nn": ("legacy", _choice(*GYRO_MODES)),
     "mag_nn": ("legacy", _choice(*MAG_MODES)),
+    "start": ("raw60", _choice(*START_MODES)),
     "mag_disturbance_loss": ("include", _choice(*MAG_DISTURBANCE_LOSSES)),
     "feature_sources": (None, _sources_valid),
     "feature_control": ("none", _choice(*FEATURE_CONTROLS)),
@@ -47,6 +54,8 @@ FIELDS = {
 }
 
 FEATURE_FIELDS = ("feature_sources", "feature_control", "feature_norm", "injection")
+WEB_FIELDS = tuple(FIELDS)
+WEB_RECORDED = ("start", "gyro_nn")
 
 
 def _default(name, features):
@@ -60,8 +69,10 @@ def is_default_option(name, value, *, features):
     return value == _default(name, features)
 
 
-def option_fields(record):
+def option_fields(record, *, keep_start=False):
     values = {name: record[name] for name in FIELDS if name in record}
+    if not keep_start and values.get("start") == FIELDS["start"][0]:
+        del values["start"]
     if type(record.get("features")) is bool:
         for name in FEATURE_FIELDS:
             if name in values and is_default_option(name, values[name], features=record["features"]):
@@ -83,6 +94,9 @@ def resolve_options(options=None, *, features=None):
     for name, (_, valid) in FIELDS.items():
         if name in FEATURE_FIELDS and not include_features:
             continue
+        # 센서 옵션만 조회하는 기존 호출의 필드와 조합 이름을 보존한다.
+        if name == "start" and features is None and name not in options:
+            continue
         value = options.get(name, _default(name, features))
         if not valid(value):
             raise ValueError(f"학습 옵션 {name} 값이 올바르지 않습니다: {value!r}")
@@ -90,15 +104,19 @@ def resolve_options(options=None, *, features=None):
     return result
 
 
-def nondefault_options(options=None, *, features=False):
+def nondefault_options(options=None, *, features=False, keep=()):
     return {k: v for k, v in resolve_options(options, features=features).items()
-            if not is_default_option(k, v, features=features)}
+            if k in keep or not is_default_option(k, v, features=features)}
 
 
-def options_for_record(options):
-    """기존 평가 기록에서는 기본 교란 손실 옵션을 생략한다."""
-    return {key: value for key, value in options.items()
-            if key != "mag_disturbance_loss" or value != "include"}
+def options_for_record(options, *, config=None):
+    """기존 평가 기록에서 생략하던 기본 옵션은 그대로 둔다."""
+    record = dict(options)
+    if record.get("mag_disturbance_loss") == "include":
+        del record["mag_disturbance_loss"]
+    if config is not None and "start" not in config and record.get("start") == "raw60":
+        del record["start"]
+    return record
 
 
 def validate_feature_options(options, *, features, joint=None):
@@ -126,7 +144,8 @@ def diagnostic_reason(options):
 
 
 def config_options(config):
-    return resolve_options(option_fields(config), features=config.get("features"))
+    features = config.get("features", False if "dataset" in config else None)
+    return resolve_options(option_fields(config, keep_start=True), features=features)
 
 
 def _sibling_config(path):

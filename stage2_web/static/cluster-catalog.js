@@ -124,8 +124,13 @@
     const row = el("article", null, "cluster-row");
     row.append(window.ClusterHelp.mark(el("h3", a.display_name), "catalog-record"), origin(v, a), el("p", [kinds[a.kind], states[a.status] || a.status,
       reasons[a.reason] || a.reason, a.via === "collection" ? "묶음 멤버" : "", a.error].filter(Boolean).join(" · ")));
-    if (a.kind === "training" && a.origin_node_id === v.self && a.scope === "training" && !a.children) {
-      row.append(link("로컬 작업 기록", "/api/stage9/jobs/" + encodeURIComponent(a.local_id)));
+    if (a.kind === "training") {
+      const sensors = a.methods?.length ? a.methods.some(method => method !== "c3")
+        : a.method !== "c3" && a.mode !== "raw" && a.sensor_nn !== false;
+      row.append(el("p", "학습 옵션 · " + window.Stage9Training.sensorStartLabel(a, sensors)));
+      if (a.origin_node_id === v.self && a.scope === "training" && !a.children) {
+        row.append(link("로컬 작업 기록", "/api/stage9/jobs/" + encodeURIComponent(a.local_id)));
+      }
     }
     for (const [label, val] of [["방법", a.method || a.mode], ["입력", a.input?.label], ["프로파일", a.profile],
       ["검증 지표", a.metrics], ["최근 로그", a.last_record], ["결과 자산", a.result_asset_id]]) {

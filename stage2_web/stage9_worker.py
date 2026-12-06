@@ -35,7 +35,8 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
         raise ValueError("선택한 데이터셋의 manifest 또는 고정 분할이 변경되었습니다.")
     dest = Path(job["output"])
     common = {k: request[k] for k in ("threads", "batch")}
-    common["options"] = option_fields(request)
+    common["options"] = option_fields(request, keep_start=True)
+    common["record_web_options"] = "start" in request
     if request["mode"] == "sensor":
         pretrain(ds, dest, **common, pretrain_updates=request["pretrain_updates"])
         result = {}
@@ -50,6 +51,8 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
         result = {key: stats[key] for key in ("rounds", "best_round", "best_rms_deg")}
     config = json.loads((dest / "config.json").read_bytes())
     result.update(name=request["name"], selected_step=config["selected_step"], pretrain_updates=config["pretrain_updates"])
+    if "start" in request:
+        result.update(start=config["start"], gyro_nn=config["gyro_nn"])
     if job.get("record_checkpoint_sha256"):
         from srcs.datasets.metadata import sha256_file
         selected = "pretrain_selected.pt" if request["mode"] == "sensor" else "best.pt"

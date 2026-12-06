@@ -10,7 +10,7 @@ import numpy as np
 from checks.compare_options_segments import SEGMENTS, current_bounds, partner_ids, roll_lanes, segment_bounds, selection_digest
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
-from srcs.training.options import FEATURE_FIELDS, resolve_options, validate_feature_options
+from srcs.training.options import FEATURE_FIELDS, START_LABELS, resolve_options, validate_feature_options
 
 
 METRICS = {
@@ -27,12 +27,12 @@ CENTER = "TRAIN 평균 자세"
 
 def _condition(options, features):
     opts = resolve_options(options, features=bool(features))
-    if features is None:
-        return f"gyro_nn={opts['gyro_nn']}, mag_nn={opts['mag_nn']}"
-    fields = [] if features else ["특징 없음"]
+    fields = ["특징 없음"] if features is False else []
     for key in ("gyro_nn", "mag_nn"):
-        if opts[key] != "legacy":
+        if features is None or opts[key] != "legacy":
             fields.append(f"{key}={opts[key]}")
+    if opts["start"] != "raw60":
+        fields.append("start=" + opts["start"])
     if opts.get("mag_disturbance_loss") == "exclude":
         fields.append("mag_disturbance_loss=exclude")
     if features:
@@ -220,9 +220,14 @@ def summarize(by_seed, reference, *, baseline=False):
 
 def _profile_table(group, baseline, method, reference):
     series = defaultdict(dict)
+    conditions = {}
     for run in group:
-        seed = run["options"]["seed"]
-        series[_run_condition(run)][seed] = run["values"]
+        options = run["options"]
+        condition = _run_condition(run)
+        series[condition][options["seed"]] = run["values"]
+        start = options.get("start", "raw60")
+        conditions[condition] = dict(start=start, start_label=START_LABELS[start],
+                                     gyro_nn=options.get("gyro_nn", "legacy"))
     reference_name = _reference_name(reference, method, series)
     ref = series.get(reference_name, {})
     methods = set(metric for run in group for metric, _ in run["values"])
@@ -258,13 +263,18 @@ def _profile_table(group, baseline, method, reference):
             if metric in ("mekf_err_deg", "split_err_deg"):
                 aliases = {"원시 입력 MEKF": "mekf_err_deg", CENTER: "train_mean_err_deg"}
             for label, source_metric in aliases.items():
+                if label == CENTER:
+                    conditions[label] = dict(start=None, start_label="해당 없음", gyro_nn=None)
+                else:
+                    conditions[label] = dict(start="raw60", start_label=START_LABELS["raw60"], gyro_nn=None)
                 rows[label] = {}
                 for seg in SEGMENTS:
                     points = baseline["values"].get((source_metric, seg), {})
                     ref_seed = {s: data.get((metric, seg), {}) for s, data in ref.items()}
                     rows[label][seg] = summarize({"baseline": points}, ref_seed, baseline=True)
         tables[metric] = rows
-    return dict(method=method, reference=reference_name, tables=tables, notes=notes, contact_epochs=contacts)
+    return dict(method=method, reference=reference_name, conditions=conditions, tables=tables,
+                notes=notes, contact_epochs=contacts)
 
 
 def make_report(eval_root, reference):
@@ -343,8 +353,8 @@ def markdown(report):
              "로컬 실행은 `<상태 폴더>/runs/web_stage9/<실행 ID>`에 있습니다. "
              "가져온 원격 실행은 `<상태 폴더>/runs/cluster/<asset_id 앞 32자리>`에 있습니다.", "",
              "n은 시작 시각 수입니다. 차이의 95% 구간은 시작 시각을 2,000회 복원 추출해 계산했습니다."]
-    header = "| 조건 | " + " | ".join(SEGMENTS.values()) + " |"
-    rule = "|" + "---|" * (1 + len(SEGMENTS))
+    header = "| 조건 | 초기화 방식 | 자이로 보정 NN | " + " | ".join(SEGMENTS.values()) + " |"
+    rule = "|" + "---|" * (3 + len(SEGMENTS))
     for group in report["groups"]:
         lines += ["", f"## {group['profile']} · {group['method']}", "",
                   f"기준 조건은 `{group['reference']}`입니다.", "",
@@ -352,15 +362,20 @@ def markdown(report):
                   "", f"구간 표에서 제외한 다중 접촉 창 {group['multiple_contact_windows']}개. "
                   f"접촉 기록이 없어 무접촉으로 처리한 VALID 창 {group['missing_contact_windows']}개."]
         lines.extend(["", *group["notes"]])
+        def columns(name):
+            condition = group["conditions"][name]
+            gyro = condition["gyro_nn"] if group["method"] != "raw" else None
+            return [name, condition["start_label"], gyro or "미사용"]
+
         for metric, rows in group["tables"].items():
             lines += ["", "### " + METRICS[metric], "", header, rule]
             for name, cells in rows.items():
-                lines.append("| " + " | ".join([name, *(_cell(cells[k]) for k in SEGMENTS)]) + " |")
+                lines.append("| " + " | ".join([*columns(name), *(_cell(cells[k]) for k in SEGMENTS)]) + " |")
             for epoch in group["contact_epochs"]:
                 lines += ["", f"접촉 시작 시각 `{epoch}`", "", header, rule]
                 for name, cells in rows.items():
                     vals = [_fmt(cells[k]["epoch_values"].get(epoch)) for k in SEGMENTS]
-                    lines.append("| " + " | ".join([name, *vals]) + " |")
+                    lines.append("| " + " | ".join([*columns(name), *vals]) + " |")
     lines += ["", "## 제외한 실행", ""]
     lines.extend(f"- {row['run']} — {row['reason']}" for row in report["omitted"])
     if not report["omitted"]:

@@ -8,6 +8,8 @@ import re
 from urllib.parse import parse_qsl
 from uuid import UUID
 
+from srcs.training.options import FIELDS, WEB_RECORDED
+
 from .artifacts import SCHEMAS
 from .errors import ClusterError
 
@@ -44,7 +46,7 @@ CREATE TABLE inventory_pages(
 SCOPES = {"job_input", "generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model"}
 ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory", "training_curve", "evaluation"}
 HISTORY_KEYS = set("""local_run_id group_id method mode features sensor_nn joint status input split profile
-    selected_round selected_step metrics error result_asset_id created_at last_record pretrained children
+    selected_round selected_step metrics error result_asset_id created_at last_record pretrained children start gyro_nn
     methods stage3_published include_in_zip curve_asset_id""".split())
 ITEM_REQUIRED = set("""kind local_id display_name status asset revision scope availability verified_at
     last_success_at error usable_for_training""".split())
@@ -164,6 +166,9 @@ def _history(record, kind, local_id):
     for key in ("features", "sensor_nn", "joint", "stage3_published", "include_in_zip"):
         if record.get(key) is not None:
             _require(type(record[key]) is bool)
+    for key in WEB_RECORDED:
+        if key in record:
+            _require(kind == "training" and FIELDS[key][1](record[key]))
     for key in ("group_id", "method", "mode", "status", "profile", "error"):
         if record.get(key) is not None:
             _text(record[key], 16384)

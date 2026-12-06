@@ -230,7 +230,7 @@ class DisturbanceLoss(unittest.TestCase):
 class DisturbanceRequests(unittest.TestCase):
     source = dict(kind="dataset", id="sample", label="합성 창", profiles=[PROFILE], window_s=80,
                   train_windows=4, validation_windows=2)
-    group = dict(name="교란", source_kind="dataset", source_id="sample", profile=PROFILE, request_id="2" * 32,
+    group = dict(name="교란", start="raw60", source_kind="dataset", source_id="sample", profile=PROFILE, request_id="2" * 32,
                  batch=2, threads=1, cache_mib=1, pretrain_updates=1, passes=1, rounds=2, validate_every=1,
                  methods=["c2", "c3", "c4", "c5", "c6", "c7"])
 

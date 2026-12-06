@@ -19,15 +19,15 @@ from srcs.attitude.quaternion import qangle, qconj, qexp, qmul, qnormalize
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.datasets.split import as_utc
-from srcs.filters.acquisition import RAW60_SECONDS
+from srcs.filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS
 from srcs.filters.sensor_nn_mekf import run_sensor_nn_mekf
 from srcs.filters.split_filter import run_split
 from srcs.filters.split_gain import load_gain
 from srcs.filters.tracking import run_mekf_window
 from srcs.sensors.calibration import load_sensor
 from srcs.training.artifacts import code_sha256
-from srcs.training.data import TrainingData, make_batch
-from srcs.training.gain import _advance, _sensor_outputs
+from srcs.training.data import TrainingData, acquisition_for_start, make_batch
+from srcs.training.gain import lane_attitudes
 from srcs.training.options import DIAGNOSTIC_SOURCES, checkpoint_options, diagnostic_reason, options_for_record
 from srcs.training.sensors import sensor_outputs
 
@@ -130,16 +130,15 @@ def _mean_attitude(ds, rows):
     return np.linalg.eigh(moment)[1][:, -1] if moment.any() else None
 
 
-def _split_lane(ds, ids, gain, sensor):
-    prefix = np.stack([ds.acquisition(i)["q_prefix"] for i in ids])
-    parts = [prefix]
-    state = gain.initial_state(torch.as_tensor(prefix[:, -1]).to(gain.mag_scale_uT))
-    for start in range(RAW60_SECONDS, ds.window_s, 30):
-        inputs, labels = make_batch(ds, ids, start, min(30, ds.window_s - start), include_qinit=False)
-        outputs = _sensor_outputs(gain, sensor, inputs)
-        state, posterior = _advance(gain, state, inputs, outputs, labels=labels)
-        parts.append(posterior.numpy())
-    return np.concatenate(parts, axis=1)
+def _split_lane(ds, ids, gain, sensor, start, acquisition):
+    chunks = lane_attitudes(gain, sensor, ds, ids, start=start, acquisition=acquisition)
+    return np.concatenate([q.numpy() for q, _ in chunks], axis=1)
+
+
+def _direct_mekf_state():
+    # 웹 MEKF 워크벤치(filter_analysis.py)의 직접 시작 기본값을 쓴다.
+    variances = [0.01**2] * 3 + [0.001**2] * 3
+    return dict(q0=DEFAULT_INITIAL_Q_WXYZ, b0=np.zeros(3), P0=np.diag(variances))
 
 
 def _correct_lane(ds, ids, sensor):
@@ -154,10 +153,11 @@ def _correct_lane(ds, ids, sensor):
 
 
 def _mekf(task, ds, norm):
-    i, corrected, expected, selected, center = task
+    i, corrected, initial, expected, selected, center = task
     data = _web_data(ds.window(i))
     g, m = corrected if corrected is not None else (data["gyro_raw_rad_s"], data["mag_raw_uT"])
-    initial = ds.acquisition(i) if corrected is not None else "raw60"
+    if corrected is not None and initial == "raw60":
+        initial = ds.acquisition(i)
     result = run_mekf_window(dict(data, gyro_raw_rad_s=g, mag_raw_uT=m), ds.sigmas,
                              initial=initial)["qhat_wxyz"]
     diff = None if expected is None else _agreement(result, expected)
@@ -221,8 +221,11 @@ def _save_arrays(folder, name, values, compact):
 
 @torch.no_grad()
 def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, member_roots=None,
-             compact=False, progress=None):
+             compact=False, progress=None, start="raw60"):
     baseline = gain is None and sensor is None
+    if baseline:
+        start = "raw60"
+    acquisition = acquisition_for_start(ds, start, sensor)
     rolled = gain is not None and gain.split.feature_control == "batch_roll"
     oracle = gain is not None and bool(DIAGNOSTIC_SOURCES.intersection(gain.split.feature_sources))
     center = _mean_attitude(ds, rows) if baseline else None
@@ -234,20 +237,21 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     selected = set(ids)
     arrays, metrics = defaultdict(list), defaultdict(list)
     agreement = {}
-    lanes = roll_lanes(ids, rows) if rolled else [work[start:start + 4] for start in range(0, len(work), 4)]
+    lanes = roll_lanes(ids, rows) if rolled else [work[off:off + 4] for off in range(0, len(work), 4)]
     tasks = []
     done = 0
     for lane in lanes:
         if gain is not None:
-            split_q = _split_lane(ds, lane, gain, sensor)
+            split_q = _split_lane(ds, lane, gain, sensor, start, acquisition)
         if sensor is not None:
             gyro, mag = _correct_lane(ds, lane, sensor)
         for pos, i in enumerate(lane):
             data = _web_data(ds.window(i))
             truth = data["q_true_wxyz"][1:]
+            initial = acquisition(i) if start == "calibrated60" else start
             if gain is not None:
                 if i in checked:
-                    expected = run_split(data, ds.sigmas, gain, sensor, chunk_s=30, initial="raw60",
+                    expected = run_split(data, ds.sigmas, gain, sensor, chunk_s=30, initial=initial,
                                          allow_diagnostic=oracle)
                     diff = _agreement(split_q[pos], expected["qhat_wxyz"])
                     agreement["split"] = max(agreement.get("split", 0.), diff)
@@ -255,10 +259,12 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
                     arrays["split_err_deg"].append(np.rad2deg(qangle(split_q[pos], truth)))
             if sensor is not None or baseline:
                 corrected = None if baseline else (gyro[pos], mag[pos])
+                if start == "direct":
+                    initial = _direct_mekf_state()
                 expected = None
                 if sensor is not None and i in checked:
-                    expected = run_sensor_nn_mekf(data, ds.sigmas, sensor, initial="raw60")["qhat_wxyz"]
-                tasks.append((i, corrected, expected, i in selected, center))
+                    expected = run_sensor_nn_mekf(data, ds.sigmas, sensor, initial=initial)["qhat_wxyz"]
+                tasks.append((i, corrected, initial, expected, i in selected, center))
             elif i in selected and progress:
                 done += 1
                 progress(done, len(ids))
@@ -385,9 +391,9 @@ def evaluate_job(job):
     # 여러 스레드로 추론한 작업자는 MEKF 한 개를 요청해도 단일 스레드 자식을 사용한다.
     pool_size = processes if threads > 1 else None
     stats = _measure(ds, ids, rows, gain=gain, sensor=sensor, norm=norm, folder=folder, compact=True,
-                     mekf_processes=pool_size, member_roots=roots, progress=progress)
+                     mekf_processes=pool_size, member_roots=roots, progress=progress, start=options["start"])
     files = ["attitude.npz"] + (["sensor.npz"] if sensor is not None else [])
-    result = dict(state="complete", profile=profile, method=method, options=options_for_record(options),
+    result = dict(state="complete", profile=profile, method=method, options=options_for_record(options, config=config),
                   checkpoint_sha256=digest, fingerprint=source["fingerprint"], source_kind=source["kind"],
                   manifest_sha256=ds.manifest_sha256, split_sha256=ds.split_sha256, window_ids=ids,
                   dataset_ids=[rows[i]["dataset_id"] for i in ids], epochs=[rows[i]["epoch_utc"] for i in ids],

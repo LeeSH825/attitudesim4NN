@@ -8,6 +8,7 @@ import re
 from tempfile import NamedTemporaryFile
 
 from srcs.configs.paths import layout_for, storage_layout
+from srcs.training.options import WEB_RECORDED
 
 from .artifacts import (ChangedDuringScan, UnsupportedPath, asset_manifest, provenance_bytes, read_provenance, validate_model_id, validate_path)
 from . import disturbance_files
@@ -473,6 +474,8 @@ def _history(ctx, key, job):
                 profile=params.get("profile", job.get("profile")), selected_step=result.get("selected_step"),
                 selected_round=result.get("best_round"), input=_input(ctx, source), metrics=metrics or None,
                 error=_public_error(job.get("error")), methods=job.get("methods"))
+    options = params or job.get("options", {})
+    data.update({k: options[k] for k in WEB_RECORDED if k in options})
     if "mode" in params:
         data.update(sensor_nn=params["mode"] != "raw", joint=params["mode"] == "joint")
     if "train_windows" in source or "validation_windows" in source:
@@ -552,7 +555,7 @@ def _model(ctx, identifier, directory, item):
         if value is not None:
             history[key] = value
     # A legacy Stage9Run supplies some defaults for inference. Publish only configuration evidence.
-    for key in ("features", "sensor_nn", "joint"):
+    for key in ("features", "sensor_nn", "joint", *WEB_RECORDED):
         if key in cfg:
             history[key] = cfg[key]
     source = record.get("training_source") or {}

@@ -21,7 +21,7 @@ from stage2_web.cluster import jobs, training_exec, training_spec
 from stage2_web.cluster.errors import ClusterError
 
 
-def request_records(enabled=None):
+def request_records(enabled=None, *, replay=False):
     """ID와 시각만 고정하고 두 버전의 기록과 원격 스냅샷을 만든다."""
     from datetime import datetime, timezone
     from itertools import count
@@ -49,6 +49,8 @@ def request_records(enabled=None):
             asset = dict(asset_id=asset_id, kind=origin["kind"], usable_for_training=True, aliases=[alias])
             rt = SimpleNamespace(agent=SimpleNamespace(relay=lambda _: dict(assets=[asset], next_cursor=None)))
             params = dict(pinned["training"], name=pinned["name"])
+            if not replay:
+                params["start"] = "raw60"
             if enabled is not None:
                 params["evaluate_valid"] = enabled
             if "methods" in pinned:
@@ -57,8 +59,12 @@ def request_records(enabled=None):
             else:
                 local = stage9_jobs._job(stage9_jobs._settings(params, source), source)
             params["source"] = {"kind": source["kind"], "asset_id": asset_id}
-            frozen = training_spec.snapshot(rt, dict(kind=spec["kind"], target_node_id=spec["target_node_id"],
-                                                     params=params))
+            if replay:
+                frozen = jobs.validate_spec(spec)
+                assert jobs.request_digest(frozen) == entry["request_sha256"]
+            else:
+                frozen = training_spec.snapshot(rt, dict(kind=spec["kind"], target_node_id=spec["target_node_id"],
+                                                         params=params))
             rows.append(dict(record=local, spec=frozen, digest=jobs.request_digest(frozen)))
     return rows
 
@@ -177,14 +183,14 @@ class Requests(unittest.TestCase):
         with TemporaryDirectory(dir=safe_state(os.environ["TEMP"])) as temp:
             root = safe_state(temp)
             fixtures = root / "fixture"
-            rows = request_records(False)
+            rows = request_records(False, replay=True)
             model_fixtures(fixtures, rows)
             current = finished_models(root / "current", fixtures, rows)
             code = ("import json, sys\nfrom pathlib import Path\nfrom unittest.mock import patch\n"
                     "from stage2_web import stage9_jobs\nfrom stage2_web.cluster import training_spec, jobs\n"
                     "assert Path(stage9_jobs.__file__).resolve().is_relative_to(Path.cwd())\n"
                     + inspect.getsource(request_records) + "\n" + inspect.getsource(finished_models)
-                    + "\nprint(json.dumps(finished_models(Path(sys.argv[1]), Path(sys.argv[2]), request_records())))")
+                    + "\nprint(json.dumps(finished_models(Path(sys.argv[1]), Path(sys.argv[2]), request_records(replay=True))))")
             proc = subprocess.run([sys.executable, "-B", "-c", code, str(root / "old"), str(fixtures)],
                                   cwd=base, env={**os.environ, "PYTHONPATH": ""}, capture_output=True)
             self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf8", errors="replace"))
@@ -201,11 +207,11 @@ class Requests(unittest.TestCase):
         code = ("import json\nfrom pathlib import Path\nfrom unittest.mock import patch\n"
                 "from stage2_web import stage9_jobs\nfrom stage2_web.cluster import training_spec, jobs\n"
                 "assert Path(stage9_jobs.__file__).resolve().is_relative_to(Path.cwd())\n"
-                + inspect.getsource(request_records) + "\nprint(json.dumps(request_records(), ensure_ascii=True))")
+                + inspect.getsource(request_records) + "\nprint(json.dumps(request_records(replay=True), ensure_ascii=True))")
         proc = subprocess.run([sys.executable, "-B", "-c", code], cwd=base,
                               env={**os.environ, "PYTHONPATH": ""}, capture_output=True, check=True)
         # Preserve insertion order as well as values in persisted JSON and remote request bodies.
-        self.assertEqual(proc.stdout.rstrip(), json.dumps(request_records(), ensure_ascii=True).encode())
+        self.assertEqual(proc.stdout.rstrip(), json.dumps(request_records(replay=True), ensure_ascii=True).encode())
 
 
 class ServerRecovery(unittest.TestCase):
@@ -232,7 +238,7 @@ if "--multiprocessing-fork" in sys.orig_argv and (root / "hold-evaluation").exis
                 file.write(probe)
             try:
                 node.start("off")
-                params = dict(source_kind="collection", source_id=collection, profile=PROFILE, mode="sensor",
+                params = dict(start="raw60", source_kind="collection", source_id=collection, profile=PROFILE, mode="sensor",
                               features=False, batch=1, threads=2, cache_mib=0, pretrain_updates=1,
                               evaluate_valid=True)
                 def submit():

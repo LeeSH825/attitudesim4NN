@@ -41,7 +41,7 @@ class WorkerFailureCases(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, PYTHONPATH=str(self.folder)))
 
     def submit(self, clustered=True):
-        options = dict(name="학습", source_kind="dataset", source_id="input", profile="common", mode="sensor",
+        options = dict(name="학습", start="raw60", source_kind="dataset", source_id="input", profile="common", mode="sensor",
                        features=False, pretrain_updates=1, threads=1, cache_mib=0, batch=1)
         cluster = dict(attempt_id=uuid4().hex, request_sha256="a" * 64) if clustered else None
         return self.manager.submit(options, job_id=uuid4().hex, cluster=cluster)["id"]

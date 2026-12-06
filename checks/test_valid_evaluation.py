@@ -11,6 +11,7 @@ import unittest
 
 import numpy as np
 
+from checks.compare_options_eval import _evaluate
 from checks.compare_options_fixture import PROFILE, make_dataset, make_runtime
 from checks.compare_options_source import comparison_layout, evaluation_source
 from checks.remote_eval_equivalence import PROJECT, _child, compare, run_equivalence
@@ -33,7 +34,7 @@ def test_directory(prefix):
     return TemporaryDirectory(dir=LANE_ROOT, prefix=prefix)
 
 
-def fixture(directory, count):
+def fixture(directory, count, *, starts=None):
     base = Path(directory)
     safe_state(base)
     runtime = base / "runtime"
@@ -44,8 +45,11 @@ def fixture(directory, count):
     runs = [base / "runs" / "web_stage9" / name for name in ("sensor", "split", "rolled")][:count]
     selected = pretrain(ds, runs[0], batch=2, pretrain_updates=1, threads=1)
     for i, run in enumerate(runs[1:], 1):
+        options = dict(feature_control="batch_roll") if i == 2 else {}
+        if starts:
+            options["start"] = starts[run.name]
         train(ds, run, sensor_nn=True, features=i == 2, pretrained=selected, rounds=1, batch=3, warmup=0,
-              threads=1, options=dict(feature_control="batch_roll") if i == 2 else None)
+              threads=1, options=options)
     for run in runs:
         write_json(run / "web_result.json", {"state": "done"})
     return Namespace(runtime=runtime, runs=runs, base=BASE, out=base / "comparison", compare=None,
@@ -162,7 +166,9 @@ class ValidEvaluationTest(unittest.TestCase):
 
     def test_evaluation_arrays_at_one_and_four_threads(self):
         with test_directory("valid-thread-count-") as directory:
-            args = fixture(directory, 3)
+            starts = dict(split="direct", rolled="calibrated60")
+            args = fixture(directory, 3, starts=starts)
+            args.max_windows = None
             job = Path(directory) / "worker"
             job.mkdir()
             epochs = {}
@@ -190,6 +196,11 @@ class ValidEvaluationTest(unittest.TestCase):
                         for filename in ("attitude.npz", "sensor.npz"):
                             with np.load(outputs[0] / filename) as one, np.load(outputs[1] / filename) as four:
                                 self.assertEqual(set(one.files), set(four.files))
+                        if run.name in starts:
+                            self.assertEqual(record["options"]["start"], starts[run.name])
+                            local = _evaluate(args, run)
+                            folder = args.out / (run.name + "-" + local["checkpoint_sha256"][:12])
+                            self.assertTrue(compare(outputs[0], folder)["bit_identical"])
                         pair = compare(*outputs)
                         differences = {k: v for k, v in pair["arrays"].items() if not v["bit_identical"]}
                         self.assertTrue(pair["bit_identical"], differences)

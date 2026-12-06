@@ -1,18 +1,16 @@
-"""10초 구간별 Split 이득·센서 교대 학습과 raw60을 포함한 검증."""
+"""10초 구간별 Split 이득·센서 교대 학습과 창 전체의 자세 검증."""
 
 import numpy as np
 import torch
 
-from .data import make_batch
+from .data import acquisition_for_start, make_batch, start_offset
 from .sensors import (SensorOutputs, check_loss_scales, clip_gradients, direction_loss,
                       losses_from_outputs, mean_or_zero, sensor_outputs)
 
 if "." in __package__:
-    from ..filters.acquisition import RAW60_SECONDS
     from ..filters.split_dynamics import qconj, qlog, qmul
     from ..filters.split_filter import restore_split_state
 else:
-    from filters.acquisition import RAW60_SECONDS
     from filters.split_dynamics import qconj, qlog, qmul
     from filters.split_filter import restore_split_state
 
@@ -20,18 +18,19 @@ else:
 SEGMENT_SECONDS = 10
 
 
-def training_schedule(train_ids, batch, passes, window_s, *, seed=11):
+def training_schedule(train_ids, batch, passes, window_s, *, seed=11, start="raw60"):
     """각 pass의 창을 한 번 섞고, 같은 창 묶음의 10초 구간을 시간순으로 낸다."""
     if batch < 1 or passes < 1:
         raise ValueError("batch와 passes는 양수여야 합니다.")
-    tracking_s = window_s - RAW60_SECONDS
+    first = start_offset(start)
+    tracking_s = window_s - first
     if tracking_s <= 0 or tracking_s % SEGMENT_SECONDS:
-        raise ValueError("raw60 뒤에 10초 단위의 학습 구간이 필요합니다.")
+        raise ValueError(f"{start} 뒤에 10초 단위의 학습 구간이 필요합니다.")
     for epoch in range(passes):
         order = np.random.default_rng(seed + epoch).permutation(train_ids)
-        for start in range(0, len(order), batch):
-            lane = order[start:start + batch].tolist()
-            for off_s in range(RAW60_SECONDS, window_s, SEGMENT_SECONDS):
+        for pos in range(0, len(order), batch):
+            lane = order[pos:pos + batch].tolist()
+            for off_s in range(first, window_s, SEGMENT_SECONDS):
                 yield lane, off_s
 
 
@@ -171,8 +170,27 @@ def _squared_angle_deg(posterior, truth):
     return torch.rad2deg(angle).square()
 
 
+def lane_attitudes(gain, sensor, ds, lane, *, start, acquisition):
+    """같은 창 묶음의 추정 자세와 참값을 1초부터 순서대로 반환한다."""
+    first = start_offset(start)
+    state = None
+    if first:
+        prefix = np.stack([acquisition(i)["q_prefix"] for i in lane])
+        truth = np.stack([ds.window(i)["q_true_wxyz"][1:first + 1] for i in lane])
+        prefix = torch.as_tensor(prefix).to(gain.mag_scale_uT)
+        state = gain.initial_state(prefix[:, -1])
+        yield prefix, torch.as_tensor(truth).to(prefix)
+    for off_s in range(first, ds.window_s, 30):
+        inputs, labels = make_batch(ds, lane, off_s, min(30, ds.window_s - off_s), include_qinit=state is None)
+        if state is None:
+            state = gain.initial_state(inputs["qinit"])
+        outputs = _sensor_outputs(gain, sensor, inputs)
+        state, posterior = _advance(gain, state, inputs, outputs, labels)
+        yield posterior, labels["q"][:, 1:]
+
+
 @torch.no_grad()
-def validate(gain, sensor, ds, ids=None, batch=128):
+def validate(gain, sensor, ds, ids=None, batch=128, *, start="raw60", acquisition=None):
     """창마다 1초부터 마지막 초까지의 RMS(도)를 구해 창 평균과 입력 순서별 값을 낸다."""
     ids = list(ds.validation_ids if ids is None else ids)
     if not ids or batch < 1:
@@ -182,19 +200,14 @@ def validate(gain, sensor, ds, ids=None, batch=128):
     gain.eval()
     if sensor is not None:
         sensor.eval()
+    if acquisition is None:
+        acquisition = acquisition_for_start(ds, start, sensor)
     scores = []
-    for start in range(0, len(ids), batch):
-        lane = ids[start:start + batch]
-        prefix = np.stack([ds.acquisition(index)["q_prefix"] for index in lane])
-        truth = np.stack([ds.window(index)["q_true_wxyz"][1:RAW60_SECONDS + 1] for index in lane])
-        prefix = torch.as_tensor(prefix, dtype=gain.mag_scale_uT.dtype, device=gain.mag_scale_uT.device)
-        squared = _squared_angle_deg(prefix, torch.as_tensor(truth).to(prefix)).sum(dim=1)
-        state = gain.initial_state(prefix[:, -1])
-        for off_s in range(RAW60_SECONDS, ds.window_s, 30):
-            inputs, labels = make_batch(ds, lane, off_s, min(30, ds.window_s - off_s), include_qinit=False)
-            outputs = _sensor_outputs(gain, sensor, inputs)
-            state, posterior = _advance(gain, state, inputs, outputs, labels)
-            squared += _squared_angle_deg(posterior, labels["q"][:, 1:]).sum(dim=1)
+    for pos in range(0, len(ids), batch):
+        lane = ids[pos:pos + batch]
+        squared = gain.mag_scale_uT.new_zeros((len(lane),))
+        for posterior, truth in lane_attitudes(gain, sensor, ds, lane, start=start, acquisition=acquisition):
+            squared += _squared_angle_deg(posterior, truth).sum(dim=1)
         scores.extend((squared / ds.window_s).sqrt().tolist())
     value = float(np.mean(scores))
     if not np.isfinite(value):

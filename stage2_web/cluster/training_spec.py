@@ -2,7 +2,7 @@
 import re
 from urllib.parse import urlencode
 
-from srcs.training.options import FIELDS, nondefault_options
+from srcs.training.options import FIELDS, WEB_RECORDED, nondefault_options, validate_feature_options
 
 from . import grants
 from .errors import ClusterError
@@ -70,7 +70,11 @@ def validate(kind, inputs, params):
             variants = group_filter_variants(cfg, methods)
             if "filter_variants" in cfg:
                 _require(variants != [{}] and cfg["filter_variants"] == variants)
-        _require(nondefault_options(options, features=cfg["features"] if single else False) == options)
+            if any(m in ("c5", "c7") for m in methods):
+                for variant in variants:
+                    validate_feature_options({**options, **variant}, features=True)
+        keep = WEB_RECORDED if "start" in options else ()
+        _require(nondefault_options(options, features=cfg["features"] if single else False, keep=keep) == options)
     except ValueError as exc:
         raise ClusterError("invalid_request") from exc
     for key in BUDGET:
@@ -155,7 +159,7 @@ def validate_result(kind, result, state, *, evaluate_valid=False):
         keys = ("method", "status", "selected_step", "selected_round", "best_rms_deg", "rounds",
                 "checkpoint_sha256", "result_asset_id", "error")
         _fields(record, (*keys, "local_id", "dependency_only", "depends_on") if group else keys,
-                ("evaluation",) if evaluate_valid else ())
+                (*WEB_RECORDED, "evaluation") if evaluate_valid else WEB_RECORDED)
         if kind == "evaluate_model":
             _require("evaluation" in record and record["result_asset_id"] == result["assets"]["model"])
         if "evaluation" in record:
@@ -168,6 +172,9 @@ def validate_result(kind, result, state, *, evaluate_valid=False):
             _require(evaluation["windows"] is None or _uint(evaluation["windows"]))
             for key in ("split_rms_deg", "mekf_rms_deg"):
                 _require(evaluation[key] is None or type(evaluation[key]) in (int, float) and evaluation[key] >= 0)
+        for key in WEB_RECORDED:
+            if key in record:
+                _require(FIELDS[key][1](record[key]))
         if group:
             _require(_id(record["local_id"]) and type(record["dependency_only"]) is bool
                      and (record["depends_on"] is None or _id(record["depends_on"])))
@@ -226,13 +233,14 @@ def catalog_training_source(runtime, ref):
 
 
 def snapshot(runtime, body):
-    from ..stage9_jobs import _group_plan, _settings
+    from ..stage9_jobs import _group_plan, _settings, require_web_start
     from . import jobs
 
     kind, params = body["kind"], body["params"]
     single = kind == "train_single"
     optional = ("mode", "features", "pretrained") if single else ("methods", "pretrained", "filter_variants")
     jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional, *FIELDS, "evaluate_valid"))
+    require_web_start(params)
     ref = params["source"]
     source, alias = catalog_training_source(runtime, ref)
     inputs = {"source": ref["asset_id"]}

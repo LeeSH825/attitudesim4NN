@@ -180,7 +180,7 @@ class ServiceTest(unittest.TestCase):
                     "records": records, "profile_sigmas": {profile: {}},
                     "split_sha256": sha256((root / "split_lock.json").read_bytes()).hexdigest()}
         (root / "manifest.json").write_bytes(json_bytes(manifest))
-        return dict(name="학습", source_kind="dataset", source_id=DONE, profile=profile, batch=1,
+        return dict(name="학습", start="raw60", source_kind="dataset", source_id=DONE, profile=profile, batch=1,
                     threads=1, cache_mib=16, passes=1, rounds=1, validate_every=1)
 
     def test_training_requests(self):

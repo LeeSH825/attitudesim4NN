@@ -66,6 +66,11 @@ class RemoteOptions(unittest.TestCase):
             if "methods" in pinned:
                 params.update(methods=pinned["methods"], profile=pinned["profile"])
             body = dict(kind=spec["kind"], target_node_id=spec["target_node_id"], params=params)
+            with self.assertRaisesRegex(ValueError, "초기화 방식"):
+                training_spec.snapshot(runtime, body)
+            params["start"] = "raw60"
+            spec = deepcopy(spec)
+            spec["params"]["training"].update(start="raw60", gyro_nn="legacy")
             self.assertEqual(training_spec.snapshot(runtime, body), spec)
             defaults = {"injection": "film"} if spec["kind"] == "train_single" else {
                 "filter_variants": [{"injection": "film"}]}
@@ -246,26 +251,30 @@ class RemoteWorkers(unittest.TestCase):
 
     def worker_options(self, key):
         path = self.harness.runtime.training.folder / key / "worker.json"
-        return option_fields(json.loads(path.read_bytes())["request"])
+        return option_fields(json.loads(path.read_bytes())["request"], keep_start=True)
 
     def test_real_sensor_worker(self):
         attempt = self.harness.attempt()
         cfg = attempt["spec"]["params"]["training"]
         for key in training_spec.SCHEDULE:
             del cfg[key]
-        cfg.update(mode="sensor", pretrain_updates=1, **OPTS)
+        options = dict(OPTS, gyro_nn="legacy_uncapped")
+        cfg.update(mode="sensor", pretrain_updates=1, start="raw60", **options)
         with patch("stage2_web.stage9_jobs.subprocess.Popen", self.real_popen):
             record = self.run_attempt(attempt)
         key = record["id"]
-        self.assertEqual(self.worker_options(key), OPTS)
+        expected = dict(options, start="raw60")
+        self.assertEqual(self.worker_options(key), expected)
         path = self.harness.runtime.training.output / key / "config.json"
-        self.assertEqual(option_fields(json.loads(path.read_bytes())), OPTS)
+        self.assertEqual(option_fields(json.loads(path.read_bytes()), keep_start=True), expected)
+        self.assertEqual(record["result"]["start"], "raw60")
 
     def test_group_worker_requests(self):
         attempt = self.harness.attempt(group=["c3", "c4", "c5", "c7"])
         variants = [{}, {"injection": "shift"}, {"injection": "gain_scale"},
                     {"feature_sources": ["oracle_vector"], "feature_norm": "spread", "injection": "attention"}]
-        attempt["spec"]["params"]["training"].update(filter_variants=variants, **OPTS)
+        options = dict(OPTS, gyro_nn="legacy_uncapped", start="calibrated60")
+        attempt["spec"]["params"]["training"].update(filter_variants=variants, **options)
         record = self.run_attempt(attempt)
         children = record["jobs"]
         expected_methods = ["c2", "c3", "c4"] + ["c5"] * len(variants) + ["c7"] * len(variants)
@@ -276,8 +285,12 @@ class RemoteWorkers(unittest.TestCase):
         for child, variant in zip(children, [{}, {}, {}, *variants, *variants], strict=True):
             worker = json.loads((self.harness.runtime.training.folder / child["id"] / "worker.json").read_bytes())
             request = worker["request"]
-            expected = {"seed": OPTS["seed"]} if child["method"] == "c3" else dict(OPTS, **variant)
-            self.assertEqual(option_fields(request), expected)
+            expected = dict(options, **variant)
+            if child["method"] not in ("c4", "c5"):
+                expected["start"] = "raw60"
+            if child["method"] == "c3":
+                expected = dict(seed=options["seed"], gyro_nn="legacy", start="raw60")
+            self.assertEqual(option_fields(request, keep_start=True), expected)
             self.assertEqual("injection" in request, "injection" in variant)
             if child["method"] in ("c4", "c5", "c7"):
                 self.assertEqual(child["depends_on"], parent["id"])
@@ -290,6 +303,13 @@ class RemoteWorkers(unittest.TestCase):
         self.assertEqual([row["local_id"] for row in result["children"]], [child["id"] for child in children])
         self.assertEqual([row["local_id"] for row in progress["children"]], [child["id"] for child in children])
         self.assertTrue(all(row["result_asset_id"] for row in result["children"]))
+        from stage2_web.cluster import catalog
+        for row, child in zip(result["children"], children, strict=True):
+            history = self.harness.inventory.lookup_item("training", child["id"])["history"]
+            catalog._history(history, "training", child["id"])
+            for field in ("start", "gyro_nn"):
+                self.assertEqual(row[field], child["request"][field])
+                self.assertEqual(history[field], child["request"][field])
         training_spec.validate_result("train_group", result, "succeeded")
         for data, validate in ((progress, lambda value: training_spec.validate_progress("train_group", value)),
                                (result, lambda value: training_spec.validate_result("train_group", value, "succeeded"))):
@@ -309,7 +329,7 @@ class RemoteWorkers(unittest.TestCase):
 
     def test_single_filter_worker_request(self):
         attempt = self.harness.attempt()
-        options = dict(gyro_nn="affine", feature_sources=["window", "physical"], injection="attention")
+        options = dict(start="direct", gyro_nn="legacy_uncapped", feature_sources=["window", "physical"], injection="attention")
         attempt["spec"]["params"]["training"].update(mode="frozen", features=True, pretrain_updates=1, **options)
         record = self.run_attempt(attempt)
         self.assertEqual(self.worker_options(record["id"]), options)
@@ -346,11 +366,11 @@ class RemoteWorkers(unittest.TestCase):
         for options in ({"gyro_nn": "affine"}, {"mag_nn": "direction"}):
             attempt = self.harness.attempt(model=model)
             cfg = attempt["spec"]["params"]["training"]
-            params = dict(cfg, **options, name="센서 재사용", source=dict(kind="dataset", asset_id=source),
+            params = dict(cfg, **options, start="raw60", name="센서 재사용", source=dict(kind="dataset", asset_id=source),
                           pretrained=dict(asset_id=model[0], sha256=model[1]))
             attempt["spec"] = training_spec.snapshot(issuer, dict(kind="train_single",
                                                        target_node_id=self.harness.node, params=params))
-            self.assertEqual(option_fields(attempt["spec"]["params"]["training"]), options)
+            self.assertEqual(option_fields(attempt["spec"]["params"]["training"]), dict({"gyro_nn": "legacy"}, **options))
             attempt["request_sha256"] = jobs.request_digest(attempt["spec"])
             with self.assertRaises(ClusterError) as caught:
                 training_exec.prepare(self.harness.runtime, attempt)

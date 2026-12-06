@@ -20,7 +20,7 @@ from srcs.configs.ground_stations import (
     GROUND_STATION_CATALOG_PATH, DuplicateGroundStationError, add_ground_station_profile, load_ground_station_catalog,
 )
 from srcs.configs.paths import RUNTIME_DIR, set_layout
-from srcs.training.options import FIELDS
+from srcs.training.options import FIELDS, WEB_FIELDS
 from srcs.configs.spacecraft import (
     SPACECRAFT_CATALOG_PATH, DuplicateSpacecraftError, add_spacecraft_profile, load_spacecraft_catalog,
 )
@@ -568,7 +568,7 @@ class Handler(BaseHTTPRequestHandler):
         manager = self.store.training
         read = self.command in ("GET", "HEAD")
         if read and path == "/api/stage9/options":
-            return self._json(200, {"defaults": {key: default for key, (default, _) in FIELDS.items()}})
+            return self._json(200, {"defaults": {key: None if key == "start" else FIELDS[key][0] for key in WEB_FIELDS}})
         if read and path == "/api/stage9":
             return self._json(200, {"sources": training_sources(self.store), "jobs": manager.list()})
         if read and path == "/api/stage9/sources":

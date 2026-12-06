@@ -39,7 +39,7 @@ GROUPS = [
                "test_stage7_tools test_stage7_unit_runner_logic test_stage7_two_machine test_stage7_compare", False),
     ("stage8", "test_stage8_single_mode_logic test_stage8_single_mode_e2e", False),
     ("http", "test_experiment_routes test_web_stage3", False),
-    ("options", "test_calibration_math test_calibration_options test_calibration_remote test_experiment_calibration_csv "
+    ("options", "test_start_modes test_gyro_uncapped test_calibration_math test_calibration_options test_calibration_remote test_experiment_calibration_csv "
                 "test_split_context test_split_context_training test_split_context_web test_split_injection "
                 "test_injection_training test_web_training_options test_mag_gate test_mag_disturbance_loss "
                 "test_mag_gate_web test_compare_options_eval "

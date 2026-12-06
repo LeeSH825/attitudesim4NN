@@ -86,6 +86,56 @@ print(json.dumps([_settings(single,source), [j['request'] for j in plan['jobs']]
         group = _group_plan(dict(GROUP, gyro_nn="affine"), SOURCE)
         self.assertTrue(all(j["request"]["gyro_nn"] == "affine" for j in group["jobs"] if j["method"] != "c3"))
 
+    def test_required_start_and_actual_job_options(self):
+        tmp = ROOT / ".tmp"
+        tmp.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=tmp) as directory, patch("stage2_web.stage9_jobs.training_source", opened):
+            store = SimpleNamespace(folder=Path(directory))
+            manager = TrainingJobs(store, store.folder / "runs", start=False)
+            with self.assertRaisesRegex(ValueError, "초기화 방식"):
+                manager.submit(SINGLE)
+            starts = ["raw60", "calibrated60", "direct"]
+            payload = dict(GROUP, start=starts, gyro_nn=["legacy_uncapped"])
+            preview = preview_group_payload(store, payload)
+            self.assertEqual([row["options"]["start"] for row in preview["groups"]], starts)
+            for start, row in zip(starts, preview["groups"], strict=True):
+                saved = manager.create_group(row["payload"])
+                disk = json.loads((manager.group_folder / (saved["id"] + ".json")).read_bytes())
+                for actual, job in zip(row["jobs"], disk["jobs"], strict=True):
+                    method, request = job["method"], job["request"]
+                    expected = start if method in ("c4", "c5") else "raw60"
+                    gyro = "legacy" if method == "c3" else "legacy_uncapped"
+                    self.assertEqual((request["start"], request["gyro_nn"]), (expected, gyro))
+                    self.assertEqual((actual["start"], actual["gyro_nn"]), (expected, gyro))
+                    if method == "c4":
+                        self.assertEqual(request["rounds"], 32 if start == "direct" else 8)
+                job = manager.submit(dict(SINGLE, start=start, gyro_nn="legacy_uncapped"))
+                request = json.loads((manager.folder / job["id"] / "job.json").read_bytes())["request"]
+                self.assertEqual((request["start"], request["gyro_nn"]), (start, "legacy_uncapped"))
+            mixed = dict(GROUP, methods=["c4", "c6"], start=["raw60", "direct"],
+                         mag_disturbance_loss=["include", "exclude"])
+            variants = expand_group_payload(mixed)
+            self.assertEqual(len({entry["request_id"] for entry in variants}), 4)
+            for entry in variants:
+                for job in _group_plan(entry, SOURCE)["jobs"]:
+                    request = job["request"]
+                    self.assertEqual(request["start"], entry["start"] if job["method"] == "c4" else "raw60")
+                    self.assertEqual(request.get("mag_disturbance_loss"),
+                                     entry.get("mag_disturbance_loss") if job["method"] == "c6" else None)
+            for methods in (["c2"], ["c2", "c3"], ["c7"]):
+                with self.subTest(methods=methods), self.assertRaisesRegex(ValueError, "센서 고정"):
+                    manager.create_group(dict(GROUP, methods=methods, start="calibrated60"))
+            for mode in ("joint", "sensor", "raw"):
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "센서 고정"):
+                    manager.submit(dict(SINGLE, start="direct", mode=mode))
+            with self.assertRaisesRegex(ValueError, "calibrator"):
+                manager.submit(dict(SINGLE, start="direct", gyro_nn="legacy_uncapped", features=True,
+                                    feature_sources=["calibrator"]))
+            with self.assertRaisesRegex(ValueError, "calibrator"):
+                manager.create_group(dict(payload, filter_variants=[{"feature_sources": ["calibrator"]}]))
+            with self.assertRaisesRegex(ValueError, "원시 센서"):
+                manager.submit(dict(SINGLE, start="raw60", gyro_nn="legacy_uncapped", mode="raw"))
+
     def test_pretrained_options_allow_a_different_seed(self):
         request = dict(SINGLE, pretrained="trained/sensor", pretrained_sha256="c" * 64, seed=17)
         with patch("stage2_web.stage9_checkpoints.get_stage9_run") as lookup:
@@ -232,7 +282,7 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
 
     def test_remote_source_preview_checks_catalog_batch_shape(self):
         digest = "e" * 64
-        payload = dict(GROUP, name="", source_id="asset:" + digest, filter_variants=SIX_VARIANTS)
+        payload = dict(GROUP, start="raw60", name="", source_id="asset:" + digest, filter_variants=SIX_VARIANTS)
         alias = dict(kind="dataset", usable_for_training=True, display_name="원격 자료", summary=dict(SOURCE))
         asset = dict(usable_for_training=True, aliases=[alias], asset_id=digest)
         cluster = object()
@@ -284,10 +334,17 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
                     request = Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
                     with urlopen(request, timeout=15) as response:
                         return response.status, json.load(response)
-                group = {**GROUP, **CHOICES}
+                group_request = dict(GROUP, start="raw60")
+                group = {**group_request, **CHOICES}
+                for endpoint in ("", "/expand"):
+                    with self.assertRaises(HTTPError) as error:
+                        post(endpoint, GROUP)
+                    self.assertEqual(error.exception.code, 400)
+                    self.assertIn("초기화 방식", json.load(error.exception)["error"])
+                    error.exception.close()
                 with urlopen(f"http://127.0.0.1:{server.server_port}/api/stage9/options", timeout=15) as response:
                     self.assertEqual(json.load(response), {"defaults": {**config_options({}), **FILM_DEFAULTS,
-                                                                        "feature_sources": None, "injection": "film"}})
+                                                                        "feature_sources": None, "injection": "film", "start": None}})
                 for issue in (dict(seed=list(range(65))), dict(methods=["c3"])):
                     for endpoint in ("", "/expand"):
                         with self.assertRaises(HTTPError) as error:
@@ -312,12 +369,12 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
                 ]
                 for issue, endpoint in product(invalid, ("", "/expand")):
                     with self.subTest(issue=issue, endpoint=endpoint), self.assertRaises(HTTPError) as error:
-                        post(endpoint, dict(GROUP, **issue))
+                        post(endpoint, dict(group_request, **issue))
                     self.assertEqual(error.exception.code, 400)
                     error.exception.close()
                     self.assertFalse(store.training.groups)
                     self.assertFalse(store.training.records)
-                film = dict(GROUP, methods=["c4", "c5"], seed=[11, 12, 13], filter_variants=INJECTION_VARIANTS,
+                film = dict(group_request, methods=["c4", "c5"], seed=[11, 12, 13], filter_variants=INJECTION_VARIANTS,
                             request_id="4" * 32)
                 filters = post("/expand", dict(film, methods=["c5"]))[1]["groups"]
                 self.assertEqual([(r["filter_count"], r["method_counts"]) for r in filters], [(8, {"c5": 8})] * 3)
@@ -340,15 +397,15 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
                 self.assertEqual([g["id"] for g in response["groups"]], [g["request_id"] for g in preview["groups"]])
                 self.assertEqual([g["name"] for g in response["groups"]], [g["name"] for g in preview["groups"]])
                 self.assertEqual(post("", group)[1], response)
-                _, single = post("", GROUP)
+                _, single = post("", group_request)
                 self.assertIn("jobs", single)
                 self.assertNotIn("groups", single)
-                self.assertNotIn("options", single)
-                unnamed = dict(GROUP, name="  ", request_id="3" * 32)
+                self.assertEqual(single["options"], {"start": "raw60", "gyro_nn": "legacy"})
+                unnamed = dict(group_request, name="  ", request_id="3" * 32)
                 proposed = post("/expand", unnamed)[1]["groups"][0]
                 saved = post("", proposed["payload"])[1]
                 self.assertEqual((proposed["name"], proposed["request_id"]), (saved["name"], saved["id"]))
-                _, one = post("", dict(GROUP, seed=[12], request_id="2" * 32))
+                _, one = post("", dict(group_request, seed=[12], request_id="2" * 32))
                 self.assertEqual(one["count"], 1)
                 # 같은 ID에서 예산이 충돌하면 앞의 새 조합도 만들지 않는다.
                 before = set(store.training.groups)

@@ -35,7 +35,7 @@ class Stage9GroupTest(unittest.TestCase):
         self.output = self.store.folder / "outputs"
         self.manager = TrainingJobs(self.store, self.output)
         self.addCleanup(lambda: self.manager.close())
-        self.payload = dict(name="공통 조건", source_kind="dataset", source_id="test", profile="test",
+        self.payload = dict(start="raw60", name="공통 조건", source_kind="dataset", source_id="test", profile="test",
                             batch=2, passes=1, rounds=None, warmup=None, validate_every=2,
                             pretrain_updates=3, threads=1, cache_mib=16)
 

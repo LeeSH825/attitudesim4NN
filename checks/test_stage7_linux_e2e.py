@@ -92,7 +92,7 @@ class LinuxOwnership(unittest.TestCase):
         condition = next(row for row in matrix if row["id"] == "mekf-direct-raw")
         requests = {
             "/api/jobs": {"duration_s": 2, "orbit_source": "elements"},
-            "/api/stage9/jobs": dict(source_kind="collection", source_id=collection, profile=profile, batch=1,
+            "/api/stage9/jobs": dict(start="raw60", source_kind="collection", source_id=collection, profile=profile, batch=1,
                                      passes=1, threads=1, cache_mib=16, rounds=1, validate_every=1,
                                      mode="raw", features=False),
             "/api/experiments": dict(collection_id=collection, split="VALID", conditions=[condition],

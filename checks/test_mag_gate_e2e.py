@@ -106,7 +106,7 @@ class MagGateWebE2E(unittest.TestCase):
 
             with timed("원격 C5 학습 및 VALID 평가"):
                 params = dict(BUDGET, source=dict(kind="collection", asset_id=source), profile=PROFILE,
-                              methods=["c5"], filter_variants=[VARIANT], evaluate_valid=True)
+                              methods=["c5"], start="direct", gyro_nn="legacy_uncapped", filter_variants=[VARIANT], evaluate_valid=True)
                 job = origin.ok("jobs", dict(kind="train_group", request_id=secrets.token_hex(16),
                                              target_node_id=node, params=params))
                 result = finished(origin, "jobs/" + job["job_id"], "succeeded", 900)["result"]
@@ -116,7 +116,8 @@ class MagGateWebE2E(unittest.TestCase):
                 child = selected[0]
                 self.assertEqual(child["status"], "done", child.get("error"))
                 request = target.ok("/api/stage9/jobs/" + child["local_id"])["request"]
-                self.assertEqual({k: request[k] for k in VARIANT}, VARIANT)
+                recorded = dict(start="direct", gyro_nn="legacy_uncapped", **VARIANT)
+                self.assertEqual({k: request[k] for k in recorded}, recorded)
                 model, evaluation = child["result_asset_id"], child["evaluation"]
                 self.assertEqual(evaluation["state"], "complete", evaluation.get("error"))
                 self.assertEqual(evaluation["windows"], 2)
@@ -125,10 +126,11 @@ class MagGateWebE2E(unittest.TestCase):
                 run_id = bring(origin, "training_result", model)["local_id"]
                 run = origin.state / "runs" / run_id
                 config = json.loads((run / "config.json").read_bytes())
-                self.assertEqual({k: config[k] for k in VARIANT}, VARIANT)
+                self.assertEqual({k: config[k] for k in recorded}, recorded)
                 saved = run / "evaluation"
                 self.assert_evaluation_asset(saved, model, evaluation["asset_id"])
                 marker = json.loads((saved / "result.json").read_bytes())
+                self.assertEqual({k: marker["options"][k] for k in recorded}, recorded)
                 self.assertEqual(marker["evaluated_by"]["node_id"], node)
                 self.assertEqual(marker["checkpoint_sha256"], child["checkpoint_sha256"])
                 original = shutil.copytree(saved, pair.root / "first-evaluation")
@@ -153,7 +155,7 @@ class MagGateWebE2E(unittest.TestCase):
                 query = urlencode(dict(gyro_profile=PROFILE, mag_profile=PROFILE, include_stage9="true"))
                 matrix = origin.ok("/api/experiments/matrix?" + query)
                 matches = [c for c in matrix["conditions"] if c["config"].get("stage9_run") == run_id
-                           and c["config"]["initial"] == "raw60"]
+                           and c["config"]["initial"] == "direct"]
                 self.assertEqual(len(matches), 1, matrix["stage9_warnings"])
                 condition = matches[0]
                 self.assertEqual(condition["config"]["stage9_sha256"], child["checkpoint_sha256"])
@@ -172,3 +174,4 @@ class MagGateWebE2E(unittest.TestCase):
                     self.assertEqual(row["condition_id"], condition["id"])
                     self.assertEqual(row["stage9_feature_sources"], "mag_check")
                     self.assertEqual(row["stage9_injection"], "gain_sigmoid")
+                    self.assertEqual((row["stage9_start"], row["stage9_gyro_nn"]), ("direct", "legacy_uncapped"))

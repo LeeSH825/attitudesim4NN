@@ -112,10 +112,16 @@ class TrainingExecutorCases(unittest.TestCase):
 
     def wait(self, attempt):
         deadline = time.monotonic() + 120
+        finished = 0
         while time.monotonic() < deadline:
             record = self.runtime.training.find_cluster(attempt["local_id"])
             if record and record["status"] in ("done", "failed", "cancelled"):
                 return record
+            if record and "jobs" in record:
+                completed = sum(job["status"] in ("done", "failed", "cancelled") for job in record["jobs"])
+                if completed > finished:
+                    finished = completed
+                    deadline = time.monotonic() + 120
             time.sleep(.05)
         self.fail("학습 프로세스 종료 대기 시간 초과")
 

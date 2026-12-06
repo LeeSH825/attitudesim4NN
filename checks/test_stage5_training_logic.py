@@ -63,7 +63,7 @@ class TrainingContracts(unittest.TestCase):
                         request_sha256=jobs.request_digest(dict(format=jobs.FORMAT,**frozen)))
         with TemporaryDirectory(dir=safe_state(os.environ["TEMP"])) as tmp:
             runtime = SimpleNamespace(agent=SimpleNamespace(store=AgentStore(Path(tmp)/"agent.sqlite3"),relay=relay))
-            params = dict(spec["params"]["training"],profile="MTI2_COMMON_SPEC",methods=["c5","c4"],
+            params = dict(spec["params"]["training"],start="raw60",profile="MTI2_COMMON_SPEC",methods=["c5","c4"],
                           name="A",source={"asset_id":aid,"kind":"collection"})
             body = dict(params=params,request_id="e"*32,kind="train_group",target_node_id=spec["target_node_id"])
             first = submitter.submit(runtime,body)

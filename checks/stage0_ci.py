@@ -15,10 +15,10 @@ from checks.stage0_runtime import PROJECT, safe_state, sanitize_diagnostic
 # Default-equivalence tests compare the training options with the code before each option was added.
 BASE_COMMITS = ("6f1b968956b153223d6b445e9d7b98bdbc7e91bd", "03731505d395341f4ad4f67a1ebd6623082e3c72",
                 "ee8906c5edf0e081a3f668bb440de070b0f14642", "ca685e6b9c317a83474ff25d4e8cea3e3ff0f9a5",
-                "584ecf26849dc7e180aa452a839fcd43e4e69ce9")
+                "584ecf26849dc7e180aa452a839fcd43e4e69ce9", "9ac2fff85c141d617f66dca1a385c5a2d9c3060d")
 BATCH_BASE = "584ecf26849dc7e180aa452a839fcd43e4e69ce9"
 BATCH_TESTS = "checks.test_batch_history checks.test_batch_delete checks.test_batch_web checks.test_batch_scale_history"
-TRAINING_OPTION_MODULES = ("checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote "
+TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote "
                            "checks.test_experiment_calibration_csv",
                            "checks.test_split_context checks.test_split_context_training checks.test_split_context_web "
                            "checks.test_split_injection checks.test_injection_training checks.test_web_training_options "

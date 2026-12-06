@@ -32,7 +32,8 @@ from stage2_web.runs import RunStore
 
 
 OPTIONS = {"feature_sources": ["mag_check"], "injection": "gain_sigmoid"}
-BUDGET = dict(batch=2, threads=1, cache_mib=0, pretrain_updates=1, passes=1, rounds=1, validate_every=1)
+RECORDED = dict(start="calibrated60", gyro_nn="legacy", **OPTIONS)
+BUDGET = dict(start="raw60", batch=2, threads=1, cache_mib=0, pretrain_updates=1, passes=1, rounds=1, validate_every=1)
 
 
 class MagGateWeb(unittest.TestCase):
@@ -56,7 +57,7 @@ class MagGateWeb(unittest.TestCase):
         cls.base = f"http://127.0.0.1:{server.server_port}/api/"
         cls.params = dict(BUDGET, source_kind="collection", source_id=cls.collection["id"], profile=PROFILE,
                           evaluate_valid=True)
-        cls.job = cls.request("stage9/jobs", dict(cls.params, name="검사값 학습", mode="frozen", features=True, **OPTIONS))
+        cls.job = cls.request("stage9/jobs", dict(cls.params, name="검사값 학습", mode="frozen", features=True, **RECORDED))
         cls.store.training._run(cls.job["id"])
         cls.job = cls.request("stage9/jobs/" + cls.job["id"])
         evaluation = cls.job.get("evaluation", {})
@@ -78,11 +79,11 @@ class MagGateWeb(unittest.TestCase):
         job = self.request("stage9/jobs/" + self.job["id"])
         self.assertEqual(job["status"], "done", job.get("error"))
         self.assertEqual(job["evaluation"]["state"], "complete", job["evaluation"])
-        self.assertEqual(option_fields(job["request"]), OPTIONS)
+        self.assertEqual(option_fields(job["request"], keep_start=True), RECORDED)
         config = json.loads((self.run_dir / "config.json").read_bytes())
         saved = torch.load(self.run_dir / "best.pt", map_location="cpu", weights_only=True)
-        self.assertEqual({k: config[k] for k in OPTIONS}, OPTIONS)
-        self.assertEqual(saved["options"], OPTIONS)
+        self.assertEqual({k: config[k] for k in RECORDED}, RECORDED)
+        self.assertEqual(saved["options"], RECORDED)
         self.assertIn("split.project_m.weight", saved["gain"])
         self.assertNotIn("split.project_g.weight", saved["gain"])
         self.assertNotIn("split.mod_g.weight", saved["gain"])
@@ -90,7 +91,7 @@ class MagGateWeb(unittest.TestCase):
         marker = json.loads((self.run_dir / "evaluation/result.json").read_bytes())
         self.assertEqual((marker["state"], marker["windows"]), ("complete", 2))
         self.assertEqual(marker["method"], "frozen+gain_sigmoid")
-        self.assertEqual({k: marker["options"][k] for k in OPTIONS}, OPTIONS)
+        self.assertEqual({k: marker["options"][k] for k in RECORDED}, RECORDED)
         self.assertTrue(np.isfinite(marker["split_rms_deg"]))
 
     def test_group_variants_and_labels(self):
@@ -101,7 +102,8 @@ class MagGateWeb(unittest.TestCase):
         self.assertEqual(group["filter_variants"], [{}, OPTIONS])
         children = group["jobs"]
         self.assertEqual([row["method"] for row in children], ["c2", "c4", "c5", "c5", "c7", "c7"])
-        self.assertEqual([option_fields(row["request"]) for row in children], [{}, {}, {}, OPTIONS, {}, OPTIONS])
+        self.assertEqual([option_fields(row["request"], keep_start=True) for row in children],
+                         [dict(start="raw60", gyro_nn="legacy", **v) for v in ({}, {}, {}, OPTIONS, {}, OPTIONS)])
         for child in (children[3], children[5]):
             self.assertIn("특징 자력계 검사", child["name"])
             self.assertIn("전달 이득", child["name"])
@@ -115,6 +117,7 @@ class MagGateWeb(unittest.TestCase):
         self.assertEqual((done["kind"], done["status"], done["evaluation"]["state"]),
                          ("evaluate_model", "done", "complete"), done)
         result = json.loads((self.store.training.folder / job["id"] / "evaluation/result.json").read_bytes())
+        self.assertEqual({k: result["options"][k] for k in RECORDED}, RECORDED)
         for key in ("checkpoint_sha256", "method", "split_rms_deg", "output_sha256"):
             self.assertEqual(result[key], marker[key], key)
 
@@ -123,7 +126,7 @@ class MagGateWeb(unittest.TestCase):
         self.assertEqual(matrix["stage9_warnings"], [])
         condition = next(row for row in matrix["conditions"] if row["config"].get("stage9_run") == self.job["run_id"]
                          and row["config"]["initial"] == "raw60")
-        self.assertEqual(condition["stage9"]["options"], OPTIONS)
+        self.assertEqual(condition["stage9"]["options"], RECORDED)
         cfg = condition["config"]
         spec = self.request("experiments", dict(collection_id=self.collection["id"], split="VALID", workers=1,
                                                conditions=[condition], reference_id=condition["id"]))
@@ -161,6 +164,7 @@ class MagGateWeb(unittest.TestCase):
         self.assertEqual(len(window["series"]["q_est_wxyz"]), 80)
 
     def test_remote_snapshots_and_model_input(self):
+        original = json.loads((self.run_dir / "evaluation/result.json").read_bytes())
         node, source_id, model_id = str(uuid4()), "a" * 64, "b" * 64
         source = self.job["source"]
         alias = dict(origin_node_id=node, kind="collection", local_id=source["id"], display_name=source["label"],
@@ -174,12 +178,15 @@ class MagGateWeb(unittest.TestCase):
                                   agent=SimpleNamespace(relay=lambda _: dict(assets=assets, histories=[history],
                                                                              next_cursor=None)))
         common = dict(BUDGET, profile=PROFILE, source=dict(kind="collection", asset_id=source_id), evaluate_valid=True)
-        for kind, options in (("train_single", dict(mode="frozen", features=True, **OPTIONS)),
+        for kind, options in (("train_single", dict(mode="frozen", features=True, **RECORDED)),
                               ("train_group", dict(methods=["c5"], filter_variants=[OPTIONS]))):
             spec = training_spec.snapshot(runtime, dict(kind=kind, target_node_id=node, params=dict(common, **options)))
             pinned = spec["params"]["training"]
             self.assertTrue(pinned["evaluate_valid"])
-            self.assertEqual(option_fields(pinned) if kind == "train_single" else pinned["filter_variants"][0], OPTIONS)
+            if kind == "train_single":
+                self.assertEqual(option_fields(pinned, keep_start=True), RECORDED)
+            else:
+                self.assertEqual(pinned["filter_variants"][0], OPTIONS)
         spec = evaluate_model.snapshot(runtime, dict(target_node_id=node, params=dict(model_asset_id=model_id, threads=1,
                                                                                       force=True)))
         self.assertEqual(spec["inputs"], dict(source=source_id, model=model_id))
@@ -201,6 +208,9 @@ class MagGateWeb(unittest.TestCase):
             self.store.training._run(attempt["local_id"])
         result = self.store.training.get(attempt["local_id"])
         self.assertEqual((result["run_id"], result["evaluation"]["state"]), (model.id, "complete"), result)
+        remote = json.loads((self.store.training.folder / attempt["local_id"] / "evaluation/result.json").read_bytes())
+        self.assertEqual({k: remote["options"][k] for k in RECORDED}, RECORDED)
+        self.assertEqual(remote["output_sha256"], original["output_sha256"])
 
     def test_reject_options_without_features(self):
         for option, value in OPTIONS.items():

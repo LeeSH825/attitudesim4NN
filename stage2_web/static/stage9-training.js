@@ -26,7 +26,8 @@ window.Stage9Training = (() => {
     `<input type="number" name="${key}" min="${min}" step="1" value="${value}" ${value === "" ? 'placeholder="전체 일정"' : "required"}>`);
   const calibration = {
     gyro_nn: {label:"자이로 보정 NN", choices:{
-      legacy:"잔차 CNN (기존)", affine:"척도·오프셋 보정 (학습 없음)", affine_cnn:"척도·오프셋 + 잔차 CNN"}},
+      legacy:"잔차 CNN (기존)", affine:"척도·오프셋 보정 (학습 없음)", affine_cnn:"척도·오프셋 + 잔차 CNN",
+      legacy_uncapped:"잔차 CNN (상한 없음)"}},
     mag_nn: {label:"자력계 보정 NN", choices:{legacy:"축별 잔차 손실 (기존)", direction:"방향 오차 손실 추가"}},
     mag_disturbance_loss: {label:"연계 학습의 자력계 교란 초", jointOnly:true,
       choices:{include:"포함 (기존)", exclude:"보정 NN 손실에서 제외"}}
@@ -34,6 +35,15 @@ window.Stage9Training = (() => {
   const calibrationDefaults = {gyro_nn:"legacy", mag_nn:"legacy", mag_disturbance_loss:"include"};
   const disturbanceHint = "연계 학습에서 보정 NN을 갱신할 때 자력계 교란이 들어간 초를 자력계·자세 손실에서 뺍니다. 이득망 학습에는 모든 초를 씁니다. 데이터 생성에서 센서 교란을 기록한 경우에만 효과가 있습니다.";
   const disturbanceLabel = options => options?.mag_disturbance_loss === "exclude" ? "자력계 교란 초 제외" : "";
+  const startChoices = {raw60:"원시 60초 초기화 (기존 방식)", calibrated60:"보정값 60초 초기화", direct:"0초 직접 시작"};
+  const startLabel = (value = "raw60") => startChoices[value] || value;
+  const startNote = "센서 고정 Split(C4, C5)에서 초기화 방식을 바꿀 수 있습니다. C2, C3, C6, C7은 원시 60초 초기화 (기존 방식)로 실행합니다.";
+  const uncappedNote = "잔차 CNN (상한 없음)은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.";
+  function sensorStartLabel(record = {}, sensor = true) {
+    const options = record.options || record;
+    const gyro = options.gyro_nn ?? "legacy";
+    return startLabel(options.start) + " · 자이로 보정 NN " + (sensor ? calibration.gyro_nn.choices[gyro] || gyro : "미사용");
+  }
   const sources = {
     hidden:["보정 NN 은닉값 (기존)", "은닉"], calibrator:["보정량·불확실도", "보정량"],
     window:["최근 변동 통계", "변동"], physical:["회전량·자기장 신뢰도", "물리량"],
@@ -103,9 +113,11 @@ window.Stage9Training = (() => {
         nextVariant[row.method] = index + 1;
       }
       const method = title(row);
-      const label = settings.features && variantLabel(settings, false);
+      const label = options ? variantLabel(options) : settings.features && variantLabel(settings, false);
+      const frozen = row.method ? ["c4", "c5"].includes(row.method) : settings.mode === "frozen";
       const joint = row.method ? ["c6", "c7"].includes(row.method) : settings.mode === "joint";
-      return [method, joint && disturbanceLabel(settings), options ? variantLabel(options) : label].filter(Boolean).join(" · ");
+      const actual = {start:row.start ?? (frozen ? settings.start : "raw60"), gyro_nn:row.gyro_nn ?? settings.gyro_nn};
+      return [method, joint && disturbanceLabel(settings), label, sensorStartLabel(actual, row.method !== "c3" && settings.mode !== "raw")].filter(Boolean).join(" · ");
     });
   }
   const filterCounts = (methods, variants = [{}]) => Object.fromEntries(methods.filter(m => m !== "c2")
@@ -130,12 +142,11 @@ window.Stage9Training = (() => {
   }
   function optionLabel(record = {}, defaults = false, sensor = true) {
     const options = record.options || record;
-    const parts = [];
-    if (sensor) for (const [key, field] of Object.entries(calibration)) {
-      const value = options[key] ?? optionDefaults[key];
-      if (field.jointOnly) {
-        if (disturbanceLabel(options)) parts.push(disturbanceLabel(options));
-      } else if (defaults || value !== optionDefaults[key]) parts.push(field.choices[value] || value);
+    const parts = [sensorStartLabel(record, sensor)];
+    if (sensor) {
+      const value = options.mag_nn ?? optionDefaults.mag_nn;
+      if (defaults || value !== optionDefaults.mag_nn) parts.push(calibration.mag_nn.choices[value] || value);
+      if (disturbanceLabel(options)) parts.push(disturbanceLabel(options));
     }
     const seed = options.seed ?? optionDefaults.seed;
     if (defaults || seed !== optionDefaults.seed) parts.push("시드 " + seed);
@@ -144,7 +155,7 @@ window.Stage9Training = (() => {
       if (features) parts.push(features);
     }
     for (const key of new Set([...Object.keys(optionDefaults), ...Object.keys(record.options || {})])) {
-      if (key === "seed" || Object.hasOwn(calibration, key) || Object.hasOwn(featureDefaults, key) ||
+      if (key === "start" || key === "seed" || Object.hasOwn(calibration, key) || Object.hasOwn(featureDefaults, key) ||
           (!sensor && !Object.hasOwn(options, key))) continue;
       const value = Object.hasOwn(options, key) ? options[key] : optionDefaults[key];
       if (defaults || JSON.stringify(value) !== JSON.stringify(optionDefaults[key])) {
@@ -163,7 +174,7 @@ window.Stage9Training = (() => {
       else if (!withOptions) name += " · " + featureSettings.injection.choices.gain_sigmoid[0];
     }
     if (!withOptions) return diagnostic(options) ? name + " · 진단용" : name;
-    return [name, optionLabel(run)].filter(Boolean).join(" · ");
+    return [name, optionLabel(run, false, run.kind === "sensor" || run.sensor_nn)].filter(Boolean).join(" · ");
   }
   function evaluationText(record, node) {
     const evaluation = record.evaluation;
@@ -185,7 +196,7 @@ window.Stage9Training = (() => {
   function jobLabel(job) {
     const variant = !job.method && job.request?.features ? variantLabel(job.request, false) : "";
     const state = ["queued","running"].includes(job.evaluation?.state) ? evaluationText(job) : names[job.status] || job.status;
-    return [job.name, !job.method && disturbanceLabel(job.request), variant, state].filter(Boolean).join(" · ");
+    return [job.name, !job.method && disturbanceLabel(job.request), variant, sensorStartLabel(job.request, job.request?.mode !== "raw"), state].filter(Boolean).join(" · ");
   }
 
   function unmount(host) { instances.get(host)?.(); instances.delete(host); }
@@ -204,6 +215,9 @@ window.Stage9Training = (() => {
         <p class="hint" data-role="source"></p>
         <div class="field-grid">
           ${select("mode","학습 방식",'<option value="joint">연계 학습 · 센서와 이득망</option><option value="frozen">센서 고정 · 이득망 학습</option><option value="raw">원시 센서 · 이득망 학습</option><option value="sensor">센서 사전학습만</option>')}
+          ${field("start", "초기화 방식", `<select name="start" required aria-describedby="${host.id}-start-note ${host.id}-start-error">
+            <option value="">초기화 방식을 선택하세요.</option>${Object.entries(startChoices).map(([value, label]) =>
+              `<option value="${value}">${label}</option>`).join("")}</select><small id="${host.id}-start-note">${startNote}</small>`)}
           ${select("features","센서 특징 전달",'<option value="on">FiLM 켬</option><option value="off">FiLM 끔</option>')}
           ${select("pretrained","사전학습 센서")}
           ${Object.entries(calibration).map(([key, spec]) => select(key, spec.label,
@@ -212,6 +226,8 @@ window.Stage9Training = (() => {
           ${field("name","학습 이름",'<input name="name" maxlength="100" placeholder="선택 입력">')}
         </div>
         <p class="hint" data-role="disturbance-hint">${disturbanceHint}</p>
+        <p class="hint" id="${host.id}-start-error" data-role="start-error" role="status" hidden>선택한 학습 방식은 원시 60초 초기화 (기존 방식)로만 실행할 수 있습니다. 초기화 방식을 다시 선택하세요.</p>
+        <p class="hint" data-role="uncapped-note" hidden>${uncappedNote}</p>
         <p class="hint" data-role="seed-note" role="status" hidden>난수 시드는 ${seedRange}로 입력하세요.</p>
         <fieldset class="ft-calibration" data-role="feature-settings">
           <legend>전달 특징</legend>${sourceChecks(true)}
@@ -266,6 +282,10 @@ window.Stage9Training = (() => {
     }
     function state() {
       const mode = input("mode").value;
+      for (const option of input("start").options) option.disabled = Boolean(option.value && option.value !== "raw60" && mode !== "frozen");
+      const invalidStart = input("start").selectedOptions[0]?.disabled;
+      input("start").setAttribute("aria-invalid", String(Boolean(invalidStart)));
+      role("start-error").hidden = !invalidStart;
       const gain = mode !== "sensor", sensor = mode !== "raw", both = gain && sensor;
       const reuse = both && Boolean(input("pretrained").value);
       setField("features", both); setField("pretrained", both); setField("pretrain_updates", sensor && !reuse);
@@ -286,8 +306,11 @@ window.Stage9Training = (() => {
       role("mag-gate-unavailable").hidden = film;
       role("feature-note").hidden = !(both && input("gyro_nn").value === "affine");
       role("diagnostic-note").hidden = !film || !diagnostic(variant);
+      const uncapped = sensor && input("gyro_nn").value === "legacy_uncapped";
+      role("uncapped-note").hidden = !uncapped;
       let featureError = "";
       if (film && variant.feature_sources?.length === 0) featureError = "전달 특징을 하나 이상 선택하세요.";
+      else if (film && uncapped && variant.feature_sources?.includes("calibrator")) featureError = uncappedNote;
       else if (film && variant.feature_control === "batch_roll") featureError = batchRollError(info, input("batch").valueAsNumber);
       role("feature-error").textContent = featureError;
       role("feature-error").hidden = !featureError;
@@ -299,7 +322,7 @@ window.Stage9Training = (() => {
         raw:"원시 센서 측정값으로 Split 이득망을 학습합니다.",
         sensor:"VALID 손실이 가장 낮은 센서를 저장합니다. 다른 Split 학습에서 재사용할 수 있습니다."}[mode];
       const total = info ? Math.ceil(info.train_windows / input("batch").valueAsNumber) *
-        ((info.window_s - 60) / 10) * input("passes").valueAsNumber : 0;
+        ((info.window_s - (input("start").value === "direct" ? 0 : 60)) / 10) * input("passes").valueAsNumber : 0;
       const rounds = input("rounds").value === "" ? total : input("rounds").valueAsNumber;
       const invalid = gain && info && (rounds > total || (mode === "joint" && rounds <= input("warmup").valueAsNumber));
       role("plan").textContent = !info ? "" : !gain ? "센서 사전학습 후 종료" :
@@ -308,7 +331,7 @@ window.Stage9Training = (() => {
       const seedOK = validSeed(input("seed").valueAsNumber);
       role("seed-note").hidden = seedOK;
       submit.disabled = sending || !info || !info.profiles.includes(input("profile").value) ||
-        Boolean(invalid) || !seedOK || Boolean(featureError) ||
+        !input("start").value || invalidStart || Boolean(invalid) || !seedOK || Boolean(featureError) ||
         (reuse && input("pretrained").value === "unavailable");
     }
     function unavailable(control, label) {
@@ -364,7 +387,7 @@ window.Stage9Training = (() => {
         if (r.best_round != null) parts.push(`선택 라운드 ${r.best_round}`);
         if (r.selected_step != null) parts.push(`사전학습 선택 step ${r.selected_step}`);
         if (r.best_rms_deg != null || p.val_rms != null) parts.push(`VALID RMS ${(r.best_rms_deg ?? p.val_rms).toFixed(4)}°`);
-        const options = optionLabel(job.request);
+        const options = optionLabel(job.request, false, job.request.mode !== "raw");
         if (options) parts.push(options);
         if (job.evaluation && !evaluating) parts.push(evaluationText(job));
         if (job.error) parts.push(errorText(job.error));
@@ -423,7 +446,7 @@ window.Stage9Training = (() => {
       if (submit.disabled || !form.reportValidity()) return;
       const v = key => input(key).value, n = key => input(key).valueAsNumber;
       const selected = info.pretrained.find(r => r.id === v("pretrained"));
-      const payload = {source_kind:info.kind, source_id:info.id, profile:v("profile"), mode:v("mode"), name:v("name"),
+      const payload = {source_kind:info.kind, source_id:info.id, profile:v("profile"), mode:v("mode"), start:v("start"), name:v("name"),
         features:!input("features").disabled && v("features") === "on", batch:n("batch"), threads:n("threads"), cache_mib:n("cache_mib")};
       if (payload.features) Object.assign(payload, selectedVariant());
       if (n("seed") !== defaultSeed) payload.seed = n("seed");
@@ -441,6 +464,7 @@ window.Stage9Training = (() => {
       try {
         const remote = window.ClusterPlacement.intercept(submit, payload, info);
         if (remote) return await remote;
+        if (!await window.ClusterPlacement.confirmLocal(payload) || stopped) return;
         const job = await post("/api/stage9/jobs", payload);
         if (stopped) return;
         input("job").prepend(new Option(job.name, job.id)); input("job").value = job.id;
@@ -464,6 +488,6 @@ window.Stage9Training = (() => {
   }
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
-    trainingRowLabels, evaluationText, errorText,
+    trainingRowLabels, startChoices, startLabel, sensorStartLabel, startNote, uncappedNote, evaluationText, errorText,
     checked, diagnostic, diagnosticNote, affineNote, magGateHints, calibrationDefaults, disturbanceHint, disturbanceLabel};
 })();

@@ -221,7 +221,7 @@ class InventoryProcessesTest(unittest.TestCase):
         self.assertFalse(second.process)
         copy = second.state / "runtime/jobs" / key
         shutil.copytree(directory, copy)
-        job = dict(source_kind="dataset", source_id=key, profile="MTI2_COMMON_SPEC", batch=1, passes=1,
+        job = dict(start="raw60", source_kind="dataset", source_id=key, profile="MTI2_COMMON_SPEC", batch=1, passes=1,
                    threads=1, cache_mib=16, rounds=1, validate_every=1, mode="raw", features=False)
         train = fifth.ok("/api/stage9/jobs", dict(job, name="A 학습"))["id"]
         cancelled = fifth.ok("/api/stage9/jobs", dict(job, name="취소 이력"))["id"]

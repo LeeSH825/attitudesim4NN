@@ -12,7 +12,7 @@ from pickle import UnpicklingError
 
 from srcs.datasets.windows import profile_filename
 from srcs.configs.paths import current_layout
-from srcs.training.options import checkpoint_options, diagnostic_reason, nondefault_options
+from srcs.training.options import WEB_RECORDED, checkpoint_options, diagnostic_reason, nondefault_options
 
 from .filter_data import local_datasets
 
@@ -204,7 +204,7 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         best_round=best_round, checkpoint_sha256=digest, manifest_sha256=cfg["dataset"]["manifest_sha256"],
         split_sha256=cfg["dataset"]["split_sha256"], training_source=cfg.get("training_source"),
         verified_folder=None if folder == runs_root() / identifier else folder,
-        options=nondefault_options(options, features=features),
+        options=nondefault_options(options, features=features, keep=cfg.keys() & WEB_RECORDED),
     )
 
 

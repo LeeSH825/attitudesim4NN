@@ -214,6 +214,57 @@ window.ClusterPlacement = (() => {
     }
     return {body:{kind, target_node_id:target, params}, refs, bytes:estimatedBytes(data.assets, refs.map(r => r.asset.asset_id), target, verified)};
   }
+  const modeLabel = {joint:"연계 학습", frozen:"센서 고정", raw:"원시 센서", sensor:"센서 사전학습"};
+  function trainingOptions(dialog, params, groups) {
+    const training = window.Stage9Training;
+    if (!groups) {
+      dialog.append(element("p", modeLabel[params.mode] + " · " + params.profile),
+        element("p", "학습 옵션 · " + training.optionLabel(params, true, params.mode !== "raw")));
+      return;
+    }
+    dialog.append(element("h3", `제출할 학습 묶음 ${groups.length}개`));
+    const list = element("ol");
+    for (const group of groups) {
+      const settings = group.payload;
+      const counts = group.method_counts || training.filterCounts(settings.methods, settings.filter_variants);
+      const detail = Object.entries(counts).map(([method, count]) => method.toUpperCase() + " " + count).join(" + ");
+      const row = element("li", group.name + ` · 필터 학습 ${group.filter_count}개` + (detail ? " · " + detail : ""));
+      const sensors = settings.methods.some(method => method !== "c3");
+      row.append(element("p", training.optionLabel(settings, true, sensors)));
+      const jobs = element("ol");
+      const labels = training.trainingRowLabels(group.jobs, settings, job =>
+        job.method.toUpperCase() + (job.dependency_only ? " · 공유 센서 사전학습" : ""));
+      for (const label of labels) jobs.append(element("li", label));
+      row.append(jobs);
+      list.append(row);
+    }
+    dialog.append(list);
+  }
+  function confirmLocal(request, groups) {
+    const dialog = element("dialog");
+    dialog.className = "cluster-confirm cluster-card";
+    dialog.setAttribute("aria-label", "학습 요청 확인");
+    dialog.append(element("h2", "학습 요청 확인"));
+    trainingOptions(dialog, request, groups);
+    const cancel = element("button", "취소"), send = element("button", "학습 시작");
+    cancel.type = send.type = "button";
+    cancel.className = "button secondary";
+    send.className = "button primary";
+    cancel.onclick = () => dialog.close();
+    send.onclick = () => dialog.close("submit");
+    dialog.append(cancel, send);
+    document.body.append(dialog);
+    return new Promise(resolve => {
+      const leave = () => dialog.close();
+      window.addEventListener("hashchange", leave, {once:true});
+      dialog.onclose = () => {
+        window.removeEventListener("hashchange", leave);
+        dialog.remove();
+        resolve(dialog.returnValue === "submit");
+      };
+      dialog.showModal();
+    });
+  }
   function confirmation(data, plans, reason) {
     const plan = plans[0];
     const dialog = element("dialog");
@@ -250,35 +301,12 @@ window.ClusterPlacement = (() => {
     } else {
       const methods = params.methods?.map(m => m.toUpperCase());
       if (methods && !methods.includes("C2") && methods.some(m => !["C2","C3"].includes(m))) methods.push("의존 C2");
-      const modeLabel = {joint:"연계 학습", frozen:"센서 고정", raw:"원시 센서", sensor:"센서 사전학습"};
       dialog.append(info("confirm-method","p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
         info("confirm-budget","p","학습 예산 · " + Object.keys(budgets).filter(k => k in params).map(k => budgets[k] + " " + (params[k] ?? "자동")).join(" · ")));
       if (params.evaluate_valid) dialog.append(element("p","학습이 끝나면 VALID 전체 평가"));
-      const showSensors = params.methods ? params.methods.some(method => method !== "c3") : params.mode !== "raw";
-      if (params.methods) {
-        dialog.append(info("confirm-options", "h3", `제출할 학습 묶음 ${plans.length}개`));
-        const list = element("ol");
-        for (const {body, preview} of plans) {
-          const group = body.params;
-          const counts = preview?.method_counts || window.Stage9Training.filterCounts(group.methods, group.filter_variants);
-          const count = preview?.filter_count ?? Object.values(counts).reduce((a, b) => a + b, 0);
-          const detail = Object.entries(counts).map(([m, n]) => m.toUpperCase() + " " + n).join(" + ");
-          const name = group.name
-            ? [group.name, window.Stage9Training.disturbanceLabel(group)].filter(Boolean).join(" · ")
-            : window.Stage9Training.optionLabel(group, true, showSensors);
-          list.append(element("li", `${name} · 필터 학습 ${count}개` + (detail ? " · " + detail : "")));
-        }
-        dialog.append(list);
-        if (params.filter_variants) {
-          dialog.append(info("confirm-options", "h3", "묶음마다 함께 학습할 필터 조합"));
-          const variants = element("ol");
-          for (const value of params.filter_variants) variants.append(element("li", window.Stage9Training.variantLabel(value)));
-          dialog.append(variants);
-        }
-      }
-      if (plans.length === 1 && window.Stage9Training) {
-        dialog.append(info("confirm-options", "p", "학습 옵션 · " + window.Stage9Training.optionLabel(params, true, showSensors)));
-      }
+      const options = info("confirm-options", "section");
+      trainingOptions(options, params, params.methods ? plans.map(plan => plan.preview) : null);
+      dialog.append(options);
     }
     const feedback = element("p");
     feedback.setAttribute("role","alert");
@@ -348,5 +376,5 @@ window.ClusterPlacement = (() => {
     })().finally(() => { data.preparing = null; });
     return data.preparing;
   }
-  return {mount, sources, intercept, estimatedBytes, waitReason, catalog};
+  return {mount, sources, intercept, confirmLocal, estimatedBytes, waitReason, catalog};
 })();

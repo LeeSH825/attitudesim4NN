@@ -47,7 +47,7 @@ window.FilterTrainingGroups = (() => {
       const [data] = await Promise.all([api(root), window.Stage9Training.loadOptionDefaults()]);
       if (v !== visit) return;
       el("saved").replaceChildren(new Option("새 학습", ""), ...data.groups.map(group =>
-        new Option([group.name, window.Stage9Training.disturbanceLabel(group.options), statusLabel[group.status], new Date(group.created_at).toLocaleString("ko-KR")]
+        new Option([group.name, window.Stage9Training.sensorStartLabel(group, group.methods?.some(m => m !== "c3")), window.Stage9Training.disturbanceLabel(group.options), statusLabel[group.status], new Date(group.created_at).toLocaleString("ko-KR")]
           .filter(Boolean).join(" · "), group.id)));
       if (viewing) el("saved").value = id;
       el("saved").disabled = false;
@@ -81,7 +81,7 @@ window.FilterTrainingGroups = (() => {
   }
 
   async function builder(v, methods, sources, mode, id) {
-    const {calibration, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
+    const {calibration, startChoices, startNote, uncappedNote, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
       sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, magGateHints,
       batchRollError, calibrationDefaults, disturbanceHint} = window.Stage9Training;
     const calibrationFields = Object.entries(calibration).map(([key, spec]) =>
@@ -94,9 +94,13 @@ window.FilterTrainingGroups = (() => {
         <label class="field"><span>센서 프로파일</span><select id="ft-profile" required></select></label>
         <label class="field"><span>학습 이름</span><input id="ft-name" maxlength="100" placeholder="선택 입력"></label></div>
       <p id="ft-source-note" class="hint" role="status"></p>
-      <div class="exp-fields">${calibrationFields}
+      <div class="exp-fields"><fieldset id="ft-start-options" class="ft-calibration" aria-describedby="ft-start-note">
+        <legend>초기화 방식</legend>${Object.entries(startChoices).map(([value, label]) => `<label class="exp-choice">
+          <input type="checkbox" name="start" value="${value}"><span>${label}</span></label>`).join("")}
+        <p class="hint" id="ft-start-note">${startNote}</p></fieldset>${calibrationFields}
         <label class="field"><span>난수 시드</span><input id="ft-seed" value="${defaultSeed}" required
           aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
+      <p class="hint" id="ft-uncapped-note" hidden>${uncappedNote}</p>
       <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에는 시드만 적용됩니다.</p>
       <p class="hint">${disturbanceHint} 묶음에서는 연계 기법(C6, C7)에만 적용합니다.</p>
       <h3>필터 조합</h3>
@@ -180,25 +184,36 @@ window.FilterTrainingGroups = (() => {
       const tokens = el("seed").value.split(",").map(value => value.trim());
       const seeds = tokens.map(Number);
       selected.seed = seeds;
+      const frozen = chosen.some(method => method === "c4" || method === "c5");
+      for (const box of el("start-options").querySelectorAll("input")) {
+        box.disabled = !frozen && box.value !== "raw60" && !box.checked;
+      }
+      selected.start = checked(el("start-options"));
       const count = Object.values(selected).reduce((n, values) => n * values.length, 1);
       let error = "";
       if (tokens.some((token, i) => !/^\d+$/.test(token) || !validSeed(seeds[i])))
         error = `난수 시드를 ${seedRange}로 적고 쉼표로 구분하세요.`;
       else if (new Set(seeds).size !== seeds.length) error = "난수 시드 목록에 같은 값이 있습니다.";
       else if (!selected.mag_disturbance_loss.length) error = "자력계 교란 초 처리 방식을 하나 이상 선택하세요.";
+      else if (!selected.start.length) error = "초기화 방식을 하나 이상 선택하세요.";
+      else if (!frozen && selected.start.some(start => start !== "raw60"))
+        error = "선택한 초기화 방식을 쓰려면 센서 고정 Split(C4, C5)을 선택하세요. 다른 기법만 실행하려면 원시 60초 초기화 (기존 방식)만 선택하세요.";
       else if (!count) error = "자이로와 자력계 보정 NN을 하나 이상 선택하세요.";
       else if (count > 64) error = "한 번에 만들 수 있는 묶음은 최대 64개입니다.";
       const options = {};
       for (const [key, values] of Object.entries(selected)) {
         if (values.length > 1) options[key] = values;
-        else if (values[0] !== (key === "seed" ? defaultSeed : calibrationDefaults[key])) options[key] = values[0];
+        else if (key === "start" || values[0] !== (key === "seed" ? defaultSeed : calibrationDefaults[key])) options[key] = values[0];
       }
       const filters = filterCombinations(chosen);
       if (filters.nondefault) options.filter_variants = filters.variants;
+      const uncapped = selected.gyro_nn.includes("legacy_uncapped");
+      el("uncapped-note").hidden = !uncapped;
+      if (uncapped && filters.variants.some(variant => variant.feature_sources?.includes("calibrator"))) error = uncappedNote;
       el("affine-note").hidden = !(selected.gyro_nn.includes("affine") && chosen.some(filmMethod));
       el("diagnostic-note").hidden = !filters.variants.some(diagnostic);
       const lossCount = selected.mag_disturbance_loss.length > 1 ? ` × 교란 초 처리 ${selected.mag_disturbance_loss.length}` : "";
-      const label = `묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length}${lossCount}`;
+      const label = `묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length} × 초기화 ${selected.start.length}${lossCount}`;
       return {count, error:error || filters.error, options, label:label + " · " + filters.label};
     }
     function update() {
@@ -208,14 +223,21 @@ window.FilterTrainingGroups = (() => {
       setEnabled("pretrain_updates", sensor);
       for (const key of ["passes","rounds","validate_every"]) setEnabled(key, gain);
       setEnabled("warmup", joint);
-      const total = info && val("batch") > 0 ? Math.ceil(info.train_windows / val("batch")) *
-        ((info.window_s - 60) / 10) * val("passes") : 0;
+      const starts = checked(el("start-options"));
+      const direct = starts.includes("direct") && chosen.some(method => method === "c4" || method === "c5");
+      const aligned = starts.some(start => start !== "direct") || joint || chosen.includes("c3");
+      const batches = info && val("batch") > 0 ? Math.ceil(info.train_windows / val("batch")) * val("passes") : 0;
+      const total = batches * ((info?.window_s || 0) - (direct && !aligned ? 0 : 60)) / 10;
+      const directTotal = batches * (info?.window_s || 0) / 10;
       const rounds = val("rounds") ?? total;
       const warmup = val("warmup") ?? Math.min(100, rounds - 1);
       const invalid = gain && info && (rounds > total || (joint && rounds <= warmup));
       const parts = [combos.label, `${chosen.length}개 기법 선택`];
       if (sensor) parts.push(combos.count > 1 ? "묶음마다 센서 사전학습 1회 공유" : "센서 사전학습 1회 공유");
-      if (gain && total) parts.push(`이득망당 ${rounds} / ${total}라운드`);
+      if (gain && total) {
+        if (direct && aligned) parts.push(`60초 초기화 이득망당 ${rounds} / ${total}라운드 · 직접 시작 이득망당 ${val("rounds") ?? directTotal} / ${directTotal}라운드`);
+        else parts.push(`이득망당 ${rounds} / ${total}라운드`);
+      }
       if (joint && total) parts.push(`warmup ${warmup}라운드`);
       if (invalid) parts.push(rounds > total ? "전체 일정 이하로 라운드를 설정하세요." : "warmup을 실행 라운드보다 작게 설정하세요.");
       if (combos.error) parts.push(combos.error);
@@ -269,8 +291,7 @@ window.FilterTrainingGroups = (() => {
       if (combos.error) { update(); return; }
       const payload = {source_kind:info.kind, source_id:info.id, profile:el("profile").value,
         methods:selected, name:el("name").value.trim(), ...combos.options};
-      const needsPreview = combos.count > 1 || Boolean(payload.filter_variants);
-      if (needsPreview && !payload.name && info.asset_id) payload.name = (info.alias?.display_name || info.label).slice(0, 100);
+      if ((combos.count > 1 || payload.filter_variants) && !payload.name && info.asset_id) payload.name = (info.alias?.display_name || info.label).slice(0, 100);
       for (const key of ["batch","threads","cache_mib","pretrain_updates","passes","rounds","warmup","validate_every"])
         if (!el(key).disabled) payload[key] = val(key);
       if (el("evaluate").checked) payload.evaluate_valid = true;
@@ -282,10 +303,15 @@ window.FilterTrainingGroups = (() => {
       el("create-error").textContent = "";
       try {
         const request = {...payload, request_id:lastSubmission.id};
-        const preview = needsPreview ? await post(root + "/expand", request) : null;
+        const preview = await post(root + "/expand", request);
         if (v !== visit) return;
-        const remote = window.ClusterPlacement.intercept(el("start"), payload, info, preview?.groups);
+        const remote = window.ClusterPlacement.intercept(el("start"), payload, info, preview.groups);
         if (remote) { await remote; sending = false; update(); return; }
+        if (!await window.ClusterPlacement.confirmLocal(payload, preview.groups) || v !== visit) {
+          sending = false;
+          if (v === visit) update();
+          return;
+        }
         const result = await post(root, request);
         const first = result.groups ? result.groups[0] : result;
         if (v === visit) location.hash = "#filters/group/" + encodeURIComponent(first.id);
@@ -340,7 +366,7 @@ window.FilterTrainingGroups = (() => {
           const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";
           const label = window.Stage9Training.filmMethod(job.method)
             ? method + " · " + window.Stage9Training.variantLabel(job.request) : method;
-          return `<tr><th scope="row">${esc([label, window.Stage9Training.disturbanceLabel(job.request)].filter(Boolean).join(" · "))}</th><td>${esc(state)}</td>
+          return `<tr><th scope="row">${esc([label, window.Stage9Training.sensorStartLabel(job.request, job.method !== "c3"), window.Stage9Training.disturbanceLabel(job.request)].filter(Boolean).join(" · "))}</th><td>${esc(state)}</td>
             <td>${esc(notes.join(" · ") || "—")}</td></tr>`;
         }).join("");
         const models = jobs.map(job => window.ModelEvaluation.forJob(job, job.name || labels.get(job.method) || job.method));

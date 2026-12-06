@@ -162,6 +162,19 @@ class ReportTest(unittest.TestCase):
                 self.assertIn("10←11", markdown(report))
                 self.assertIn("웹 경로 일치 확인 해당 없음", markdown(report))
 
+            # 시작 방식을 저장하지 않던 결과도 같은 기준 문자열로 짝비교한다.
+            marker = root / "split-False" / "result.json"
+            old = json.loads(marker.read_bytes())
+            old["options"]["gyro_nn"] = "legacy_uncapped"
+            write_json(marker, old)
+            report = make_report(root, "gyro_nn=legacy_uncapped,features=false")
+            group = next(g for g in report["groups"] if g["method"] == "frozen")
+            name = group["reference"]
+            self.assertEqual(group["conditions"][name], dict(
+                start="raw60", start_label="원시 60초 초기화 (기존 방식)", gyro_nn="legacy_uncapped"))
+            self.assertEqual(group["tables"]["split_err_deg"][name]["no_contact"]["delta"], 0)
+            self.assertIn(f"| {name} | 원시 60초 초기화 (기존 방식) | legacy_uncapped |", markdown(report))
+
 
 class EvaluationTest(unittest.TestCase):
     def test_read_only_app_results(self):
@@ -175,7 +188,8 @@ class EvaluationTest(unittest.TestCase):
             ds = TrainingData(root, PROFILE, member_roots=members)
             ds.training_source = dict(source, id="asset:" + "b" * 64)
             runs = [base / name for name in ("sensor", "frozen")]
-            pre = pretrain(ds, runs[0], batch=2, pretrain_updates=1, threads=1)
+            pre = pretrain(ds, runs[0], batch=2, pretrain_updates=1, threads=1,
+                           options={"start": "raw60"}, record_web_options=True)
             train(ds, runs[1], sensor_nn=True, pretrained=pre, rounds=1, batch=2, warmup=0, threads=1)
 
             def signature():
@@ -184,6 +198,8 @@ class EvaluationTest(unittest.TestCase):
             original = signature()
             args = Namespace(out=out, runtime=runtime, collection=None, dataset=None, max_windows=None, threads=1)
             sensor, split = (_evaluate(args, run) for run in runs)
+            self.assertEqual(sensor["options"]["start"], "raw60")
+            self.assertNotIn("start", split["options"])
             for record in (sensor, split):
                 self.assertEqual(record["window_ids"], ds.ids("VALID"))
                 self.assertEqual(len(record["agreement_window_ids"]), 2)

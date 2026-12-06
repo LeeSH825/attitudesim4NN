@@ -99,10 +99,11 @@ window.FilterWorkbench = (() => {
                 <summary>불러오지 못한 학습 모델</summary><ul id="fw-stage9-errors"></ul>
               </details>
               <label class="field" id="fw-baseline-field"><span>기준 필터 (Baseline)</span><select id="fw-baseline"></select></label>
-              <label class="field"><span>초기화</span><select id="fw-initial" aria-describedby="fw-initial-note">
+              <label class="field"><span>초기화</span><select id="fw-initial" aria-describedby="fw-initial-note fw-start-warning">
                 ${opt("direct", modes.direct, "direct")}${opt("raw60", modes.raw60, "direct")}
               </select></label>
             </div>
+            <p class="alert" id="fw-start-warning" role="status" hidden></p>
             <fieldset class="fw-model-group fw-filter-group" id="fw-attitude">
               <legend>0초의 초기 자세</legend>
               <div class="fw-attitude-inputs">${components.map((key) => `<label class="field"><span>${key}</span>
@@ -314,8 +315,15 @@ window.FilterWorkbench = (() => {
     el("initial").disabled = filterDisabled;
     el("manual-sensor-note").hidden = preset;
     el("stage9-sensors").hidden = el("stage9-description").hidden = !preset;
+    const trainingStart = run?.options?.start ?? "raw60";
+    const initial = el("initial").value;
+    const startWarning = el("start-warning");
+    startWarning.hidden = !run || initial === trainingStart;
+    startWarning.textContent = startWarning.hidden ? "" :
+      `학습과 추론의 초기화 방식이 다릅니다. 모델 학습은 ‘${window.Stage9Training.startLabel(trainingStart)}’, 현재 추론은 ‘${modes[initial]}’입니다.`;
     if (preset) {
-      const summary = run ? ["학습 프로파일 " + run.profile, "체크포인트 " + run.checkpoint_sha256.slice(0, 12)].join(" · ")
+      const summary = run ? ["학습 프로파일 " + run.profile, "학습 초기화 · " + window.Stage9Training.startLabel(trainingStart),
+        "체크포인트 " + run.checkpoint_sha256.slice(0, 12)].join(" · ")
         : "선택한 학습 실행을 찾을 수 없습니다. 사용할 필터 구성을 다시 선택하세요.";
       el("stage9-description").textContent = summary;
       el("stage9-sensors").textContent = run ? "학습 프로파일 " + run.profile + " · " +
@@ -685,6 +693,7 @@ window.FilterWorkbench = (() => {
       const gyro = run.options?.gyro_nn || "legacy";
       const correction = gyro === "legacy" ? "CNN" : window.Stage9Training.calibration.gyro_nn.choices[gyro] || gyro;
       pairs.push(["학습된 모델", window.Stage9Training.methodLabel(run)], ["학습 방식", trainingMode(run)], ["학습 프로파일", run.profile],
+        ["학습 초기화", window.Stage9Training.startLabel(run.options?.start ?? "raw60")],
         ["평가 자이로 프로파일", s.config.gyro.profile], ["평가 자력계 프로파일", s.config.mag.profile],
         ["센서 보정", run.sensor_nn ? `자이로 ${correction} · 자력계 아핀 + MLP` : "원시 측정값"]);
       if (run.window_s != null) pairs.push(["학습 창 길이", number(run.window_s) + " s"]);

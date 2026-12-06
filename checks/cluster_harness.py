@@ -25,7 +25,7 @@ from checks.test_stage2_inventory_e2e import (
 from checks.test_stage3_transfer_e2e import PROVIDER, RATIOS, meter
 from checks.test_stage4_jobs_e2e import FAULTS, JobNode, cleanup_tree
 
-BUDGET = dict(batch=1, threads=1, cache_mib=16, pretrain_updates=1, passes=1, rounds=1, validate_every=1)
+BUDGET = dict(start="raw60", batch=1, threads=1, cache_mib=16, pretrain_updates=1, passes=1, rounds=1, validate_every=1)
 PROFILE = "MTI2_COMMON_SPEC"
 CHECK = unittest.TestCase()
 

@@ -17,13 +17,13 @@ from .options import GYRO_MODES
 if "." in __package__:
     from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
     from ..filters.mekf import sensor_variances
-    from ..filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ
+    from ..filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, corrected_arrays
     from ..sensors.common import on_grid
     from ..sensors.gyro_nn import GYRO_HISTORY_SAMPLES
 else:
     from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
     from filters.mekf import sensor_variances
-    from filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ
+    from filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, corrected_arrays
     from sensors.common import on_grid
     from sensors.gyro_nn import GYRO_HISTORY_SAMPLES
 
@@ -167,7 +167,42 @@ class TrainingData:
         return self._acquisitions[window_id]
 
 
-def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=True):
+def start_offset(start):
+    if start == "direct":
+        return 0
+    if start in ("raw60", "calibrated60"):
+        return RAW60_SECONDS
+    raise ValueError(f"알 수 없는 필터 시작 방식: {start!r}")
+
+
+def calibrated_acquisition(window, sigmas, sensor):
+    """보정한 0~60초 관측만으로 초기 자세와 공분산을 구한다."""
+    samples = RAW60_SECONDS * SENSOR_NN_GYRO_HZ
+    gyro, mag = corrected_arrays(sensor, window["gyro_raw_rad_s"][:samples],
+                                 window["mag_raw_uT"][:RAW60_SECONDS], start_s=0)
+    return initialize_raw60(gyro, mag, window["B_I_uT"][:RAW60_SECONDS], sigmas,
+                            gyro_t_s=np.arange(1, samples + 1) / SENSOR_NN_GYRO_HZ,
+                            mag_t_s=np.arange(1, RAW60_SECONDS + 1))
+
+
+def acquisition_for_start(ds, start, sensor=None):
+    """한 실행의 고정 센서에 대해 창별 60초 초기화 결과를 재사용한다."""
+    if start_offset(start) == 0:
+        return None
+    if start == "raw60":
+        return ds.acquisition
+    if sensor is None:
+        raise ValueError("보정값 60초 초기화에는 고정된 센서 모델이 필요합니다.")
+    sensor.eval()
+
+    @lru_cache(maxsize=None)
+    def calibrated(window_id):
+        return calibrated_acquisition(ds.measurements(window_id), ds.sigmas, sensor)
+
+    return calibrated
+
+
+def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=True, acquisition=None):
     """센서 전용 묶음과, 앞 구간의 상태를 이어 쓰는 필터 묶음은 초기 자세를 생략할 수 있다."""
     if (any(isinstance(v, bool) or not isinstance(v, Integral) for v in (off_s, length_s))
             or off_s < 0 or length_s < 1 or off_s + length_s > ds.window_s):
@@ -190,8 +225,11 @@ def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=Tru
         inputs["BI"] = stack("B_I_uT", off_s, end)
         labels["gyro"] = stack("gyro_true_rad_s", start_g, end_g)
         if include_qinit:
-            initial = ([ds.acquisition(i)["q60"] for i in ids] if off_s >= RAW60_SECONDS
-                       else [DEFAULT_INITIAL_Q_WXYZ] * len(ids))
+            if off_s >= RAW60_SECONDS:
+                acquire = ds.acquisition if acquisition is None else acquisition
+                initial = [acquire(i)["q60"] for i in ids]
+            else:
+                initial = [DEFAULT_INITIAL_Q_WXYZ] * len(ids)
             inputs["qinit"] = torch.from_numpy(np.stack(initial))
     return inputs, labels
 

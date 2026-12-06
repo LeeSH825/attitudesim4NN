@@ -70,7 +70,7 @@ def run(directory):
         result.update(best_round=1, best_rms_deg=0.25, rounds=request["rounds"])
         (output / "validation.jsonl").write_text('{"round":1,"mean_rms_deg":0.25}\n', encoding="ascii")
         (output / "training.jsonl").write_text('{"round":1}\n', encoding="ascii")
-    options = option_fields(request)
+    options = option_fields(request, keep_start=True)
     if options:
         config.update(options)
         checkpoint["options"] = options

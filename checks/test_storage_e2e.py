@@ -61,7 +61,7 @@ class StorageLifecycle(unittest.TestCase):
         collection_path = "/api/collections/" + collection
         members = node.ok(collection_path)["members"]
         self.assertEqual({member["split"] for member in members}, {"TRAIN", "VALID"})
-        training = node.ok("/api/stage9/jobs", dict(name="짧은 학습", source_kind="collection", source_id=collection,
+        training = node.ok("/api/stage9/jobs", dict(name="짧은 학습", start="raw60", source_kind="collection", source_id=collection,
                            profile=profile, mode="raw", features=False, passes=1, batch=1, threads=1,
                            cache_mib=16, rounds=1, validate_every=1))["id"]
         run = api.wait("/api/stage9/jobs/" + training)["run_id"]

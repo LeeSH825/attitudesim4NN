@@ -117,7 +117,7 @@ def training_record(state, role, job, source):
     record = dict(id=key, run_id=job["run_id"], status=job["status"], request=worker["request"],
                   web_result=dict(exists=True, content=marker),
                   selected_weight=dict(filename=filename, sha256=digest(directory / filename)),
-                  config=pick(config, "threads", "batch", "seed", "cache_mib", "selected_step", "pretrain_updates"))
+                  config=pick(config, "threads", "batch", "seed", "start", "gyro_nn", "cache_mib", "selected_step", "pretrain_updates"))
     for field in ("rounds", "passes", "warmup", "validate_every", "features", "joint", "sensor_nn", "pretrained_sha256"):
         if field in config:
             record["config"][field] = config[field]
@@ -152,7 +152,7 @@ def capture():
                 raise ValueError("센서 데이터가 ZIP에 들어 있습니다.")
         dataset = dataset_record(directory)
         settings = read(directory / "configuration.json")
-        common = dict(source_kind="dataset", source_id=dataset_id, profile=PROFILE, batch=1, passes=1,
+        common = dict(start="raw60", source_kind="dataset", source_id=dataset_id, profile=PROFILE, batch=1, passes=1,
                       threads=1, cache_mib=16, rounds=1, validate_every=1)
         one = dict(common, name="단일 학습", mode="raw", features=False)
         accepted_one = submit("single", "/api/stage9/jobs", one)
@@ -248,6 +248,14 @@ def compare(expected, actual, *, strict, variations=None, measure=False):
     check_snapshot(actual)
     variations = {} if variations is None else variations
     left, right = dict(leaves(expected)), dict(leaves(actual))
+    if "start" not in expected["requests"]["single"] and "start" in actual["requests"]["single"]:
+        # 옛 기준선의 암묵적인 학습 옵션을 명시한 값과 비교한다.
+        for role in ("single", "group"):
+            left[f"/requests/{role}/start"] = "raw60"
+        for role in expected["training"]:
+            for part in ("request", "config", "web_result/content"):
+                left[f"/training/{role}/{part}/start"] = "raw60"
+                left[f"/training/{role}/{part}/gyro_nn"] = "legacy"
     equal("기준선 필드", sorted(right), sorted(left))
     measured = {}
     for path, before in left.items():
