@@ -122,6 +122,7 @@
         button(v, "remove-cache", "제거", () => api(v, "cache/remove", {asset_id: item.asset_id})));
       if (item.kind === "dataset" && item.state === "verified") {
         const openResult = el("button", "센서 교란 기록 보기", "mini-button");
+        window.ClusterHelp.mark(openResult, "disturbance-record");
         openResult.type = "button";
         openResult.onclick = async () => {
           const record = el("div", "센서 교란 기록을 불러오는 중입니다.");
