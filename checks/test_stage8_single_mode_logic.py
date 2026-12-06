@@ -342,6 +342,16 @@ class SingleMode(ScratchTest):
                                (b"actions/setup-python@v6", b"actions/setup-python@v5")):
             self.assertEqual(1, reference.count(node24))
             reference = reference.replace(node24, node20)
+        # Temp and state folders under RUNNER_TEMP for the launcher tests came later too.
+        runner_temp = (
+            "          # Launcher tests refuse to run unless temp and state folders sit under RUNNER_TEMP.\n"
+            '          tmp="$RUNNER_TEMP/orbit-tmp"\n'
+            '          state="$RUNNER_TEMP/orbit-release-state"\n'
+            '          python -c "import os, sys; [os.makedirs(p, exist_ok=True) for p in sys.argv[1:]]" "$tmp" "$state"\n'
+            '          export TEMP="$tmp" TMP="$tmp" ORBIT_STUDIO_STATE_DIR="$state"\n'
+        ).encode()
+        self.assertEqual(1, reference.count(runner_temp))
+        reference = reference.replace(runner_temp, b"")
         # SHA-256 of release.yml at c9bded3 (also works in shallow checkouts).
         self.assertEqual(sha256(reference).hexdigest(), "65b5cd3fd43432070e4cb3e854c2fcc3ba019e6b9fae66231e49c5afe1b8dccb")
 
