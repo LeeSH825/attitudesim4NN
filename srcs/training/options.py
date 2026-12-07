@@ -22,6 +22,12 @@ START_LABELS = {
     "direct": "0초 직접 시작",
 }
 MAG_DISTURBANCE_LOSSES = ("include", "exclude")
+MAG_GATE_FORMS = ("none", "log_linear", "square_linear", "mlp")
+MAG_GATE_TRAININGS = ("attitude", "frozen", "finetune")
+MAG_GATE_FIELDS = {
+    "mag_gate": ("none", _choice(*MAG_GATE_FORMS)),
+    "mag_gate_training": ("attitude", _choice(*MAG_GATE_TRAININGS)),
+}
 FEATURE_SOURCES = ("hidden", "calibrator", "window", "physical", "oracle_vector", "oracle_magnitude", "mag_check")
 DIAGNOSTIC_SOURCES = frozenset(("oracle_vector", "oracle_magnitude"))
 FEATURE_CONTROLS = ("none", "batch_roll")
@@ -56,6 +62,39 @@ FIELDS = {
 FEATURE_FIELDS = ("feature_sources", "feature_control", "feature_norm", "injection")
 WEB_FIELDS = tuple(FIELDS)
 WEB_RECORDED = ("start", "gyro_nn")
+
+
+def resolve_mag_gate(options=None):
+    """실험 요청의 자력계 배율 선택지를 확인한다."""
+    if options is None:
+        options = {}
+    if not isinstance(options, Mapping):
+        raise ValueError("mag_gate 옵션은 매핑이어야 합니다.")
+    unknown = options.keys() - MAG_GATE_FIELDS.keys()
+    if unknown:
+        raise ValueError(f"알 수 없는 자력계 배율 옵션: {sorted(map(str, unknown))}")
+    values = {}
+    for name, (default, valid) in MAG_GATE_FIELDS.items():
+        value = options.get(name, default)
+        if not valid(value):
+            raise ValueError(f"{name} 값이 올바르지 않습니다: {value!r}")
+        values[name] = value
+    if values["mag_gate"] == "none" and values["mag_gate_training"] != "attitude":
+        raise ValueError("배율 학습 방식을 변경하려면 mag_gate를 선택하세요.")
+    return values
+
+
+def validate_mag_gate(gate, *, sensor_nn, joint, injection, mag_gate_file, mag_gate_sha256):
+    if gate["mag_gate"] != "none":
+        if not sensor_nn or joint:
+            raise ValueError("mag_gate에는 고정된 보정 센서가 필요합니다 (sensor_nn=True, joint=False).")
+        if injection == "gain_sigmoid":
+            raise ValueError("mag_gate와 gain_sigmoid를 함께 선택할 수 없습니다.")
+    if gate["mag_gate_training"] == "attitude":
+        if mag_gate_file is not None or mag_gate_sha256 is not None:
+            raise ValueError("attitude 학습에는 배율 파일과 SHA-256을 지정할 수 없습니다.")
+    elif not mag_gate_file or not mag_gate_sha256:
+        raise ValueError("frozen과 finetune에는 배율 파일과 SHA-256이 모두 필요합니다.")
 
 
 def _default(name, features):

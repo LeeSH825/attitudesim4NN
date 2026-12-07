@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from .acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
+from .mag_gate import MagGate, combine_increments, mag_gate_step
 from .sensor_nn_mekf import SENSOR_NN_GYRO_HZ, sensor_chunk, validate_chunk_seconds
 from .split_context import raw_context
 from .split_dynamics import inject_correction, qexp, qmul, qnormalize
@@ -19,9 +20,11 @@ from .split_gain import CONTEXT_SECONDS, SplitGainNet
 if "." in __package__:
     from ..sensors.common import on_grid
     from ..sensors.gyro_nn import GYRO_HISTORY_SAMPLES
+    from ..training.options import MAG_GATE_TRAININGS
 else:
     from sensors.common import on_grid
     from sensors.gyro_nn import GYRO_HISTORY_SAMPLES
+    from training.options import MAG_GATE_TRAININGS
 
 
 SPLIT_GYRO_HZ = SENSOR_NN_GYRO_HZ
@@ -44,17 +47,26 @@ SplitWindowState = namedtuple("SplitWindowState", (*SplitState._fields, "ema_gyr
 _HISTORY_FIELDS = ("context_history", "context_count")
 SplitAttentionState = namedtuple("SplitAttentionState", (*SplitState._fields, *_HISTORY_FIELDS))
 SplitWindowAttentionState = namedtuple("SplitWindowAttentionState", (*SplitWindowState._fields, *_HISTORY_FIELDS))
+_GATE_FIELDS = ("gate_c", "gate_b", "gate_age")
+SplitGateState = namedtuple("SplitGateState", SplitState._fields + _GATE_FIELDS)
+SplitWindowGateState = namedtuple("SplitWindowGateState", SplitWindowState._fields + _GATE_FIELDS)
+SplitAttentionGateState = namedtuple("SplitAttentionGateState", SplitAttentionState._fields + _GATE_FIELDS)
+SplitWindowAttentionGateState = namedtuple("SplitWindowAttentionGateState", SplitWindowAttentionState._fields + _GATE_FIELDS)
+_GATE_STATES = {SplitState: SplitGateState, SplitWindowState: SplitWindowGateState,
+                SplitAttentionState: SplitAttentionGateState, SplitWindowAttentionState: SplitWindowAttentionGateState}
 
 
 def split_state_type(gain):
     """이득망의 이동 통계와 특징 이력 구성에 맞는 상태 형식을 고른다."""
     net = getattr(gain, "split", gain)
-    if not net.use_context:
-        return SplitState
-    window = "window" in net.feature_sources
-    if net.injection == "attention":
-        return SplitWindowAttentionState if window else SplitAttentionState
-    return SplitWindowState if window else SplitState
+    base = SplitState
+    if net.use_context:
+        window = "window" in net.feature_sources
+        if net.injection == "attention":
+            base = SplitWindowAttentionState if window else SplitAttentionState
+        elif window:
+            base = SplitWindowState
+    return _GATE_STATES[base] if getattr(gain, "mag_gate", None) is not None else base
 
 
 def restore_split_state(values, gain=None):
@@ -76,15 +88,27 @@ class SplitKalmanNet(nn.Module):
 
     _version = 2
 
-    def __init__(self, mag_scale_uT, *, initial_gain_scale=1.0, context=False, seed=11, options=None):
+    def __init__(self, mag_scale_uT, *, initial_gain_scale=1.0, context=False, seed=11, options=None,
+                 mag_gate=None, mag_gate_training="attitude"):
         super().__init__()
         if not math.isfinite(mag_scale_uT) or mag_scale_uT <= 0:
             raise ValueError("mag_scale_uT에는 µT 단위의 유한한 양수가 필요합니다.")
         self.split = SplitGainNet(initial_gain_scale, context=context, mag_scale_uT=mag_scale_uT,
                                   seed=seed, options=options)
+        if mag_gate is not None:
+            if not isinstance(mag_gate, MagGate) or self.split.injection == "gain_sigmoid":
+                raise ValueError("자력계 배율에는 gain_sigmoid를 사용하지 않는 이득망과 배율 모듈이 필요합니다.")
+            if mag_gate_training not in MAG_GATE_TRAININGS:
+                raise ValueError(f"알 수 없는 자력계 배율 학습 방식입니다: {mag_gate_training!r}")
+            self.mag_gate = mag_gate.requires_grad_(mag_gate_training != "frozen")
+            self.mag_gate_training = mag_gate_training
+        elif mag_gate_training != "attitude":
+            raise ValueError("자력계 배율 학습 방식을 지정하려면 배율을 켜야 합니다.")
         self.eval()
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        if getattr(self, "mag_gate", None) is None and any(k.startswith(prefix + "mag_gate.") for k in state_dict):
+            raise ValueError("자력계 배율 체크포인트에는 배율을 복원하는 이득망 로더가 필요합니다.")
         # 초기 Split 필터 모델은 자기장 척도와 이득망을 각각 별도 이름으로 저장했다.
         old_scale = prefix + "mag_scale_uT"
         old_net, net = prefix + "gain_net.", prefix + "split."
@@ -124,9 +148,11 @@ class SplitKalmanNet(nn.Module):
             extra = (empty, empty, empty)
         if "context_history" in state_type._fields:
             extra += (q.new_zeros((q.shape[0], CONTEXT_SECONDS, 16)), q.new_zeros((q.shape[0], 1)))
+        if "gate_c" in state_type._fields:
+            extra += (torch.zeros_like(previous_mag), torch.zeros_like(previous_mag), torch.zeros_like(count))
         return state_type(q, h1, h2, q, q, q, previous_mag, count, *extra)
 
-    def update(self, state, q_prior, mag, field_inertial, hg=None, hm=None, *, trace=False, window=None):
+    def update(self, state, q_prior, mag, field_inertial, hg=None, hm=None, *, trace=False, window=None, dq=None):
         """전파 직후의 자세에 같은 시각의 자력계 관측 한 개를 반영한다."""
         if getattr(state, "_fields", None) != split_state_type(self)._fields:
             raise ValueError("필터 상태의 필드가 이득망 구성과 다릅니다.")
@@ -147,6 +173,15 @@ class SplitKalmanNet(nn.Module):
                                  context_history=history, context_count=count)
         else:
             factors = self.split(f1, f2, jacobian, state.h1, state.h2, projected)
+        if hasattr(state, "gate_c"):
+            if dq is None or dq.shape != q_prior.shape:
+                raise ValueError("자력계 배율 갱신에는 한 초 동안의 자이로 회전 dq (B, 4)가 필요합니다.")
+            w, d1, d3, age, gate_state = mag_gate_step(
+                self.mag_gate, mag, field_inertial, dq, (state.gate_c, state.gate_b, state.gate_age),
+                state.update_count[:, 0] == 0,
+            )
+            factors = factors._replace(gain=w[:, None, None] * factors.gain, factor=w[:, None])
+            history_fields += gate_state
         # Kν의 각 성분은 2° 단위다. 회전벡터를 rad로 바꿔 현재 자세에 주입한다.
         correction_rad = (factors.gain @ innovation.unsqueeze(-1)).squeeze(-1) * self.split.D
         q_post = inject_correction(q_prior, correction_rad)
@@ -165,6 +200,8 @@ class SplitKalmanNet(nn.Module):
         }
         if factors.factor is not None:
             record["gain_factor"] = factors.factor
+        if hasattr(state, "gate_c"):
+            record.update(mag_gate_d1_uT=d1[:, None], mag_gate_d3_uT=d3[:, None], mag_gate_age_s=age[:, None])
         return next_state, record
 
     def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, trace=False, outputs=None, labels=None):
@@ -204,8 +241,9 @@ class SplitKalmanNet(nn.Module):
                     self.split.feature_sources, outputs, field_inertial[:, j], q_prior, j,
                     labels=labels, window=window, hg=hg, hm=hm,
                 )
+            gate_args = {"dq": combine_increments(increments[:, j])} if hasattr(state, "gate_c") else {}
             result = self.update(state, q_prior, mag[:, j], field_inertial[:, j], gyro_feature, mag_feature,
-                                 trace=trace, window=window)
+                                 trace=trace, window=window, **gate_args)
             if trace:
                 state, record = result
                 records.append(record)
@@ -223,10 +261,11 @@ def split_initial_state(gain, q0=None, *, q60=None):
     return gain.initial_state(q0 if q0 is not None else q60)
 
 
-def split_update(gain, state, m, B_I, hg=None, hm=None, *, trace=True, window=None):
+def split_update(gain, state, m, B_I, hg=None, hm=None, *, trace=True, window=None, dq=None):
     """전파된 자세 state[0]에 대해 한 번 측정 갱신한다."""
     state = restore_split_state(state, gain)
-    return gain.update(state, state.q, m, B_I, hg, hm, trace=trace, window=window)
+    kwargs = {} if dq is None else {"dq": dq}
+    return gain.update(state, state.q, m, B_I, hg, hm, trace=trace, window=window, **kwargs)
 
 
 def split_advance(gain, state, gyro, mag, B_I, hg=None, hm=None, *, outputs=None, labels=None):
@@ -262,6 +301,8 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
         raise ValueError("q0로 시작하려면 initial='direct'를 사용하세요. raw60은 센서로 자세를 구합니다.")
     if gain.split.use_context and sensor is None:
         raise ValueError("특징을 사용해 자세를 추정하려면 센서 모델이 필요합니다.")
+    if getattr(gain, "mag_gate", None) is not None and sensor is None:
+        raise ValueError("자력계 배율로 자세를 추정하려면 고정된 센서 보정 모델이 필요합니다.")
     gyro_t = np.asarray(data["gyro_t_s"], dtype=np.float64)
     mag_t = np.asarray(data["mag_t_s"], dtype=np.float64)
     gyro = np.asarray(data["gyro_raw_rad_s"], dtype=np.float64)

@@ -8,11 +8,13 @@ from .sensors import (SensorOutputs, check_loss_scales, clip_gradients, directio
                       losses_from_outputs, mean_or_zero, sensor_outputs)
 
 if "." in __package__:
-    from ..filters.split_dynamics import qconj, qlog, qmul
-    from ..filters.split_filter import restore_split_state
+    from ..filters.mag_gate import MagGate, combine_increments, mag_gate_step
+    from ..filters.split_dynamics import qconj, qexp, qlog, qmul
+    from ..filters.split_filter import SPLIT_GYRO_HZ, restore_split_state
 else:
-    from filters.split_dynamics import qconj, qlog, qmul
-    from filters.split_filter import restore_split_state
+    from filters.mag_gate import MagGate, combine_increments, mag_gate_step
+    from filters.split_dynamics import qconj, qexp, qlog, qmul
+    from filters.split_filter import SPLIT_GYRO_HZ, restore_split_state
 
 
 SEGMENT_SECONDS = 10
@@ -53,6 +55,8 @@ def _gain_parameters(gain, branch):
     parameters = [parameter for layer in layers for parameter in layer.parameters()]
     if net.use_context and net.injection == "attention":
         parameters.extend((net.lag_g, net.lag_m))
+    if getattr(gain, "mag_gate", None) is not None and gain.mag_gate_training != "frozen":
+        parameters.extend(gain.mag_gate.parameters())
     return parameters
 
 
@@ -62,6 +66,53 @@ def _sensor_outputs(gain, sensor, inputs):
     net = gain.split
     return sensor_outputs(sensor, inputs, return_hidden=net.use_context and "hidden" in net.feature_sources,
                           details=net.needs_details)
+
+
+@torch.no_grad()
+def mag_gate_scales(sensor, ds, *, start="raw60", batch=4):
+    """TRAIN 창에서 배율을 1로 고정해 추적한 두 검사값의 99 % 분위를 구한다.
+
+    보정 출력은 검증과 같은 방식으로 30초씩 묶어 구한다.
+    """
+    first = start_offset(start)
+    ids = ds.ids("TRAIN")
+    gate = MagGate("log_linear")
+    samples1, samples3 = [], []
+    sensor.eval()
+    for pos in range(0, len(ids), batch):
+        lane = ids[pos:pos + batch]
+        mask = np.stack([ds.mag_disturbance_mask(i) for i in lane])
+        if mask.dtype != np.bool_ or mask.shape != (len(lane), ds.window_s):
+            raise ValueError("자력계 교란 마스크에는 각 창의 측정 초별 불리언이 필요합니다.")
+        state = None
+        for off in range(first, ds.window_s, 30):
+            seconds = min(30, ds.window_s - off)
+            inputs, _ = make_batch(ds, lane, off, seconds, include_qinit=False)
+            outputs = sensor_outputs(sensor, inputs, return_hidden=False)
+            increments = qexp(outputs.gyro * (1 / SPLIT_GYRO_HZ))
+            turns = combine_increments(increments.reshape(len(lane), seconds, SPLIT_GYRO_HZ, 4))
+            d1, d3 = [], []
+            for j in range(seconds):
+                mag = outputs.mag[:, j]
+                initial = torch.full((len(lane),), state is None, dtype=torch.bool)
+                if state is None:
+                    state = (torch.zeros_like(mag), torch.zeros_like(mag), mag.new_zeros((len(lane), 1)))
+                _, size, change, _, state = mag_gate_step(
+                    gate, mag, inputs["BI"][:, j], turns[:, j], state, initial, always_open=True)
+                d1.append(size)
+                d3.append(change)
+            clean = ~mask[:, off:off + seconds]
+            if off == first:
+                clean[:, 0] = False
+            samples1.append(torch.stack(d1, dim=1).numpy()[clean])
+            samples3.append(torch.stack(d3, dim=1).numpy()[clean])
+    if not any(sample.size for sample in samples1) or not any(sample.size for sample in samples3):
+        raise ValueError("자력계 배율의 두 척도를 구할 교란 없는 TRAIN 표본이 필요합니다.")
+    s1 = float(np.quantile(np.concatenate(samples1), 0.99))
+    s3 = max(float(np.quantile(np.concatenate(samples3), 0.99)), s1 / 2)
+    if not np.isfinite([s1, s3]).all() or min(s1, s3) <= 0:
+        raise ValueError("자력계 배율의 두 척도는 유한한 양수여야 합니다.")
+    return {"s1": s1, "s3": s3}
 
 
 def _advance(gain, state, inputs, outputs, labels=None, *, trace=False):

@@ -41,6 +41,10 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
         pretrain(ds, dest, **common, pretrain_updates=request["pretrain_updates"])
         result = {}
     else:
+        if "mag_gate_path" in job or any(k in request for k in ("mag_gate", "mag_gate_training", "mag_gate_sha256")):
+            common["mag_gate"] = {k: request[k] for k in ("mag_gate", "mag_gate_training") if k in request}
+            common["mag_gate_file"] = job.get("mag_gate_path")
+            common["mag_gate_sha256"] = request.get("mag_gate_sha256")
         stats = train(ds, dest, sensor_nn=request["mode"] != "raw", features=request["features"],
                       joint=request["mode"] == "joint", pretrained=job.get("pretrained_path"),
                       pretrained_sha256=request.get("pretrained_sha256"),

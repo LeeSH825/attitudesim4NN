@@ -231,7 +231,8 @@ def _attend(history, query, key, value, lag, padding):
     return (weights.unsqueeze(-1) * value(history)).sum(dim=1)
 
 
-def build_gain(norm, context=False, *, initial_gain_scale=None, seed=11, options=None):
+def build_gain(norm, context=False, *, initial_gain_scale=None, seed=11, options=None,
+               mag_gate=None, mag_gate_training="attitude"):
     """학습 데이터의 자기장 척도와 초기 이득 α를 사용해 Split 필터를 만든다."""
     from .split_filter import SplitKalmanNet
 
@@ -244,12 +245,14 @@ def build_gain(norm, context=False, *, initial_gain_scale=None, seed=11, options
             initial_gain_scale = 1.0
     options = {"gyro_nn": norm.get("gyro_nn", "legacy"), **(options or {})}
     return SplitKalmanNet(norm["fieldscale"], context=context, initial_gain_scale=initial_gain_scale,
-                          seed=seed, options=options)
+                          seed=seed, options=options, mag_gate=mag_gate, mag_gate_training=mag_gate_training)
 
 
-def load_gain(path, *, allow_diagnostic=False):
+def load_gain(path, *, allow_diagnostic=False, allow_mag_gate=False):
     """추론 체크포인트에 저장된 특징 구성, 이득 파라미터와 정규화 버퍼를 복원한다."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if "mag_gate" in checkpoint and not allow_mag_gate:
+        raise ValueError("자력계 배율 체크포인트는 실험 도구에서 allow_mag_gate=True로 여세요.")
     options = checkpoint_options(checkpoint, path=path)
     context = checkpoint_features(checkpoint, path=path)
     reason = diagnostic_reason(options)
@@ -259,7 +262,14 @@ def load_gain(path, *, allow_diagnostic=False):
     if state is None:
         raise ValueError("이 체크포인트에는 Split 이득 가중치가 없습니다.")
     # 구형 추론 파일에는 alpha가 없을 수 있다. 초기 이득을 포함한 두 머리는 바로 아래에서 복원한다.
+    gate_args = {}
+    if "mag_gate" in checkpoint:
+        from .mag_gate import gate_from_metadata
+
+        info = checkpoint["mag_gate"]
+        gate = gate_from_metadata(info, seed=options["seed"])
+        gate_args = {"mag_gate": gate, "mag_gate_training": info["training"]}
     model = build_gain(checkpoint["norm"], context=context, options=options, initial_gain_scale=1.0,
-                       seed=options["seed"])
+                       seed=options["seed"], **gate_args)
     model.load_state_dict(state, strict=True)
     return model.eval()
