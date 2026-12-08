@@ -327,7 +327,8 @@ def _run_split(data, settings, config, *, trace=True, prepared=None):
     if not config.stage9_run and config.calibrated:
         sensor = _selected_sensor(config, prepared)
     initial = _filter_start(data, sigmas, config, sensor, prepared)
-    run = run_split_window(data, sigmas, gain, initial=initial, q0=config.q0, sensor=sensor, trace=trace)
+    rule = {"rule_gate": config.rule_gate} if hasattr(config, "rule_gate") else {}
+    run = run_split_window(data, sigmas, gain, initial=initial, q0=config.q0, sensor=sensor, trace=trace, **rule)
     settings["mag_scale_uT"] = gain.mag_scale_uT.item()
     return run
 

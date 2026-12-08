@@ -12,7 +12,7 @@ from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import FIELDS, resolve_options
 from .collections import get_collection, verify_member
-from .experiment_view import _csv_value
+from .experiment_view import RULE_CSV_KEYS, _csv_value
 from .filter_data import open_dataset, saved_file
 from .stage9_checkpoints import get_stage9_run
 
@@ -92,8 +92,15 @@ def seed_families(conditions):
                     # 실행에서 계산한 배율의 척도와 선택 결과는 시드에 따라 달라진다.
                     ignored |= {"mag_gate_scales", "mag_gate_source", "mag_gate_sha256"}
                 train = {k: v for k, v in cfg.items() if k not in ignored}
-                key = fingerprint([_filter_config(condition), run["kind"], train, opts])
+                comparison = _filter_config(condition)
+                if "rule_gate" in comparison:
+                    # 각 시드가 고정 센서로 맞춘 두 임계값은 학습의 결과다.
+                    comparison["rule_gate"] = {k: v for k, v in comparison["rule_gate"].items()
+                                               if k not in ("d1_uT", "d3_uT")}
+                key = fingerprint([comparison, run["kind"], train, opts])
         member = dict(condition_id=condition["id"], seed=seed, gain_sigmoid=gain_sigmoid)
+        if "rule_gate" in condition["config"]:
+            member["rule_gate"] = True
         if gate_form and gate_form != "none":
             member["mag_gate"] = gate_form
         grouped[key].append(member)
@@ -314,7 +321,10 @@ def summary_row(condition, windows, clean_windows, settled, read, read_clean):
         else:
             values = group[column]
             cells[column] = dict(n=len(values), value=float(np.mean(values)) if values else None)
-    return dict(condition_id=condition["id"], label=condition["label"], **cells)
+    row = dict(condition_id=condition["id"], label=condition["label"], **cells)
+    if rule := condition.get("config", {}).get("rule_gate"):
+        row["rule_gate"] = {key: rule[key] for key in RULE_CSV_KEYS}
+    return row
 
 
 def _trace_reader(manager, spec, condition):
@@ -369,13 +379,15 @@ def comparison_summary(store, spec, params):
 
 def write_summary_csv(stream, summary):
     metadata = {k: v for k, v in summary.items() if k != "rows"}
+    keys = RULE_CSV_KEYS if any("rule_gate" in row for row in summary["rows"]) else ()
     writer = csv.writer(stream)
     writer.writerow([*metadata, "condition_id", "label", "condition_seed", "column",
-                     "value_deg", "ci_low_deg", "ci_high_deg", "n"])
+                     "value_deg", "ci_low_deg", "ci_high_deg", "n", *(f"rule_{key}" for key in keys)])
     for row in summary["rows"]:
         identity = [_csv_value(v) for v in (*metadata.values(), row["condition_id"], row["label"], row.get("condition_seed"))]
+        values = [row.get("rule_gate", {}).get(key) for key in keys]
         for name in COLUMNS:
             cell = row[name]
             value = cell["value"]
             lo, hi = value if isinstance(value, list) else (None, None)
-            writer.writerow([*identity, name, None if name == "pass_ci" else value, lo, hi, cell["n"]])
+            writer.writerow([*identity, name, None if name == "pass_ci" else value, lo, hi, cell["n"], *values])

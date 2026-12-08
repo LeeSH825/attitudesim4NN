@@ -10,6 +10,19 @@
     magError: ["자력계 오차와 보정량", "µT", ["X", "Y", "Z"]]
   };
   const choices = (items, value) => items.map(([key, label]) => new Option(label, key, false, key === value));
+  function gainSamples(values, rule) {
+    const n = Math.min(values.length, 1200);
+    if (!rule || n === values.length)
+      return Array.from({length:n}, (_, i) => Math.floor(i * (values.length-1) / Math.max(1, n-1)));
+    // 한 초만 강제로 열려도 그 앞뒤의 배율을 모두 그린다.
+    const keep = new Set([0, values.length - 1]);
+    for (let i = 1; i < values.length; i++) {
+      if (values[i] !== values[i - 1]) { keep.add(i - 1); keep.add(i); }
+    }
+    const remaining = n - keep.size;
+    for (let i = 1; i <= remaining; i++) keep.add(Math.floor(i * (values.length - 1) / (remaining + 1)));
+    return Array.from(keep).sort((a, b) => a - b);
+  }
   let transfer;
   function mount(host, run, rows, syncWindow) {
     let metadata, current, pendingWindow, revision = 0, cursorRevision = 0, summaryRevision = 0, closed = false;
@@ -217,7 +230,7 @@
       draw(); readCursor();
     }
     async function gains(group, mainTask) {
-      group = group.filter(m => m.gain_sigmoid || m.mag_gate);
+      group = group.filter(m => m.gain_sigmoid || m.mag_gate || m.rule_gate);
       const key = JSON.stringify([current.key, ...group.map(m => m.condition_id)]);
       if (key === gainKey) return;
       gainKey = key;
@@ -236,8 +249,7 @@
           if (closed || ticket !== gainRevision) return;
           const values = data.series.gain_factor;
           if (values?.length) {
-            const n = Math.min(values.length, 1200);
-            const indices = Array.from({length:n}, (_, i) => Math.floor(i * (values.length-1) / Math.max(1, n-1)));
+            const indices = gainSamples(values, m.rule_gate);
             gainLines.push({label:withSeed(names.get(m.condition_id), m), color:"--cv-color-"+m.index,
               times:indices.map(i => data.time_s[i]), values:indices.map(i => values[i])});
           } else errors.push(names.get(m.condition_id) + " · 이득 배율 표본 없음");

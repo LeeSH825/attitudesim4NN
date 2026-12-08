@@ -89,7 +89,7 @@ window.ExperimentReport = (() => {
         const config = configs.get(item.condition_id);
         const initial = config?.config?.initial ?? (config?.stage9 ? "raw60" : null);
         const warning = window.Stage9Training.startWarning(config?.stage9, initial);
-        return `<tr><th scope="row"><button class="exp-link" data-condition="${esc(item.condition_id)}">${esc(config?.label ?? item.label)}</button></th>
+        return `<tr><th scope="row"><button class="exp-link" data-condition="${esc(item.condition_id)}">${esc(config?.label ?? item.label)}</button>${window.FilterExperiments.ruleHint(config?.config?.rule_gate)}</th>
           <td>${initial ? esc(window.Stage9Training.startLabel(initial)) : "—"}${warning ? `<p class="hint">${esc(warning)}</p>` : ""}</td>
           <td>${fmt(item.rmse_deg)}</td>${trained.length ? `<td>${fmt(item.window_rmse_deg)}</td>` : ""}<td>${signed(item.delta_deg)}</td><td>${interval}</td>
           <td>${Number.isFinite(item.improved_fraction) ? fmt(100 * item.improved_fraction) + "%" : "—"} / ${fmt(item.scenario_count)}개</td>

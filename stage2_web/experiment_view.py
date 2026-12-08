@@ -156,8 +156,12 @@ def _csv_value(value):
     return value
 
 
+RULE_CSV_KEYS = ("d1_uT", "d3_uT", "HOLD", "GROW", "MAX_CLOSED", "ALPHA")
+
+
 def write_experiment_csv(stream, experiment, rows, kind, reference_id):
     conditions = {c["id"]: c for c in experiment["conditions"]}
+    has_rule = any("rule_gate" in c["config"] for c in conditions.values())
     identity = {"experiment_id": experiment["id"], "collection_id": experiment["collection_id"],
                 "split": experiment["split"], "common_start_s": experiment["common_start_s"],
                 "reference_id": reference_id, "gyro_profile": experiment["gyro_profile"],
@@ -209,7 +213,16 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
     for row in rows:
         columns.update(dict.fromkeys(flat(row)))
     columns.update(dict.fromkeys(f"stage9_{key}" for key in FIELDS if key != "mag_disturbance_loss"))
+    if has_rule:
+        columns["label"] = None
+        columns.update(dict.fromkeys(f"rule_{key}" for key in RULE_CSV_KEYS))
     writer = csv.DictWriter(stream, fieldnames=list(columns))
     writer.writeheader()
     for row in rows:
-        writer.writerow({k: _csv_value(v) for k, v in (flat(row) | identity).items()})
+        item = flat(row) | identity
+        if has_rule:
+            condition = conditions[row["condition_id"]]
+            item["label"] = condition["label"]
+            rule = condition["config"].get("rule_gate", {})
+            item.update({f"rule_{key}": rule.get(key) for key in RULE_CSV_KEYS})
+        writer.writerow({k: _csv_value(v) for k, v in item.items()})

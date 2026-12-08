@@ -27,6 +27,7 @@ TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped ch
                            "checks.test_split_injection checks.test_injection_training checks.test_web_training_options "
                            "checks.test_mag_gate checks.test_mag_disturbance_loss checks.test_mag_gate_web",
                            "checks.test_mag_gate_inputs checks.test_mag_gate_input_training checks.test_mag_gate_pretraining",
+                           "checks.test_rule_gate checks.test_rule_filter checks.test_rule_plan checks.test_rule_gate_tool",
                            "checks.test_compare_options_eval checks.test_compare_options_smoke checks.test_injection_tools")
 
 

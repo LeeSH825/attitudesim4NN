@@ -9,6 +9,7 @@ window.FilterExperiments = (() => {
   const option = (label, value) => new Option(label, value);
   const button = (id, title) => `<button type="button" class="button secondary" id="exp-${id}">${title}</button>`;
   const field = (id, title) => `<label class="field"><span>${title}</span><select id="exp-${id}"></select></label>`;
+  const ruleLabel = "규칙 배율 (크기·변화 검사)";
   let visit = 0, scopeRequest = 0, matrixRequest = 0, previewRequest = 0;
   let timer, snapshot, matrix = [], current, busy = false, lastCreate, savedSelection, trainingGroup;
   function notice(message, error = false) {
@@ -238,6 +239,7 @@ window.FilterExperiments = (() => {
       <p class="hint" id="exp-stage9-note"></p>
       <p class="hint" id="exp-initial-note">보정값 60초 초기화는 처음 60초의 측정값에 센서 보정을 적용합니다. 자이로나 자력계에 보정 NN을 쓰는 조건에서 선택할 수 있습니다.</p>
       <div id="exp-matrix" class="exp-matrix" aria-describedby="exp-initial-note"></div>
+      <p id="exp-rule-status" class="hint" role="status" hidden></p>
       <div class="exp-fields">${field("reference", "차이를 계산할 기준 기법")}</div>
       <p class="hint" id="exp-plan" role="status"></p><ul id="exp-warnings" class="dc-warnings" hidden></ul>
       <div class="dc-actions">${button("preview","실행 가능 여부 확인")}
@@ -258,7 +260,8 @@ window.FilterExperiments = (() => {
         const item = matrix.find(item => item.id === input.value);
         const c = item.config;
         if (c.stage9_run) {
-          if (key === "all" || key === "stage9") input.checked = key === "all" || c.initial === (item.stage9.options?.start ?? "raw60");
+          if (key === "all" || key === "stage9") input.checked = key === "all" ||
+            (!c.rule_gate && c.initial === (item.stage9.options?.start ?? "raw60"));
           continue;
         }
         if (key === "stage9") {
@@ -305,6 +308,7 @@ window.FilterExperiments = (() => {
     }
     matrix = [];
     el("matrix").replaceChildren();
+    el("rule-status").hidden = true;
     el("stage9-note").textContent = "";
     el("presets").querySelector('[data-preset="stage9"]').disabled = true;
     el("reference").replaceChildren();
@@ -360,7 +364,7 @@ window.FilterExperiments = (() => {
     }
     try {
       const params = new URLSearchParams({gyro_profile:el("gyro").value, mag_profile:el("mag").value,
-        weights_set:el("weights").value, include_stage9:"true"});
+        weights_set:el("weights").value, include_stage9:"true", include_rule_gate:"false"});
       if (trainingGroup) params.set("group_id", trainingGroup.id);
       const data = await api(root + "/matrix?" + params);
       if (ticket !== matrixRequest) return;
@@ -421,17 +425,59 @@ window.FilterExperiments = (() => {
       if (savedSelection && conditions().some(c => c.id === savedSelection.reference)) {
         el("reference").value = savedSelection.reference;
       }
+      if (data.rule_gate_pending) {
+        params.delete("include_rule_gate");
+        await loadRuleChoices(params, ticket);
+      }
     } catch (error) {
       if (ticket === matrixRequest) notice(error.message, true);
     }
   }
-  function startChoice(item, label, defaultChecked) {
-    const digest = item.config.stage9_sha256 || "";
-    const previous = savedSelection?.starts.get(item.id);
+  async function loadRuleChoices(params, ticket) {
+    const status = el("rule-status"), selectionRevision = previewRequest;
+    status.textContent = "학습 데이터에서 규칙 배율 임계값을 확인하고 있습니다…";
+    status.hidden = false;
+    try {
+      const data = await api(root + "/matrix?" + params);
+      if (ticket !== matrixRequest) return;
+      const models = new Map(Array.from(el("matrix").querySelectorAll("[data-model]"), input => [input.value, input]));
+      const restoreSelection = selectionRevision === previewRequest;
+      for (const condition of data.conditions.filter(c => c.config.rule_gate)) {
+        const toggle = models.get(condition.stage9.id);
+        if (toggle?.dataset.digest !== condition.stage9.checkpoint_sha256) continue;
+        const item = {...condition, label:window.Stage9Training.methodLabel(condition.stage9)};
+        matrix.push(item);
+        const start = window.Stage9Training.startLabel(item.config.initial);
+        const label = `${item.label} · ${ruleLabel} · 평가 ${start}`;
+        toggle.closest("fieldset").insertAdjacentHTML("beforeend", startChoice(item, label, false, restoreSelection));
+      }
+      for (const [id, reason] of Object.entries(data.rule_gate_reasons || {})) {
+        const group = models.get(id)?.closest("fieldset");
+        if (group) group.insertAdjacentHTML("beforeend", `<p class="hint">${esc(reason)}</p>`);
+      }
+      if (conditions().some(c => c.config.rule_gate)) {
+        const restore = restoreSelection && savedSelection?.reference;
+        syncSelection();
+        if (restore && conditions().some(c => c.id === restore)) el("reference").value = restore;
+      }
+      status.hidden = true;
+    } catch (error) {
+      if (ticket === matrixRequest) status.textContent = "규칙 배율 조건을 확인하지 못했습니다. " + error.message;
+    }
+  }
+  function ruleHint(rule) {
+    if (!rule) return "";
+    const description = `임계값: 교란 없는 TRAIN ${rule.N}개 중 간격 ${rule.k}로 ${rule.window_ids.length}개, d1 99.9 % = ${rule.d1_uT.toFixed(2)} µT, d3 99.9 % = ${rule.d3_uT.toFixed(2)} µT · 유지 ${rule.HOLD}초, 증가 ${rule.GROW} µT/s, 최대 닫힘 ${rule.MAX_CLOSED}초, 추적 계수 ${rule.ALPHA}`;
+    return `<p class="hint">${esc(description)}</p>`;
+  }
+  function startChoice(item, label, defaultChecked, restoreSelection = true) {
+    const rule = item.config.rule_gate;
+    const digest = (item.config.stage9_sha256 || "") + (rule ? "/" + rule.training_fingerprint : "");
+    const previous = restoreSelection ? savedSelection?.starts.get(item.id) : null;
     const checked = previous?.digest === digest ? previous.checked : defaultChecked;
     const warning = window.Stage9Training.startWarning(item.stage9, item.config.initial);
     return `<div><label class="exp-choice"><input type="checkbox" data-condition value="${esc(item.id)}" data-digest="${esc(digest)}"
-      aria-describedby="exp-initial-note" ${checked ? "checked" : ""}><span>${esc(label)}</span></label>
+      aria-describedby="exp-initial-note" ${checked ? "checked" : ""}><span>${esc(label)}</span></label>${ruleHint(rule)}
       ${warning ? `<p class="alert" role="status" hidden>${esc(warning)}</p>` : ""}</div>`;
   }
   function conditions() {
@@ -440,7 +486,8 @@ window.FilterExperiments = (() => {
   }
   function namedConditions(items) {
     const perStart = new Map();
-    const names = items.map(c => c.stage9 ? window.Stage9Training.methodLabel(c.stage9) : c.label);
+    const names = items.map(c => c.stage9 ? window.Stage9Training.methodLabel(c.stage9) +
+      (c.config.rule_gate ? " · " + ruleLabel : "") : c.label);
     items.forEach((c, i) => {
       if (!c.stage9) return;
       const name = names[i], key = name + "/" + c.config.initial;
@@ -614,5 +661,5 @@ window.FilterExperiments = (() => {
       }
     }
   }
-  return {open,leave};
+  return {open,leave,ruleHint};
 })();

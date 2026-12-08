@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 from . import filter_analysis as analysis
-from .filter_options import FilterConfig, SensorSelection
+from .filter_options import FilterConfig, RuleFilterConfig, SensorSelection
 
 
 def _observations(stack, config, hidden, stride):
@@ -123,7 +123,8 @@ def main():
             config[sensor] = SensorSelection(**config[sensor])
         if config["q0"] is not None:
             config["q0"] = tuple(config["q0"])
-        arrays = collect(Path(job["folder"]), job["manifest"], FilterConfig(**config), job["hidden"])
+        config_type = RuleFilterConfig if "rule_gate" in config else FilterConfig
+        arrays = collect(Path(job["folder"]), job["manifest"], config_type(**config), job["hidden"])
         blob = BytesIO()
         np.savez_compressed(blob, **arrays)
         output.write(b"OK\n" + blob.getvalue())

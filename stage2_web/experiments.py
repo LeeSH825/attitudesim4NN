@@ -23,6 +23,7 @@ from srcs.datasets.windows import profile_filename
 from .collections import CollectionConflictError, get_collection, verify_member, verify_window_inputs
 from .experiment_limits import parse_worker_count, worker_limits
 from .experiment_metrics import ci_group_reason
+from .experiment_rule import RuleGatePlans, rule_eligible
 from .experiment_worker import EvaluationProcess, WorkerExited
 from .filter_analysis import _checkpoint_path, filter_settings
 from .filter_data import open_dataset, prepare_window
@@ -62,7 +63,8 @@ def _implementation_hash():
              Path(__file__).with_name("experiment_metrics.py"), Path(__file__).with_name("filter_options.py"),
              Path(__file__).with_name("stage9_checkpoints.py"), Path(__file__).with_name("experiment_worker.py"),
              PROJECT / "srcs/attitude/quaternion.py", PROJECT / "srcs/datasets/windows.py",
-             PROJECT / "srcs/training/data.py"]
+             Path(__file__).with_name("experiment_rule.py"), PROJECT / "srcs/training/rule_gate.py",
+             PROJECT / "srcs/training/gain.py", PROJECT / "srcs/training/sensors.py", PROJECT / "srcs/training/data.py"]
     for directory in ("filters", "sensors"):
         files.extend(sorted((PROJECT / "srcs" / directory).glob("*.py")))
     versions = {}
@@ -167,6 +169,7 @@ class ExperimentManager:
         self.worker = None
         self.active_id = None
         self.implementation = _implementation_hash()
+        self.rule_plans = RuleGatePlans(store)
 
     def start(self, *, only=None):
         with self.lock, self.db:
@@ -209,6 +212,14 @@ class ExperimentManager:
                 condition["stage9"] = run.public()
                 condition["config"] = {"initial": run.options.get("start", "raw60"), **params,
                                        "stage9_sha256": run.checkpoint_sha256}
+                if "rule_gate" in params:
+                    if (not rule_eligible(condition["stage9"])
+                            or condition["config"]["initial"] != run.options.get("start", "raw60")):
+                        raise ValueError("규칙 배율은 보정 NN을 고정한 배율 없는 Split 모델의 학습 시작 방식에서만 쓸 수 있습니다.")
+                    fitted = self.rule_plans.settings(run)
+                    if params["rule_gate"] != fitted:
+                        raise ValueError("규칙 배율 설정이 학습 원본에서 구한 값과 다릅니다. 조건 목록을 새로고침하세요.")
+                    condition["config"]["rule_gate"] = fitted
         profile_pairs = set()
         weights = {}
         configs = {}

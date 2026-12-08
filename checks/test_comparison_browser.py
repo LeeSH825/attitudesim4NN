@@ -274,12 +274,25 @@ def drive(port, disturbed, clean):
                 for member in family["members"]:
                     if member["condition_id"] == "raw":
                         member["seed"] = 11
+                    elif member["condition_id"] == "model0":
+                        member.update(gain_sigmoid=False, rule_gate=True)
             route.fulfill(json=record)
 
         page.route("**/api/experiments/*/comparison", single_seed)
+        page.route("**/internals?*condition_id=model0*", lambda route: route.fulfill(json={
+            "time_s": list(range(1, 3601)), "series": {"gain_factor": [0.] * 241 + [1.] + [0.] * 3358}}))
         page.reload()
         assert not failed_scripts, failed_scripts
         expect(main).to_have_attribute("data-ready", "true")
+        page.evaluate("""() => {
+            const plot = ComparisonChart.plot;
+            ComparisonChart.plot = (canvas, lines, ...rest) => {
+                if (canvas.id === 'cv-gain' && lines.some(line =>
+                    line.values[line.times.indexOf(242)] === 1 && line.values[line.times.indexOf(243)] === 0))
+                    window.sawRuleRelease = true;
+                return plot(canvas, lines, ...rest);
+            };
+        }""")
         page.evaluate("window.releaseGain()")
         page.locator("#cv-seed").select_option("13")
         fixed = "원시 MEKF (단일 시드 11)"
@@ -291,6 +304,7 @@ def drive(port, disturbed, clean):
         page.evaluate("w => ExperimentCharts.selectWindow(w.dataset_id,w.window_id,['raw','model0'])", meta["windows"][0])
         expect(page.locator("#cv-seed")).to_have_value("11")
         expect(page.locator('#cv-methods input[value="model0"]')).to_be_checked()
+        page.wait_for_function("window.sawRuleRelease === true")
         assert not errors, errors
 
 

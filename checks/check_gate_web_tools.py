@@ -3,11 +3,16 @@
 import argparse
 import json
 from pathlib import Path
+import re
 
 import numpy as np
 import torch
 
 from srcs.training.mag_gate_pretraining import fit_mag_gate
+from srcs.filters.split_gain import load_gain
+from srcs.sensors.calibration import load_sensor
+from srcs.training.data import TrainingData
+from srcs.training.rule_gate import FIRST, checks, fit_rule
 
 
 def _stream(path, prefix):
@@ -47,6 +52,49 @@ def check_pretrain(args):
     print(f"선택 {source['best_cycle']}주기, 최대 절대 차이 {json.dumps(maximum, ensure_ascii=False)}")
 
 
+def _check_rule_case(experiment, training, short, seed, ds):
+    name = f"{short}_s{seed}"
+    checkpoint = training / "mag_gate" / "runs" / f"na_{name}" / "model" / "best.pt"
+    fit = fit_rule(load_gain(checkpoint), load_sensor(checkpoint), ds)
+    train = sorted(ds.ids("TRAIN"))
+    if (len(train), fit["N"], fit["k"]) != (630, 630, 21) or fit["window_ids"] != train[::21][:30]:
+        raise ValueError(f"{name}: 교란 없는 TRAIN 창 수·간격 또는 고른 창 번호가 다릅니다.")
+    thresholds = (fit["d1_uT"], fit["d3_uT"])
+    log = (experiment / "logs" / f"eval_{name}_rule.log").read_text(encoding="utf-8-sig")
+    matches = re.findall(r"rule thresholds \(30 clean TRAIN\): d1=(\S+) d3=(\S+) uT", log)
+    if len(matches) != 1:
+        raise ValueError(f"{name}: 기록에서 임계값 한 쌍을 찾지 못했습니다.")
+    np.testing.assert_allclose(thresholds, tuple(map(float, matches[0])), rtol=1e-7, atol=0,
+                               equal_nan=False, err_msg=f"{name} 임계값")
+    with (np.load(experiment / "streams" / name / "valid.npz", allow_pickle=False) as streams,
+          np.load(experiment / "eval" / name / "rule.npz", allow_pickle=False) as reference):
+        versions = ("clean", "late", "early")
+        np.testing.assert_array_equal(reference["versions"], versions)
+        np.testing.assert_array_equal(reference["ids"], streams["ids"])
+        weights = reference["w"]
+        if (reference["first"].item() != FIRST or weights.ndim != 3 or weights.shape[0] != len(versions)
+                or weights.shape[1] != len(streams["ids"]) or weights.shape[2] <= FIRST + 1
+                or not np.isfinite(weights).all()):
+            raise ValueError(f"{name}: 저장한 배율의 창 수, 추적 시간 또는 값이 올바르지 않습니다.")
+        for index, version in enumerate(versions):
+            inputs = (streams[f"{version}_{key}"] for key in ("mag", "field", "turn"))
+            closed = checks(*inputs, thresholds)["closed"].numpy()
+            np.testing.assert_array_equal(closed[:, FIRST + 1:], weights[index, :, FIRST + 1:] < 0.5,
+                                          err_msg=f"{name} {version} 닫힌 초")
+    print(f"{name}: TRAIN 630창 중 30개, 임계값 d1={thresholds[0]:.8g}, d3={thresholds[1]:.8g} µT, "
+          "clean·late·early 닫힌 초 일치", flush=True)
+
+
+def check_rule(args):
+    torch.set_num_threads(args.threads)
+    root = args.training / "disturbed_training" / "prepared" / "input"
+    roots = json.loads((root / "member_roots.json").read_bytes())
+    for short, profile in (("BNO", "BNO086_RAW_REFERENCE"), ("MTi", "MTI2_COMMON_SPEC")):
+        ds = TrainingData(root, profile, member_roots=roots)
+        for seed in (11, 13) if args.all else (11,):
+            _check_rule_case(args.experiment, args.training, short, seed, ds)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -54,6 +102,12 @@ def main():
     pretrain.add_argument("experiment", type=Path, help="gate_learning 실험 폴더")
     pretrain.add_argument("--threads", type=int, choices=(1, 2), default=1, help="CPU 스레드 수")
     pretrain.set_defaults(check=check_pretrain)
+    rule = commands.add_parser("rule", help="규칙 배율의 학습 창, 임계값과 검증 창의 닫힌 초를 대조합니다.")
+    rule.add_argument("experiment", type=Path, help="gate_learning 실험 폴더")
+    rule.add_argument("training", type=Path, help="calib_feature_20261204 학습 자료 폴더")
+    rule.add_argument("--all", action="store_true", help="BNO·MTi의 시드 11과 13을 모두 대조합니다.")
+    rule.add_argument("--threads", type=int, choices=(1, 2), default=1, help="CPU 스레드 수")
+    rule.set_defaults(check=check_rule)
     args = parser.parse_args()
     args.check(args)
 

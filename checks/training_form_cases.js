@@ -823,12 +823,20 @@ async function experimentStarts(page) {
       windows:[{id:0}], sensor_profiles:{gyro:["p", "q"], mag:["p"]}}]};
     const base = {id:"mekf-raw60-raw", label:"MEKF · raw60", config:{initial:"raw60", baseline:"mekf",
       gyro_model:"none", mag_model:"none"}};
-    const models = [{id:"old", sensor_nn:false}, {id:"new", sensor_nn:true, options:{start:"calibrated60"}}];
+    const models = [{id:"old", sensor_nn:false}, {id:"new", sensor_nn:true, options:{start:"calibrated60"}},
+      {id:"missing", sensor_nn:true}];
     const builtin = {id:"mekf-calibrated60-both", label:"MEKF · 보정값 60초 초기화",
       config:{initial:"calibrated60", baseline:"mekf", gyro_model:"PROPOSED", mag_model:"PROPOSED"}};
     const conditions = [base, builtin, ...models.flatMap(model => (model.sensor_nn ? ["direct", "raw60", "calibrated60"] : ["direct", "raw60"])
       .map(initial => ({id:model.id + "-" + initial, stage9:{...model, kind:"split", profile:"p", checkpoint_sha256:"a".repeat(64)},
         config:{stage9_run:model.id, stage9_sha256:"a".repeat(64), initial}})))];
+    const trained = conditions.find(c => c.id === "new-calibrated60");
+    const rule = {...trained, id:"rule-new", config:{...trained.config, rule_gate:{
+      N:630, k:21, window_ids:Array.from({length:30}, (_, i) => i * 21), training_fingerprint:"d".repeat(64),
+      d1_uT:3.40, d3_uT:2.67, HOLD:10, GROW:0.05, MAX_CLOSED:180, ALPHA:0.3, quantile:0.999, FIRST:60}}};
+    let ready;
+    window.deferRules = () => { ready = new Promise(resolve => { window.releaseRules = resolve; }); };
+    window.deferRules();
     window.api = async (url, init) => {
       if (url === "/api/experiments") return {experiments:[]};
       if (url === "/api/collections") return {collections:[collection]};
@@ -837,10 +845,15 @@ async function experimentStarts(page) {
         source:{kind:"collection", id:collection.id, label:collection.name}};
       if (url === "/api/experiments/old") return {id:"old", status:"done", name:"저장된 실험", collection_id:"data",
         completed:1, total:1, failed:0, reference_id:base.id,
-        conditions:[base, {...conditions.find(c => c.id === "new-direct"), label:"Split 센서 고정"}]};
+        conditions:[base, {...conditions.find(c => c.id === "new-direct"), label:"Split 센서 고정"}, rule]};
       if (url.startsWith("/api/experiments/old/results?")) return {rows:[], strata:[], scenarios:[],
-        summary:[{condition_id:base.id}, {condition_id:"new-direct"}]};
-      if (url.startsWith("/api/experiments/matrix?")) return {conditions};
+        summary:[{condition_id:base.id}, {condition_id:"new-direct"}, {condition_id:rule.id}]};
+      if (url.startsWith("/api/experiments/matrix?")) {
+        if (url.includes("include_rule_gate=false")) return {conditions, rule_gate_pending:true};
+        await ready;
+        return {conditions:[...conditions, rule], rule_gate_reasons:{
+          missing:"규칙 배율: 이 PC에 학습 데이터가 없어 임계값을 구할 수 없습니다."}};
+      }
       if (url === "/api/experiments/preview") {
         window.previewBody = JSON.parse(init.body);
         return {available_total:1};
@@ -861,6 +874,18 @@ async function experimentStarts(page) {
   assert.equal(await choice("old-calibrated60").count(), 0);
   await enabled("new").check();
   assert(await choice("new-calibrated60").isEnabled());
+  assert(await page.locator("#exp-rule-status").isVisible());
+  await page.evaluate(() => window.releaseRules());
+  const rule = choice("rule-new");
+  await rule.waitFor();
+  assert.equal(await rule.isChecked(), false);
+  const ruleLabel = page.locator('label:has([value="rule-new"])');
+  assert.match(await ruleLabel.innerText(), /Split 센서 고정.*규칙 배율 \(크기·변화 검사\) · 평가 보정값 60초/);
+  const description = "임계값: 교란 없는 TRAIN 630개 중 간격 21로 30개, d1 99.9 % = 3.40 µT, d3 99.9 % = 2.67 µT · 유지 10초, 증가 0.05 µT/s, 최대 닫힘 180초, 추적 계수 0.3";
+  const hint = page.locator('label:has([value="rule-new"]) + .hint');
+  assert(await hint.isVisible());
+  assert.equal(await hint.innerText(), description);
+  assert.match(await page.locator('fieldset:has([data-model][value="missing"])').innerText(), /학습 데이터가 없어/);
   assert.equal(await warning.count(), 0);
   await choice("new-calibrated60").uncheck();
   await choice("new-direct").check();
@@ -881,17 +906,34 @@ async function experimentStarts(page) {
   assert(await choice("new-calibrated60").isChecked());
   assert.equal(await choice("new-direct").isChecked(), false);
   assert.equal(await warning.count(), 0);
+  assert.equal(await rule.isChecked(), false);
+  await rule.check();
+  await page.locator("#exp-preview").click();
+  await page.waitForFunction(() => window.previewBody.conditions.some(c => c.id === "rule-new"));
+  const recorded = await page.evaluate(() => window.previewBody.conditions.find(c => c.id === "rule-new"));
+  assert.match(recorded.label, /규칙 배율 \(크기·변화 검사\) · 평가 보정값 60초/);
+  assert.equal(recorded.config.rule_gate.d3_uT, 2.67);
+  await page.evaluate(() => window.deferRules());
+  await page.locator("#exp-gyro").selectOption("p");
+  await page.locator("#exp-rule-status").waitFor();
+  await page.locator('[data-preset="stage9"]').click();
+  await page.evaluate(() => window.releaseRules());
+  assert.equal(await rule.isChecked(), false);
   await page.evaluate(() => FilterExperiments.open("group", "group"));
   assert(await enabled("old").isChecked());
   assert(await choice("old-raw60").isChecked());
   assert(await enabled("new").isChecked());
   assert(await choice("new-calibrated60").isChecked());
+  assert.equal(await rule.isChecked(), false);
   await page.addScriptTag({path:path.join(__dirname, "../stage2_web/static/experiment-report.js")});
   await page.evaluate(() => {
     window.ExperimentCharts = {leave() {}, mount(host, record) { window.chartConditions = record.conditions; }};
     return FilterExperiments.open("run", "old");
   });
   await page.waitForFunction(() => window.chartConditions?.length);
+  const savedHint = page.locator('#er-summary th:has([data-condition="rule-new"]) .hint');
+  assert(await savedHint.isVisible());
+  assert.equal(await savedHint.innerText(), description);
   assert.match(await page.locator("#er-summary").innerText(), /학습과 추론의 초기화 방식이 다릅니다/);
   assert.match(await page.evaluate(() => window.chartConditions[1].label), /평가 0초 직접 시작/);
 }

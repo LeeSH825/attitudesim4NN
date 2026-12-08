@@ -508,7 +508,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(202, experiment)
         if read and path == "/api/experiments/matrix":
             group = self.store.training.get_group(params["group_id"]) if "group_id" in params else None
-            return self._json(200, {**matrix_response(params, training_group=group), "worker_limits": worker_limits()})
+            matrix = matrix_response(params, training_group=group, rule_plans=manager.rule_plans)
+            return self._json(200, {**matrix, "worker_limits": worker_limits()})
         if self.command == "POST" and path == "/api/experiments/preview":
             return self._json(200, manager.preview(self._json_object()))
         if len(parts) not in (3, 4) or not IDENTIFIER.fullmatch(parts[2]):

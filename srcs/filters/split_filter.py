@@ -152,7 +152,8 @@ class SplitKalmanNet(nn.Module):
             extra += (torch.zeros_like(previous_mag), torch.zeros_like(previous_mag), torch.zeros_like(count))
         return state_type(q, h1, h2, q, q, q, previous_mag, count, *extra)
 
-    def update(self, state, q_prior, mag, field_inertial, hg=None, hm=None, *, trace=False, window=None, dq=None):
+    def update(self, state, q_prior, mag, field_inertial, hg=None, hm=None, *, trace=False, window=None, dq=None,
+               rule_weight=None):
         """전파 직후의 자세에 같은 시각의 자력계 관측 한 개를 반영한다."""
         if getattr(state, "_fields", None) != split_state_type(self)._fields:
             raise ValueError("필터 상태의 필드가 이득망 구성과 다릅니다.")
@@ -182,9 +183,13 @@ class SplitKalmanNet(nn.Module):
             )
             factors = factors._replace(gain=w[:, None, None] * factors.gain, factor=w[:, None])
             history_fields += gate_state
+        elif rule_weight is not None:
+            factors = factors._replace(gain=rule_weight[:, None, None] * factors.gain, factor=rule_weight[:, None])
         # Kν의 각 성분은 2° 단위다. 회전벡터를 rad로 바꿔 현재 자세에 주입한다.
         correction_rad = (factors.gain @ innovation.unsqueeze(-1)).squeeze(-1) * self.split.D
         q_post = inject_correction(q_prior, correction_rad)
+        if rule_weight is not None:
+            q_post = torch.where(rule_weight[:, None] == 0, q_prior, q_post)
         next_state = type(state)(q_post, factors.h1, factors.h2, q_prior, q_post, state.previous_post_q,
                                  mag, state.update_count + 1, *(window or ()), *history_fields)
         if not trace:
@@ -204,7 +209,8 @@ class SplitKalmanNet(nn.Module):
             record.update(mag_gate_d1_uT=d1[:, None], mag_gate_d3_uT=d3[:, None], mag_gate_age_s=age[:, None])
         return next_state, record
 
-    def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, trace=False, outputs=None, labels=None):
+    def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, trace=False, outputs=None, labels=None,
+                rule_weights=None):
         """연속한 T초를 처리하여 마지막 상태와 매초의 사후 자세 (B, T, 4)를 반환한다.
 
         gyro는 (B, 10T, 3) rad/s, mag와 field_inertial은 (B, T, 3) µT다.
@@ -218,6 +224,8 @@ class SplitKalmanNet(nn.Module):
         if mag.ndim != 3 or mag.shape[0] != batch or mag.shape[-1] != 3 or field_inertial.shape != mag.shape:
             raise ValueError("자력계와 기준장은 모두 (B, T, 3)이어야 합니다.")
         seconds = mag.shape[1]
+        if rule_weights is not None and rule_weights.shape != (batch, seconds):
+            raise ValueError("규칙 배율에는 각 창의 측정 초마다 배율 한 개가 필요합니다.")
         if gyro.shape != (batch, SPLIT_GYRO_HZ * seconds, 3):
             raise ValueError("자력계 한 표본마다 자이로 표본 10개가 필요합니다.")
         if self.split.needs_details and outputs is None:
@@ -242,6 +250,8 @@ class SplitKalmanNet(nn.Module):
                     labels=labels, window=window, hg=hg, hm=hm,
                 )
             gate_args = {"dq": combine_increments(increments[:, j])} if hasattr(state, "gate_c") else {}
+            if rule_weights is not None:
+                gate_args["rule_weight"] = rule_weights[:, j]
             result = self.update(state, q_prior, mag[:, j], field_inertial[:, j], gyro_feature, mag_feature,
                                  trace=trace, window=window, **gate_args)
             if trace:
@@ -276,7 +286,7 @@ def split_advance(gain, state, gyro, mag, B_I, hg=None, hm=None, *, outputs=None
 
 @torch.no_grad()
 def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initial="direct", q0=None,
-              allow_diagnostic=False):
+              allow_diagnostic=False, rule_gate=None):
     """직접 시작하면 0초의 q0(wxyz)에서 전파하고 1초에 처음 갱신한다.
 
     q0를 생략하면 MEKF 워크벤치와 같은 [1, 0, 0, 0]을 쓴다. initial="raw60"은
@@ -286,6 +296,11 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     sensor 보정과 trace 기록은 선택한 시작 시각 이후의 첫 표본부터 적용한다.
     """
     validate_chunk_seconds(chunk_s)
+    if rule_gate is not None:
+        from srcs.training.rule_gate import RuleTracker, gyro_turn
+        if sensor is None or getattr(gain, "mag_gate", None) is not None or gain.split.injection == "gain_sigmoid":
+            raise ValueError("규칙 배율에는 배율 없이 고정한 센서 보정 모델이 필요합니다.")
+        tracker = RuleTracker((rule_gate["d1_uT"], rule_gate["d3_uT"]))
     reason = gain.split.diagnostic_reason
     if reason and (not allow_diagnostic or gain.split.feature_control == "batch_roll"):
         raise ValueError(reason)
@@ -371,9 +386,13 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
             labels = {name: torch.as_tensor(np.array(data[key][lo:hi])).unsqueeze(0).to(state.q)
                       for name, key, lo, hi in (("gyro", "gyro_true_rad_s", start, stop),
                                                 ("mag", "mag_true_B_uT", start_s, stop_s))}
+        rule_args = {}
+        if rule_gate is not None:
+            checked = tracker.checks(m, fields[:, start_s:stop_s], gyro_turn(g))
+            rule_args["rule_weights"] = (~checked["closed"]).to(state.q)
         result = gain(state, g.to(state.q), m.to(state.q), fields[:, start_s:stop_s].to(state.q),
                       hg.to(state.q) if hg is not None else None, hm.to(state.q) if hm is not None else None,
-                      trace=trace, outputs=outputs, labels=labels)
+                      trace=trace, outputs=outputs, labels=labels, **rule_args)
         if trace:
             state, tracked, records = result
             chunk = {key: torch.stack([row[key][0] for row in records]).cpu().numpy() for key in records[0]}
@@ -396,6 +415,8 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     }
 
 
-def run_split_window(data, sigmas, model, *, initial="direct", q0=None, sensor=None, chunk_s=30, trace=False):
+def run_split_window(data, sigmas, model, *, initial="direct", q0=None, sensor=None, chunk_s=30, trace=False,
+                     rule_gate=None):
     """기본은 0초 직접 시작이다. q0로 자세를 지정하거나 initial="raw60"을 선택한다."""
-    return run_split(data, sigmas, model, sensor=sensor, chunk_s=chunk_s, trace=trace, initial=initial, q0=q0)
+    kwargs = {"rule_gate": rule_gate} if rule_gate is not None else {}
+    return run_split(data, sigmas, model, sensor=sensor, chunk_s=chunk_s, trace=trace, initial=initial, q0=q0, **kwargs)

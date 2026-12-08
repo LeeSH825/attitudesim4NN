@@ -27,6 +27,7 @@
 .exp-link { color:var(--brand); text-decoration:underline; text-underline-offset:3px; text-align:inherit; background:transparent; border:0; cursor:pointer; font:inherit; }
 .exp-table-scroll { overflow:auto; max-width:100%; }
 .exp-table { font-size:13px; white-space:nowrap; }
+#er-summary th .hint { max-width:48ch; white-space:normal; font-weight:normal; }
 .exp-table caption { text-align:left; padding:6px 0; color:var(--muted); }
 .exp-table tbody tr:hover { background:var(--soft); }
 .exp-table thead th { text-align:right; }

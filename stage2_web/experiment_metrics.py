@@ -10,6 +10,7 @@ from srcs.datasets.windows import profile_filename
 from srcs.filters.acquisition import RAW60_SECONDS
 
 from .filter_analysis import analyze_window
+from .experiment_rule import RULE_LABEL, rule_eligible
 from .filter_options import (DEFAULT_GYRO_SIGMA_RAD_S, DEFAULT_MAG_SIGMA_UT, FILM_CHECKPOINT,
                              filter_options, parse_filter_config)
 from .stage9_checkpoints import get_stage9_run
@@ -100,7 +101,7 @@ def _group_runs(group):
     return runs
 
 
-def matrix_response(options, *, training_group=None):
+def matrix_response(options, *, training_group=None, rule_plans=None):
     """선택한 센서 입력에서 비교할 학습 체크포인트와 초기화 조합을 덧붙인다."""
     conditions = build_matrix(options)
     if training_group is not None:
@@ -111,18 +112,38 @@ def matrix_response(options, *, training_group=None):
         runs, warnings = catalog["stage9_runs"], catalog["stage9_warnings"]
     else:
         return {"conditions": conditions}
+    reasons = {}
+    pending = False
     for run in runs:
+        config = {"stage9_run": run["id"], "stage9_sha256": run["checkpoint_sha256"],
+                  "gyro_profile": options["gyro_profile"], "mag_profile": options["mag_profile"],
+                  "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
         for initial in ("direct", "raw60", "calibrated60"):
             if initial == "calibrated60" and not run["sensor_nn"]:
                 continue
             # 모든 조건이 같은 비교 잡음을 쓴다. 초기화 방식이 달라도 필터 잡음은 바꾸지 않는다.
-            config = {"initial": initial, "stage9_run": run["id"], "stage9_sha256": run["checkpoint_sha256"],
-                      "gyro_profile": options["gyro_profile"], "mag_profile": options["mag_profile"],
-                      "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
             conditions.append({"id": f"stage9-{initial}-{run['id']}",
                                "label": f"{run['label']} · 학습 {run['profile']} · {initial}",
-                               "config": config, "stage9": run})
+                               "config": {"initial": initial, **config}, "stage9": run})
+        if rule_plans is None or not rule_eligible(run):
+            continue
+        if options.get("include_rule_gate") == "false":
+            pending = True
+            continue
+        try:
+            settings = rule_plans.settings(get_stage9_run(run["id"], run["checkpoint_sha256"]))
+        except ValueError as exc:
+            reasons[run["id"]] = str(exc)
+            continue
+        start = run.get("options", {}).get("start", "raw60")
+        start_name = {"raw60": "원시 60초 초기화 (기존 방식)", "direct": "0초 직접 시작",
+                      "calibrated60": "보정값 60초 초기화"}[start]
+        conditions.append({"id": f"rule-{start}-{run['id']}", "stage9": run,
+                           "label": f"{run['label']} · {RULE_LABEL} · 평가 {start_name}",
+                           "config": {**config, "initial": start, "rule_gate": settings}})
     return {"conditions": conditions, "stage9_profiles": sorted({run["profile"] for run in runs}),
+            **({"rule_gate_pending": True} if pending else {}),
+            **({"rule_gate_reasons": reasons} if reasons else {}),
             "stage9_warnings": warnings,
             "comparison_sigmas": {"gyro_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_uT": DEFAULT_MAG_SIGMA_UT}}
 

@@ -94,6 +94,11 @@ class FilterConfig:
         return ""
 
 
+@dataclass(frozen=True, kw_only=True)
+class RuleFilterConfig(FilterConfig):
+    rule_gate: dict
+
+
 def _choice(group, value):
     if not isinstance(value, str) or value not in _CHOICES[group]:
         raise ValueError(f"{group} 선택을 확인하세요. 가능한 값은 {', '.join(_CHOICES[group])}입니다.")
@@ -176,7 +181,7 @@ def parse_filter_config(params, window_s):
     allowed = legacy_fields if legacy else sensor_fields | {"baseline", "film"} | _SPLIT_FIELDS
     preset = "stage9_run" in params
     if preset:
-        allowed = {"stage9_run", "stage9_sha256", "gyro_profile", "mag_profile"}
+        allowed = {"stage9_run", "stage9_sha256", "gyro_profile", "mag_profile", "rule_gate"}
     if params.keys() - (common | allowed):
         raise ValueError("학습 실행, 센서별 설정 또는 기존 단일 프로파일 설정 중 한 형식으로 요청하세요.")
     initial = params.get("initial", "raw60" if preset else None)
@@ -197,11 +202,22 @@ def parse_filter_config(params, window_s):
         gyro = SensorSelection(gyro_profile, model, run.id)
         mag = SensorSelection(mag_profile, model, run.id)
         is_split = run.kind == "split"
-        return FilterConfig(gyro, mag, "split_kalmannet" if is_split else "mekf", run.features,
+        config_type, rule_args = FilterConfig, {}
+        if "rule_gate" in params:
+            from .experiment_rule import rule_eligible
+            if not rule_eligible(run.public()) or initial != run.options.get("start", "raw60"):
+                raise ValueError("규칙 배율은 배율 없이 보정 NN을 고정한 모델의 학습 시작 방식에서만 쓸 수 있습니다.")
+            rule = params["rule_gate"]
+            if not isinstance(rule, dict) or not all(type(rule.get(key)) in (float, int)
+                                                     and isfinite(rule[key]) and rule[key] >= 0
+                                                     for key in ("d1_uT", "d3_uT")):
+                raise ValueError("규칙 배율의 크기·변화 임계값을 확인하세요.")
+            config_type, rule_args = RuleFilterConfig, {"rule_gate": rule}
+        return config_type(gyro, mag, "split_kalmannet" if is_split else "mekf", run.features,
                             initial, gyro_sigma, mag_sigma, q0=q0, split_gain="checkpoint" if is_split else None,
                             split_profile=run.profile if is_split else None, split_weights_set=run.id if is_split else None,
                             split_model="stage9" if is_split else None, stage9_run=run.id,
-                            stage9_sha256=run.checkpoint_sha256)
+                            stage9_sha256=run.checkpoint_sha256, **rule_args)
     gyro_sigma = _assumed_sigma(params.get("gyro_sigma_rad_s", DEFAULT_GYRO_SIGMA_RAD_S), "자이로(rad/s)")
     mag_sigma = _assumed_sigma(params.get("mag_sigma_uT", DEFAULT_MAG_SIGMA_UT), "자력계(µT)")
     default_weights = "3600s" if window_s == 3600 else "600s"
