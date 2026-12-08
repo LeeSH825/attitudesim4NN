@@ -12,6 +12,7 @@ from srcs.training.options import WEB_RECORDED
 
 from .artifacts import (ChangedDuringScan, UnsupportedPath, asset_manifest, provenance_bytes, read_provenance, validate_model_id, validate_path)
 from . import disturbance_files
+from .training_curve import GATE_FILES, curve_bytes
 
 
 def _plain(path):
@@ -155,6 +156,7 @@ def _arrays(row, disturbed=False):
 
 def _dataset(ctx, key):
     from ..filter_data import recorded_sensor_profiles
+    from ..stage9_sources import recorded_disturbance_profiles
     from srcs.datasets.collection_split import fingerprint
 
     root, name, source = _dataset_location(ctx, key)
@@ -286,6 +288,11 @@ def _dataset(ctx, key):
         item["usable_for_training"] = bool(lock.get("train") and lock.get("validation_selection_ids")
             and isinstance(width, (int, float)) and width >= 70 and (width - 60) % 10 == 0
             and profiles)
+        if item["usable_for_training"]:
+            rows = {r["id"]: r for r in doc["records"]}
+            recorded = [recorded_disturbance_profiles(rows[i] for i in lock[k] if i in rows)
+                        for k in ("train", "validation_selection_ids")]
+            info["mag_gate_no_disturbance_profiles"] = sorted(set(profiles) - (recorded[0] & recorded[1]))
     return item
 
 
@@ -315,15 +322,20 @@ def _dataset_observation(ctx, key):
 
 
 def _collection(ctx, key):
+    import numpy as np
     from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
+    from ..stage9_sources import _profiles, recorded_disturbance_profiles
 
     _observe(layout_for(ctx.store).collections / key / "manifest.json")
     doc = get_collection(ctx.store, key)
     item = _item("collection", key, doc["name"], "READY")
     deps, details, results = {}, [], []
     profiles, widths, counts = None, set(), {"TRAIN": 0, "VALID": 0}
+    recorded = {"TRAIN": set(), "VALID": set()}
+    nvalid = sum(len(m["windows"]) for m in doc["members"] if m.get("split") == "VALID")
+    selected = set(np.linspace(0, nvalid - 1, min(nvalid, VALIDATION_SELECTION_LIMIT), dtype=int))
     member_ids = set()
     for member in doc["members"]:
         local_id = member["id"]
@@ -351,12 +363,16 @@ def _collection(ctx, key):
                           asset_id=(prior.get("asset") or {}).get("asset_id"))
         details.append(detail)
         if member.get("split") in counts and local_id in deps:
+            first = counts[member["split"]]
             counts[member["split"]] += len(member["windows"])
             widths.add(member["window_s"])
             try:
                 raw = _json(_dataset_location(ctx, local_id)[0] / "manifest.json")
-                from ..stage9_sources import _profiles
                 current_profiles = _profiles(raw)
+                rows = {r["id"]: r for r in raw["records"]}
+                ids = (ref["id"] for i, ref in enumerate(member["windows"], first)
+                       if member["split"] == "TRAIN" or i in selected)
+                recorded[member["split"]].update(recorded_disturbance_profiles(rows[i] for i in ids if i in rows))
                 profiles = current_profiles if profiles is None else {
                     k: v for k, v in profiles.items() if current_profiles.get(k) == v}
             except (FileNotFoundError, ValueError, KeyError, OSError):
@@ -380,6 +396,9 @@ def _collection(ctx, key):
                                profiles=sorted(profiles or {}))
         item["usable_for_training"] = bool(all(counts.values()) and len(widths) == 1 and profiles
                                            and all(w >= 70 and (w - 60) % 10 == 0 for w in widths))
+        if item["usable_for_training"]:
+            item["summary"]["mag_gate_no_disturbance_profiles"] = sorted(
+                profiles.keys() - (recorded["TRAIN"] & recorded["VALID"]))
     return [*results, item]
 
 
@@ -525,6 +544,8 @@ def _model(ctx, identifier, directory, item):
     filename = "best.pt" if "sensor_nn" in cfg else "pretrain_selected.pt"
     web = identifier.startswith("web_stage9/")
     names = ["config.json", filename] + (["web_result.json"] if web else [])
+    if "mag_gate_file" in cfg:
+        names.extend(GATE_FILES)
     _track(ctx, item["kind"], item["local_id"])
     files, missing = [], []
     for name in names:
@@ -546,6 +567,10 @@ def _model(ctx, identifier, directory, item):
         item["reason"] = "source_mismatch"
         return
     kind = record["kind"]
+    if "mag_gate_file" in cfg and (cfg["mag_gate_file"] != GATE_FILES[0]
+                                   or cfg.get("mag_gate_sha256") != files[-2]["sha256"]):
+        item["reason"] = "source_mismatch"
+        return
     item["asset"] = _asset(ctx, "training_result", f"stage9-{kind}/1", files)
     item["usable_for_training"] = kind == "sensor"
     history = item["history"]
@@ -619,14 +644,19 @@ def _training_job(ctx, job):
     if status == "done":
         directory = ctx.training.output / key
         _model(ctx, f"web_stage9/{key}", directory, item)
-        from .training_curve import curve_bytes
         curve = _item("training_curve", key, item["display_name"], status)
         path = ctx.exports / "training_curve" / key / "curve.json"
         data = curve_bytes(directory, item["history"], _exists)
         _export(path, data)
         _track(ctx, "training_curve", key)
-        curve["asset"] = _asset(ctx, "training_curve", "orbit-studio-training-curve/1",
-                                [_file(ctx, "curve.json", path)])
+        files = [_file(ctx, "curve.json", path)]
+        if (item["asset"] and _exists(directory / GATE_FILES[0])
+                and _json(directory / "config.json").get("mag_gate_file") == GATE_FILES[0]):
+            for name in GATE_FILES:
+                target = path.parent / name
+                _export(target, _plain(directory / name).read_bytes())
+                files.append(_file(ctx, name, target))
+        curve["asset"] = _asset(ctx, "training_curve", "orbit-studio-training-curve/1", files)
         item["history"]["curve_asset_id"] = curve["asset"]["asset_id"]
         items = [item, curve]
         if (item["asset"] and job.get("request", {}).get("evaluate_valid")

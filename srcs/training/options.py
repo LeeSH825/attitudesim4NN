@@ -84,13 +84,19 @@ def resolve_mag_gate(options=None):
     return values
 
 
-def validate_mag_gate(gate, *, sensor_nn, joint, injection, mag_gate_file, mag_gate_sha256):
+def validate_mag_gate(gate, *, sensor_nn, joint, injection, mag_gate_file, mag_gate_sha256,
+                      pretrain_mag_gate=False):
     if gate["mag_gate"] != "none":
         if not sensor_nn or joint:
             raise ValueError("mag_gate에는 고정된 보정 센서가 필요합니다 (sensor_nn=True, joint=False).")
         if injection == "gain_sigmoid":
             raise ValueError("mag_gate와 gain_sigmoid를 함께 선택할 수 없습니다.")
-    if gate["mag_gate_training"] == "attitude":
+    if pretrain_mag_gate:
+        if gate["mag_gate_training"] not in ("frozen", "finetune"):
+            raise ValueError("교란 기록을 이용한 배율 사전학습은 방법 B·C에서만 고를 수 있습니다.")
+        if mag_gate_file is not None or mag_gate_sha256 is not None:
+            raise ValueError("실행에서 배율을 사전학습할 때는 배율 파일을 지정할 수 없습니다.")
+    elif gate["mag_gate_training"] == "attitude":
         if mag_gate_file is not None or mag_gate_sha256 is not None:
             raise ValueError("attitude 학습에는 배율 파일과 SHA-256을 지정할 수 없습니다.")
     elif not mag_gate_file or not mag_gate_sha256:

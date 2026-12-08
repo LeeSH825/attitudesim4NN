@@ -296,7 +296,7 @@ def _run_mekf(data, settings, config, *, trace=True, prepared=None, gyro_diagnos
 @lru_cache(maxsize=12)
 def _gain_model(path, signature, model, film):
     from srcs.filters import load_gain
-    gain = load_gain(path)
+    gain = load_gain(path, allow_mag_gate=True)
     if gain.split.use_context != (model == FILM_CHECKPOINT):
         raise ValueError("Split 이득 가중치의 FiLM 구조와 선택한 모델이 다릅니다.")
     # 켜짐/꺼짐별 독립 모듈이므로 다른 창의 동시 실행도 FiLM 상태를 바꾸지 않는다.

@@ -49,6 +49,7 @@ class MagGateWeb(unittest.TestCase):
             member.update(label=member["id"], scenario_id=member["id"])
         cls.collection = publish_version(layout, collection)
         cls.store = cls.enterClassContext(closing(RunStore(layout.runtime, layout=layout, start=False)))
+        cls.store.experiments.start()
         server = cls.enterClassContext(HTTPServer(("127.0.0.1", 0), partial(QuietHandler, store=cls.store)))
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -94,6 +95,44 @@ class MagGateWeb(unittest.TestCase):
         self.assertEqual({k: marker["options"][k] for k in RECORDED}, RECORDED)
         self.assertTrue(np.isfinite(marker["split_rms_deg"]))
 
+    def test_new_gate_condition_valid_and_window_comparison(self):
+        from stage2_web.experiment_comparison import seed_families
+        from stage2_web.filter_internals import experiment_internals
+
+        gate = dict(mag_gate="log_linear", mag_gate_training="attitude")
+        request = dict(self.params, mode="frozen", features=False, name="자력계 배율 학습", **gate)
+        job = self.request("stage9/jobs", request)
+        self.store.training._run(job["id"])
+        done = self.request("stage9/jobs/" + job["id"])
+        self.assertEqual(done["status"], "done", done.get("error"))
+        self.assertEqual(done["evaluation"]["state"], "complete", done["evaluation"])
+        run_dir = self.store.layout.runs / done["run_id"]
+        result = json.loads((run_dir / "evaluation/result.json").read_bytes())
+        self.assertEqual({key: result["options"][key] for key in gate}, gate)
+        self.assertLessEqual(result["agreement_by_method_rad"]["split"], 1e-9)
+        matrix = self.request(f"experiments/matrix?gyro_profile={PROFILE}&mag_profile={PROFILE}&include_stage9=true")
+        condition = next(c for c in matrix["conditions"] if c["config"].get("stage9_run") == done["run_id"]
+                         and c["config"]["initial"] == "raw60")
+        self.assertIn("자력계 배율 꼴 1 · 방법 A", condition["label"])
+        member = seed_families([condition])["families"][0]["members"][0]
+        self.assertEqual((member["mag_gate"], member["gain_sigmoid"]), ("log_linear", False))
+        spec = self.request("experiments", dict(collection_id=self.collection["id"], split="VALID", workers=1,
+                                               conditions=[condition], reference_id=condition["id"]))
+        rid = spec["id"]
+        wait_for("배율 모델로 실험 창 평가", lambda: self.store.experiments.get(rid)["status"] in ("done", "failed"), 90)
+        rows = self.request(f"experiments/{rid}/windows.csv")
+        self.assertEqual([(r["status"], r["stage9_mag_gate"], r["stage9_mag_gate_training"]) for r in rows],
+                         [("done", "log_linear", "attitude")] * 2)
+        row = rows[0]
+        internals = experiment_internals(self.store.experiments, rid, row["dataset_id"],
+                                         int(row["window_id"]), condition["id"])
+        self.assertEqual(internals["time_s"], list(range(61, 81)))
+        for key in ("gain_factor", "mag_gate_d1_uT", "mag_gate_d3_uT", "mag_gate_age_s"):
+            values = internals["series"][key]
+            self.assertEqual(len(values), 20)
+            self.assertTrue(np.isfinite(values).all())
+        self.assertEqual(internals["series"]["gain_factor"][0], 1.)
+
     def test_group_variants_and_labels(self):
         body = dict(self.params, methods=["c4", "c5", "c7"], filter_variants=[{}, OPTIONS], request_id=uuid4().hex)
         preview = self.request("stage9/groups/expand", body)["groups"][0]
@@ -131,8 +170,6 @@ class MagGateWeb(unittest.TestCase):
         spec = self.request("experiments", dict(collection_id=self.collection["id"], split="VALID", workers=1,
                                                conditions=[condition], reference_id=condition["id"]))
         rid = spec["id"]
-        self.store.experiments.start(only=rid)
-
         def ended():
             row = self.store.experiments.get(rid)
             return row if row["status"] in ("done", "failed") else None
@@ -211,6 +248,37 @@ class MagGateWeb(unittest.TestCase):
         remote = json.loads((self.store.training.folder / attempt["local_id"] / "evaluation/result.json").read_bytes())
         self.assertEqual({k: remote["options"][k] for k in RECORDED}, RECORDED)
         self.assertEqual(remote["output_sha256"], original["output_sha256"])
+
+    def test_gate_limits_and_dataset_readiness_before_registration(self):
+        source = self.request(f"stage9/source?kind=collection&id={self.collection['id']}&include_pretrained=false")
+        self.assertIn(PROFILE, source["mag_gate_no_disturbance_profiles"])
+        base = dict(self.params, mode="frozen", features=False, mag_gate="log_linear", mag_gate_training="attitude")
+        for extra, reason in ((dict(mag_gate_training=""), "방법 A, B, C"), (dict(mag_gate="other"), "꼴 1~3"),
+                              (dict(mag_gate_file="gate.pt"), "배율 파일"),
+                              (dict(mag_gate="none"), "자력계 배율을 선택"),
+                              (dict(features=True, **OPTIONS), "이득 배율 0–1"),
+                              *((dict(mode=m), "고정한 Split-KalmanNet") for m in ("joint", "sensor", "raw"))):
+            with self.subTest(extra=extra), self.assertRaises(HTTPError) as caught:
+                self.request("stage9/jobs", dict(base, **extra))
+            with caught.exception as response:
+                self.assertEqual(response.status, 400)
+                self.assertIn(reason, json.load(response)["error"])
+        missing = dict(base)
+        del missing["mag_gate_training"]
+        with self.assertRaises(HTTPError) as caught:
+            self.request("stage9/jobs", missing)
+        with caught.exception as response:
+            self.assertEqual(response.status, 400)
+            self.assertIn("방법 A, B, C", json.load(response)["error"])
+        before = len(self.store.training.list())
+        for endpoint, params in (("jobs", dict(mode="frozen", features=False)), ("groups", dict(methods=["c5"]))):
+            for method in ("frozen", "finetune"):
+                with self.assertRaises(HTTPError) as caught:
+                    self.request("stage9/" + endpoint, dict(self.params, **params, mag_gate="mlp", mag_gate_training=method))
+                with caught.exception as response:
+                    self.assertEqual(response.status, 400)
+                    self.assertIn("2 µT 이상 교란 초가 없어", json.load(response)["error"])
+        self.assertEqual(len(self.store.training.list()), before)
 
     def test_reject_options_without_features(self):
         for option, value in OPTIONS.items():

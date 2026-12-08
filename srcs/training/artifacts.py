@@ -17,6 +17,7 @@ def code_sha256():
     root = Path(__file__).resolve().parents[1]
     paths = [*root.joinpath("training").glob("*.py"), *root.joinpath("filters").glob("*.py")]
     paths += [root / name for name in (
+        "datasets/mag_disturbance.py",
         "sensors/gyro_nn.py", "sensors/mag_nn.py", "sensors/calibration.py",
         "attitude/quaternion.py", "configs/stage3.py", "configs/truth.py",
     )]

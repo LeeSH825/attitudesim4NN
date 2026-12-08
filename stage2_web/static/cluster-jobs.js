@@ -180,8 +180,9 @@
       line(row,"lease", "임대 만료",new Date(a.lease_until * 1000).toLocaleString("ko-KR"));
       line(row,"run-id", "로컬 ID",a.local_id);
       const cause = a.cause || (a.number === j.current_attempt && a.state === "failed" && j.summary?.cause);
+      const failure = a.summary?.error || (a.number === j.current_attempt && a.state === "failed" && j.summary?.error);
       line(row,"progress", "진행률 · 이유",[a.progress == null ? "" : a.progress + "%", a.reason && label(a.reason),
-        cause && window.Stage9Training.errorText(cause)].filter(Boolean).join(" · "));
+        cause && window.Stage9Training.errorText(cause), failure && window.Stage9Training.errorText(failure)].filter(Boolean).join(" · "));
       if (a.result) {
         line(row,"result-location", "결과 위치",a.result.node_id + " · " + a.result.local_id);
         const kinds = {model:"선택 모델", source:"학습 입력", generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적",collection:"데이터셋 묶음"};

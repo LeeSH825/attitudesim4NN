@@ -288,7 +288,7 @@ def _item(value):
                 _require(summary[key] is None or type(summary[key]) in (int, float) and summary[key] >= 0)
         else:
             _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
-                                "window_s", "train_windows", "validation_windows", "profiles"))
+                                "window_s", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles"))
             for key in ("train_windows", "validation_windows"):
                 if key in summary:
                     _integer(summary[key])
@@ -298,6 +298,9 @@ def _item(value):
                 _require(isinstance(summary["profiles"], list))
                 for profile in summary["profiles"]:
                     _text(profile)
+            if "mag_gate_no_disturbance_profiles" in summary:
+                unavailable = summary["mag_gate_no_disturbance_profiles"]
+                _require(isinstance(unavailable, list) and all(p in summary.get("profiles", ()) for p in unavailable))
     return value
 
 

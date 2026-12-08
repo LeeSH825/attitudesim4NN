@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 
 from . import artifacts, db
 from .errors import ClusterError
+from .training_curve import GATE_FILES
 
 
 SCHEMA = """
@@ -113,6 +114,8 @@ def _model(asset_id, root, info, store=None):
             shutil.rmtree(staged, ignore_errors=True)
     from .cache_validation import file_digest
     names = ("config.json", "web_result.json") if origin["web"] else ("config.json",)
+    if (root / GATE_FILES[0]).is_file():
+        names += GATE_FILES
     for name in names:
         if file_digest(root / name) != file_digest(target / name):
             raise ValueError("가져온 모델의 설정 또는 학습 결과 해시가 다릅니다.")
@@ -241,9 +244,11 @@ def _curve_id(runtime, model):
     return next(iter(curves), None)
 
 
-def _curve_digest(data):
-    row = dict(path="curve.json", bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
-    manifest = artifacts.asset_manifest("training_curve", "orbit-studio-training-curve/1", [row])
+def _curve_digest(data, extras=None):
+    files = {"curve.json": data, **(extras or {})}
+    rows = [dict(path=name, bytes=len(content), sha256=hashlib.sha256(content).hexdigest())
+            for name, content in files.items()]
+    manifest = artifacts.asset_manifest("training_curve", "orbit-studio-training-curve/1", rows)
     return hashlib.sha256(manifest).hexdigest()
 
 
@@ -258,21 +263,44 @@ def _import_curve(runtime, model):
     aid = _curve_id(runtime, model)
     if not aid:
         return False
-    if path.exists() and _curve_digest(path.read_bytes()) == aid:
-        return True
-    data = curve_file(runtime, aid)
-    if _curve_digest(data) != aid:
+    config = path.parent / "config.json"
+    gate_sha = None
+    if config.is_file():
+        cfg = json.loads(config.read_bytes())
+        if "mag_gate_file" in cfg:
+            gate_sha = cfg.get("mag_gate_sha256")
+            if cfg["mag_gate_file"] != GATE_FILES[0] or not artifacts.is_digest(gate_sha):
+                raise ClusterError("hash_mismatch", 409)
+    names = GATE_FILES if gate_sha else ()
+    for name in names:
+        if (path.parent / name).resolve() != path.parent / name:
+            raise ClusterError("import_failed", 409)
+    if path.is_file() and all((path.parent / name).is_file() for name in names):
+        existing = {name: (path.parent / name).read_bytes() for name in names}
+        if (_curve_digest(path.read_bytes(), existing) == aid
+                and (not gate_sha or hashlib.sha256(existing[GATE_FILES[0]]).hexdigest() == gate_sha)):
+            return True
+    if gate_sha:
+        files = curve_file(runtime, aid, with_gate=True)
+        if hashlib.sha256(files[GATE_FILES[0]]).hexdigest() != gate_sha:
+            raise ClusterError("hash_mismatch", 409)
+        data = files.pop("curve.json")
+    else:
+        data, files = curve_file(runtime, aid), {}
+    if _curve_digest(data, files) != aid:
         raise ClusterError("hash_mismatch", 409)
     try:
         parse_curve_asset(data)
     except ValueError:
         raise ClusterError("protocol_error", 409) from None
-    staging = path.with_name(".curve-" + uuid4().hex)
-    try:
-        staging.write_bytes(data)
-        staging.replace(path)
-    finally:
-        staging.unlink(missing_ok=True)
+    # Publish curve.json last, after verifying the whole bundle against its manifest.
+    for name, content in {**files, "curve.json": data}.items():
+        staging = path.with_name(".curve-" + uuid4().hex)
+        try:
+            staging.write_bytes(content)
+            staging.replace(path.with_name(name))
+        finally:
+            staging.unlink(missing_ok=True)
     return True
 
 

@@ -47,7 +47,7 @@ window.FilterTrainingGroups = (() => {
       const [data] = await Promise.all([api(root), window.Stage9Training.loadOptionDefaults()]);
       if (v !== visit) return;
       el("saved").replaceChildren(new Option("새 학습", ""), ...data.groups.map(group =>
-        new Option([group.name, window.Stage9Training.sensorStartLabel(group, group.methods?.some(m => m !== "c3")), window.Stage9Training.disturbanceLabel(group.options), statusLabel[group.status], new Date(group.created_at).toLocaleString("ko-KR")]
+        new Option([group.name, window.Stage9Training.sensorStartLabel(group, group.methods?.some(m => m !== "c3")), window.Stage9Training.disturbanceLabel(group.options), window.Stage9Training.gateLabel(group.options), statusLabel[group.status], new Date(group.created_at).toLocaleString("ko-KR")]
           .filter(Boolean).join(" · "), group.id)));
       if (viewing) el("saved").value = id;
       el("saved").disabled = false;
@@ -103,6 +103,8 @@ window.FilterTrainingGroups = (() => {
       <p class="hint" id="ft-uncapped-note" hidden>${uncappedNote}</p>
       <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에는 시드만 적용됩니다.</p>
       <p class="hint">${disturbanceHint} 묶음에서는 연계 기법(C6, C7)에만 적용합니다.</p>
+      <div class="exp-fields">${window.Stage9Training.gateFields()}</div>
+      <p class="hint">자력계 배율은 보정 NN을 고정하는 C4, C5에만 적용합니다.</p>
       <h3>필터 조합</h3>
       <p class="hint">전달 특징·대조군·정규화·전달 방식은 같은 묶음 안의 FiLM 기법(C5, C7) 학습으로 들어가며 공통 센서를 함께 씁니다.</p>
       <div id="ft-feature-rows"></div>
@@ -206,6 +208,9 @@ window.FilterTrainingGroups = (() => {
         else if (key === "start" || values[0] !== (key === "seed" ? defaultSeed : calibrationDefaults[key])) options[key] = values[0];
       }
       const filters = filterCombinations(chosen);
+      const gate = window.Stage9Training.gateState(el("form"), frozen,
+        chosen.includes("c5") && filters.variants.some(v => v.injection === "gain_sigmoid"), info, el("profile").value);
+      Object.assign(options, gate.options);
       if (filters.nondefault) options.filter_variants = filters.variants;
       const uncapped = selected.gyro_nn.includes("legacy_uncapped");
       el("uncapped-note").hidden = !uncapped;
@@ -214,7 +219,7 @@ window.FilterTrainingGroups = (() => {
       el("diagnostic-note").hidden = !filters.variants.some(diagnostic);
       const lossCount = selected.mag_disturbance_loss.length > 1 ? ` × 교란 초 처리 ${selected.mag_disturbance_loss.length}` : "";
       const label = `묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length} × 초기화 ${selected.start.length}${lossCount}`;
-      return {count, error:error || filters.error, options, label:label + " · " + filters.label};
+      return {count, error:error || filters.error || gate.error, options, label:label + " · " + filters.label};
     }
     function update() {
       const chosen = choices(), combos = combination(chosen);
@@ -400,9 +405,9 @@ window.FilterTrainingGroups = (() => {
           const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";
           const label = window.Stage9Training.filmMethod(job.method)
             ? method + " · " + window.Stage9Training.variantLabel(job.request) : method;
-          const condition = [label, window.Stage9Training.sensorStartLabel(job.request, job.method !== "c3"), window.Stage9Training.disturbanceLabel(job.request)].filter(Boolean).join(" · ");
+          const condition = [label, window.Stage9Training.sensorStartLabel(job.request, job.method !== "c3"), window.Stage9Training.disturbanceLabel(job.request), window.Stage9Training.gateLabel(job.request)].filter(Boolean).join(" · ");
           if (job.run_id) curveJobs.push({run_id:job.run_id, status:job.status,
-            label:[label, window.Stage9Training.disturbanceLabel(job.request)].filter(Boolean).join(" · ")});
+            label:[label, window.Stage9Training.disturbanceLabel(job.request), window.Stage9Training.gateLabel(job.request)].filter(Boolean).join(" · ")});
           return `<tr><th scope="row">${esc(condition)}</th><td>${esc(state)}</td>
             <td>${esc(notes.join(" · ") || "—")}</td></tr>`;
         }).join("");

@@ -7,7 +7,7 @@ const { chromium } = require(process.argv[2]);
 async function test(page, mode = "options", staticDir = "../stage2_web/static") {
   const old = {kind:"sensor", id:"saved", profile:"p", checkpoint_sha256:"b".repeat(64), selected_step:1,
     options:{seed:99, gyro_nn:"affine", mag_nn:"direction"}};
-  const source = {kind:"collection", id:"source", label:"묶음", window_s:3600, profiles:["p"],
+  const source = {kind:"collection", id:"source", label:"묶음", window_s:3600, profiles:["p", "clean"], mag_gate_no_disturbance_profiles:["clean"],
     train_windows:8, validation_windows:4, pretrained:[old]};
   const remoteAsset = "d".repeat(64), remoteSource = "collection:asset:" + remoteAsset;
   const methods = ["c2","c3","c4","c5","c6","c7"].map(id => ({id, label:id}));
@@ -80,7 +80,8 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
         aliases:[{origin_node_id:"self", local_id:"source", display_name:"묶음"}]},
       {kind:"collection", asset_id:remoteAsset, bytes:1, usable_for_training:true, replicas:[],
         aliases:[{origin_node_id:"peer", local_id:"peer-source", display_name:"다른 묶음", usable_for_training:true,
-          summary:{profiles:["p"], train_windows:9, validation_windows:4, window_s:3600}}]}]};
+          summary:{profiles:["p", "clean"], mag_gate_no_disturbance_profiles:["clean"],
+            train_windows:9, validation_windows:4, window_s:3600}}]}]};
     else if (url === "/api/cluster/session") data = {csrf:"test"};
     else if (url === "/api/cluster/execution") data = {state:"open", submissions:[], inbox:[]};
     else if (url === "/api/cluster/jobs" && !payload) data = {jobs:[peerJob]};
@@ -234,6 +235,11 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     assert.deepEqual(errors, []); return result;
   }
   assert(await input("evaluate_valid").isChecked());
+  const gate = input("mag_gate"), gateMethod = input("mag_gate_training");
+  assert.deepEqual(await gate.locator("option").allTextContents(), ["없음", "꼴 1 (로그 선형)", "꼴 2 (제곱 선형)", "꼴 3 (작은 NN)"]);
+  assert.equal(await gate.inputValue(), "none");
+  assert(await gate.isDisabled() && await gateMethod.isHidden());
+  assert.match(await form.locator('[data-role="gate-note"]').innerText(), /보정 NN을 고정한 Split-KalmanNet/);
   await input("evaluate_valid").uncheck();
   assert.equal(await input("start").inputValue(), "");
   assert(await form.locator("[type=submit]").isDisabled());
@@ -244,6 +250,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   const failureText = /DLL 초기화 실패.*OSError · 학습 프로세스 종료 코드 1 · 작업 기록 파일 · worker\.log/;
   assert.match(await page.locator('#fw-training [data-role="progress"]').innerText(), failureText);
   assert.match(await page.evaluate(() => Stage9Training.optionLabel({options:{extra_option:"on"}})), /extra_option on/);
+  assert.match(await page.evaluate(() => Stage9Training.optionLabel({}, true)), /자력계 배율 없음/);
   const defaults = {source_kind:"collection", source_id:"source", profile:"p", mode:"joint", start:"raw60", name:"",
     features:true, batch:128, threads:1, cache_mib:1024, pretrain_updates:300, passes:1, rounds:null, warmup:100, validate_every:200};
   assert.deepEqual(singles[0], defaults);
@@ -274,6 +281,16 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.match(await page.locator('#fw-training [name="job"] option:checked').innerText(), /자력계 교란 초 제외/);
   await input("mode").selectOption("frozen");
   assert(await lossOption.isDisabled());
+  await gate.selectOption("log_linear");
+  assert(await gateMethod.isVisible());
+  assert.equal(await gateMethod.inputValue(), "");
+  assert(await form.locator("[type=submit]").isDisabled());
+  await gateMethod.selectOption("frozen");
+  await sendSingle(async dialog => assert.match(await dialog.innerText(), /자력계 배율 꼴 1 · 방법 B/));
+  assert.equal(singles.at(-1).mag_gate, "log_linear");
+  assert.equal(singles.at(-1).mag_gate_training, "frozen");
+  assert.match(await page.locator('#fw-training [name="job"] option:checked').innerText(), /자력계 배율 꼴 1 · 방법 B/);
+  await gate.selectOption("none");
   await sendSingle();
   assert(!("mag_disturbance_loss" in singles.at(-1)));
   await input("mode").selectOption("joint");
@@ -301,6 +318,10 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await checkMagGateHints(form);
   await feature("mag_check").check();
   await input("injection").selectOption("gain_sigmoid");
+  await input("mode").selectOption("frozen");
+  assert(await gate.isDisabled());
+  assert.match(await form.locator('[data-role="gate-note"]').innerText(), /이득 배율 0–1 전달 방식과 함께 쓸 수 없습니다/);
+  await input("mode").selectOption("joint");
   await sendSingle();
   assert.deepEqual(singles.at(-1), {...singles[2], ...magGate});
   const gateLabels = await page.evaluate(options => {
@@ -369,6 +390,12 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await sendSingle(async dialog => assert.match(await dialog.innerText(), /0초 직접 시작.*잔차 CNN \(상한 없음\)/));
   assert.equal(singles.at(-1).start, "direct");
   assert.equal(singles.at(-1).gyro_nn, "legacy_uncapped");
+  await input("profile").selectOption("clean");
+  await gate.selectOption("mlp");
+  assert(await gateMethod.locator("[value=frozen]").isDisabled() && await gateMethod.locator("[value=finetune]").isDisabled());
+  assert(await gateMethod.locator("[value=attitude]").isEnabled());
+  assert.match(await form.locator('[data-role="gate-note"]').innerText(), /2 µT 이상 교란 초/);
+  await input("profile").selectOption("p");
   await input("mode").selectOption("raw");
   assert.equal(await input("start").inputValue(), "direct");
   assert(await form.locator("[type=submit]").isDisabled());
@@ -450,11 +477,28 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.equal(postedGroups.length, 2);
   await page.locator('#ft-methods [value="c4"]').uncheck();
   await page.locator('#ft-methods [value="c5"]').uncheck();
+  const groupGate = page.locator('#ft-form [name=mag_gate]'), groupGateMethod = page.locator('#ft-form [name=mag_gate_training]');
+  assert(await groupGate.isDisabled());
+  assert.match(await page.locator('#ft-form [data-role=gate-note]').innerText(), /보정 NN을 고정한/);
   assert(await start.isDisabled() && await startBox("direct").isChecked());
   assert.match(await page.locator("#ft-plan").innerText(), /센서 고정 Split.*원시 60초/);
   await openGroup();
   await page.locator("#ft-none").click();
   const method = key => page.locator(`#ft-methods [value=${key}]`);
+  await method("c4").check();
+  await method("c5").check();
+  await groupGate.selectOption("square_linear");
+  assert.equal(await groupGateMethod.inputValue(), "");
+  assert(await start.isDisabled());
+  await groupGateMethod.selectOption("finetune");
+  await submitLocal(start, "/api/stage9/groups", async dialog => {
+    const rows = await dialog.locator("ol ol li").allTextContents();
+    assert.equal(rows.filter(row => row.includes("자력계 배율 꼴 2 · 방법 C")).length, 2);
+  });
+  assert.equal(postedGroups.at(-1).mag_gate, "square_linear");
+  assert.equal(postedGroups.at(-1).mag_gate_training, "finetune");
+  await openGroup();
+  await page.locator("#ft-none").click();
   await method("c4").check();
   await method("c5").check();
   const rows = page.locator('#ft-feature-rows [data-role="feature-row"]');
@@ -578,6 +622,11 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await page.locator('#ft-gyro_nn [value="legacy"]').uncheck();
   await page.locator('#ft-gyro_nn [value="legacy_uncapped"]').check();
   await page.locator('#ft-form [name="cluster_target"]').selectOption("peer");
+  await groupGate.selectOption("log_linear");
+  await page.locator("#ft-profile").selectOption("clean");
+  assert(await groupGateMethod.locator("[value=frozen]").isDisabled());
+  await page.locator("#ft-profile").selectOption("p");
+  await groupGateMethod.selectOption("frozen");
   await start.click();
   const dialog = page.locator("dialog[open]");
   await dialog.waitFor();
@@ -586,6 +635,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.match(confirmation, /묶음 · 시드 12/);
   assert.match(confirmation, /묶음 · 시드 13/);
   assert.match(confirmation, /필터 학습 8개/);
+  assert.match(confirmation, /자력계 배율 꼴 1 · 방법 B/);
   assert.match(confirmation, /C2 · 공유 센서 사전학습 · 원시 60초 초기화/);
   assert.match(confirmation, /C5 .*보정값 60초 초기화.*잔차 CNN \(상한 없음\)/);
   for (const name of ["FiLM", "이동", "이득 배율", "어텐션"]) assert(confirmation.includes("전달 " + name));
@@ -601,6 +651,8 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.deepEqual(expanded.at(-1).filter_variants, remoteVariants);
   for (const job of jobs) {
     assert.equal(job.params.source.asset_id, remoteAsset);
+    assert.equal(job.params.mag_gate, "log_linear");
+    assert.equal(job.params.mag_gate_training, "frozen");
     assert.equal(job.params.evaluate_valid, true);
     assert.equal(job.params.start, "calibrated60");
     assert.equal(job.params.gyro_nn, "legacy_uncapped");
@@ -628,6 +680,10 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.match(await detail.locator('[data-help-key="progress"]').innerText(), /이 노드에서 실행할 수 없는 작업 명세입니다\./);
   const attempt = peerJob.attempts[0];
   attempt.reason = "training_failed";
+  peerJob.summary = {error:"이 데이터에는 2 µT 이상 교란 초가 없어 방법 B·C를 쓸 수 없습니다."};
+  await openPeerJob();
+  assert.match(await detail.locator('[data-help-key="progress"]').innerText(), /2 µT 이상 교란 초가 없어/);
+  delete peerJob.summary;
   attempt.cause = "torch_dll_failed";
   attempt.result = {node_id:"peer", local_id:"group", children:[{method:"c5", local_id:"child", status:"failed", error:failedRun.error}]};
   await openPeerJob();
@@ -672,6 +728,12 @@ async function main() {
       await test(page);
       await workbenchStarts(page);
       await experimentStarts(page);
+      const base = path.resolve(__dirname, "../.tmp/base-1208bac/stage2_web/static");
+      if (require("node:fs").existsSync(path.join(base, "stage9-training.js"))) {
+        const current = await test(await browser.newPage(), "off");
+        const reference = await test(await browser.newPage(), "off", base);
+        assert.deepEqual(current, reference);
+      }
     }
   } finally {
     await browser.close();

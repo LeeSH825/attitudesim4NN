@@ -143,6 +143,22 @@ class ExperimentComparisonTest(unittest.TestCase):
         self.assertIsNone(meta["families"][-1]["members"][0]["seed"])
         self.assertFalse(meta["families"][2]["members"][0]["gain_sigmoid"])
 
+    def test_gate_families_group_matching_methods_across_seeds(self):
+        conditions, configs = [], {}
+        for name, method, seed in (("first", "frozen", 11), ("second", "frozen", 13), ("third", "finetune", 11)):
+            options = dict(mag_gate="log_linear", mag_gate_training=method, seed=seed)
+            run = dict(id=name, checkpoint_sha256=name, kind="split", features=False, options=options)
+            conditions.append(dict(id=name, config=dict(stage9_run=name, stage9_sha256=name), stage9=run))
+            configs[name] = dict(options, mag_gate_file="mag_gate_pretrained.pt", mag_gate_source={"best_cycle": seed},
+                                 mag_gate_scales={"s1": seed, "s3": seed}, mag_gate_sha256=name)
+        with patch.object(compare, "_training_config", side_effect=lambda run: configs[run["id"]]):
+            families = compare.seed_families(conditions)["families"]
+        self.assertEqual([[m["condition_id"] for m in f["members"]] for f in families], [["first", "second"], ["third"]])
+        for family in families:
+            for member in family["members"]:
+                self.assertEqual(member["mag_gate"], "log_linear")
+                self.assertFalse(member["gain_sigmoid"])
+
     def test_verified_omitted_seed_and_unavailable_checkpoint_are_distinct(self):
         conditions = [dict(id=i, label="seed 900", config=dict(stage9_run=i, stage9_sha256=i),
                            stage9=dict(id=i, checkpoint_sha256=i, kind="split", features=False, options=options))

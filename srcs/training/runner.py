@@ -134,7 +134,8 @@ def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=12
 def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=None,
           pretrain_updates=None, warmup=None, batch=128, passes=1, threads=1,
           validate_every=200, pretrained=None, on_pretrain_record=None, pretrained_sha256=None, options=None,
-          record_web_options=False, mag_gate=None, mag_gate_file=None, mag_gate_sha256=None):
+          record_web_options=False, mag_gate=None, mag_gate_file=None, mag_gate_sha256=None,
+          pretrain_mag_gate=False):
     """정해진 예산을 모두 실행하고 마지막 모델과 선택된 round·VAL 평균 RMS를 반환한다.
 
     rounds는 전체 일정의 앞부분만 실행할 때 지정한다. pretrained에는 같은 데이터셋과
@@ -143,10 +144,11 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     """
     options = validate_feature_options(options, features=features, joint=joint)
     gate = None
-    if mag_gate is not None or mag_gate_file is not None or mag_gate_sha256 is not None:
+    if mag_gate is not None or mag_gate_file is not None or mag_gate_sha256 is not None or pretrain_mag_gate:
         gate_options = resolve_mag_gate(mag_gate)
         validate_mag_gate(gate_options, sensor_nn=sensor_nn, joint=joint, injection=options["injection"],
-                          mag_gate_file=mag_gate_file, mag_gate_sha256=mag_gate_sha256)
+                          mag_gate_file=mag_gate_file, mag_gate_sha256=mag_gate_sha256,
+                          pretrain_mag_gate=pretrain_mag_gate)
         if gate_options["mag_gate"] != "none":
             gate = gate_options
     changed = nondefault_options(options, features=features)
@@ -183,6 +185,9 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         raise ValueError(f"rounds는 1부터 전체 일정 {total} 사이의 정수여야 합니다.")
     config.update(sensor_nn=sensor_nn, features=features, joint=joint, rounds=rounds, passes=passes,
                   warmup=warmup, validate_every=validate_every)
+    if pretrain_mag_gate:
+        from .mag_gate_pretraining import disturbance_sizes, pretrain_gate
+        gate_sizes = disturbance_sizes(ds)
 
     if pretrained is not None:
         contents = Path(pretrained).read_bytes()
@@ -224,7 +229,13 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         sensor = _prepare_sensor(ds, norm, out, config, on_pretrain_record) if sensor_nn else None
     gate_kwargs = {}
     if gate is not None:
-        if mag_gate_file is None:
+        if pretrain_mag_gate:
+            mag_gate_file, mag_gate_sha256 = pretrain_gate(sensor, ds, out, gate_sizes,
+                                                          form=gate["mag_gate"], seed=options["seed"],
+                                                          start=options["start"], batch=batch)
+            gate_module, gate_source = read_mag_gate(mag_gate_file, gate["mag_gate"], mag_gate_sha256)
+            config["mag_gate_file"] = mag_gate_file.name
+        elif mag_gate_file is None:
             gate_module = MagGate(gate["mag_gate"], seed=options["seed"], scales=mag_gate_scales(
                 sensor, ds, start=options["start"], batch=batch))
         gate_info = dict(form=gate["mag_gate"], training=gate["mag_gate_training"],
@@ -273,6 +284,13 @@ def resume_training(ds, out_dir):
         gate_kwargs = {}
         if "mag_gate" in saved:
             info = saved["mag_gate"]
+            if "mag_gate_file" in config:
+                from .mag_gate_pretraining import PRETRAINED_GATE
+                path = out / PRETRAINED_GATE
+                if config["mag_gate_file"] != path.name or not path.is_file():
+                    raise ValueError("재개할 실행에서 사전학습 배율 파일을 찾을 수 없습니다.")
+                if sha256(path.read_bytes()).hexdigest() != config["mag_gate_sha256"]:
+                    raise ValueError("사전학습 배율 파일의 SHA-256이 실행 기록과 다릅니다.")
             gate_kwargs = dict(mag_gate=gate_from_metadata(info, seed=options["seed"]),
                                mag_gate_training=info["training"])
         gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"],

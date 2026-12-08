@@ -70,13 +70,15 @@ def seed_families(conditions):
     identities = {}
     for condition in conditions:
         run = condition.get("stage9")
-        seed, gain_sigmoid = None, False
+        seed, gain_sigmoid, gate_form = None, False, None
         key = _condition_key(condition)
         identities[condition["id"]] = key
         if run:
             snapshot = run.get("options", {})
             cfg = _training_config(run)
-            recorded = {**snapshot, **{k: v for k, v in (cfg or {}).items() if k in FIELDS}}
+            all_options = {**snapshot, **(cfg or {})}
+            recorded = {k: all_options[k] for k in FIELDS if k in all_options}
+            gate_form = all_options.get("mag_gate")
             opts = resolve_options(recorded, features=run["features"])
             recorded_seed = opts.pop("seed")
             gain_sigmoid = run["kind"] == "split" and opts["injection"] == "gain_sigmoid"
@@ -86,9 +88,15 @@ def seed_families(conditions):
             if cfg is not None:
                 # selected_step is a validation outcome. Runtime cache and resume history are not inputs.
                 ignored = FIELDS.keys() | {"selected_step", "resume_history", "cache_mib", "cache_windows"}
+                if gate_form and (cfg.get("mag_gate_training") == "attitude" or cfg.get("mag_gate_file")):
+                    # 실행에서 계산한 배율의 척도와 선택 결과는 시드에 따라 달라진다.
+                    ignored |= {"mag_gate_scales", "mag_gate_source", "mag_gate_sha256"}
                 train = {k: v for k, v in cfg.items() if k not in ignored}
                 key = fingerprint([_filter_config(condition), run["kind"], train, opts])
-        grouped[key].append(dict(condition_id=condition["id"], seed=seed, gain_sigmoid=gain_sigmoid))
+        member = dict(condition_id=condition["id"], seed=seed, gain_sigmoid=gain_sigmoid)
+        if gate_form and gate_form != "none":
+            member["mag_gate"] = gate_form
+        grouped[key].append(member)
     families, coverage = [], Counter()
     for key, members in grouped.items():
         # Even two identically configured runs of the same seed are independent checkboxes.

@@ -39,6 +39,9 @@ def drive():
 
     def node_data():
         return dict(pretrain=[dict(step=1, validation=.3)], training=[dict(round=1, loss=1)],
+                    mag_gate_pretrain=[dict(cycle=1, train_loss=.5, selection_loss=.6),
+                                       dict(cycle=2, train_loss=.4, selection_loss=.45),
+                                       dict(cycle=3, train_loss=.3, selection_loss=.45)],
                     validation=[dict(round=1, mean_rms_deg=1)], selected_round=1)
 
     def serve(route):
@@ -105,6 +108,7 @@ def drive():
                 const original = drawTrace;
                 window.drawTrace = (canvas, data, lines, clock) => {
                   canvas.dataset.range = JSON.stringify(clock.xRange);
+                  canvas.dataset.selected = String(clock.selectedX);
                   canvas.dataset.cursor = String(clock.cursorTime);
                   canvas.dataset.fill = String(lines.some(l => l.fillTo));
                   return original(canvas, data, lines, clock);
@@ -155,6 +159,10 @@ def drive():
             expect(form.locator(".curve-note")).to_contain_text("가져오지 않았습니다")
             form.get_by_role("button", name="곡선만 가져오기").click()
             expect(form.locator(".curve-note")).to_contain_text("노드에서 가져온 실행에는 없음")
+            gate = charts.filter(has_text="자력계 배율 사전학습")
+            expect(gate.locator(".curve-legend span")).to_have_text(["TRAIN 손실", "선택 VAL 손실", "선택 주기 2"])
+            expect(gate.locator("canvas")).to_have_attribute("data-selected", "2")
+            expect(gate.locator("canvas")).to_have_attribute("data-range", "[1,3]")
             assert backfills == [(dict(kind="training_result", asset_id=asset, curve_only=True), "fixture")]
 
             page.evaluate("() => FilterTrainingGroups.open('group', 'g')")
@@ -167,7 +175,7 @@ def drive():
 
             page.evaluate("() => ClusterResults.open(get('node-result'), 'node', new AbortController().signal)")
             page.get_by_role("button", name="VALID 곡선").click()
-            expect(page.locator("#node-result .curve-panel")).to_have_count(3)
+            expect(page.locator("#node-result .curve-panel")).to_have_count(4)
             expect(page.locator("#node-result .curve-note")).to_contain_text("노드에서 가져온 실행에는 없음")
             assert not errors, errors
         finally:

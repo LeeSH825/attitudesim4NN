@@ -5,7 +5,6 @@ from hashlib import sha256
 from importlib import import_module
 import json
 from pathlib import Path
-import re
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -18,8 +17,10 @@ import torch
 from checks.compare_default_training import compare_values
 from checks.compare_options_fixture import PROFILE, make_dataset
 from srcs.filters.mag_gate import MagGate, read_mag_gate, save_mag_gate
+from srcs.filters.sensor_nn_mekf import run_sensor_nn_mekf
 from srcs.filters.split_filter import run_split
 from srcs.filters.split_gain import load_gain
+from srcs.sensors.calibration import load_sensor
 from srcs.training import runner
 from srcs.training.artifacts import load_checkpoint
 from srcs.training.data import TrainingData, calibrated_acquisition
@@ -116,8 +117,7 @@ class GateTraining(unittest.TestCase):
                 self.assertFalse(MAG_GATE_FIELDS.keys() & checkpoint_options(saved, config=config).keys())
             with self.assertRaisesRegex(ValueError, "배율|mag_gate"):
                 load_gain(plain / "best.pt")
-            with self.assertRaises(ValueError):
-                _models(plain / "best.pt", file_sha(plain / "best.pt"), "split", False, True)
+            _, web_model = _models(plain / "best.pt", file_sha(plain / "best.pt"), "split", False, True)
             selected = load_gain(plain / "best.pt", allow_mag_gate=True)
             expected = models[result["best_round"] - 1]
             compare_values(selected.state_dict(), expected.state_dict(), "선택된 모델")
@@ -129,6 +129,7 @@ class GateTraining(unittest.TestCase):
                 return (torch.from_numpy(out["qhat_wxyz"]),
                         {k: torch.from_numpy(v) for k, v in out["trace"].items()})
             compare_values(infer(expected), infer(selected), "선택된 모델의 추론")
+            compare_values(infer(expected), infer(web_model), "웹에 복원한 배율 모델의 추론")
 
             def stop_after_first(*args, **kw):
                 if args[6] == 1:
@@ -221,34 +222,41 @@ class GateTraining(unittest.TestCase):
     def test_default_training_against_reference(self):
         old = reference_module("srcs.training.runner")
         data = reference_module("srcs.training.data").TrainingData(self.ds.path, PROFILE)
+        old_gain = reference_module("srcs.filters.split_gain").load_gain
+        old_sensor = reference_module("srcs.sensors.calibration").load_sensor
+        old_split = reference_module("srcs.filters.split_filter").run_split
+        old_mekf = reference_module("srcs.filters.sensor_nn_mekf").run_sensor_nn_mekf
         for features in (False, True):
             with self.subTest(features=features), TemporaryDirectory(dir=self.root) as temporary:
                 left, right = (Path(temporary) / name for name in ("old", "current"))
                 options = {"feature_sources": ["mag_check"], "injection": "gain_sigmoid"} if features else {}
                 kwargs = dict(sensor_nn=True, features=features, options=options, threads=1, batch=2,
-                              pretrain_updates=0, rounds=2, validate_every=1)
+                              pretrain_updates=0, rounds=20, passes=4, validate_every=10)
                 previous = old.train(data, left, **kwargs)
                 rng = torch.get_rng_state()
-                current = runner.train(self.ds, right, **kwargs)
+                # 저장소 지문을 같게 한 시험에서 직렬화 형식과 모든 바이트를 대조한다.
+                with patch.object(runner, "code_sha256", return_value=old.code_sha256()):
+                    current = runner.train(self.ds, right, **kwargs)
                 compare_values(rng, torch.get_rng_state(), "난수 상태")
                 compare_values(previous["gain"].state_dict(), current["gain"].state_dict(), "이득 상태")
                 self.assertEqual(sorted(p.name for p in left.iterdir()), sorted(p.name for p in right.iterdir()))
-                masked = []
-                for folder, revision in ((left, old), (right, runner)):
-                    raw = (folder / "config.json").read_bytes()
-                    self.assertEqual(json.loads(raw)["code_sha256"], revision.code_sha256())
-                    data_bytes, count = re.subn(rb'("code_sha256"\s*:\s*")[0-9a-f]{64}(")', rb'\1<sha>\2', raw)
-                    self.assertEqual(count, 1)
-                    masked.append(data_bytes)
-                self.assertEqual(*masked)
-                for name in ("training.jsonl", "validation.jsonl", "pretrain.jsonl"):
-                    self.assertEqual((left / name).read_bytes(), (right / name).read_bytes(), name)
-                for name in (*FILES, "pretrain_selected.pt"):
-                    previous, current = load_checkpoint(left / name), load_checkpoint(right / name)
-                    if "config" in previous:
-                        self.assertEqual(previous["config"].pop("code_sha256"), old.code_sha256())
-                        self.assertEqual(current["config"].pop("code_sha256"), runner.code_sha256())
-                    compare_values(previous, current, name)
+                for name in (*LOGS, *FILES, "pretrain.jsonl", "pretrain_selected.pt"):
+                    self.assertEqual(file_sha(left / name), file_sha(right / name), name)
+                checkpoint = left / "best.pt"
+                previous_gain, current_gain = old_gain(checkpoint), load_gain(checkpoint, allow_mag_gate=True)
+                previous_sensor, current_sensor = old_sensor(checkpoint), load_sensor(checkpoint)
+                for i in self.ds.validation_ids:
+                    window = dict(self.ds.window(i), gyro_t_s=self.ds._gyro_t, mag_t_s=self.ds._mag_t)
+                    before = old_split(window, data.sigmas, previous_gain, previous_sensor, initial="raw60", trace=True)
+                    after = run_split(window, data.sigmas, current_gain, current_sensor, initial="raw60", trace=True)
+                    np.testing.assert_array_equal(before["qhat_wxyz"], after["qhat_wxyz"], strict=True)
+                    self.assertEqual(before["trace"].keys(), after["trace"].keys())
+                    if "gain_factor" in before["trace"]:
+                        np.testing.assert_array_equal(before["trace"]["gain_factor"], after["trace"]["gain_factor"], strict=True)
+                    if not features:
+                        before = old_mekf(window, data.sigmas, previous_sensor, trace=True)
+                        after = run_sensor_nn_mekf(window, data.sigmas, current_sensor, trace=True)
+                        np.testing.assert_array_equal(before["qhat_wxyz"], after["qhat_wxyz"], strict=True)
 
 
 class WorkerOptions(unittest.TestCase):
@@ -292,3 +300,10 @@ class WorkerOptions(unittest.TestCase):
             expected = dict(after.kwargs, mag_gate={"mag_gate": "mlp", "mag_gate_training": "finetune"},
                             mag_gate_file="gate.pt", mag_gate_sha256="gate-digest")
             self.assertEqual(calls(stage9_worker).kwargs, expected)
+            del job["mag_gate_path"], request["mag_gate_sha256"]
+            for method in ("attitude", "frozen", "finetune"):
+                request["mag_gate_training"] = method
+                worker_file.write_text(json.dumps(job), encoding="utf8")
+                passed = calls(stage9_worker).kwargs
+                self.assertEqual(passed["mag_gate"], dict(mag_gate="mlp", mag_gate_training=method))
+                self.assertEqual(passed.get("pretrain_mag_gate", False), method in ("frozen", "finetune"))

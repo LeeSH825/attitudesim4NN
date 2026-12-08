@@ -5,7 +5,7 @@ window.TrainingCurves = (() => {
   const hosts = new WeakMap();
   const finite = Number.isFinite;
   const field = key => row => row[key];
-  const axis = {step:"사전학습 스텝", round:"학습 라운드"};
+  const axis = {step:"사전학습 스텝", round:"학습 라운드", cycle:"배율 학습 주기"};
   const fmt = value => Number(value.toPrecision(4)).toLocaleString("ko-KR", {maximumSignificantDigits:4});
   const endpoint = id => "/api/stage9/runs/" + encodeURIComponent(id) + "/curve";
   const el = (tag, text) => {
@@ -24,6 +24,12 @@ window.TrainingCurves = (() => {
   }
   function panels(curve) {
     const {pretrain = [], training = [], validation = []} = curve;
+    let bestGate;
+    for (const row of curve.mag_gate_pretrain || []) {
+      if (finite(row.cycle) && finite(row.selection_loss) && (!bestGate || row.selection_loss < bestGate.selection_loss)) {
+        bestGate = row;
+      }
+    }
     const pre = [["objective","목적함수"], ["lg","자이로 손실"], ["lm","자기장 손실"], ["validation","검증 값"]]
       .map(([key, label], i) => line(pretrain, "step", field(key), label, colors[i]));
     pre.push(line(pretrain, "step", field("ld"), "자기장 방향 손실 (rad²)", "--curve-direction"));
@@ -60,6 +66,9 @@ window.TrainingCurves = (() => {
     ];
     return [
       {title:"사전학습", x:"step", y:"목적함수·손실", lines:pre, selected:curve.selected_step},
+      ...(curve.mag_gate_pretrain ? [{title:"자력계 배율 사전학습", x:"cycle", y:"교차 엔트로피 손실", selected:bestGate?.cycle,
+        lines:[line(curve.mag_gate_pretrain, "cycle", field("train_loss"), "TRAIN 손실", colors[0]),
+               line(curve.mag_gate_pretrain, "cycle", field("selection_loss"), "선택 VAL 손실", colors[1])]}] : []),
       {title:"Split 학습", x:"round", y:"목적함수", lines:split, selected:curve.selected_round},
       {title:"검증", x:"round", y:"VALID RMS (°)", lines:valid, selected:curve.selected_round}
     ];
@@ -174,7 +183,8 @@ window.TrainingCurves = (() => {
           key.prepend(swatch); legend.append(key);
         }
         if (finite(p.selected)) {
-          const selected = el("span", "선택 " + (p.x === "step" ? "스텝 " : "라운드 ") + p.selected);
+          const unit = {step:"스텝", round:"라운드", cycle:"주기"}[p.x];
+          const selected = el("span", `선택 ${unit} ${p.selected}`);
           const swatch = el("i"); swatch.className = "selected"; selected.prepend(swatch); legend.append(selected);
         }
         const has = p.lines.some(s => s.times.length);

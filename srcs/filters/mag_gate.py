@@ -79,7 +79,7 @@ class MagGate(nn.Module):
     def constants(self):
         return {"alpha": self.alpha.item(), "gamma": self.gamma.item(), "t_max": self.t_max.item()}
 
-    def forward(self, x1, x3):
+    def logits(self, x1, x3):
         if self.form == "square_linear":
             b1, b3 = softplus(self.beta).unbind()
             logit = self.c - b1 * x1.clamp_max(100) - b3 * x3.clamp_max(100)
@@ -90,7 +90,10 @@ class MagGate(nn.Module):
             else:
                 score = self.net(torch.stack((l1, l3), dim=-1)).squeeze(-1)
             logit = 2 + 4 * score
-        return torch.sigmoid(logit)
+        return logit
+
+    def forward(self, x1, x3):
+        return torch.sigmoid(self.logits(x1, x3))
 
 
 def combine_increments(increments):

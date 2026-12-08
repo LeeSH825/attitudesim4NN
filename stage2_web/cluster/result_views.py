@@ -222,6 +222,11 @@ def verified_chunks(stream, row, count=lambda n: None):
 
 def _files(manifest, part):
     names = NAMES["curve"] if part == "curve_file" else NAMES.get(part)
+    if part == "curve_bundle":
+        from .training_curve import GATE_FILES
+        names = ("curve.json", *GATE_FILES)
+        if {r["path"] for r in manifest["files"]} != set(names):
+            raise ClusterError("protocol_error", 502)
     if part == "model":
         names = ("pretrain_selected.pt" if manifest["schema"] == "stage9-sensor/1" else "best.pt",)
     mapping = {r["path"]: (i, r) for i, r in enumerate(manifest["files"])}
@@ -285,7 +290,7 @@ def _read_part(handler, runtime, part, asset, manifest, item, root, identity, jo
                     started = True
                     for block in blocks:
                         handler.wfile.write(block)
-                elif part == "curve_file":
+                elif part in ("curve_file", "curve_bundle"):
                     chunks[row["path"]] = b"".join(blocks)
                 elif part == "curve":
                     from ..training_curves import display_curve, parse_curve_asset
@@ -310,6 +315,8 @@ def _read_part(handler, runtime, part, asset, manifest, item, root, identity, jo
         return None
     if part == "curve_file":
         return chunks["curve.json"]
+    if part == "curve_bundle":
+        return chunks
     if part == "settings":
         return public(dict(request=chunks["request.json"], configuration=chunks["configuration.json"],
                            configuration_source="configuration.json"))
@@ -365,12 +372,12 @@ def _remote_part(handler, runtime, identity, job_id, asset, part):
     raise ClusterError("result_unavailable", 409, supply_reason=reason, last_confirmed_at=last_confirmed)
 
 
-def curve_file(runtime, asset_id):
+def curve_file(runtime, asset_id, *, with_gate=False):
     """Fetch the original curve bytes with a result-view grant and full manifest verification."""
     identity = _identity(runtime)
     with runtime.agent.receiving_view():
         return _remote_part(None, runtime, identity, None, dict(asset_id=asset_id, reason=None,
-                            last_confirmed_at=None), "curve_file")
+                            last_confirmed_at=None), "curve_bundle" if with_gate else "curve_file")
 
 
 def handle(handler, runtime, route):

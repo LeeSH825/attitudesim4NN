@@ -15,6 +15,7 @@ from srcs.configs.paths import current_layout
 from srcs.training.options import WEB_RECORDED, checkpoint_options, diagnostic_reason, nondefault_options
 
 from .filter_data import local_datasets
+from .mag_gate_options import mag_gate_label
 
 
 def runs_root():
@@ -168,6 +169,12 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
     digest = sha256(data).hexdigest()
     saved = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
     options = checkpoint_options(saved, config=cfg)
+    gate_options = {}
+    if "mag_gate" in saved:
+        info = saved["mag_gate"]
+        gate_options = dict(mag_gate=info["form"], mag_gate_training=info["training"])
+        if any(cfg.get(key) != value for key, value in gate_options.items()):
+            raise ValueError("학습 설정과 체크포인트의 자력계 배율 꼴 또는 방법이 다릅니다.")
     kind = "split" if filename == "best.pt" else "sensor"
     if kind == "split":
         sensor_nn, features, joint = (cfg[k] for k in ("sensor_nn", "features", "joint"))
@@ -185,6 +192,8 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         label = f"Split · {mode}"
         if features:
             label += " · " + INJECTION_LABELS[options["injection"]]
+        if gate_options:
+            label += " · " + mag_gate_label(gate_options)
     else:
         if (saved.get("kind") != "stage9_pretrained_sensor" or not isinstance(saved["sensor"], dict)
                 or saved["config"]["dataset"] != cfg["dataset"]):
@@ -204,7 +213,7 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         best_round=best_round, checkpoint_sha256=digest, manifest_sha256=cfg["dataset"]["manifest_sha256"],
         split_sha256=cfg["dataset"]["split_sha256"], training_source=cfg.get("training_source"),
         verified_folder=None if folder == runs_root() / identifier else folder,
-        options=nondefault_options(options, features=features, keep=cfg.keys() & WEB_RECORDED),
+        options=nondefault_options(options, features=features, keep=cfg.keys() & WEB_RECORDED) | gate_options,
     )
 
 
@@ -274,7 +283,7 @@ def stage9_models(run, *, allow_diagnostic=False):
 @lru_cache(maxsize=12)
 def _models(path, digest, kind, features, sensor_nn, allow_diagnostic=False):
     import torch
-    from srcs.filters.split_gain import build_gain
+    from srcs.filters.split_gain import build_gain, load_gain
     from srcs.sensors.calibration import build_sensor
 
     data = path.read_bytes()
@@ -289,9 +298,12 @@ def _models(path, digest, kind, features, sensor_nn, allow_diagnostic=False):
     try:
         gain = sensor = None
         if kind == "split":
-            gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"],
-                              seed=options["seed"], options=options)
-            gain.load_state_dict(saved["gain"], strict=True)
+            if "mag_gate" in saved:
+                gain = load_gain(BytesIO(data), allow_mag_gate=True, allow_diagnostic=allow_diagnostic)
+            else:
+                gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"],
+                                  seed=options["seed"], options=options)
+                gain.load_state_dict(saved["gain"], strict=True)
             gain.eval().requires_grad_(False)
         if sensor_nn:
             # 만들어 둔 모듈의 초기 가중치는 저장된 버퍼·파라미터로 전부 교체한다.

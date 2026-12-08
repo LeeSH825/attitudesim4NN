@@ -49,6 +49,65 @@ def local_batch(node, request):
 
 
 class DisturbanceNodeTests(unittest.TestCase):
+    def test_mag_gate_pretraining(self):
+        safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
+        with preview(empty=True) as pair, ExitStack() as stack:
+            origin = pair.nodes[1]
+            target = pair.add(stack, 2)
+            network = origin.ok("network", dict(LOOPBACK, name="배율 시험", label="제출 PC"))
+            entry = target.ok("join", dict(label="학습 PC", endpoint=network["endpoint"],
+                              invite_code=origin.invite()["invite_code"], ca_fingerprint=network["ca_fingerprint"]))
+            origin.ok("approve", dict(enrollment_id=entry["enrollment_id"], permissions=["read", "execute", "serve"]))
+            node_id = wait_for("학습 PC 등록", lambda: target.ok("status").get("node_id"), 45)
+            for node in (origin, target):
+                node.ok("provider", LOOPBACK)
+            wait_for("학습 PC 연결", lambda: any(n["node_id"] == node_id and n["state"] == "online"
+                     for n in origin.ok("nodes")["nodes"]), 60)
+            base = generation_payload()
+            base["stage3"]["disturbances"] = dict(
+                version=1, init_window="allow",
+                manual=[dict(kind="bias_step", sensor="mag", profile="*", unit="uT", axis="y",
+                             magnitude=3, start_s=69, duration_s=None)])
+            request = dict(name="배율 학습 자료", base_config=base, duration_s=80, window_s=80, count=2,
+                           replicas=1, spacing_s=86400, ratios={"TRAIN": 50, "VALID": 50, "TEST": 0}, sensor_seed=173)
+            collection = local_batch(origin, request)["collection_id"]
+            origin.ok("shares", {"selected": [dict(scope="collection", local_id=collection)]})
+            origin.ok("rescan", {})
+            source = wait_for("묶음 광고", lambda: next((a["asset_id"] for a in origin.ok("catalog?kind=collection")["assets"]
+                              if any(alias["local_id"] == collection for alias in a["aliases"])), None), 90)
+            gate = dict(mag_gate="log_linear", mag_gate_training="frozen")
+            job = submit(origin, node_id, "train_single", dict(BUDGET, **gate, name="배율 방법 B", features=False,
+                         source=dict(kind="collection", asset_id=source), profile=PROFILE, mode="frozen"))
+            self.assertEqual(job["result"]["node_id"], node_id)
+            for key, value in gate.items():
+                self.assertEqual(job["spec"]["params"]["training"][key], value)
+            model = job["result"]["run"]["result_asset_id"]
+            body = dict(kind="training_result", asset_id=model)
+
+            def imported():
+                status, result = origin.raw("import", body, timeout=90)
+                self.assertTrue(200 <= status < 300, result)
+                self.assertNotEqual(result["state"], "failed", result)
+                return result if result["state"] == "imported" else None
+
+            run_id = wait_for("배율 학습 결과 받기", imported, 180)["local_id"]
+            run = origin.state / "runs" / run_id
+            config = read(run / "config.json")
+            gate_file = run / "mag_gate_pretrained.pt"
+            curve_file = run / "mag_gate_pretrain.jsonl"
+            self.assertEqual(sha256_file(gate_file), config["mag_gate_sha256"])
+            rows = [json.loads(line) for line in curve_file.read_bytes().splitlines()]
+            self.assertEqual(len(rows), config["mag_gate_source"]["cycles"])
+            self.assertEqual(min(row["selection_loss"] for row in rows), config["mag_gate_source"]["selection_loss"])
+            expected = {p: p.read_bytes() for p in (gate_file, curve_file, run / "curve.json")}
+            for path in expected:
+                path.unlink()
+            status, repaired = origin.raw("import", dict(body, curve_only=True), timeout=90)
+            self.assertEqual(status, 200, repaired)
+            self.assertTrue(repaired["curve_available"])
+            for path, content in expected.items():
+                self.assertEqual(path.read_bytes(), content, path.name)
+
     def check_dataset(self, remote, cached, local, seed):
         manifest = read(cached / "manifest.json")
         summary = manifest["disturbances"]

@@ -11,6 +11,7 @@ import zipfile
 
 from .artifacts import read_provenance, validate_path
 from . import disturbance_files
+from .training_curve import GATE_FILES
 
 
 MAX_FILES = 200_000
@@ -71,6 +72,8 @@ def model_origin(manifest, origin):
     expected = {"config.json", selected}
     if web:
         expected.add("web_result.json")
+    if selected == "best.pt" and GATE_FILES[0] in files:
+        expected.update(GATE_FILES)
     if files.keys() != expected:
         raise CacheValidationError("protocol_error")
     return dict(node_id=nid, run_id=run_id, web=web, marker=web, sha256=files[selected]["sha256"])
@@ -346,6 +349,14 @@ def verify_tree(root, manifest, lease):
         elif manifest["kind"] == "training_result" and not deps:
             selected = "pretrain_selected.pt" if manifest["schema"] == "stage9-sensor/1" else "best.pt"
             expected = {"config.json", selected}
+            if "config.json" not in hashes:
+                raise CacheValidationError("protocol_error")
+            cfg = json.loads((root / "config.json").read_bytes())
+            if "mag_gate_file" in cfg:
+                if (selected != "best.pt" or cfg["mag_gate_file"] != GATE_FILES[0]
+                        or cfg.get("mag_gate_sha256") != hashes.get(GATE_FILES[0])):
+                    raise CacheValidationError("hash_mismatch")
+                expected.update(GATE_FILES)
             if set(hashes) not in (expected, expected | {"web_result.json"}):
                 raise CacheValidationError("protocol_error")
             for name in hashes:

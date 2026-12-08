@@ -217,7 +217,7 @@
       draw(); readCursor();
     }
     async function gains(group, mainTask) {
-      group = group.filter(m => m.gain_sigmoid);
+      group = group.filter(m => m.gain_sigmoid || m.mag_gate);
       const key = JSON.stringify([current.key, ...group.map(m => m.condition_id)]);
       if (key === gainKey) return;
       gainKey = key;

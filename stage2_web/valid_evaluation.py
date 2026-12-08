@@ -371,7 +371,8 @@ def evaluate_job(job):
     saved = torch.load(BytesIO(payload), map_location="cpu", weights_only=True)
     options = checkpoint_options(saved, config=config)
     method = _method(config)
-    gain = None if method == "sensor" else load_gain(BytesIO(payload), allow_diagnostic=bool(diagnostic_reason(options)))
+    gain = None if method == "sensor" else load_gain(BytesIO(payload), allow_mag_gate=True,
+                                                     allow_diagnostic=bool(diagnostic_reason(options)))
     sensor = None if method.startswith("raw") else load_sensor(BytesIO(payload))
     norm = None if sensor is None else saved["norm"]
     source = settings["source"]
@@ -395,7 +396,11 @@ def evaluate_job(job):
     stats = _measure(ds, ids, rows, gain=gain, sensor=sensor, norm=norm, folder=folder, compact=True,
                      mekf_processes=pool_size, member_roots=roots, progress=progress, start=options["start"])
     files = ["attitude.npz"] + (["sensor.npz"] if sensor is not None else [])
-    result = dict(state="complete", profile=profile, method=method, options=options_for_record(options, config=config),
+    recorded_options = options_for_record(options, config=config)
+    if "mag_gate" in saved:
+        info = saved["mag_gate"]
+        recorded_options.update(mag_gate=info["form"], mag_gate_training=info["training"])
+    result = dict(state="complete", profile=profile, method=method, options=recorded_options,
                   checkpoint_sha256=digest, fingerprint=source["fingerprint"], source_kind=source["kind"],
                   manifest_sha256=ds.manifest_sha256, split_sha256=ds.split_sha256, window_ids=ids,
                   dataset_ids=[rows[i]["dataset_id"] for i in ids], epochs=[rows[i]["epoch_utc"] for i in ids],

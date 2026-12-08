@@ -17,7 +17,8 @@ BASE_COMMITS = ("6f1b968956b153223d6b445e9d7b98bdbc7e91bd", "03731505d395341f4ad
                 "ee8906c5edf0e081a3f668bb440de070b0f14642", "ca685e6b9c317a83474ff25d4e8cea3e3ff0f9a5",
                 "584ecf26849dc7e180aa452a839fcd43e4e69ce9", "9ac2fff85c141d617f66dca1a385c5a2d9c3060d",
                 "0e1f2d808be2b9ef95d880b0bf28b826126984ca", "274c1764ef61ff0ab989aacc0ddd010c9c4b8456",
-                "166a9d90d01e81143a8cf57dd8309a1eb881a76f", "d21b47d8ccf76872853aa9d974cfb250d948844a")
+                "166a9d90d01e81143a8cf57dd8309a1eb881a76f", "d21b47d8ccf76872853aa9d974cfb250d948844a",
+                "1208baca281e2bd5a71e752ed0aba007c15071fb")
 BATCH_BASE = "584ecf26849dc7e180aa452a839fcd43e4e69ce9"
 BATCH_TESTS = "checks.test_batch_history checks.test_batch_delete checks.test_batch_web checks.test_batch_scale_history"
 TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote "
@@ -25,6 +26,7 @@ TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped ch
                            "checks.test_split_context checks.test_split_context_training checks.test_split_context_web "
                            "checks.test_split_injection checks.test_injection_training checks.test_web_training_options "
                            "checks.test_mag_gate checks.test_mag_disturbance_loss checks.test_mag_gate_web",
+                           "checks.test_mag_gate_inputs checks.test_mag_gate_input_training checks.test_mag_gate_pretraining",
                            "checks.test_compare_options_eval checks.test_compare_options_smoke checks.test_injection_tools")
 
 

@@ -2,6 +2,8 @@
 import json
 import math
 
+GATE_FILES = ("mag_gate_pretrained.pt", "mag_gate_pretrain.jsonl")
+
 
 def _numbers(row, fields):
     return {key: row[key] for key in fields if type(row.get(key)) in (float, int) and math.isfinite(row[key])}
@@ -9,6 +11,11 @@ def _numbers(row, fields):
 
 def curve_bytes(directory, history, exists):
     curve = _numbers(history, ("selected_step", "selected_round"))
+    gate_log = directory / GATE_FILES[1]
+    if exists(gate_log):
+        with gate_log.open("rb") as stream:
+            curve["mag_gate_pretrain"] = [_numbers(json.loads(line), ("cycle", "train_loss", "selection_loss"))
+                                          for line in stream]
     for series in ("pretrain", "training", "validation"):
         points = curve[series] = []
         path = directory / (series + ".jsonl")

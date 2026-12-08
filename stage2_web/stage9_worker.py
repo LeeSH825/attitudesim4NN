@@ -45,6 +45,9 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
             common["mag_gate"] = {k: request[k] for k in ("mag_gate", "mag_gate_training") if k in request}
             common["mag_gate_file"] = job.get("mag_gate_path")
             common["mag_gate_sha256"] = request.get("mag_gate_sha256")
+            if (request.get("mag_gate") and request.get("mag_gate_training") in ("frozen", "finetune")
+                    and "mag_gate_path" not in job and "mag_gate_sha256" not in request):
+                common["pretrain_mag_gate"] = True
         stats = train(ds, dest, sensor_nn=request["mode"] != "raw", features=request["features"],
                       joint=request["mode"] == "joint", pretrained=job.get("pretrained_path"),
                       pretrained_sha256=request.get("pretrained_sha256"),

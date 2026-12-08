@@ -35,6 +35,38 @@ window.Stage9Training = (() => {
   const calibrationDefaults = {gyro_nn:"legacy", mag_nn:"legacy", mag_disturbance_loss:"include"};
   const disturbanceHint = "연계 학습에서 보정 NN을 갱신할 때 자력계 교란이 들어간 초를 자력계·자세 손실에서 뺍니다. 이득망 학습에는 모든 초를 씁니다. 데이터 생성에서 센서 교란을 기록한 경우에만 효과가 있습니다.";
   const disturbanceLabel = options => options?.mag_disturbance_loss === "exclude" ? "자력계 교란 초 제외" : "";
+  const gateForms = {none:"없음", log_linear:"꼴 1 (로그 선형)", square_linear:"꼴 2 (제곱 선형)", mlp:"꼴 3 (작은 NN)"};
+  const gateMethods = {attitude:"A · 자세 오차로 이득 NN과 함께 학습", frozen:"B · 교란 기록으로 먼저 학습한 뒤 고정",
+    finetune:"C · B의 결과에서 시작해 자세 오차로 함께 학습"};
+  function gateLabel(options = {}) {
+    if (!options?.mag_gate || options.mag_gate === "none") return "";
+    return "자력계 배율 " + gateForms[options.mag_gate].split(" (")[0] + " · 방법 " + gateMethods[options.mag_gate_training][0];
+  }
+  function gateFields() {
+    const choices = values => Object.entries(values).map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
+    return select("mag_gate", "자력계 배율 (크기·변화 검사)", choices(gateForms)) +
+      select("mag_gate_training", "배율 학습 방법", '<option value="">방법을 선택하세요.</option>' + choices(gateMethods)) +
+      '<p class="hint" data-role="gate-note" role="status"></p>';
+  }
+  function gateState(form, frozen, sigmoid, info, profile) {
+    const gate = form.elements.mag_gate, method = form.elements.mag_gate_training;
+    const reason = !frozen ? "보정 NN을 고정한 Split-KalmanNet에서만 고를 수 있습니다." :
+      sigmoid ? "자력계 배율은 이득 배율 0–1 전달 방식과 함께 쓸 수 없습니다." : "";
+    gate.disabled = Boolean(reason);
+    if (reason) gate.value = "none";
+    const selected = gate.value !== "none";
+    const noDisturbance = info?.mag_gate_no_disturbance_profiles?.includes(profile);
+    for (const option of method.options) option.disabled = Boolean(noDisturbance && ["frozen", "finetune"].includes(option.value));
+    if (!selected || method.selectedOptions[0]?.disabled) method.value = "";
+    method.closest("label").hidden = !selected;
+    method.disabled = !selected;
+    method.required = selected;
+    const error = selected && !method.value ? "배율 학습 방법 A, B, C 중 하나를 선택하세요." : "";
+    const note = form.querySelector('[data-role="gate-note"]');
+    note.textContent = [reason, selected && noDisturbance && "이 데이터에는 2 µT 이상 교란 초가 없어 방법 B·C를 쓸 수 없습니다.", error].filter(Boolean).join(" ");
+    note.hidden = !note.textContent;
+    return {error, options:selected && method.value ? {mag_gate:gate.value, mag_gate_training:method.value} : {}};
+  }
   const startChoices = {raw60:"원시 60초 초기화 (기존 방식)", calibrated60:"보정값 60초 초기화", direct:"0초 직접 시작"};
   const startLabel = (value = "raw60") => startChoices[value] || value;
   function startWarning(run, initial) {
@@ -122,7 +154,8 @@ window.Stage9Training = (() => {
       const frozen = row.method ? ["c4", "c5"].includes(row.method) : settings.mode === "frozen";
       const joint = row.method ? ["c6", "c7"].includes(row.method) : settings.mode === "joint";
       const actual = {start:row.start ?? (frozen ? settings.start : "raw60"), gyro_nn:row.gyro_nn ?? settings.gyro_nn};
-      return [method, joint && disturbanceLabel(settings), label, sensorStartLabel(actual, row.method !== "c3" && settings.mode !== "raw")].filter(Boolean).join(" · ");
+      return [method, joint && disturbanceLabel(settings), label, frozen && gateLabel(settings),
+        sensorStartLabel(actual, row.method !== "c3" && settings.mode !== "raw")].filter(Boolean).join(" · ");
     });
   }
   const filterCounts = (methods, variants = [{}]) => Object.fromEntries(methods.filter(m => m !== "c2")
@@ -159,8 +192,10 @@ window.Stage9Training = (() => {
       const features = variantLabel(options, defaults);
       if (features) parts.push(features);
     }
+    const gate = gateLabel(options);
+    if (gate || defaults) parts.push(gate || "자력계 배율 없음");
     for (const key of new Set([...Object.keys(optionDefaults), ...Object.keys(record.options || {})])) {
-      if (key === "start" || key === "seed" || Object.hasOwn(calibration, key) || Object.hasOwn(featureDefaults, key) ||
+      if (["start", "seed", "mag_gate", "mag_gate_training"].includes(key) || Object.hasOwn(calibration, key) || Object.hasOwn(featureDefaults, key) ||
           (!sensor && !Object.hasOwn(options, key))) continue;
       const value = Object.hasOwn(options, key) ? options[key] : optionDefaults[key];
       if (defaults || JSON.stringify(value) !== JSON.stringify(optionDefaults[key])) {
@@ -178,7 +213,7 @@ window.Stage9Training = (() => {
       if (options.injection !== "gain_sigmoid") name += " · FiLM";
       else if (!withOptions) name += " · " + featureSettings.injection.choices.gain_sigmoid[0];
     }
-    if (!withOptions) return diagnostic(options) ? name + " · 진단용" : name;
+    if (!withOptions) return [name, gateLabel(options), diagnostic(options) && "진단용"].filter(Boolean).join(" · ");
     return [name, optionLabel(run, false, run.kind === "sensor" || run.sensor_nn)].filter(Boolean).join(" · ");
   }
   function evaluationText(record, node) {
@@ -201,7 +236,8 @@ window.Stage9Training = (() => {
   function jobLabel(job) {
     const variant = !job.method && job.request?.features ? variantLabel(job.request, false) : "";
     const state = ["queued","running"].includes(job.evaluation?.state) ? evaluationText(job) : names[job.status] || job.status;
-    return [job.name, !job.method && disturbanceLabel(job.request), variant, sensorStartLabel(job.request, job.request?.mode !== "raw"), state].filter(Boolean).join(" · ");
+    return [job.name, !job.method && disturbanceLabel(job.request), variant, !job.method && gateLabel(job.request),
+      sensorStartLabel(job.request, job.request?.mode !== "raw"), state].filter(Boolean).join(" · ");
   }
 
   function unmount(host) { instances.get(host)?.(); instances.delete(host); }
@@ -225,6 +261,7 @@ window.Stage9Training = (() => {
               `<option value="${value}">${label}</option>`).join("")}</select><small id="${host.id}-start-note">${startNote}</small>`)}
           ${select("features","센서 특징 전달",'<option value="on">FiLM 켬</option><option value="off">FiLM 끔</option>')}
           ${select("pretrained","사전학습 센서")}
+          ${gateFields()}
           ${Object.entries(calibration).map(([key, spec]) => select(key, spec.label,
             Object.entries(spec.choices).map(([value, label]) => `<option value="${value}">${label}</option>`).join(""))).join("")}
           ${num("seed","난수 시드",defaultSeed,0)}
@@ -307,6 +344,7 @@ window.Stage9Training = (() => {
         input(key).disabled = !sensor || reuse;
       }
       const film = both && input("features").value === "on", variant = selectedVariant();
+      const gate = gateState(form, mode === "frozen", film && variant.injection === "gain_sigmoid", info, input("profile").value);
       role("disturbance-hint").hidden = mode !== "joint";
       role("feature-settings").disabled = !film;
       role("feature-settings").hidden = !film;
@@ -338,7 +376,7 @@ window.Stage9Training = (() => {
       const seedOK = validSeed(input("seed").valueAsNumber);
       role("seed-note").hidden = seedOK;
       submit.disabled = sending || !info || !info.profiles.includes(input("profile").value) ||
-        !input("start").value || invalidStart || Boolean(invalid) || !seedOK || Boolean(featureError) ||
+        !input("start").value || invalidStart || Boolean(invalid) || !seedOK || Boolean(featureError) || Boolean(gate.error) ||
         (reuse && input("pretrained").value === "unavailable");
     }
     function unavailable(control, label) {
@@ -504,6 +542,7 @@ window.Stage9Training = (() => {
       const payload = {source_kind:info.kind, source_id:info.id, profile:v("profile"), mode:v("mode"), start:v("start"), name:v("name"),
         features:!input("features").disabled && v("features") === "on", batch:n("batch"), threads:n("threads"), cache_mib:n("cache_mib")};
       if (payload.features) Object.assign(payload, selectedVariant());
+      if (v("mag_gate") !== "none") Object.assign(payload, {mag_gate:v("mag_gate"), mag_gate_training:v("mag_gate_training")});
       if (n("seed") !== defaultSeed) payload.seed = n("seed");
       if (payload.mode !== "raw") for (const [key, spec] of Object.entries(calibration)) {
         if ((!spec.jointOnly || payload.mode === "joint") && v(key) !== calibrationDefaults[key]) payload[key] = v(key);
@@ -544,5 +583,6 @@ window.Stage9Training = (() => {
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
     trainingRowLabels, startChoices, startLabel, startWarning, sensorStartLabel, startNote, uncappedNote, evaluationText, errorText,
-    checked, diagnostic, diagnosticNote, affineNote, magGateHints, calibrationDefaults, disturbanceHint, disturbanceLabel};
+    checked, diagnostic, diagnosticNote, affineNote, magGateHints, calibrationDefaults, disturbanceHint, disturbanceLabel,
+    gateLabel, gateFields, gateState};
 })();

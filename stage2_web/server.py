@@ -617,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("include_pretrained에는 true 또는 false를 지정하세요.")
             if set(params) != {"kind", "id"} or any(len(v) != 1 for v in params.values()):
                 raise ValueError("학습할 데이터셋 또는 묶음 버전을 선택하세요.")
-            with training_source(self.store, params["kind"][0], params["id"][0]) as (source, _, _):
+            with training_source(self.store, params["kind"][0], params["id"][0], gate_metadata=True) as (source, _, _):
                 if include == ["false"]:
                     return self._json(200, source)
                 candidates = filter_options()["stage9_runs"]

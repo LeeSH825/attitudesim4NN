@@ -22,6 +22,7 @@ from srcs.training.options import (
 )
 
 from .collections import CollectionConflictError
+from .mag_gate_options import mag_gate_label, web_mag_gate
 from .runs import IDENTIFIER, PROJECT, inventory_changed, read_json, write_json
 from .stage9_sources import training_source
 from .training_readiness import IMPORT_CAUSES, TrainingReadiness
@@ -151,10 +152,14 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
     if "filter_variants" in payload:
         raise ValueError("단일 학습의 필터 옵션은 요청에 직접 지정하세요.")
     options = _web_options(option_fields(payload, keep_start=True), features=features, mode=mode)
+    gate = web_mag_gate(payload, frozen=mode == "frozen", sigmoid=options.get("injection") == "gain_sigmoid")
+    if gate.get("mag_gate_training") in ("frozen", "finetune") and profile in source.get("mag_gate_no_disturbance_profiles", ()):
+        from srcs.datasets.mag_disturbance import validate_gate_classes
+        validate_gate_classes(False, False)
     params = dict(name=name.strip() or f"{source['label']} · {profile}", mode=mode, profile=profile,
                   features=features, source_kind=source["kind"], source_id=source["id"],
                   batch=_integer(payload, "batch", 1), threads=_integer(payload, "threads", 1),
-                  cache_mib=_integer(payload, "cache_mib", 0), **options)
+                  cache_mib=_integer(payload, "cache_mib", 0), **options, **gate)
     if _evaluate_valid(payload):
         params["evaluate_valid"] = True
     if options.get("feature_control") == "batch_roll":
@@ -227,6 +232,18 @@ def _option_lists(payload):
     return {key for key in SENSOR_FIELDS if isinstance(payload.get(key), list)}
 
 
+def _group_gate(payload, methods, variants):
+    return web_mag_gate(payload, frozen=bool({"c4", "c5"}.intersection(methods)),
+                        sigmoid="c5" in methods and any(v.get("injection") == "gain_sigmoid" for v in variants))
+
+
+def _source_for_submission(store, payload):
+    kwargs = {}
+    if payload.get("mag_gate_training") in ("frozen", "finetune") and isinstance(payload.get("profile"), str):
+        kwargs["gate_profile"] = payload["profile"]
+    return training_source(store, payload.get("source_kind"), payload.get("source_id"), **kwargs)
+
+
 def expand_group_payload(payload):
     """옵션 표 순서대로 하나의 요청을 단일 조합 요청들로 펼친다."""
     if not _evaluate_valid(payload) and "evaluate_valid" in payload:
@@ -242,6 +259,9 @@ def expand_group_payload(payload):
         elif len(values) == 1:
             payload = dict(payload, mag_disturbance_loss=values[0])
     variants = group_filter_variants(payload, methods)
+    gate = _group_gate(payload, methods, variants)
+    if "mag_gate" in payload and not gate:
+        payload = {k: v for k, v in payload.items() if k != "mag_gate"}
     if "filter_variants" in payload:
         payload = {k: v for k, v in payload.items() if k != "filter_variants"}
         if variants != [{}]:
@@ -325,6 +345,7 @@ def _group_name(name, source, payload):
 def _group_plan(payload, source):
     methods = _group_methods(payload)
     variants = group_filter_variants(payload, methods)
+    gate = _group_gate(payload, methods, variants)
     options = nondefault_options(option_fields(payload, keep_start=True), keep=WEB_RECORDED if "start" in payload else ())
     if not {"c6", "c7"}.intersection(methods):
         options.pop("mag_disturbance_loss", None)
@@ -337,7 +358,7 @@ def _group_plan(payload, source):
     if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
         raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")
     jobs, parent = [], None
-    common = {k: v for k, v in payload.items() if k not in FIELDS and k != "filter_variants"}
+    common = {k: v for k, v in payload.items() if k not in FIELDS and k not in ("filter_variants", "mag_gate", "mag_gate_training")}
     for method in GROUP_METHODS:
         tag, mode, label = method["id"], method["mode"], method["label"]
         shared_sensor = tag == "c2" and any(m != "c3" for m in methods)
@@ -348,12 +369,16 @@ def _group_plan(payload, source):
             applied.pop("mag_disturbance_loss", None)
         if "start" in options and mode != "frozen":
             applied["start"] = "raw60"
+        if mode == "frozen":
+            applied.update(gate)
         for variant in variants if method["features"] else [{}]:
             suffix = f" · {label}"
             if applied.get("mag_disturbance_loss") == "exclude":
                 suffix += " · 자력계 교란 초 제외"
             if variant:
                 suffix += " · " + _variant_label(variant)
+            if mode == "frozen" and gate:
+                suffix += " · " + mag_gate_label(gate)
             child_name = (name[:max(0, 100 - len(suffix))] + suffix)[:100]
             params = _settings({**common, **applied, **variant, "mode": mode, "features": method["features"],
                                 "name": child_name}, source, auto_warmup=True)
@@ -363,6 +388,7 @@ def _group_plan(payload, source):
             jobs.append(job)
             if shared_sensor:
                 parent = job["id"]
+    options.update(gate)
     identity = [name, source, methods, [job["request"] for job in jobs]]
     if options:
         identity.append(options)
@@ -658,7 +684,7 @@ class TrainingJobs:
         if multiple and cluster is not None:
             raise ValueError("원격 학습 요청 하나에는 조합 하나만 지정하세요.")
         entries = expand_group_payload(payload)
-        with training_source(self.store, payload.get("source_kind"), payload.get("source_id")) as (source, _, _):
+        with _source_for_submission(self.store, payload) as (source, _, _):
             plans = [_group_plan(entry, source) for entry in entries]
         with self.lock:
             # 조합·예산·기존 ID 충돌을 모두 확인한 뒤 대기열에 등록한다.
@@ -948,7 +974,7 @@ class TrainingJobs:
                 if existing is not None:
                     self._check_attempt(existing, cluster)
                     return existing
-        with training_source(self.store, payload.get("source_kind"), payload.get("source_id")) as (source, _, _):
+        with _source_for_submission(self.store, payload) as (source, _, _):
             params = _settings(payload, source, pretrained_asset=pretrained_asset)
         job = _job(params, source, job_id)
         if cluster is not None:

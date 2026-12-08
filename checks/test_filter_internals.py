@@ -63,7 +63,7 @@ class ReplayIdentity(unittest.TestCase):
         from srcs.datasets.metadata import sha256_file
 
         current = experiments._implementation_hash()
-        for changed in ("filter_options.py", "filter_analysis.py"):
+        for changed in ("filter_options.py", "filter_analysis.py", "mag_gate.py"):
             def digest(path):
                 return "0" * 64 if path.name == changed else sha256_file(path)
 

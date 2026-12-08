@@ -16,7 +16,7 @@ from checks.stage0_runtime import safe_state
 from srcs.configs.paths import StorageLayout
 from stage2_web.cluster import artifacts, imports, result_views
 from stage2_web.cluster.errors import ClusterError
-from stage2_web.cluster.training_curve import curve_bytes
+from stage2_web.cluster.training_curve import GATE_FILES, curve_bytes
 from stage2_web.server import Handler
 from stage2_web.training_curves import imported_curve_runs
 
@@ -181,6 +181,65 @@ class TrainingCurves(unittest.TestCase):
                 with self.assertRaises(ClusterError) as failed:
                     result_views.curve_file(runtime, aid)
                 self.assertEqual(failed.exception.reason, "result_unavailable")
+
+    def test_gate_result_and_curve_only_repair(self):
+        from stage2_web.cluster.cache_validation import CacheValidationError, model_origin, verify_tree
+        gate, log = GATE_FILES
+        row = dict(cycle=1, train_loss=.4, selection_loss=.5, parameters={"c": 2.})
+        self.rows("mag_gate_pretrain", [row])
+        digest = lambda b: hashlib.sha256(b).hexdigest()
+        weights = b"selected gate"
+        cfg = {"mag_gate_file": gate, "mag_gate_sha256": digest(weights), "sensor_nn": True}
+        for name, contents in [(gate, weights), ("best.pt", b"gain checkpoint"),
+                               ("config.json", json.dumps(cfg).encode()), ("web_result.json", b"{}")]:
+            (self.folder / name).write_bytes(contents)
+        bundle = {name: (self.folder / name).read_bytes() for name in GATE_FILES}
+        files = [dict(path=p.name, bytes=p.stat().st_size, sha256=digest(p.read_bytes())) for p in self.folder.iterdir()]
+        wire = artifacts.asset_manifest("training_result", "stage9-split/1", files)
+        manifest = json.loads(wire)
+        from stage2_web.cluster import artifact_scanners
+        ctx = SimpleNamespace(exports=self.root / "exports", training=SimpleNamespace(output=self.folder.parent),
+                              hash_file=lambda p: digest(p.read_bytes()), validate_model=lambda _: dict(
+                                  filename="best.pt", kind="split", checkpoint_sha256=digest(b"gain checkpoint")))
+        job = dict(id=self.key, status="done", request={"mode": "frozen", "mag_gate_training": "frozen"})
+        scanned_model, scanned_curve = artifact_scanners._training_job(ctx, job)
+        self.assertEqual(scanned_model["asset"]["asset_id"], digest(wire))
+        origin = model_origin(manifest, dict(run_id=self.run, node_id="00000000-1111-2222-3333-444444444444"))
+        self.assertEqual(origin["sha256"], digest(b"gain checkpoint"))
+        verify_tree(self.folder, manifest, None)
+        record = self.api()["mag_gate_pretrain"]
+        self.assertEqual(record, [dict(cycle=1, train_loss=.4, selection_loss=.5)])
+        curve = curve_bytes(self.folder, {}, lambda path: path.is_file())
+        self.assertEqual(json.loads(curve)["mag_gate_pretrain"], record)
+        asset_id = imports._curve_digest(curve, bundle)
+        self.assertEqual(scanned_curve["asset"]["asset_id"], asset_id)
+        for name, content in bundle.items():
+            self.assertEqual((ctx.exports / "training_curve" / self.key / name).read_bytes(), content)
+        model = digest(wire)
+        target = self.layout.runs / imports.local_run_id(model)
+        target.mkdir(parents=True)
+        (target / "config.json").write_bytes((self.folder / "config.json").read_bytes())
+        runtime = SimpleNamespace(store=self.store)
+        with patch.object(imports, "_curve_id", return_value=asset_id), patch.object(
+                result_views, "curve_file", side_effect=lambda *a, **kw: {**bundle, "curve.json": curve}) as fetch:
+            self.assertTrue(imports._import_curve(runtime, model))
+            fetch.assert_called_once_with(runtime, asset_id, with_gate=True)
+            self.assertEqual(self.api(imports.local_run_id(model))["mag_gate_pretrain"], record)
+            (target / gate).unlink()
+            (target / log).write_bytes(b"damaged")
+            self.assertTrue(imports._import_curve(runtime, model))
+            for name in GATE_FILES:
+                self.assertEqual((target / name).read_bytes(), bundle[name])
+            self.assertEqual(fetch.call_count, 2)
+            self.assertTrue(imports._import_curve(runtime, model))
+            self.assertEqual(fetch.call_count, 2)
+        (self.folder / "config.json").unlink()
+        with self.assertRaisesRegex(CacheValidationError, "^protocol_error$"):
+            verify_tree(self.folder, dict(manifest, files=[f for f in files if f["path"] != "config.json"]), None)
+        (self.folder / "config.json").write_bytes((target / "config.json").read_bytes())
+        (self.folder / gate).write_bytes(b"other gate")
+        with self.assertRaises(CacheValidationError):
+            verify_tree(self.folder, manifest, None)
 
     def test_node_result_reduces_display_and_preserves_asset(self):
         self.rows("training", [dict(round=n, loss=n % 13) for n in range(1, 5001)])

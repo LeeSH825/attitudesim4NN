@@ -25,11 +25,30 @@ def _profiles(manifest):
             if name in channels.get("gyro", ()) and name in channels.get("mag", ())}
 
 
+def _gate_class_check(windows, profile, width):
+    from srcs.datasets.mag_disturbance import mag_disturbance_size, validate_gate_classes
+
+    for split in windows:
+        clean = disturbed = False
+        for root, row in split:
+            sizes = mag_disturbance_size(row, root, profile, width)[61:]
+            clean |= bool(np.any(sizes == 0))
+            disturbed |= bool(np.any(sizes >= 2))
+            if clean and disturbed:
+                break
+        validate_gate_classes(clean, disturbed)
+
+
+def recorded_disturbance_profiles(rows):
+    return {profile for row in rows for profile in row.get("disturbance", {}).get("files", {})}
+
+
 @contextmanager
-def training_source(store, kind, key, *, stage=None, member_epochs=None):
+def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_metadata=False, gate_profile=None):
     """작업 중 원본 읽기 잠금을 유지한다. stage를 주면 묶음의 메타데이터만 투영한다."""
     with ExitStack() as stack:
         roots = {}
+        gate_windows = [[], []] if gate_metadata or gate_profile is not None else None
         if kind == "dataset":
             root, manifest, info = stack.enter_context(open_dataset(store, key))
             lock_path = saved_file(root / "split_lock.json")
@@ -39,6 +58,10 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None):
             train, valid = len(lock["train"]), len(lock["validation_selection_ids"])
             width, profiles, label = manifest["window_s"], _profiles(manifest), info["label"]
             identity = [sha256_file(root / "manifest.json"), sha256_file(lock_path)]
+            if gate_windows is not None:
+                rows = {row["id"]: row for row in manifest["records"]}
+                for split, ids in zip(gate_windows, (lock["train"], lock["validation_selection_ids"])):
+                    split.extend((root, rows[i]) for i in ids)
         elif kind == "collection":
             dependencies = None
             if isinstance(key, str) and key.startswith("asset:"):
@@ -80,6 +103,10 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None):
                 current = _profiles(manifest)
                 profiles = current if profiles is None else {
                     name: sigmas for name, sigmas in profiles.items() if current.get(name) == sigmas}
+                if gate_windows is not None:
+                    rows = {row["id"]: row for row in manifest["records"]}
+                    split_windows = gate_windows[0 if member["split"] == "TRAIN" else 1]
+                    split_windows.extend((directory, rows[ref["id"]]) for ref in member["windows"])
                 if stage is None:
                     continue
                 roots[dataset] = str(directory)
@@ -94,6 +121,9 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None):
                                         source_dataset=dataset, source_window_id=ref["id"]))
                     splits[split.lower()].append(idx)
             root = None
+            if gate_windows is not None:
+                selection = np.linspace(0, len(gate_windows[1]) - 1, valid, dtype=int)
+                gate_windows[1] = [gate_windows[1][i] for i in selection]
             if stage is not None:
                 root = Path(stage) / "input"
                 root.mkdir(exist_ok=True)
@@ -113,6 +143,12 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None):
             raise ValueError("TRAIN·VALID에 공통인 자이로·자력계 프로파일과 같은 표본 잡음 설정이 필요합니다.")
         summary = dict(kind=kind, id=key, label=label, window_s=width, train_windows=train, validation_windows=valid,
                        profiles=sorted(profiles), fingerprint=fingerprint(identity))
+        if gate_profile in profiles:
+            _gate_class_check(gate_windows, gate_profile, width)
+        if gate_metadata:
+            # 파일이 아예 없는 분할은 값 배열을 열지 않고도 배율 사전학습을 막을 수 있다.
+            recorded = [recorded_disturbance_profiles(row for _, row in split) for split in gate_windows]
+            summary["mag_gate_no_disturbance_profiles"] = sorted(profiles.keys() - (recorded[0] & recorded[1]))
         if isinstance(key, str) and key.startswith("asset:"):
             summary["asset_id"] = key[6:]
         if kind == "dataset":

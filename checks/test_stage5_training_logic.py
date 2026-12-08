@@ -39,6 +39,46 @@ class TrainingContracts(unittest.TestCase):
                 with self.assertRaises(ClusterError):
                     jobs.validate_spec(invalid)
 
+    def test_gate_snapshot_reaches_node_submission(self):
+        from contextlib import nullcontext
+        from tempfile import TemporaryDirectory
+        from threading import RLock
+        from unittest.mock import Mock
+        from stage2_web.cluster import training_exec, training_spec
+
+        spec = self.rows[1]["spec"]
+        pinned = spec["params"]["source"]
+        aid = spec["inputs"]["source"]
+        source = dict(pinned, profiles=["profile"], train_windows=2, validation_windows=2,
+                      window_s=80, id="asset:" + aid, label="교란 자료")
+        common = dict(source=dict(kind="collection", asset_id=aid), profile="profile", start="raw60",
+                      pretrain_updates=1, batch=1, threads=1, cache_mib=0, passes=1, validate_every=1,
+                      mag_gate="log_linear", mag_gate_training="frozen")
+        with TemporaryDirectory(dir=safe_state(os.environ["TEMP"])) as tmp:
+            manager = Mock(folder=Path(tmp), lock=RLock())
+            store = SimpleNamespace(asset_resolver=SimpleNamespace(lease=lambda *a: nullcontext()))
+            runtime = SimpleNamespace(training=manager, store=store)
+            alias = dict(pinned, local_id=pinned["origin_local_id"])
+            for kind, options in (("train_single", dict(mode="frozen", features=False, rounds=1)),
+                                  ("train_group", dict(methods=["c4"]))):
+                with patch.object(training_spec, "catalog_training_source", return_value=(source, alias)):
+                    request = training_spec.snapshot(runtime, dict(kind=kind, target_node_id=spec["target_node_id"],
+                                                                  params=dict(common, **options)))
+                attempt = dict(spec=request, local_id="a"*32, job_id="b"*32, attempt_id="c"*32,
+                               issuer_node_id=spec["target_node_id"], request_sha256=jobs.request_digest(request))
+                with (patch.object(training_exec, "node_readiness", return_value={"state":"ready"}),
+                      patch.object(training_exec, "_transfer", return_value=None),
+                      patch.object(training_exec, "_validate_data"),
+                      patch("stage2_web.stage9_sources.training_source", return_value=nullcontext((source, Path(tmp), {})))):
+                    self.assertIsNone(training_exec.prepare(runtime, attempt))
+                called = manager.submit if kind == "train_single" else manager.create_group
+                payload = called.call_args.args[0]
+                self.assertEqual((payload["mag_gate"], payload["mag_gate_training"]), ("log_linear", "frozen"))
+                bad = deepcopy(request)
+                del bad["params"]["training"]["mag_gate_training"]
+                with self.assertRaises(ClusterError):
+                    jobs.validate_spec(bad)
+
     def test_submission_receipt_and_source_errors(self):
         from tempfile import TemporaryDirectory
         from stage2_web.cluster.agent import AgentStore

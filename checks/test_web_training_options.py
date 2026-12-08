@@ -188,6 +188,43 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
     def test_injection_defaults_against_feature_base(self):
         self._assert_default_requests_match(INJECTION_BASE, {"injection": "film"})
 
+    @unittest.skipUnless((ROOT / ".tmp/base-1208bac/stage2_web/stage9_jobs.py").is_file(), "기준 사본이 필요합니다.")
+    def test_gate_omission_and_none_match_base(self):
+        base = ROOT / ".tmp/base-1208bac"
+        script = """import json,sys
+from types import SimpleNamespace
+from unittest.mock import patch
+from stage2_web.stage9_jobs import _settings, _group_plan
+s,g,src = json.load(sys.stdin)
+with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(i)*32) for i in range(7)]):
+    plan = _group_plan(g, src)
+    print(json.dumps([_settings(s, src), [j['request'] for j in plan['jobs']], plan['request_sha256']]))
+"""
+        single, group = dict(SINGLE, start="raw60"), dict(GROUP, start="raw60")
+        def requests(directory, gate):
+            return subprocess.check_output([sys.executable, "-B", "-c", script], cwd=directory,
+                input=json.dumps([dict(single, **gate), dict(group, **gate), SOURCE]).encode(),
+                env=dict(os.environ, PYTHONPATH=""))
+        expected = requests(base, {})
+        for gate in ({}, {"mag_gate": "none"}):
+            self.assertEqual(requests(ROOT, gate), expected)
+
+    def test_gate_group_applies_only_to_frozen_children(self):
+        gate = dict(mag_gate="square_linear", mag_gate_training="finetune")
+        for entry in expand_group_payload(dict(GROUP, **gate, seed=[11, 12])):
+            group = _group_plan(entry, SOURCE)
+            self.assertEqual({k: group["options"][k] for k in gate}, gate)
+            for child in group["jobs"]:
+                if child["method"] in ("c4", "c5"):
+                    self.assertEqual({k: child["request"][k] for k in gate}, gate)
+                    self.assertIn("자력계 배율 꼴 2 · 방법 C", child["name"])
+                else:
+                    self.assertTrue(gate.keys().isdisjoint(child["request"]))
+        with self.assertRaisesRegex(ValueError, "고정한 Split-KalmanNet"):
+            _group_plan(dict(GROUP, methods=["c2", "c6"], **gate), SOURCE)
+        with self.assertRaisesRegex(ValueError, "이득 배율 0–1"):
+            _group_plan(dict(GROUP, **gate, filter_variants=[{}, {"injection": "gain_sigmoid"}]), SOURCE)
+
     def test_single_injection_options(self):
         for mode in ("frozen", "joint"):
             request = dict(SINGLE, mode=mode, features=True, warmup=0)

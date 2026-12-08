@@ -15,12 +15,14 @@ import torch
 from .options import GYRO_MODES
 
 if "." in __package__:
+    from ..datasets.mag_disturbance import mag_disturbance_size
     from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
     from ..filters.mekf import sensor_variances
     from ..filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, corrected_arrays
     from ..sensors.common import on_grid
     from ..sensors.gyro_nn import GYRO_HISTORY_SAMPLES
 else:
+    from datasets.mag_disturbance import mag_disturbance_size
     from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
     from filters.mekf import sensor_variances
     from filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, corrected_arrays
@@ -155,6 +157,11 @@ class TrainingData:
         if delta.shape != (self.window_s, 3) or not np.isfinite(delta).all():
             raise ValueError(f"창 {window_id}의 자력계 교란은 매초 유한한 3축 성분이어야 합니다.")
         return np.any(delta != 0, axis=1)
+
+    def mag_disturbance_size(self, window_id):
+        """현재 프로파일에서 측정한 초별 자력계 교란 벡터의 크기(µT)를 반환한다."""
+        row, root = self._window_source(index(window_id))
+        return mag_disturbance_size(row, root, self.profile, self.window_s)
 
     def acquisition(self, window_id, *, measurements=None):
         """현재 프로파일의 원시 센서로 계산한 q_prefix, q60, P60, bias60을 반환한다."""

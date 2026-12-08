@@ -137,6 +137,7 @@ class ArtifactCases(unittest.TestCase):
         entry = self.scan_dataset()
         self.assertEqual(entry["source_verification"], "verified")
         self.assertTrue(entry["usable_for_training"])
+        self.assertEqual(entry["summary"]["mag_gate_no_disturbance_profiles"], ["common"])
         self.assertFalse((root / "windows/0001").exists())
         self.assertTrue(entry["asset"])
         for k, value in (("status", "WRITING"), ("schema", "old")):
@@ -240,6 +241,7 @@ class ArtifactCases(unittest.TestCase):
         entry = scan(doc)
         self.assertEqual(entry["asset"]["dependencies"], {k: v["asset"]["asset_id"] for k,v in children.items()})
         self.assertTrue(entry["usable_for_training"])
+        self.assertEqual(entry["summary"]["mag_gate_no_disturbance_profiles"], ["common"])
         for changed in (dict(doc, preview_token="new"), dict(doc, members=list(reversed(doc["members"]))),
                         dict(doc, members=[dict(doc["members"][0], split="TEST"), doc["members"][1]])):
             self.assertNotEqual(scan(changed)["asset"]["asset_id"], entry["asset"]["asset_id"])

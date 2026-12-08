@@ -2,7 +2,8 @@
 import re
 from urllib.parse import urlencode
 
-from srcs.training.options import FIELDS, WEB_RECORDED, nondefault_options, validate_feature_options
+from srcs.training.options import FIELDS, MAG_GATE_FIELDS, WEB_RECORDED, nondefault_options, validate_feature_options
+from ..mag_gate_options import web_mag_gate
 
 from . import grants
 from .errors import ClusterError
@@ -20,7 +21,7 @@ def _identifier(value):
 
 def validate(kind, inputs, params):
     from .jobs import _fields, _require, _uint
-    from ..stage9_jobs import SENSOR_FIELDS, group_filter_variants, validate_group_options, validate_mode_options
+    from ..stage9_jobs import SENSOR_FIELDS, _group_gate, group_filter_variants, validate_group_options, validate_mode_options
 
     single = kind == "train_single"
     _fields(inputs, ("source",), ("pretrained",) if single else ())
@@ -41,7 +42,7 @@ def validate(kind, inputs, params):
         mode = cfg.get("mode")
         _require(mode in ("raw", "sensor", "frozen", "joint"))
         keys = ("mode", "profile", "features", "batch", "threads", "cache_mib", "pretrain_updates")
-        _fields(cfg, keys if mode == "sensor" else (*keys, *SCHEDULE), (*FIELDS, "evaluate_valid"))
+        _fields(cfg, keys if mode == "sensor" else (*keys, *SCHEDULE), (*FIELDS, *MAG_GATE_FIELDS, "evaluate_valid"))
         _require(_identifier(cfg["profile"]) and type(cfg["features"]) is bool
                  and (not cfg["features"] or mode in ("joint", "frozen")))
         _require(("pretrained" in inputs) == ("pretrained" in params))
@@ -57,7 +58,7 @@ def validate(kind, inputs, params):
             required.add("pretrain_updates")
         if any(m != "c2" for m in methods):
             required.update(("passes", "validate_every"))
-        _fields(cfg, required, (*BUDGET, *SENSOR_FIELDS, "filter_variants", "evaluate_valid"))
+        _fields(cfg, required, (*BUDGET, *SENSOR_FIELDS, *MAG_GATE_FIELDS, "filter_variants", "evaluate_valid"))
     if "evaluate_valid" in cfg:
         _require(cfg["evaluate_valid"] is True)
     options = {key: cfg[key] for key in FIELDS if key in cfg}
@@ -65,15 +66,18 @@ def validate(kind, inputs, params):
         if single:
             validate_mode_options(options, mode=mode, features=cfg["features"])
             variants = [options]
+            gate = web_mag_gate(cfg, frozen=mode == "frozen", sigmoid=cfg.get("injection") == "gain_sigmoid")
         else:
             validate_group_options(options, methods)
             variants = group_filter_variants(cfg, methods)
+            gate = _group_gate(cfg, methods, variants)
             if "filter_variants" in cfg:
                 _require(variants != [{}] and cfg["filter_variants"] == variants)
             if any(m in ("c5", "c7") for m in methods):
                 for variant in variants:
                     validate_feature_options({**options, **variant}, features=True)
         keep = WEB_RECORDED if "start" in options else ()
+        _require(gate == {k: cfg[k] for k in MAG_GATE_FIELDS if k in cfg})
         _require(nondefault_options(options, features=cfg["features"] if single else False, keep=keep) == options)
     except ValueError as exc:
         raise ClusterError("invalid_request") from exc
@@ -239,7 +243,7 @@ def snapshot(runtime, body):
     kind, params = body["kind"], body["params"]
     single = kind == "train_single"
     optional = ("mode", "features", "pretrained") if single else ("methods", "pretrained", "filter_variants")
-    jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional, *FIELDS, "evaluate_valid"))
+    jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional, *FIELDS, *MAG_GATE_FIELDS, "evaluate_valid"))
     require_web_start(params)
     ref = params["source"]
     source, alias = catalog_training_source(runtime, ref)
@@ -268,7 +272,7 @@ def snapshot(runtime, body):
             kwargs["pretrained_asset"] = model["asset_id"]
             frozen["pretrained"] = {"sha256": model["sha256"]}
         settings = _settings(payload, source, **kwargs)
-        frozen["training"] = {k: settings[k] for k in ("mode", "features", "profile", *BUDGET, *FIELDS, "evaluate_valid")
+        frozen["training"] = {k: settings[k] for k in ("mode", "features", "profile", *BUDGET, *FIELDS, *MAG_GATE_FIELDS, "evaluate_valid")
                               if k in settings}
     else:
         plan = _group_plan(params, source)

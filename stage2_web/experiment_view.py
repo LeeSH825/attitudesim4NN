@@ -9,7 +9,7 @@ import numpy as np
 
 from srcs.attitude.quaternion import qnormalize
 from srcs.datasets.windows import profile_filename
-from srcs.training.options import FIELDS, options_for_record, resolve_options
+from srcs.training.options import FIELDS, MAG_GATE_FIELDS, options_for_record, resolve_options
 from .attitude_preview import attitude_rpy_deg
 from .collections import get_collection, verified_input_file, verify_member
 from .filter_data import open_dataset
@@ -190,7 +190,10 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
                         stage9_features=run["features"], stage9_warmup=run["warmup"],
                         stage9_pretrain_updates=run["pretrain_updates"], stage9_selected_step=run["selected_step"],
                         stage9_best_round=run["best_round"], stage9_checkpoint_sha256=run["checkpoint_sha256"])
-            options = resolve_options(run.get("options"), features=run["features"])
+            recorded = run.get("options", {})
+            options = resolve_options({k: v for k, v in recorded.items() if k not in MAG_GATE_FIELDS},
+                                      features=run["features"])
+            options.update({k: recorded[k] for k in MAG_GATE_FIELDS if k in recorded})
             for key, value in options_for_record(options).items():
                 item[f"stage9_{key}"] = "+".join(value) if key == "feature_sources" else value
         if kind == "windows":

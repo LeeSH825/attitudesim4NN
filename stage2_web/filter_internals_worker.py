@@ -90,8 +90,9 @@ def collect(folder, manifest, config, hidden):
                       attitude_std_deg=sigma[:, :3], bias_std_deg_h=sigma[:, 3:] * 3600)
     else:
         arrays.update({k: trace[k] for k in ("innovation_normalized", "projected_gyro", "projected_mag")})
-        if "gain_factor" in trace:
-            arrays["gain_factor"] = trace["gain_factor"].reshape(-1)
+        for key in ("gain_factor", "mag_gate_d1_uT", "mag_gate_d3_uT", "mag_gate_age_s"):
+            if key in trace:
+                arrays[key] = trace[key].reshape(-1)
         if "mag_check" in observed:
             arrays["mag_check"] = np.stack(observed["mag_check"])
         if hidden:
