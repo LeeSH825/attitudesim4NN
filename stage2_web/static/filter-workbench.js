@@ -26,7 +26,7 @@ window.FilterWorkbench = (() => {
   let splitModels = [];
   const el = (name) => document.getElementById("fw-" + name);
   const components = ["w", "x", "y", "z"];
-  const modes = { direct: "직접 시작 (0초)", raw60: "첫 60초로 초기화 (raw60)", calibrated60: "보정값 60초 초기화" };
+  const modes = { direct: "직접 시작 (0초)", raw60: "첫 60초로 초기화 (raw60)", calibrated60: "보정값 60초 초기화", trusted60: "믿을 초 60개 시작" };
   const calibrationRequired = "보정값 60초 초기화에는 자이로 또는 자력계 보정 NN이 필요합니다.";
   const stage9Run = () => stage9Runs.find((run) => run.id === el("stage9-run").value);
   const isSplit = () => stage9Run() ? stage9Run().kind === "split" : el("baseline").value === "split_kalmannet";
@@ -381,6 +381,7 @@ window.FilterWorkbench = (() => {
       direct: "본체→관성 자세를 단위 쿼터니언으로 정규화해 적용합니다. 기본 자세에서는 두 좌표축이 일치합니다.",
       raw60: "처음 60초의 원시 자이로와 자기장으로 자세를 구한 뒤 추적을 시작합니다.",
       calibrated60: "선택한 보정 NN을 처음 60초의 센서 측정값에 적용해 자세를 구한 뒤 추적을 시작합니다.",
+      trusted60: "학습한 배율로 믿을 수 있는 자력계 초를 골라 자세를 구합니다. 창마다 시작 시각이 다릅니다.",
     };
     el("initial-note").textContent = !detail || detail.mekf_input_reason ? "" : initialNotes[initial] +
       (hasCalibration(run) ? "" : " " + calibrationRequired) +
@@ -732,7 +733,7 @@ window.FilterWorkbench = (() => {
       }
     }
     pairs.push(["기준 필터", s.config.baseline === "split_kalmannet" ? "Split-KalmanNet" : "MEKF"], ["초기화", modes[s.initial]]);
-    const sources = { default: "기본값", user: "직접 입력", raw60: "처음 60초 관측", calibrated60: "처음 60초 보정 관측" };
+    const sources = { default: "기본값", user: "직접 입력", raw60: "처음 60초 관측", calibrated60: "처음 60초 보정 관측", trusted60: "믿을 초 60개 시작" };
     pairs.push(["자세 q [w, x, y, z]", s.initial_q_wxyz
       ? vector(s.initial_q_wxyz) + " · " + sources[s.initial_source]
       : sources[s.initial_source]]);
@@ -753,7 +754,7 @@ window.FilterWorkbench = (() => {
   function updateSummary() {
     const s = settings;
     const timing = [["자이로 / 자력계 주파수", number(s.gyro_rate_hz) + " / " + number(s.mag_rate_hz) + " Hz"],
-      ["추적 시작 시각", number(s.tracking_start_s) + " s"]];
+      ["추적 시작 시각", s.initial === "trusted60" && s.trusted_count == null ? "창별 60~300초" : number(s.tracking_start_s) + " s"]];
     const mekfSettings = [
       ["자이로 잡음 Q", number(s.Q) + " rad²/s"],
       ["자기장 측정 분산 R", number(s.R) + " µT²"],
@@ -834,6 +835,9 @@ window.FilterWorkbench = (() => {
     const calibratedOption = el("initial").querySelector('[value="calibrated60"]');
     raw60Option.disabled = detail.window_s < 60 && !run;
     calibratedOption.disabled = !hasCalibration(run) || detail.window_s < 60;
+    const trustedOption = el("initial").querySelector('[value="trusted60"]');
+    trustedOption.disabled = !run?.start_gate_sha256 || detail.window_s < 60;
+    trustedOption.hidden = trustedOption.disabled;
     const requested = run ? stage9Initial : rawInitial;
     el("initial").value = !run && raw60Option.disabled && requested === "raw60" ? "direct" : requested;
     if (requested === "calibrated60" && calibratedOption.disabled) {
@@ -851,7 +855,15 @@ window.FilterWorkbench = (() => {
     const error = checkNumbers();
     if (error) { finish(error, true); return; }
     const ticket = begin("필터 설정을 읽고 있습니다.", "settings");
-    const params = new URLSearchParams(filterSelection());
+    const selection = filterSelection();
+    const key = selection.initial === "trusted60" ? JSON.stringify([selection.stage9_sha256, selection.gyro_profile, selection.mag_profile]) : "";
+    for (const option of el("window").options) {
+      if (option.dataset.startKey && option.dataset.startKey !== key) {
+        option.text = option.dataset.baseLabel;
+        delete option.dataset.startKey;
+      }
+    }
+    const params = new URLSearchParams(selection);
     try {
       const s = await api("/api/filter/settings?" + params);
       if (ticket !== request) return;
@@ -988,6 +1000,17 @@ window.FilterWorkbench = (() => {
 
   function renderResults({ settings: s, metrics: m, series: v, calibration, overlays }, payload) {
     windowOverlays = overlays;
+    const trusted = s.initial === "trusted60";
+    if (trusted) {
+      settings = s;
+      updateSummary();
+    }
+    const windowOption = el("window").selectedOptions[0];
+    if (windowOption) {
+      windowOption.dataset.baseLabel ??= windowOption.text;
+      if (trusted) windowOption.dataset.startKey = JSON.stringify([payload.stage9_sha256, payload.gyro_profile, payload.mag_profile]);
+      windowOption.text = windowOption.dataset.baseLabel + (trusted ? ` · 시작 ${s.tracking_start_s}초${s.fallback_all ? " · 모든 초로 시작한 창" : ""}` : "");
+    }
     const model = s.stage9_run ? window.Stage9Training.methodLabel(s.stage9_run) : baselineText();
     el("selection").textContent = [selectedText("dataset"), selectedText("window"), model].join(" · ");
     const signature = JSON.stringify(payload);
@@ -1022,7 +1045,7 @@ window.FilterWorkbench = (() => {
     const acquisition = s.initial !== "direct";
     charts = {
       error: { title: "자세 오차 (°)", unit: "°",
-        note: "추정 자세와 참값 사이의 최소 회전각입니다." + (acquisition ? ` ${split}초까지는 초기화 구간입니다.` : ""),
+        note: "추정 자세와 참값 사이의 최소 회전각입니다." + (acquisition ? ` ${split}초까지는 시작 전 구간입니다.` : ""),
         data: { t_s: v.time_s, angle: v.attitude_error_deg }, lines: [attitude] },
     };
     if (acquisition) {
@@ -1048,6 +1071,9 @@ window.FilterWorkbench = (() => {
       note: "무차원 성분입니다. 같은 자세를 나타내는 두 부호 중 참값은 직전 표본에, 추정값은 같은 시각의 참값에 가까운 부호로 표시합니다.",
       data: { t_s: v.time_s }, truth: v.q_true_wxyz, estimate: v.q_est_wxyz,
       lines: [estimateLine, truthPoseLine] };
+    if (trusted) {
+      for (const chart of [charts.rpy, charts.quaternion, charts.error]) chart.shadeUntil = split;
+    }
     if (trackCount) {
       charts.innovation = { title: "자기장 잔차 (µT)", unit: "µT",
         note: "필터에 입력된 자력계 측정값과 갱신 직전 예측 자기장의 차이를 벡터 크기로 표시합니다.",
@@ -1104,6 +1130,7 @@ window.FilterWorkbench = (() => {
   }
 
   function attitudeAngles([w, x, y, z]) {
+    if (w === null) return [null, null, null];
     // Body-to-J2000, intrinsic ZYX. Match attitude_rpy_deg's zero roll at gimbal lock.
     const r11 = w * w + x * x - y * y - z * z;
     const r21 = 2 * (x * y + w * z);
@@ -1124,7 +1151,7 @@ window.FilterWorkbench = (() => {
       const dot = (other) => q.reduce((total, value, j) => total + value * other[j], 0);
       if (i && dot(c.truth[i - 1]) < 0) sign *= -1;
       reference.push(q[component] * sign);
-      estimate.push(c.estimate[i][component] * sign * (dot(c.estimate[i]) < 0 ? -1 : 1));
+      estimate.push(c.estimate[i][component] === null ? null : c.estimate[i][component] * sign * (dot(c.estimate[i]) < 0 ? -1 : 1));
     });
     c.data.reference = reference;
     c.data.estimate = estimate;
@@ -1187,7 +1214,7 @@ window.FilterWorkbench = (() => {
     const i = el("sample").valueAsNumber;
     const lines = el("truth").checked ? c.lines : c.lines.filter(l => !l.truth);
     chartLayout = drawTrace(el("canvas"), c.data, lines, { sampleIndex:i, reserveRightAxis:internals?.open,
-      overlays:windowOverlays });
+      overlays:windowOverlays, shadeUntil:c.shadeUntil, shadeLabel:"시작 전" });
     internals?.sync([c.data.t_s[0],c.data.t_s.at(-1)],c.data.t_s[i]);
     const time = "창 시작 후 " + number(c.data.t_s[i]) + " s";
     el("time").value = time;

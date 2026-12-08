@@ -115,6 +115,8 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
     reasons = {}
     pending = False
     for run in runs:
+        start_digest = run.get("start_gate_sha256")
+        run = {key: value for key, value in run.items() if key != "start_gate_sha256"}
         config = {"stage9_run": run["id"], "stage9_sha256": run["checkpoint_sha256"],
                   "gyro_profile": options["gyro_profile"], "mag_profile": options["mag_profile"],
                   "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
@@ -125,6 +127,10 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
             conditions.append({"id": f"stage9-{initial}-{run['id']}",
                                "label": f"{run['label']} · 학습 {run['profile']} · {initial}",
                                "config": {"initial": initial, **config}, "stage9": run})
+        if start_digest and run["kind"] == "split" and run["sensor_nn"] and not run["joint"]:
+            conditions.append({"id": f"stage9-trusted60-{run['id']}", "stage9": run,
+                               "label": f"{run['label']} · 평가 믿을 초 60개 시작",
+                               "config": {**config, "initial": "trusted60", "start_gate_sha256": start_digest}})
         if rule_plans is None or not rule_eligible(run):
             continue
         if options.get("include_rule_gate") == "false":
@@ -137,10 +143,11 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
             continue
         start = run.get("options", {}).get("start", "raw60")
         start_name = {"raw60": "원시 60초 초기화 (기존 방식)", "direct": "0초 직접 시작",
-                      "calibrated60": "보정값 60초 초기화"}[start]
+                      "calibrated60": "보정값 60초 초기화", "trusted60": "믿을 초 60개 시작"}[start]
         conditions.append({"id": f"rule-{start}-{run['id']}", "stage9": run,
                            "label": f"{run['label']} · {RULE_LABEL} · 평가 {start_name}",
-                           "config": {**config, "initial": start, "rule_gate": settings}})
+                           "config": {**config, "initial": start, "rule_gate": settings,
+                                      **({"start_gate_sha256": start_digest} if start == "trusted60" else {})}})
     return {"conditions": conditions, "stage9_profiles": sorted({run["profile"] for run in runs}),
             **({"rule_gate_pending": True} if pending else {}),
             **({"rule_gate_reasons": reasons} if reasons else {}),
@@ -160,7 +167,16 @@ def evaluate_window(window_dir, manifest, config, common_start_s, *, prepared=No
         raise ValueError("공통 추적 구간은 모든 필터의 초기화가 끝난 후에 시작해야 합니다.")
     series = analyze_window(window_dir, manifest, config=config, attitude_only=True, prepared=prepared)
     times, errors = series["time_s"], series["attitude_error_deg"]
-    if not all(np.isfinite(x).all() for x in series.values()):
+    trusted = config.initial == "trusted60"
+    if trusted:
+        native_start = series.pop("tracking_start_s")
+        start_info = dict(tracking_start_s=native_start, fallback_all=series.pop("fallback_all"),
+                          trusted_count=series.pop("trusted_count"))
+        if native_start > common_start_s:
+            raise ValueError("공통 시작 시각은 창별 추적 시작 이후여야 합니다.")
+    values = (x[native_start:] if trusted and k in ("q_est_wxyz", "attitude_error_deg") else x
+              for k, x in series.items())
+    if not all(np.isfinite(x).all() for x in values):
         raise ValueError("창의 자세 추정 또는 오차에 유한하지 않은 값이 있습니다.")
     if not np.allclose(times, np.arange(1, len(times) + 1), rtol=0, atol=1e-8):
         raise ValueError("참값과 자세 추정의 1 Hz 시간축이 일치하지 않습니다.")
@@ -170,12 +186,13 @@ def evaluate_window(window_dir, manifest, config, common_start_s, *, prepared=No
     native = errors[seconds > native_start]
     metrics = {
         "common_samples": int(common.size), "common_rmse_deg": _rms(common),
-        "window_rmse_deg": _rms(errors),
+        "window_rmse_deg": _rms(native) if trusted else _rms(errors),
         "common_p95_deg": float(np.percentile(common, 95)) if common.size else None,
         "common_max_deg": float(np.max(common)) if common.size else None,
-        "error_at_60_deg": float(errors[RAW60_SECONDS - 1]) if len(errors) >= RAW60_SECONDS else None,
-        "final_error_deg": float(errors[-1]),
+        "error_at_60_deg": float(errors[RAW60_SECONDS - 1]) if not trusted and len(errors) >= RAW60_SECONDS else None,
+        "final_error_deg": None if trusted and not native.size else float(errors[-1]),
         "native_samples": int(native.size), "native_rmse_deg": _rms(native),
+        **(start_info if trusted else {}),
     }
     return metrics, series
 
@@ -237,6 +254,8 @@ def summarize(rows, conditions, reference_id, *, ci_unavailable_reason=None):
             continue
         attempts[cid][row["status"]] += 1
         if row["status"] == "done":
+            if row["metrics"].get("fallback_all"):
+                attempts[cid]["fallback_all"] += 1
             if row["metrics"]["common_rmse_deg"] is None:
                 attempts[cid]["no_tracking"] += 1
             else:
@@ -253,6 +272,7 @@ def summarize(rows, conditions, reference_id, *, ci_unavailable_reason=None):
         scenarios.extend(scores)
         counts = attempts[cid]
         entry = {
+            **({"fallback_windows": counts["fallback_all"]} if condition.get("config", {}).get("initial") == "trusted60" else {}),
             "condition_id": cid, "label": condition["label"],
             "attempted": counts["done"] + counts["failed"], "successful": counts["done"],
             "failed": counts["failed"], "no_tracking": counts["no_tracking"],

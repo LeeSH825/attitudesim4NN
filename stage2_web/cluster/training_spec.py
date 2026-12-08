@@ -168,7 +168,10 @@ def validate_result(kind, result, state, *, evaluate_valid=False):
             _require("evaluation" in record and record["result_asset_id"] == result["assets"]["model"])
         if "evaluation" in record:
             evaluation = record["evaluation"]
-            _fields(evaluation, ("state", "asset_id", "error", "windows", "split_rms_deg", "mekf_rms_deg"))
+            _fields(evaluation, ("state", "asset_id", "error", "windows", "split_rms_deg", "mekf_rms_deg"), ("fallback_windows",))
+            if "fallback_windows" in evaluation:
+                _require(_uint(evaluation["fallback_windows"]) and _uint(evaluation["windows"])
+                         and evaluation["fallback_windows"] <= evaluation["windows"])
             _require(evaluation["state"] in ("complete", "failed", "skipped"))
             _require(evaluation["asset_id"] is None or (evaluation["state"] == "complete" and
                                                        grants.is_digest(evaluation["asset_id"])))

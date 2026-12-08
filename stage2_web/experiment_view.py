@@ -36,11 +36,19 @@ def attitude_curves(trace, *, full=False):
     result = {"time_s": times[indices].tolist(), "source_samples": len(times),
               "q_true_wxyz": truth[indices].tolist(), "truth_rpy_deg": attitude_rpy_deg(truth[indices]).tolist()}
     if "q_est_wxyz" in trace:
-        estimate = qnormalize(trace["q_est_wxyz"])
+        estimate = np.full(truth.shape, np.nan)
+        active = np.isfinite(trace["q_est_wxyz"]).all(axis=1)
+        estimate[active] = qnormalize(trace["q_est_wxyz"][active])
         estimate *= np.where(np.einsum("ij,ij->i", truth, estimate) < 0, -1, 1)[:, None]
-        result.update(q_est_wxyz=estimate[indices].tolist(),
-                      estimate_rpy_deg=attitude_rpy_deg(estimate[indices]).tolist(),
-                      attitude_error_deg=np.asarray(trace["attitude_error_deg"])[indices].tolist())
+        poses = estimate[indices]
+        angles = np.full((len(indices), 3), np.nan)
+        selected = active[indices]
+        if selected.any():
+            angles[selected] = attitude_rpy_deg(poses[selected])
+        errors = np.asarray(trace["attitude_error_deg"])[indices]
+        result.update(q_est_wxyz=np.where(selected[:, None], poses, None).tolist(),
+                      estimate_rpy_deg=np.where(selected[:, None], angles, None).tolist(),
+                      attitude_error_deg=np.where(selected, errors, None).tolist())
     return result
 
 
@@ -77,7 +85,8 @@ def _gyro_curves(time_key, times, attitude_times, attitudes, **vectors):
 
 
 def gyro_estimate_curves(series):
-    pose = (series["time_s"], series["q_est_wxyz"])
+    valid = np.isfinite(series["q_est_wxyz"]).all(axis=1)
+    pose = (series["time_s"][valid], series["q_est_wxyz"][valid])
     rate, rpy_rate = _gyro_curves("gyro_time_s", series["gyro_time_s"], *pose, rate_est_rad_s=series["rate_est_rad_s"])
     bias, rpy_bias = _gyro_curves("bias_time_s", series["bias_time_s"], *pose, bias_est_rad_s=series["bias_est_rad_s"])
     return {**rate, **bias, "rpy": {**rpy_rate, **rpy_bias}}
@@ -85,7 +94,11 @@ def gyro_estimate_curves(series):
 
 def mag_estimate_curves(series):
     times, attitudes = series["time_s"], series["q_est_wxyz"]
-    body, inertial = magnetic_frames(times, attitudes, "mag_time_s", times, mag_used_uT=series["mag_used_uT"])
+    valid = np.isfinite(attitudes).all(axis=1)
+    body, inertial = magnetic_frames(times[valid], attitudes[valid], "mag_time_s", times[valid],
+                                     mag_used_uT=series["mag_used_uT"][valid])
+    if not valid.all():
+        body = {"mag_time_s": times.tolist(), "mag_used_uT": series["mag_used_uT"].tolist()}
     offsets, inertial_offsets = magnetic_frames(times, attitudes, "correction_time_s", series["correction_time_s"],
                                                mag_correction_uT=series["mag_correction_uT"])
     return {**body, **offsets, "inertial": {**inertial, **inertial_offsets}}
@@ -220,6 +233,8 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
     writer.writeheader()
     for row in rows:
         item = flat(row) | identity
+        if experiment.get("window_common_start"):
+            item["common_start_s"] = row.get("common_start_s")
         if has_rule:
             condition = conditions[row["condition_id"]]
             item["label"] = condition["label"]

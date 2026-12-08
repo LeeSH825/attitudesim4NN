@@ -274,7 +274,7 @@ def _item(value):
                 _text(summary["profile"])
         elif kind == "evaluation":
             _keys(summary, ("training_result", "windows", "split_rms_deg", "mekf_rms_deg"),
-                  ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256", "node_id"))
+                  ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256", "node_id", "fallback_windows"))
             for field in ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256"):
                 if field in summary:
                     _hash(summary[field])
@@ -284,11 +284,14 @@ def _item(value):
             _hash(summary["training_result"])
             _require(value.get("asset") and summary["training_result"] == value["asset"]["dependencies"]["training_result"])
             _integer(summary["windows"])
+            if "fallback_windows" in summary:
+                _integer(summary["fallback_windows"])
+                _require(summary["fallback_windows"] <= summary["windows"])
             for key in ("split_rms_deg", "mekf_rms_deg"):
                 _require(summary[key] is None or type(summary[key]) in (int, float) and summary[key] >= 0)
         else:
             _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
-                                "window_s", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles"))
+                                "window_s", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles", "mag_gate_no_clean_profiles"))
             for key in ("train_windows", "validation_windows"):
                 if key in summary:
                     _integer(summary[key])
@@ -298,9 +301,10 @@ def _item(value):
                 _require(isinstance(summary["profiles"], list))
                 for profile in summary["profiles"]:
                     _text(profile)
-            if "mag_gate_no_disturbance_profiles" in summary:
-                unavailable = summary["mag_gate_no_disturbance_profiles"]
-                _require(isinstance(unavailable, list) and all(p in summary.get("profiles", ()) for p in unavailable))
+            for key in ("mag_gate_no_disturbance_profiles", "mag_gate_no_clean_profiles"):
+                if key in summary:
+                    unavailable = summary[key]
+                    _require(isinstance(unavailable, list) and all(p in summary.get("profiles", ()) for p in unavailable))
     return value
 
 

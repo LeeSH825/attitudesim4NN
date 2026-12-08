@@ -187,8 +187,10 @@ window.FilterTrainingGroups = (() => {
       const seeds = tokens.map(Number);
       selected.seed = seeds;
       const frozen = chosen.some(method => method === "c4" || method === "c5");
+      const reason = window.Stage9Training.trustedReason(frozen, info, el("profile").value);
+      el("start-note").textContent = [startNote, reason].filter(Boolean).join(" ");
       for (const box of el("start-options").querySelectorAll("input")) {
-        box.disabled = !frozen && box.value !== "raw60" && !box.checked;
+        box.disabled = (box.value === "trusted60" ? Boolean(reason) : !frozen && box.value !== "raw60") && !box.checked;
       }
       selected.start = checked(el("start-options"));
       const count = Object.values(selected).reduce((n, values) => n * values.length, 1);
@@ -198,6 +200,7 @@ window.FilterTrainingGroups = (() => {
       else if (new Set(seeds).size !== seeds.length) error = "난수 시드 목록에 같은 값이 있습니다.";
       else if (!selected.mag_disturbance_loss.length) error = "자력계 교란 초 처리 방식을 하나 이상 선택하세요.";
       else if (!selected.start.length) error = "초기화 방식을 하나 이상 선택하세요.";
+      else if (selected.start.includes("trusted60") && reason) error = reason;
       else if (!frozen && selected.start.some(start => start !== "raw60"))
         error = "선택한 초기화 방식을 쓰려면 센서 고정 Split(C4, C5)을 선택하세요. 다른 기법만 실행하려면 원시 60초 초기화 (기존 방식)만 선택하세요.";
       else if (!count) error = "자이로와 자력계 보정 NN을 하나 이상 선택하세요.";

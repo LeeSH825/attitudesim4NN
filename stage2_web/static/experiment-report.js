@@ -89,7 +89,8 @@ window.ExperimentReport = (() => {
         const config = configs.get(item.condition_id);
         const initial = config?.config?.initial ?? (config?.stage9 ? "raw60" : null);
         const warning = window.Stage9Training.startWarning(config?.stage9, initial);
-        return `<tr><th scope="row"><button class="exp-link" data-condition="${esc(item.condition_id)}">${esc(config?.label ?? item.label)}</button>${window.FilterExperiments.ruleHint(config?.config?.rule_gate)}</th>
+        const fallback = item.fallback_windows == null ? "" : ` · 모든 초로 시작한 창 ${fmt(item.fallback_windows)}개`;
+        return `<tr><th scope="row"><button class="exp-link" data-condition="${esc(item.condition_id)}">${esc(config?.label ?? item.label)}</button>${fallback}${window.FilterExperiments.ruleHint(config?.config?.rule_gate)}</th>
           <td>${initial ? esc(window.Stage9Training.startLabel(initial)) : "—"}${warning ? `<p class="hint">${esc(warning)}</p>` : ""}</td>
           <td>${fmt(item.rmse_deg)}</td>${trained.length ? `<td>${fmt(item.window_rmse_deg)}</td>` : ""}<td>${signed(item.delta_deg)}</td><td>${interval}</td>
           <td>${Number.isFinite(item.improved_fraction) ? fmt(100 * item.improved_fraction) + "%" : "—"} / ${fmt(item.scenario_count)}개</td>
@@ -171,7 +172,7 @@ window.ExperimentReport = (() => {
   function renderWindows() {
     const start = page * pageSize;
     el("windows").innerHTML = filteredRows.slice(start,start + pageSize).map((r,i) =>
-      `<tr><th scope="row">${esc(r.dataset_label || r.dataset_id)} · ${esc(r.window_id)} (${fmt(r.start_s)}–${fmt(r.end_s)}초)</th>
+      `<tr><th scope="row">${esc(r.dataset_label || r.dataset_id)} · 창 ${esc(r.window_id)}${r.metrics?.tracking_start_s == null ? "" : ` · 시작 ${fmt(r.metrics.tracking_start_s)}초${r.metrics.fallback_all ? " · 모든 초로 시작한 창" : ""}`} (${fmt(r.start_s)}–${fmt(r.end_s)}초)</th>
       <td>${fmt(r.sensor_seed)}</td><td>${fmt(r.metrics?.common_rmse_deg)}</td><td>${signed(delta(r))}</td>
       <td>${fmt(r.metrics?.error_at_60_deg)}</td><td>${fmt(r.metrics?.final_error_deg)}</td>
       <td>${fmt(r.metrics?.common_samples)}</td><td>${r.status === "failed" ? esc(r.error || "실패") : "완료"}</td><td><button class="exp-link" data-row="${start+i}">그래프 보기</button></td></tr>`).join("");

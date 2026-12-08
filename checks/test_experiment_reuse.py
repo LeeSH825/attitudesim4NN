@@ -13,6 +13,77 @@ from stage2_web.experiment_metrics import evaluate_window
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is required for neural filters")
 class ExperimentReuseTest(unittest.TestCase):
+    def test_trusted_workbench_and_comparison_match_single_window(self):
+        import json
+        import torch
+        from checks.compare_options_fixture import PROFILE, make_dataset
+        from srcs.attitude.quaternion import qangle
+        from srcs.datasets.metadata import write_json
+        from srcs.filters.mag_gate import MagGate
+        from srcs.filters.split_filter import run_split
+        from srcs.filters.split_gain import build_gain
+        from srcs.sensors.calibration import build_sensor
+        from srcs.training.artifacts import save_checkpoint
+        from srcs.training.data import TrainingData, fit_norm
+        from stage2_web import stage9_checkpoints
+        from stage2_web.filter_data import prepare_window
+        from stage2_web.filter_options import parse_filter_config
+        from stage2_web.experiment_metrics import matrix_response
+        from stage2_web.experiment_view import attitude_curves
+
+        gate = MagGate("log_linear").state_dict()
+        gate["u"].zero_()
+        options = dict(start="trusted60")
+        with tempfile.TemporaryDirectory() as temp, patch.object(stage9_checkpoints, "RUNS", Path(temp), create=True):
+            torch.set_num_threads(1)
+            ds = TrainingData(make_dataset(Path(temp) / "dataset", duration=100), PROFILE)
+            norm = fit_norm(ds)
+            window_id = ds.validation_ids[0]
+            window = ds.window(window_id)
+            data = dict(window, mag_t_s=np.arange(1, ds.window_s + 1),
+                        gyro_t_s=np.arange(1, ds.window_s * 10 + 1) / 10)
+            with torch.random.fork_rng():
+                torch.manual_seed(41)
+                sensor, gain = build_sensor(norm).eval(), build_gain(norm, context=True).eval()
+            root = Path(temp) / "trusted-model"
+            root.mkdir()
+            cfg = dict(options, dataset=dict(profile=PROFILE, manifest_sha256=ds.manifest_sha256,
+                       split_sha256=ds.split_sha256), window_s=ds.window_s, sensor_nn=True, features=True,
+                       joint=False, rounds=1, pretrain_updates=1, selected_step=1, start_gate_sha256="a" * 64)
+            write_json(root / "config.json", cfg)
+            save_checkpoint(root / "best.pt", dict(norm=norm, gain=gain.state_dict(), round=1,
+                            sensor=sensor.state_dict(), options=options, start_gate=gate, config=cfg))
+            params = dict(initial="trusted60", stage9_run=root.name, start_gate_sha256="a" * 64)
+            config = parse_filter_config(params, ds.window_s)
+            run = stage9_checkpoints.get_stage9_run(root.name).public()
+            models = [run, dict(run, id="sensor", kind="sensor"), dict(run, id="other", start_gate_sha256=None)]
+            with patch("stage2_web.experiment_metrics.filter_options", return_value=dict(stage9_runs=models, stage9_warnings=[])):
+                matrix = matrix_response(dict(include_stage9="true", gyro_profile=PROFILE, mag_profile=PROFILE))
+            candidates = [c for c in matrix["conditions"] if c["config"]["initial"] == "trusted60"]
+            self.assertEqual([c["config"]["stage9_run"] for c in candidates], [run["id"]])
+            self.assertEqual(candidates[0]["config"]["start_gate_sha256"], run["start_gate_sha256"])
+            self.assertTrue(all("start_gate_sha256" not in json.dumps(c)
+                                for c in matrix["conditions"] if c["config"]["initial"] != "trusted60"))
+            with self.assertRaisesRegex(ValueError, "시작용 배율"):
+                parse_filter_config(dict(params, start_gate_sha256="b" * 64), ds.window_s)
+            manifest = json.loads((ds.path / "manifest.json").read_bytes())
+            folder, meta = prepare_window(ds.path, manifest, PROFILE, window_id)
+            with patch.object(gain, "start_gate", gate, create=True):
+                expected = run_split(data, ds.sigmas, gain, sensor, initial="trusted60")
+            start = expected["initial"]["T"]
+            workbench = filter_analysis.analyze_window(folder, meta, config=config)
+            self.assertEqual(workbench["settings"]["tracking_start_s"], start)
+            self.assertEqual(workbench["series"]["attitude_error_deg"][:start], [None] * start)
+            metrics, trace = evaluate_window(folder, meta, params, start + 10)
+            self.assertEqual(metrics["common_samples"], ds.window_s - start - 10)
+            self.assertEqual(metrics["fallback_all"], expected["initial"]["fallback_all"])
+            self.assertTrue(np.isnan(trace["q_est_wxyz"][:start]).all())
+            np.testing.assert_array_equal(trace["q_est_wxyz"].view(np.uint64), expected["qhat_wxyz"].view(np.uint64))
+            expected_error = np.rad2deg(qangle(expected["qhat_wxyz"][start:], data["q_true_wxyz"][1 + start:]))
+            np.testing.assert_array_equal(trace["attitude_error_deg"][start:].view(np.uint64), expected_error.view(np.uint64))
+            self.assertEqual(workbench["series"]["attitude_error_deg"][start:], expected_error.tolist())
+            self.assertEqual(attitude_curves(trace)["estimate_rpy_deg"][:start], [[None] * 3] * start)
+
     def test_shared_inputs_truth_and_raw60_match_independent_filters(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

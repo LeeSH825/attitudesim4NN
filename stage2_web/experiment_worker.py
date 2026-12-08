@@ -75,7 +75,8 @@ def main():
     import numpy as np
     from .experiment_metrics import evaluate_window
     from .experiments import _implementation_hash
-    from .filter_analysis import EvaluationWindow
+    from .filter_analysis import EvaluationWindow, _filter_start, filter_settings
+    from .filter_options import parse_filter_config
 
     torch_configured = False
     for line in sys.stdin.buffer:
@@ -94,11 +95,18 @@ def main():
                 torch.set_num_threads(1)
                 torch.set_num_interop_threads(1)
                 torch_configured = True
-            metrics, arrays = evaluate_window(folder, inputs, request["config"], request["common_start"],
-                                              prepared=prepared)
-            buffer = BytesIO()
-            np.savez_compressed(buffer, **arrays)
-            trace = buffer.getvalue()
+            if request["common_start"] is None:
+                config = parse_filter_config(request["config"], inputs["window_s"])
+                settings = filter_settings(inputs, config=config)
+                sigmas = dict(gyro_rad_s=settings["gyro_sigma_rad_s"], mag_uT=settings["mag_sigma_uT"])
+                state = _filter_start(prepared.inputs(folder, config), sigmas, config, None, prepared)
+                metrics = {"tracking_start_s": state["T"]}
+            else:
+                metrics, arrays = evaluate_window(folder, inputs, request["config"], request["common_start"],
+                                                  prepared=prepared)
+                buffer = BytesIO()
+                np.savez_compressed(buffer, **arrays)
+                trace = buffer.getvalue()
             result = {"metrics": metrics, "trace_bytes": len(trace)}
         except Exception as exc:
             result = {"error": str(exc) or type(exc).__name__}

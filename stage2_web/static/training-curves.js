@@ -24,11 +24,13 @@ window.TrainingCurves = (() => {
   }
   function panels(curve) {
     const {pretrain = [], training = [], validation = []} = curve;
-    let bestGate;
-    for (const row of curve.mag_gate_pretrain || []) {
-      if (finite(row.cycle) && finite(row.selection_loss) && (!bestGate || row.selection_loss < bestGate.selection_loss)) {
-        bestGate = row;
-      }
+    function gatePanel(rows, title) {
+      if (!rows) return [];
+      const best = rows.reduce((chosen, row) => finite(row.cycle) && finite(row.selection_loss) &&
+        (!chosen || row.selection_loss < chosen.selection_loss) ? row : chosen, null);
+      return [{title, x:"cycle", y:"교차 엔트로피 손실", selected:best?.cycle,
+        lines:[line(rows, "cycle", field("train_loss"), "TRAIN 손실", colors[0]),
+               line(rows, "cycle", field("selection_loss"), "선택 VAL 손실", colors[1])]}];
     }
     const pre = [["objective","목적함수"], ["lg","자이로 손실"], ["lm","자기장 손실"], ["validation","검증 값"]]
       .map(([key, label], i) => line(pretrain, "step", field(key), label, colors[i]));
@@ -66,9 +68,8 @@ window.TrainingCurves = (() => {
     ];
     return [
       {title:"사전학습", x:"step", y:"목적함수·손실", lines:pre, selected:curve.selected_step},
-      ...(curve.mag_gate_pretrain ? [{title:"자력계 배율 사전학습", x:"cycle", y:"교차 엔트로피 손실", selected:bestGate?.cycle,
-        lines:[line(curve.mag_gate_pretrain, "cycle", field("train_loss"), "TRAIN 손실", colors[0]),
-               line(curve.mag_gate_pretrain, "cycle", field("selection_loss"), "선택 VAL 손실", colors[1])]}] : []),
+      ...gatePanel(curve.mag_gate_pretrain, "자력계 배율 사전학습"),
+      ...gatePanel(curve.start_gate_pretrain, "시작용 배율"),
       {title:"Split 학습", x:"round", y:"목적함수", lines:split, selected:curve.selected_round},
       {title:"검증", x:"round", y:"VALID RMS (°)", lines:valid, selected:curve.selected_round}
     ];

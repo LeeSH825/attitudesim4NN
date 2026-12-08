@@ -4,10 +4,13 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sys
 
 import numpy as np
 import torch
 
+from srcs.attitude.quaternion import qangle
+from srcs.filters.split_filter import trusted_acquisition
 from srcs.training.mag_gate_pretraining import fit_mag_gate
 from srcs.filters.split_gain import load_gain
 from srcs.sensors.calibration import load_sensor
@@ -95,6 +98,45 @@ def check_rule(args):
             _check_rule_case(args.experiment, args.training, short, seed, ds)
 
 
+def check_start(args):
+    torch.set_num_threads(args.threads)
+    stage = args.experiment / "stage2"
+    # 실험 자료와 원본 도구는 읽기만 한다.
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(stage / "tools"))
+    from evaluate import validation_data
+    from common2 import OFFSET, PLATES
+
+    name = f"{args.sensor}_s{args.seed}"
+    sensor = load_sensor(stage / "runs" / f"R1_{name}" / "model" / "best.pt").eval()
+    gate = torch.load(args.experiment / "gates" / f"B_form1_{name}.pt", map_location="cpu", weights_only=True)
+    if gate["kind"] != "mag_gate" or gate["form"] != 1:
+        raise ValueError("시작용 배율에는 꼴 1 파일이 필요합니다.")
+    start_gate = {**gate["state"], **gate["scales"], **gate["constants"]}
+    reference = json.loads((args.experiment / "design_check" / f"acq_gate_{name}.json").read_bytes())
+    ds, ids, _, _ = validation_data(args.sensor)
+    np.testing.assert_array_equal(ids, reference["ids"])
+    if len(ids) != 45:
+        raise ValueError("실험 기록에 검증 창 45개가 필요합니다.")
+    for k in (0, 2):
+        plate = PLATES[k]
+        expected = reference[plate]["gate1"]
+        fallback_count, maximum = 0, 0.
+        for base, stop, error in zip(ids, expected["stop"], expected["err_stop"], strict=True):
+            wid = k * OFFSET + base
+            result = trusted_acquisition(ds.measurements(wid), ds.sigmas, sensor, start_gate)
+            if result["T"] != stop or result["fallback_all"] != bool(np.isnan(error)):
+                raise AssertionError(f"{name} {plate} 창 {base}: 시작 시각 또는 모든 초 대체 여부가 다릅니다.")
+            fallback_count += result["fallback_all"]
+            if not result["fallback_all"]:
+                actual = np.rad2deg(qangle(result["q_T"], ds.window(wid)["q_true_wxyz"][stop]))
+                np.testing.assert_allclose(actual, error, rtol=0, atol=1e-9, equal_nan=False,
+                                           err_msg=f"{name} {plate} 창 {base} 시작 오차")
+                maximum = max(maximum, abs(actual - error))
+        print(f"{name} {plate}: {len(ids)}개 창 시작 시각 일치, 시작 오차 차이 최대 {maximum:.12g}도, "
+              f"모든 초로 시작한 창 {fallback_count}개", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -108,6 +150,12 @@ def main():
     rule.add_argument("--all", action="store_true", help="BNO·MTi의 시드 11과 13을 모두 대조합니다.")
     rule.add_argument("--threads", type=int, choices=(1, 2), default=1, help="CPU 스레드 수")
     rule.set_defaults(check=check_rule)
+    start = commands.add_parser("start", help="믿을 초 60개 시작의 창별 시작 시각과 자세를 대조합니다.")
+    start.add_argument("experiment", type=Path, help="gate_learning 실험 폴더")
+    start.add_argument("sensor", choices=("BNO", "MTi"))
+    start.add_argument("seed", type=int)
+    start.add_argument("--threads", type=int, choices=(1, 2), default=2, help="CPU 스레드 수")
+    start.set_defaults(check=check_start)
     args = parser.parse_args()
     args.check(args)
 

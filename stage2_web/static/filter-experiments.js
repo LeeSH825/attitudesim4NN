@@ -261,7 +261,7 @@ window.FilterExperiments = (() => {
         const c = item.config;
         if (c.stage9_run) {
           if (key === "all" || key === "stage9") input.checked = key === "all" ||
-            (!c.rule_gate && c.initial === (item.stage9.options?.start ?? "raw60"));
+            (!c.rule_gate && c.initial === (item.stage9.options?.start === "trusted60" ? "raw60" : item.stage9.options?.start ?? "raw60"));
           continue;
         }
         if (key === "stage9") {
@@ -416,8 +416,8 @@ window.FilterExperiments = (() => {
         return `<fieldset class="fw-model-group"><legend><label class="exp-choice" title="${esc(title)}">
           <input type="checkbox" data-model value="${esc(run.id)}" data-digest="${esc(digest)}" ${checked ? "checked" : ""}>
           <span>${esc(label)}</span></label></legend>
-          ${items.map(item => startChoice(item, window.Stage9Training.startLabel(item.config.initial),
-            item.config.initial === (run.options?.start ?? "raw60"))).join("")}</fieldset>`;
+          ${items.map(item => startChoice(item, (item.config.initial === "trusted60" ? "평가 " : "") + window.Stage9Training.startLabel(item.config.initial),
+            item.config.initial === (run.options?.start === "trusted60" ? "raw60" : run.options?.start ?? "raw60"))).join("")}</fieldset>`;
       });
       el("matrix").innerHTML = builtins.concat(models).join("");
       notice(trainingGroup ? "" : (data.stage9_warnings || []).join(" "));
@@ -538,7 +538,7 @@ window.FilterExperiments = (() => {
       const plan = await post(root + "/preview", payload());
       if (ticket !== previewRequest) return;
       const parallel = plan.workers ? ` · 최대 ${Math.min(plan.workers, plan.window_count)}창 동시 평가` : "";
-      el("plan").textContent = `${plan.condition_count}개 설정 × ${plan.window_count}창 · 평가 가능 ${plan.available_total} / ${plan.total}건 · 공통 구간 ${plan.common_start_s}초 초과${parallel}`;
+      el("plan").textContent = `${plan.condition_count}개 설정 × ${plan.window_count}창 · 평가 가능 ${plan.available_total} / ${plan.total}건 · 창별 공통 추적 시작 이후${parallel}`;
       const warnings = [...(plan.warnings || [])];
       for (const c of namedConditions(conditions())) {
         const count = plan.available_by_condition?.[c.id];
@@ -637,7 +637,7 @@ window.FilterExperiments = (() => {
       current = record;
       el("run-name").textContent = record.name;
       const parallel = record.workers ? ` · 최대 ${Math.min(record.workers, record.window_count)}창 동시 평가` : "";
-      el("run-scope").textContent = `${record.collection_name} · v${record.collection_version} · ${record.split} · ${record.condition_count}개 설정 × ${record.window_count}창${parallel} · 공통 추적 구간 ${record.common_start_s}초 초과 · Gyro ${record.gyro_profile} · Mag ${record.mag_profile}`;
+      el("run-scope").textContent = `${record.collection_name} · v${record.collection_version} · ${record.split} · ${record.condition_count}개 설정 × ${record.window_count}창${parallel} · 창별 공통 추적 시작 이후 · Gyro ${record.gyro_profile} · Mag ${record.mag_profile}`;
       el("progress").max = record.total || 1;
       el("progress").value = record.completed;
       el("count").textContent = `${statusName(record.status)} · 처리 ${record.completed.toLocaleString()} / ${record.total.toLocaleString()} · 실패 ${record.failed.toLocaleString()}`;

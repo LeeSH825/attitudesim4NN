@@ -242,11 +242,17 @@ class DisturbanceRequests(unittest.TestCase):
         expanded = expand_group_payload(dict(self.group, **{KEY: ["exclude", "include"]}))
         self.assertEqual([entry.get(KEY) for entry in expanded], [None, "exclude"])
         self.assertNotEqual(expanded[0]["request_id"], expanded[1]["request_id"])
-        excluded = _group_plan(dict(self.group, **{KEY: "exclude"}), self.source)
-        for job in excluded["jobs"]:
-            joint = job["method"] in ("c6", "c7")
-            self.assertEqual(job["request"].get(KEY), "exclude" if joint else None)
-            self.assertEqual("자력계 교란 초 제외" in job["name"], joint)
+        for start in ("raw60", "trusted60"):
+            with self.subTest(start=start):
+                excluded = _group_plan(dict(self.group, start=start, **{KEY: "exclude"}), self.source)
+                for job in excluded["jobs"]:
+                    joint = job["method"] in ("c6", "c7")
+                    self.assertEqual(job["request"].get(KEY), "exclude" if joint else None)
+                    self.assertEqual("자력계 교란 초 제외" in job["name"], joint)
+                    if job["method"] in ("c4", "c5"):
+                        self.assertEqual(job["request"]["start"], start)
+                    elif joint:
+                        self.assertEqual(job["request"]["start"], "raw60")
         without_joint = dict(self.group, methods=["c4", "c5"])
         self.assertEqual(expand_group_payload(dict(without_joint, **{KEY: ["include", "exclude"]})), [without_joint])
         inactive = _group_plan(dict(without_joint, **{KEY: "exclude"}), self.source)

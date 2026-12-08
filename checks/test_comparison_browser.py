@@ -116,6 +116,7 @@ def experiments(stack, layout, service, store):
 
 def drive(port, disturbed, clean):
     from playwright.sync_api import expect, sync_playwright
+    from checks.test_filter_internals_browser import observe_start_band
 
     with sync_playwright() as engine, engine.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1500, "height": 1000}, locale="ko-KR")
@@ -270,6 +271,8 @@ def drive(port, disturbed, clean):
         # Exercise a singleton family independently of the measured model set.
         def single_seed(route):
             record = route.fetch().json()
+            for index, window in enumerate(record["windows"]):
+                window.update(common_start_s=90 + index * 50, fallback_all=index == 1)
             for family in record["families"]:
                 for member in family["members"]:
                     if member["condition_id"] == "raw":
@@ -284,6 +287,17 @@ def drive(port, disturbed, clean):
         page.reload()
         assert not failed_scripts, failed_scripts
         expect(main).to_have_attribute("data-ready", "true")
+        expect(page.locator("#cv-window option:checked")).to_contain_text("시작 90초")
+        expect(page.locator("#cv-summary")).to_contain_text("교란 없음 · 추적 시작 이후")
+        expect(page.locator("#cv-panel")).to_contain_text("각 창에서 가장 늦은 공통 시작")
+        observe_start_band(page, "cv-main")
+        for kind in ("rpy", "error"):
+            main.evaluate("c => delete c.dataset.startBand")
+            view.select_option(kind)
+            expect(main).to_have_attribute("data-start-band", "시작 전")
+        page.locator("#cv-next").click()
+        expect(page.locator("#cv-window option:checked")).to_contain_text("시작 140초 · 모든 초로 시작한 창")
+        page.locator("#cv-prev").click()
         page.evaluate("""() => {
             const plot = ComparisonChart.plot;
             ComparisonChart.plot = (canvas, lines, ...rest) => {

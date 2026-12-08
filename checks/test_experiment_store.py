@@ -107,6 +107,29 @@ class ExperimentStoreTest(unittest.TestCase):
             self.manager.create(dict(self.payload, conditions=[allowed, invalid]))
         self.assertEqual(self.manager.list(), [])
 
+    def test_window_common_start_includes_all_selected_conditions_on_retry(self):
+        from unittest.mock import Mock
+
+        plain = self.payload["conditions"][0]
+        dynamic = [dict(id=k, label=k, config={"initial": "trusted60", "stage9_run": k})
+                   for k in ("first-model", "second-model")]
+        spec = dict(self.payload, id="example", window_common_start=True, conditions=[plain, *dynamic],
+                    gyro_profile="MTI2_COMMON_SPEC", mag_profile="MTI2_COMMON_SPEC")
+        records = {i: dict(profiles={}) for i in range(3)}
+        source = self.store.folder, {}, records
+        starts = [(60, 60), (90, 70), (80, 300)]
+        evaluator = Mock()
+        with (patch("stage2_web.experiments.verify_window_inputs"),
+              patch("stage2_web.experiments.prepare_window", return_value=(self.store.folder, {})),
+              patch.object(self.manager, "_running", return_value=True),
+              patch.object(self.manager, "_evaluate") as evaluate):
+            for i, pair in enumerate(starts):
+                evaluator.evaluate.side_effect = [({"tracking_start_s": t}, b"") for t in pair]
+                # 한 조건만 재시도해도 이미 끝난 두 조건의 시작 시각을 반영한다.
+                self.manager._run_window(spec, dict(window_id=i, common_start_s=60), [plain],
+                                         source, None, evaluator, Event())
+                self.assertEqual(evaluate.call_args.args[1]["common_start_s"], max(pair))
+
     def test_offline_worker_only_runs_selected_experiment(self):
         first = self.manager.create(self.payload)["id"]
         second = self.manager.create(self.payload)["id"]

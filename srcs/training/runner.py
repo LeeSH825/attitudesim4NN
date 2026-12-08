@@ -16,7 +16,7 @@ import torch
 from .artifacts import (code_sha256, load_checkpoint, log_record, restore_log,
                         save_checkpoint, start_run, write_json)
 from .data import acquisition_for_start, fit_norm, make_batch, start_offset
-from .gain import SEGMENT_SECONDS, mag_gate_scales, make_optimizers, train_round, training_schedule, validate
+from .gain import SEGMENT_SECONDS, mag_gate_scales, make_optimizers, train_round, training_schedule, trusted_round, validate
 from .options import (WEB_RECORDED, checkpoint_features, checkpoint_options, config_options, nondefault_options,
                       resolve_mag_gate, validate_feature_options, validate_mag_gate)
 from .sensors import ATTITUDE_LOSS_SCALE, loss_scales, pretrain_sensor, refit_context
@@ -143,6 +143,9 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     300회다. on_pretrain_record는 로그가 기록될 때마다 해당 행을 받는다.
     """
     options = validate_feature_options(options, features=features, joint=joint)
+    trusted = options["start"] == "trusted60"
+    if trusted and (not sensor_nn or joint):
+        raise ValueError("믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.")
     gate = None
     if mag_gate is not None or mag_gate_file is not None or mag_gate_sha256 is not None or pretrain_mag_gate:
         gate_options = resolve_mag_gate(mag_gate)
@@ -185,8 +188,8 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         raise ValueError(f"rounds는 1부터 전체 일정 {total} 사이의 정수여야 합니다.")
     config.update(sensor_nn=sensor_nn, features=features, joint=joint, rounds=rounds, passes=passes,
                   warmup=warmup, validate_every=validate_every)
-    if pretrain_mag_gate:
-        from .mag_gate_pretraining import disturbance_sizes, pretrain_gate
+    if pretrain_mag_gate or trusted:
+        from .mag_gate_pretraining import START_GATE, START_LOG, disturbance_sizes, pretrain_gate
         gate_sizes = disturbance_sizes(ds)
 
     if pretrained is not None:
@@ -227,17 +230,23 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         out = start_run(out_dir, config)
         norm = fit_norm(ds, gyro_nn=options["gyro_nn"])
         sensor = _prepare_sensor(ds, norm, out, config, on_pretrain_record) if sensor_nn else None
+    shared = (trusted and gate is not None and gate["mag_gate"] == "log_linear"
+              and gate["mag_gate_training"] in ("frozen", "finetune"))
     gate_kwargs = {}
+    scale_start = "calibrated60" if trusted else options["start"]
     if gate is not None:
-        if pretrain_mag_gate:
+        if pretrain_mag_gate or shared:
+            supplied_sha = mag_gate_sha256
             mag_gate_file, mag_gate_sha256 = pretrain_gate(sensor, ds, out, gate_sizes,
                                                           form=gate["mag_gate"], seed=options["seed"],
-                                                          start=options["start"], batch=batch)
+                                                          start=scale_start, batch=batch)
             gate_module, gate_source = read_mag_gate(mag_gate_file, gate["mag_gate"], mag_gate_sha256)
+            if shared and supplied_sha is not None and supplied_sha.lower() != mag_gate_sha256:
+                raise ValueError("지정한 배율 파일이 이 실행의 시작용 사전학습 배율과 다릅니다.")
             config["mag_gate_file"] = mag_gate_file.name
         elif mag_gate_file is None:
             gate_module = MagGate(gate["mag_gate"], seed=options["seed"], scales=mag_gate_scales(
-                sensor, ds, start=options["start"], batch=batch))
+                sensor, ds, start=scale_start, batch=batch))
         gate_info = dict(form=gate["mag_gate"], training=gate["mag_gate_training"],
                          scales=gate_module.scales, constants=gate_module.constants)
         config.update(gate, mag_gate_scales=gate_info["scales"], mag_gate_constants=gate_info["constants"])
@@ -248,12 +257,25 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         gate_kwargs.update(mag_gate=gate_module, mag_gate_training=gate["mag_gate_training"])
     gain = build_gain(norm, context=features, initial_gain_scale=norm["alpha"], seed=options["seed"],
                       options=options, **gate_kwargs)
+    if trusted:
+        if shared:
+            start_module, start_file, start_sha = gate_module, mag_gate_file, mag_gate_sha256
+        else:
+            start_file, start_sha = pretrain_gate(sensor, ds, out, gate_sizes, form="log_linear", seed=options["seed"],
+                                                  start=scale_start, batch=batch, filename=START_GATE, log_name=START_LOG)
+            start_module, _ = read_mag_gate(start_file, "log_linear", start_sha)
+        # 방법 C에서는 추적 배율의 갱신과 무관하게 사전학습 직후의 계수로 시작한다.
+        gain.start_gate = {key: value.detach().clone() for key, value in start_module.state_dict().items()}
+        config.update(start_gate_file=start_file.name, start_gate_sha256=start_sha, start_gate_shared=shared)
+        write_json(out / "config.json", config)
     scales = (refit_context(gain, sensor, ds, mag_nn=options["mag_nn"], start=options["start"]) if sensor is not None
               else (ATTITUDE_LOSS_SCALE, 1., 1.))
     initial = dict(norm=norm, gain=gain.state_dict(), sensor=sensor.state_dict() if sensor is not None else None,
                    scales=scales, round=0, **_saved_options(options, config))
     if gate is not None:
         initial["mag_gate"] = gate_info
+    if trusted:
+        initial["start_gate"] = gain.start_gate
     save_checkpoint(out / "joint_initial.pt", initial)
     with FileLock(out / ".training.lock", timeout=0):
         return _run_schedule(ds, out, config, gain, sensor, initial)
@@ -296,6 +318,14 @@ def resume_training(ds, out_dir):
         gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"],
                           seed=options["seed"], options=options, **gate_kwargs)
         gain.load_state_dict(saved["gain"])
+        if options["start"] == "trusted60":
+            from .mag_gate_pretraining import PRETRAINED_GATE, START_GATE
+            path = out / (PRETRAINED_GATE if config["start_gate_shared"] else START_GATE)
+            if config["start_gate_file"] != path.name or not path.is_file():
+                raise ValueError("재개할 실행에서 시작용 배율 파일을 찾을 수 없습니다.")
+            if sha256(path.read_bytes()).hexdigest() != config["start_gate_sha256"]:
+                raise ValueError("시작용 배율 파일의 SHA-256이 실행 기록과 다릅니다.")
+            gain.start_gate = saved["start_gate"]
         sensor = build_sensor(saved["norm"]) if config["sensor_nn"] else None
         if sensor is not None:
             sensor.load_state_dict(saved["sensor"])
@@ -303,7 +333,7 @@ def resume_training(ds, out_dir):
 
 
 def _inference_weights(saved):
-    return {key: saved[key] for key in ("round", "norm", "gain", "sensor", "scales", "options", "mag_gate")
+    return {key: saved[key] for key in ("round", "norm", "gain", "sensor", "scales", "options", "mag_gate", "start_gate")
             if key in saved}
 
 
@@ -321,11 +351,18 @@ def _record_resume(ds, out, saved):
     write_json(out / "config.json", config)
 
 
+def _start_record(ids, acquisition):
+    windows = [acquisition(i) for i in ids]
+    return dict(tracking_start_s=[w["T"] for w in windows],
+                fallback_all_count=sum(bool(w["fallback_all"]) for w in windows))
+
+
 def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
     options = config_options(config)
     start = options["start"]
     first = start_offset(start)
-    acquisition = acquisition_for_start(ds, start, sensor)
+    trusted = start == "trusted60"
+    acquisition = acquisition_for_start(ds, start, sensor, start_gate=getattr(gain, "start_gate", None))
     optimizers = make_optimizers(gain, sensor)
     completed = saved["round"]
     state, best_value, best_round = None, None, None
@@ -338,7 +375,8 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
         state = saved["state"]
         if state is None:
             raise ValueError("재개 체크포인트에 직전 라운드의 필터 상태가 없습니다.")
-        state = restore_split_state(state, gain)
+        if not trusted:
+            state = restore_split_state(state, gain)
         best_value, best_round = saved["best_value"], saved["best_round"]
         train_pos, val_pos = saved["log_sizes"]
         for opt, weights in zip(optimizers, saved["optimizers"], strict=True):
@@ -363,22 +401,28 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
             if off == first:
                 state = None
                 lane_mask = None
-            inputs, labels = make_batch(ds, ids, off, SEGMENT_SECONDS, include_qinit=state is None,
-                                        acquisition=acquisition)
-            mask = None
-            if exclude_mag and index >= config["warmup"]:
-                if lane_mask is None:
-                    lane_mask = torch.from_numpy(np.stack([ds.mag_disturbance_mask(i) for i in ids]))
-                    if lane_mask.shape != (len(ids), ds.window_s):
-                        raise ValueError("자력계 교란 마스크의 길이는 창의 측정 초 수와 같아야 합니다.")
-                mask = lane_mask[:, off:off + SEGMENT_SECONDS]
-            state, phases = train_round(
-                gain, sensor, optimizers, inputs, labels, state,
-                index, config["joint"], config["warmup"], saved["scales"], mag_nn=options["mag_nn"],
-                mag_disturbance_mask=mask,
-            )
+            starts = {}
+            if trusted:
+                state, phases = trusted_round(gain, sensor, optimizers[0], ds, ids, off, state, acquisition,
+                                              index, saved["scales"][0])
+                starts = _start_record(ids, acquisition)
+            else:
+                inputs, labels = make_batch(ds, ids, off, SEGMENT_SECONDS, include_qinit=state is None,
+                                            acquisition=acquisition)
+                mask = None
+                if exclude_mag and index >= config["warmup"]:
+                    if lane_mask is None:
+                        lane_mask = torch.from_numpy(np.stack([ds.mag_disturbance_mask(i) for i in ids]))
+                        if lane_mask.shape != (len(ids), ds.window_s):
+                            raise ValueError("자력계 교란 마스크의 길이는 창의 측정 초 수와 같아야 합니다.")
+                    mask = lane_mask[:, off:off + SEGMENT_SECONDS]
+                state, phases = train_round(
+                    gain, sensor, optimizers, inputs, labels, state,
+                    index, config["joint"], config["warmup"], saved["scales"], mag_nn=options["mag_nn"],
+                    mag_disturbance_mask=mask,
+                )
             completed = index + 1
-            log_record(train_log, dict(round=completed, round_index=index, ids=ids, offset=off, phases=phases))
+            log_record(train_log, dict(round=completed, round_index=index, ids=ids, offset=off, phases=phases, **starts))
             validation_due = completed % config["validate_every"] == 0 or completed == config["rounds"]
             if validation_due:
                 value, values = validate(gain, sensor, ds, ds.validation_ids, batch=config["batch"],
@@ -386,16 +430,20 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
                 eligible = not config["joint"] or completed > config["warmup"]
                 if eligible and (best_value is None or value < best_value):
                     best_value, best_round = value, completed
+                val_starts = _start_record(ds.validation_ids, acquisition) if trusted else {}
                 log_record(val_log, dict(round=completed, mean_rms_deg=value, window_rms_deg=values,
-                                         ids=list(ds.validation_ids), eligible=eligible))
+                                         ids=list(ds.validation_ids), eligible=eligible, **val_starts))
             if validation_due or completed % 100 == 0:
                 checkpoint = dict(norm=saved["norm"], scales=saved["scales"], round=completed,
                                   gain=gain.state_dict(), sensor=sensor.state_dict() if sensor is not None else None,
                                   **_saved_options(options, config))
                 if "mag_gate" in saved:
                     checkpoint["mag_gate"] = saved["mag_gate"]
+                if "start_gate" in saved:
+                    checkpoint["start_gate"] = saved["start_gate"]
                 save_checkpoint(out / "resume.pt", dict(
-                    checkpoint, config=config, state=tuple(state), best_value=best_value, best_round=best_round,
+                    checkpoint, config=config, state=state if trusted else tuple(state),
+                    best_value=best_value, best_round=best_round,
                     optimizers=[opt.state_dict() if opt is not None else None for opt in optimizers],
                     log_sizes=(train_log.tell(), val_log.tell()),
                 ))

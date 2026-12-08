@@ -25,8 +25,8 @@ def _profiles(manifest):
             if name in channels.get("gyro", ()) and name in channels.get("mag", ())}
 
 
-def _gate_class_check(windows, profile, width):
-    from srcs.datasets.mag_disturbance import mag_disturbance_size, validate_gate_classes
+def _gate_classes(windows, profile, width):
+    from srcs.datasets.mag_disturbance import mag_disturbance_size
 
     for split in windows:
         clean = disturbed = False
@@ -36,7 +36,32 @@ def _gate_class_check(windows, profile, width):
             disturbed |= bool(np.any(sizes >= 2))
             if clean and disturbed:
                 break
+        yield clean, disturbed
+
+
+def _gate_class_check(windows, profile, width):
+    from srcs.datasets.mag_disturbance import validate_gate_classes
+
+    for clean, disturbed in _gate_classes(windows, profile, width):
         validate_gate_classes(clean, disturbed)
+
+
+def gate_class_summary(windows, profiles, width):
+    missing_closed, missing_open = [], []
+    windows = list(windows)
+    recorded = [recorded_disturbance_profiles(row for _, row in split) for split in windows]
+    for profile in sorted(profiles):
+        if any(profile not in split for split in recorded):
+            missing_closed.append(profile)
+            continue
+        for clean, disturbed in _gate_classes(windows, profile, width):
+            if not disturbed or not clean:
+                (missing_open if disturbed else missing_closed).append(profile)
+                break
+    summary = dict(mag_gate_no_disturbance_profiles=missing_closed)
+    if missing_open:
+        summary["mag_gate_no_clean_profiles"] = missing_open
+    return summary
 
 
 def recorded_disturbance_profiles(rows):
@@ -146,9 +171,7 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
         if gate_profile in profiles:
             _gate_class_check(gate_windows, gate_profile, width)
         if gate_metadata:
-            # 파일이 아예 없는 분할은 값 배열을 열지 않고도 배율 사전학습을 막을 수 있다.
-            recorded = [recorded_disturbance_profiles(row for _, row in split) for split in gate_windows]
-            summary["mag_gate_no_disturbance_profiles"] = sorted(profiles.keys() - (recorded[0] & recorded[1]))
+            summary.update(gate_class_summary(gate_windows, profiles, width))
         if isinstance(key, str) and key.startswith("asset:"):
             summary["asset_id"] = key[6:]
         if kind == "dataset":

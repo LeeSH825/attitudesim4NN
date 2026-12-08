@@ -41,7 +41,13 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     else if (url === "/api/stage9/jobs" && payload) {
       singles.push(payload); data = {id:"single", name:"학습", status:"done", request:payload};
     } else if (url === "/api/stage9/jobs/single") data = {id:"single", name:"학습", status:"done", request:singles.at(-1), evaluation,
-      ...(singles.length === 1 ? failedRun : {})};
+      ...(singles.length === 1 ? failedRun : {}), ...(evaluation?.fallback_windows != null ? {run_id:"web_stage9/trusted"} : {})};
+    else if (url.endsWith("/evaluation-window")) {
+      const index = Number(new URL(req.url()).searchParams.get("index"));
+      const windows = [{id:12, start_s:60, fallback_all:false}, {id:18, start_s:90, fallback_all:true}];
+      const pre = Array(windows[index].start_s).fill(null);
+      data = {windows, fallback_windows:1, error_deg:[...pre, 1, 2], q_wxyz:[...pre, [1,0,0,0], [1,0,0,0]]};
+    }
     else if (url === "/api/stage9/groups" && !payload) data = {methods, groups:[]};
     else if (url === "/api/stage9/groups/expand") {
       expanded.push(payload);
@@ -235,6 +241,10 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     assert.deepEqual(errors, []); return result;
   }
   assert(await input("evaluate_valid").isChecked());
+  const trusted = input("start").locator('option[value="trusted60"]');
+  assert.equal(await trusted.innerText(), "믿을 초 60개 시작");
+  assert(await trusted.isDisabled());
+  assert.match(await form.innerText(), /믿을 초 60개 시작은 보정 NN을 고정한 학습에서만/);
   const gate = input("mag_gate"), gateMethod = input("mag_gate_training");
   assert.deepEqual(await gate.locator("option").allTextContents(), ["없음", "꼴 1 (로그 선형)", "꼴 2 (제곱 선형)", "꼴 3 (작은 NN)"]);
   assert.equal(await gate.inputValue(), "none");
@@ -281,6 +291,14 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.match(await page.locator('#fw-training [name="job"] option:checked').innerText(), /자력계 교란 초 제외/);
   await input("mode").selectOption("frozen");
   assert(await lossOption.isDisabled());
+  assert(await trusted.isEnabled());
+  await input("start").selectOption("trusted60");
+  assert(await lossOption.isDisabled());
+  assert(await form.locator('[data-role="disturbance-hint"]').isHidden());
+  await sendSingle();
+  assert.equal(singles.at(-1).start, "trusted60");
+  assert(!("mag_disturbance_loss" in singles.at(-1)));
+  await input("start").selectOption("raw60");
   await gate.selectOption("log_linear");
   assert(await gateMethod.isVisible());
   assert.equal(await gateMethod.inputValue(), "");
@@ -390,7 +408,22 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await sendSingle(async dialog => assert.match(await dialog.innerText(), /0초 직접 시작.*잔차 CNN \(상한 없음\)/));
   assert.equal(singles.at(-1).start, "direct");
   assert.equal(singles.at(-1).gyro_nn, "legacy_uncapped");
+  await input("start").selectOption("trusted60");
+  evaluation = {state:"complete", windows:2, fallback_windows:1};
+  await sendSingle();
+  const valid = page.locator('[data-role="valid-window"]');
+  await valid.waitFor({state:"visible"});
+  assert.equal(singles.at(-1).start, "trusted60");
+  assert.match(await valid.innerText(), /모든 초로 시작한 창 1개/);
+  await valid.getByLabel("창 선택").selectOption("1");
+  await valid.getByText("시작 전 0~90초 · 모든 초로 시작한 창 1개").waitFor();
+  assert.match(await valid.locator("option:checked").innerText(), /창 18 · 시작 90초 · 모든 초로 시작/);
+  assert(await valid.getByLabel("추정 자세", {exact:true}).isVisible());
+  assert(await valid.getByLabel("자세 오차", {exact:true}).isVisible());
+  evaluation = undefined;
+  await input("start").selectOption("direct");
   await input("profile").selectOption("clean");
+  assert(await trusted.isDisabled());
   await gate.selectOption("mlp");
   assert(await gateMethod.locator("[value=frozen]").isDisabled() && await gateMethod.locator("[value=finetune]").isDisabled());
   assert(await gateMethod.locator("[value=attitude]").isEnabled());
@@ -592,7 +625,9 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await page.locator("#ft-none").click();
   await method("c4").check();
   const lossChoices = page.locator("#ft-mag_disturbance_loss");
+  await startBox("trusted60").check();
   assert(await lossChoices.locator('[value="exclude"]').isDisabled());
+  await startBox("trusted60").uncheck();
   await method("c6").check();
   await lossChoices.locator('[value="include"]').uncheck();
   await lossChoices.locator('[value="exclude"]').check();
@@ -753,6 +788,8 @@ async function workbenchStarts(page) {
     const choice = id => [{id, label:id, available:true}];
     const runs = ["old", "direct", "calibrated60"].map(id => ({id, kind:"split", profile:"p", sensor_nn:true,
       checkpoint_sha256:"a".repeat(64), ...(id === "old" ? {} : {options:{start:id, gyro_nn:"legacy_uncapped"}})}));
+    runs.push({id:"trusted", kind:"split", profile:"p", sensor_nn:true, options:{start:"trusted60"},
+      start_gate_sha256:"d".repeat(64), checkpoint_sha256:"a".repeat(64)});
     runs.push({id:"raw", kind:"split", profile:"p", sensor_nn:false, checkpoint_sha256:"b".repeat(64)});
     const data = {id:"data", label:"검증 창", source:"workbench", environment:{}, profiles:["p"],
       window_s:600, windows:[{id:0, label:"0"}]};
@@ -780,7 +817,10 @@ async function workbenchStarts(page) {
   await page.locator("#fw-tab-filter").click();
   const model = page.locator("#fw-stage9-run"), initial = page.locator("#fw-initial");
   const description = page.locator("#fw-stage9-description"), warning = page.locator("#fw-start-warning");
-  assert.deepEqual(await initial.locator("option").evaluateAll(items => items.map(i => i.value)), ["direct", "raw60", "calibrated60"]);
+  assert.deepEqual(await initial.locator("option").evaluateAll(items => items.map(i => i.value)), ["direct", "raw60", "calibrated60", "trusted60"]);
+  const trusted = initial.locator('option[value="trusted60"]');
+  assert(await trusted.isDisabled());
+  assert.notEqual(await initial.inputValue(), "trusted60");
   const calibrated = initial.locator('option[value="calibrated60"]');
   assert(await calibrated.isDisabled());
   assert.match(await page.locator("#fw-initial-note").innerText(), /보정 NN이 필요/);
@@ -791,10 +831,15 @@ async function workbenchStarts(page) {
   await initial.selectOption("raw60");
   assert.match(await warning.innerText(), /학습과 추론의 초기화 방식이 다릅니다.*0초 직접 시작.*원시 60초/);
   await model.selectOption("calibrated60");
+  assert(await trusted.isDisabled());
   assert.equal(await initial.inputValue(), "calibrated60");
   assert(await warning.isHidden());
   await initial.selectOption("direct");
   assert.match(await warning.innerText(), /보정값 60초 초기화.*직접 시작/);
+  await model.selectOption("trusted");
+  assert(await trusted.isEnabled());
+  assert.equal(await initial.inputValue(), "trusted60");
+  assert.match(await description.innerText(), /학습 초기화 · 믿을 초 60개 시작/);
   await model.selectOption("old");
   assert.equal(await initial.inputValue(), "raw60");
   assert.match(await description.innerText(), /학습 초기화 · 원시 60초 초기화 \(기존 방식\)/);
@@ -831,6 +876,11 @@ async function experimentStarts(page) {
       .map(initial => ({id:model.id + "-" + initial, stage9:{...model, kind:"split", profile:"p", checkpoint_sha256:"a".repeat(64)},
         config:{stage9_run:model.id, stage9_sha256:"a".repeat(64), initial}})))];
     const trained = conditions.find(c => c.id === "new-calibrated60");
+    const trustedRun = {id:"trusted", kind:"split", profile:"p", sensor_nn:true, options:{start:"trusted60"},
+      start_gate_sha256:"c".repeat(64), checkpoint_sha256:"a".repeat(64)};
+    const trusted = ["raw60", "trusted60"].map(initial => ({id:"trusted-" + initial, stage9:trustedRun,
+      config:{baseline:"split_kalmannet", stage9_run:"trusted", stage9_sha256:trustedRun.checkpoint_sha256, initial,
+        ...(initial === "trusted60" ? {start_gate_sha256:trustedRun.start_gate_sha256} : {})}}));
     const rule = {...trained, id:"rule-new", config:{...trained.config, rule_gate:{
       N:630, k:21, window_ids:Array.from({length:30}, (_, i) => i * 21), training_fingerprint:"d".repeat(64),
       d1_uT:3.40, d3_uT:2.67, HOLD:10, GROW:0.05, MAX_CLOSED:180, ALPHA:0.3, quantile:0.999, FIRST:60}}};
@@ -849,6 +899,7 @@ async function experimentStarts(page) {
       if (url.startsWith("/api/experiments/old/results?")) return {rows:[], strata:[], scenarios:[],
         summary:[{condition_id:base.id}, {condition_id:"new-direct"}, {condition_id:rule.id}]};
       if (url.startsWith("/api/experiments/matrix?")) {
+        if (window.showTrusted) return {conditions:[...conditions, ...trusted]};
         if (url.includes("include_rule_gate=false")) return {conditions, rule_gate_pending:true};
         await ready;
         return {conditions:[...conditions, rule], rule_gate_reasons:{
@@ -936,6 +987,17 @@ async function experimentStarts(page) {
   assert.equal(await savedHint.innerText(), description);
   assert.match(await page.locator("#er-summary").innerText(), /학습과 추론의 초기화 방식이 다릅니다/);
   assert.match(await page.evaluate(() => window.chartConditions[1].label), /평가 0초 직접 시작/);
+  await page.evaluate(() => { window.showTrusted = true; return FilterExperiments.open("collection", "data"); });
+  await enabled("trusted").check();
+  const trusted = choice("trusted-trusted60");
+  assert.equal(await trusted.isChecked(), false);
+  assert.equal(await choice("new-trusted60").count(), 0);
+  assert.match(await page.locator('label:has([value="trusted-trusted60"])').innerText(), /평가 믿을 초 60개 시작/);
+  await trusted.check();
+  await page.locator("#exp-preview").click();
+  await page.waitForFunction(() => window.previewBody.conditions.some(c => c.id === "trusted-trusted60"));
+  const submitted = await page.evaluate(() => window.previewBody.conditions.find(c => c.id === "trusted-trusted60"));
+  assert.equal(submitted.config.start_gate_sha256, "c".repeat(64));
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

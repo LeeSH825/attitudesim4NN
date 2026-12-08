@@ -10,11 +10,13 @@ from .sensors import (SensorOutputs, check_loss_scales, clip_gradients, directio
 if "." in __package__:
     from ..filters.mag_gate import MagGate, combine_increments, mag_gate_step
     from ..filters.split_dynamics import qconj, qexp, qlog, qmul
-    from ..filters.split_filter import SPLIT_GYRO_HZ, restore_split_state
+    from ..filters.split_filter import SPLIT_GYRO_HZ, restore_split_state, run_split
+    from ..attitude.quaternion import qangle
 else:
     from filters.mag_gate import MagGate, combine_increments, mag_gate_step
     from filters.split_dynamics import qconj, qexp, qlog, qmul
-    from filters.split_filter import SPLIT_GYRO_HZ, restore_split_state
+    from filters.split_filter import SPLIT_GYRO_HZ, restore_split_state, run_split
+    from attitude.quaternion import qangle
 
 
 SEGMENT_SECONDS = 10
@@ -221,8 +223,66 @@ def _squared_angle_deg(posterior, truth):
     return torch.rad2deg(angle).square()
 
 
+def trusted_round(gain, sensor, optimizer, ds, ids, off, states, acquisition, round_index, scale):
+    """시작한 창만 전파하고 포함한 모든 창·초의 평균으로 이득을 한 번 갱신한다."""
+    groups = {}
+    for i in ids:
+        first = acquisition(i)["T"]
+        if off >= first:
+            groups.setdefault(first, []).append(i)
+    branch = round_index % 2
+    optimizer.zero_grad(set_to_none=True)
+    if not groups:
+        return {}, [dict(phase="gain", branch=branch, skipped=True, reason="before_start", active_seconds=0)]
+
+    gain.eval().requires_grad_(False)
+    sensor.eval().requires_grad_(False)
+    parameters = _gain_parameters(gain, branch)
+    for parameter in parameters:
+        parameter.requires_grad_(True)
+    chunks = []
+    posteriors, truths = [], []
+    for first in sorted(groups):
+        members = groups[first]
+        inputs, labels = make_batch(ds, members, off, SEGMENT_SECONDS, include_qinit=False)
+        if off == first:
+            initial = gain.initial_state(np.stack([acquisition(i)["q_T"] for i in members]))
+        else:
+            initial = restore_split_state(states[first], gain)
+        with torch.no_grad():
+            outputs = _sensor_outputs(gain, sensor, inputs)
+        chunks.append((first, initial, inputs, outputs, labels))
+        _, posterior = _advance(gain, initial, inputs, outputs, labels)
+        posteriors.append(posterior)
+        truths.append(labels["q"][:, 1:])
+
+    posterior = torch.cat(posteriors, dim=0)
+    att = _attitude_loss(posterior, torch.cat(truths, dim=0))
+    objective = att / scale
+    norm, coef = _step(optimizer, parameters, objective)
+    active_seconds = posterior.shape[0] * posterior.shape[1]
+    record = dict(phase="gain", branch=branch, active_seconds=active_seconds, included_seconds=active_seconds,
+                  att=att.item(), objective=objective.item(), gradient_norm=norm, clip=coef)
+    with torch.no_grad():
+        states = {first: tuple(_advance(gain, initial, inputs, outputs, labels)[0])
+                  for first, initial, inputs, outputs, labels in chunks}
+    return states, [record]
+
+
 def lane_attitudes(gain, sensor, ds, lane, *, start, acquisition):
     """같은 창 묶음의 추정 자세와 참값을 1초부터 순서대로 반환한다."""
+    if start == "trusted60":
+        estimates, truths = [], []
+        mag_t = np.arange(1, ds.window_s + 1)
+        gyro_t = np.arange(1, ds.window_s * SPLIT_GYRO_HZ + 1) / SPLIT_GYRO_HZ
+        for i in lane:
+            window = dict(ds.window(i), mag_t_s=mag_t, gyro_t_s=gyro_t)
+            result = run_split(window, ds.sigmas, gain, sensor, initial=acquisition(i),
+                               chunk_s=30, allow_diagnostic=True)
+            estimates.append(result["qhat_wxyz"])
+            truths.append(window["q_true_wxyz"][1:])
+        yield torch.from_numpy(np.stack(estimates)), torch.from_numpy(np.stack(truths))
+        return
     first = start_offset(start)
     state = None
     if first:
@@ -252,10 +312,19 @@ def validate(gain, sensor, ds, ids=None, batch=128, *, start="raw60", acquisitio
     if sensor is not None:
         sensor.eval()
     if acquisition is None:
-        acquisition = acquisition_for_start(ds, start, sensor)
+        acquisition = acquisition_for_start(ds, start, sensor, start_gate=getattr(gain, "start_gate", None))
     scores = []
     for pos in range(0, len(ids), batch):
         lane = ids[pos:pos + batch]
+        if start == "trusted60":
+            for posterior, truth in lane_attitudes(gain, sensor, ds, lane, start=start, acquisition=acquisition):
+                for i, q, target in zip(lane, posterior.numpy(), truth.numpy(), strict=True):
+                    first = acquisition(i)["T"]
+                    if first >= len(q):
+                        raise ValueError(f"창 {i}에 추적 시작 이후의 검증 초가 없습니다.")
+                    error = np.rad2deg(qangle(q[first:], target[first:]))
+                    scores.append(float(np.sqrt(np.square(error).mean())))
+            continue
         squared = gain.mag_scale_uT.new_zeros((len(lane),))
         for posterior, truth in lane_attitudes(gain, sensor, ds, lane, start=start, acquisition=acquisition):
             squared += _squared_angle_deg(posterior, truth).sum(dim=1)

@@ -11,7 +11,8 @@ from torch import nn
 
 from .acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
 from .mag_gate import MagGate, combine_increments, mag_gate_step
-from .sensor_nn_mekf import SENSOR_NN_GYRO_HZ, sensor_chunk, validate_chunk_seconds
+from .sensor_nn_mekf import SENSOR_NN_GYRO_HZ, corrected_arrays, sensor_chunk, validate_chunk_seconds
+from .trusted_start import STOP_TIMES, initialize_trusted60
 from .split_context import raw_context
 from .split_dynamics import inject_correction, qexp, qmul, qnormalize
 from .split_features import split_features
@@ -284,6 +285,20 @@ def split_advance(gain, state, gyro, mag, B_I, hg=None, hm=None, *, outputs=None
     return attitudes, state
 
 
+def trusted_acquisition(window, sigmas, sensor, start_gate):
+    """고정 보정기로 처음 300초를 보정한 뒤 해당 창의 시작 상태를 구한다."""
+    if sensor is None or start_gate is None:
+        raise ValueError("믿을 초 60개 시작에는 고정된 보정 NN과 시작용 배율이 필요합니다.")
+    limit = STOP_TIMES[-1]
+    gyro, mag = corrected_arrays(sensor, window["gyro_raw_rad_s"][:limit * SPLIT_GYRO_HZ],
+                                 window["mag_raw_uT"][:limit], start_s=0)
+    gyro_t = window.get("gyro_t_s")
+    if gyro_t is None:
+        gyro_t = np.arange(1, len(gyro) + 1) / SPLIT_GYRO_HZ
+    return initialize_trusted60(gyro, mag, window["B_I_uT"][:limit], sigmas, start_gate,
+                                gyro_t_s=gyro_t, mag_t_s=window.get("mag_t_s"))
+
+
 @torch.no_grad()
 def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initial="direct", q0=None,
               allow_diagnostic=False, rule_gate=None):
@@ -302,16 +317,21 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
             raise ValueError("규칙 배율에는 배율 없이 고정한 센서 보정 모델이 필요합니다.")
         tracker = RuleTracker((rule_gate["d1_uT"], rule_gate["d3_uT"]))
     reason = gain.split.diagnostic_reason
-    if reason and (not allow_diagnostic or gain.split.feature_control == "batch_roll"):
-        raise ValueError(reason)
     saved_initial = None
     if isinstance(initial, Mapping):
-        if not {"q_prefix", "q60"}.issubset(initial):
-            raise ValueError("계산된 raw60 초기화에 q_prefix와 q60이 필요합니다.")
         saved_initial = initial
-        initial = "raw60"
-    if initial not in ("direct", "raw60"):
+        if {"T", "q_T", "P_T", "bias_T", "trusted_count", "fallback_all"}.issubset(initial):
+            initial = "trusted60"
+        elif {"q_prefix", "q60"}.issubset(initial):
+            initial = "raw60"
+        else:
+            raise ValueError("계산된 raw60 초기화에 q_prefix와 q60이 필요합니다.")
+    if reason and (not allow_diagnostic or (gain.split.feature_control == "batch_roll" and initial != "trusted60")):
+        raise ValueError(reason)
+    if initial not in ("direct", "raw60", "trusted60"):
         raise ValueError("initial은 'direct' 또는 'raw60'이어야 합니다.")
+    if initial == "trusted60" and (sensor is None or q0 is not None):
+        raise ValueError("믿을 초 60개 시작에는 초기 자세를 지정하지 않고 고정된 보정 NN을 사용하세요.")
     if initial == "raw60" and q0 is not None:
         raise ValueError("q0로 시작하려면 initial='direct'를 사용하세요. raw60은 센서로 자세를 구합니다.")
     if gain.split.use_context and sensor is None:
@@ -335,7 +355,16 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
         if rows.shape != (count, 3) or not np.isfinite(rows).all():
             raise ValueError("각 센서 시각에 유한한 3축 표본 한 개가 필요합니다.")
     qhat = np.empty((seconds, 4), dtype=np.float64)
-    if initial == "raw60":
+    if initial == "trusted60":
+        initialization = (dict(saved_initial) if saved_initial is not None else
+                          trusted_acquisition(data, sigmas, sensor, getattr(gain, "start_gate", None)))
+        start_time_s = initialization["T"]
+        if start_time_s not in STOP_TIMES or start_time_s > seconds:
+            raise ValueError("믿을 초 60개 시작 시각이 창 범위를 벗어났습니다.")
+        qhat[:start_time_s] = np.nan
+        start_q = initialization["q_T"]
+        source = "trusted60"
+    elif initial == "raw60":
         start_time_s = RAW60_SECONDS
         if saved_initial is None:
             initialization = initialize_raw60(gyro, mag, field, sigmas, gyro_t_s=gyro_t, mag_t_s=mag_t)

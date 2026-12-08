@@ -181,12 +181,16 @@ def parse_filter_config(params, window_s):
     allowed = legacy_fields if legacy else sensor_fields | {"baseline", "film"} | _SPLIT_FIELDS
     preset = "stage9_run" in params
     if preset:
-        allowed = {"stage9_run", "stage9_sha256", "gyro_profile", "mag_profile", "rule_gate"}
+        allowed = {"stage9_run", "stage9_sha256", "gyro_profile", "mag_profile", "rule_gate", "start_gate_sha256"}
     if params.keys() - (common | allowed):
         raise ValueError("학습 실행, 센서별 설정 또는 기존 단일 프로파일 설정 중 한 형식으로 요청하세요.")
     initial = params.get("initial", "raw60" if preset else None)
-    if initial not in ("direct", "raw60", "calibrated60"):
+    if initial not in ("direct", "raw60", "calibrated60", "trusted60"):
         raise ValueError("필터 초기화 방식을 선택하세요.")
+    if initial == "trusted60" and not preset:
+        raise ValueError("믿을 초 60개 시작은 시작용 배율을 가진 보정 NN 고정 Split 실행에서만 고를 수 있습니다.")
+    if "start_gate_sha256" in params and initial != "trusted60":
+        raise ValueError("시작용 배율은 믿을 초 60개 시작에서만 씁니다.")
     if initial != "direct" and "q0" in params:
         raise ValueError("초기 자세 q0를 직접 지정하려면 기본 초기값으로 시작을 선택하세요.")
     q0 = _direct_q0(params["q0"]) if "q0" in params else None
@@ -202,6 +206,12 @@ def parse_filter_config(params, window_s):
         gyro = SensorSelection(gyro_profile, model, run.id)
         mag = SensorSelection(mag_profile, model, run.id)
         is_split = run.kind == "split"
+        if initial == "trusted60":
+            digest = run.start_gate_sha256
+            if not (is_split and run.sensor_nn and not run.joint and digest):
+                raise ValueError("믿을 초 60개 시작에는 보정 NN을 고정하고 시작용 배율을 학습한 Split 실행이 필요합니다.")
+            if params.get("start_gate_sha256", digest) != digest:
+                raise ValueError("시작용 배율이 변경되었습니다. 조건 목록을 새로고침하세요.")
         config_type, rule_args = FilterConfig, {}
         if "rule_gate" in params:
             from .experiment_rule import rule_eligible

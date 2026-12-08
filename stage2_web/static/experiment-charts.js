@@ -25,7 +25,7 @@ window.ExperimentCharts = (() => {
     magCorrection:`${frame === "inertial" ? "J2000" : "동체"} Mag NN 보정량 ${label} (µT)`
   })[kind];
   const valueFormat = new Intl.NumberFormat("ko-KR",{maximumFractionDigits:7});
-  let record, members, available, focusData, scenarioTraces, truthCache, observer;
+  let record, members, available, windowStarts, focusData, scenarioTraces, truthCache, observer;
   let generation = 0, loadTicket = 0, adding = false;
   let internals, comparison;
   function leave() {
@@ -40,11 +40,17 @@ window.ExperimentCharts = (() => {
     record = run;
     members = col.members.filter(m => m.split === run.split && m.windows.length);
     available = new Map();
+    windowStarts = new Map();
     for (const r of rows) {
       if (r.status !== "done") continue;
       const key = r.dataset_id + "/" + r.window_id;
       if (!available.has(key)) available.set(key,new Set());
       available.get(key).add(r.condition_id);
+      if (run.window_common_start) {
+        const entry = windowStarts.get(key) || {start:r.common_start_s, fallback:false};
+        entry.fallback ||= Boolean(r.metrics?.fallback_all);
+        windowStarts.set(key, entry);
+      }
     }
     host.innerHTML = `<details class="exp-scenes" open><summary>좌표계 상세와 시나리오별 참값 비교</summary>
       <section class="card dc-card exp-section" id="ec-panel"><h2>시간창 자세 그래프 · 좌표계 상세</h2>
@@ -193,6 +199,10 @@ window.ExperimentCharts = (() => {
     });
   }
   function member() { return members.find(m => m.id === el("member").value); }
+  function startLabel(id) {
+    const entry = windowStarts.get(member()?.id + "/" + id);
+    return entry ? ` · 시작 ${entry.start}초${entry.fallback ? " · 모든 초로 시작한 창" : ""}` : "";
+  }
   function win() { return member()?.windows.find(w => w.id === Number(el("window").value)); }
   function rangeFields(key,title,lowLabel,highLabel) {
     const time = key === "x";
@@ -253,7 +263,7 @@ window.ExperimentCharts = (() => {
     draw();
   }
   function populateWindows() {
-    el("window").replaceChildren(...(member()?.windows || []).map(w => option(`창 ${w.id} · ${w.start_s}–${w.end_s}초`,String(w.id))));
+    el("window").replaceChildren(...(member()?.windows || []).map(w => option(`창 ${w.id}${startLabel(w.id)} · ${w.start_s}–${w.end_s}초`,String(w.id))));
   }
   function selectionChanged() {
     internals?.clear(); internals = null;
@@ -322,7 +332,8 @@ window.ExperimentCharts = (() => {
         return values.some(Number.isFinite) ? line(`참자세 ${label}`,"--plot-violet",reference.time_s,values,
           {dashed:true,wrap:label !== "Pitch"}) : null;
       });
-      focusData = {reference,attitudeTruth,traces,windowRange:[0,w.end_s-w.start_s],windowLabel:`${m.label} · 창 ${w.id}`,sourceNote};
+      focusData = {reference,attitudeTruth,traces,windowRange:[0,w.end_s-w.start_s],windowLabel:`${m.label} · 창 ${w.id}${startLabel(w.id)}`,
+        start:windowStarts.get(m.id + "/" + w.id)?.start ?? record.common_start_s,sourceNote};
       resetScale();
       focusData.sampleTime = traces[0]?.data.time_s[0] ?? reference.time_s[0];
       focusData.sampled = [reference,...traces.map(t => t.data)].some(d => d.source_samples > d.time_s.length);
@@ -574,7 +585,7 @@ window.ExperimentCharts = (() => {
     el("attitude").hidden = !display.length;
     focusData.cursorGrid = grid?.length ? grid : overlay?.times;
     focusData.truthGrid = matching?.times ?? overlay?.times;
-    const clock = {shadeUntil:record.common_start_s,xRange:focusData.xRange,cursorTime:focusData.sampleTime,
+    const clock = {shadeUntil:focusData.start,shadeLabel:"시작 전",xRange:focusData.xRange,cursorTime:focusData.sampleTime,
       reserveRightAxis:internals?.open};
     internals?.sync(clock.xRange,clock.cursorTime);
     focusData.layouts = {
@@ -629,7 +640,7 @@ window.ExperimentCharts = (() => {
       ? "이 긴 시간창은 일부 표본을 표시합니다. 선택한 초의 표본이 없는 시계열은 —로 표시합니다."
       : "그래프를 클릭하거나 경과 초를 입력하세요. 해당 시각에 표본이 없으면 —로 표시합니다.";
     el("gyro-note").textContent = notes.join(" ");
-    el("error-note").textContent = errors.length ? (record.common_start_s ? "음영은 공통 추적 통계에서 제외한 초기화 구간입니다." : "모든 추정선에 같은 창 시작 시각을 적용했습니다.") : "완료된 기법을 선택하면 오차가 표시됩니다.";
+    el("error-note").textContent = errors.length ? (focusData.start ? "음영은 이 창의 공통 추적 시작 전 구간입니다." : "모든 추정선에 같은 창 시작 시각을 적용했습니다.") : "완료된 기법을 선택하면 오차가 표시됩니다.";
   }
   function draw() {
     if (!el("component") || !record || !scenarioTraces) return;

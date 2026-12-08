@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 
 from . import artifacts, db
 from .errors import ClusterError
-from .training_curve import GATE_FILES
+from .training_curve import GATE_BUNDLES, gate_artifacts
 
 
 SCHEMA = """
@@ -114,8 +114,9 @@ def _model(asset_id, root, info, store=None):
             shutil.rmtree(staged, ignore_errors=True)
     from .cache_validation import file_digest
     names = ("config.json", "web_result.json") if origin["web"] else ("config.json",)
-    if (root / GATE_FILES[0]).is_file():
-        names += GATE_FILES
+    for bundle in GATE_BUNDLES:
+        if (root / bundle[0]).is_file():
+            names += bundle
     for name in names:
         if file_digest(root / name) != file_digest(target / name):
             raise ValueError("가져온 모델의 설정 또는 학습 결과 해시가 다릅니다.")
@@ -264,25 +265,27 @@ def _import_curve(runtime, model):
     if not aid:
         return False
     config = path.parent / "config.json"
-    gate_sha = None
-    if config.is_file():
-        cfg = json.loads(config.read_bytes())
-        if "mag_gate_file" in cfg:
-            gate_sha = cfg.get("mag_gate_sha256")
-            if cfg["mag_gate_file"] != GATE_FILES[0] or not artifacts.is_digest(gate_sha):
-                raise ClusterError("hash_mismatch", 409)
-    names = GATE_FILES if gate_sha else ()
+    try:
+        gates = gate_artifacts(json.loads(config.read_bytes())) if config.is_file() else {}
+    except ValueError:
+        raise ClusterError("hash_mismatch", 409) from None
+    names = [name for bundle in gates for name in bundle]
+
+    def verified(files):
+        return all(bundle[0] in files and hashlib.sha256(files[bundle[0]]).hexdigest() == digest
+                   for bundle, digest in gates.items())
+
     for name in names:
         if (path.parent / name).resolve() != path.parent / name:
             raise ClusterError("import_failed", 409)
     if path.is_file() and all((path.parent / name).is_file() for name in names):
         existing = {name: (path.parent / name).read_bytes() for name in names}
         if (_curve_digest(path.read_bytes(), existing) == aid
-                and (not gate_sha or hashlib.sha256(existing[GATE_FILES[0]]).hexdigest() == gate_sha)):
+                and verified(existing)):
             return True
-    if gate_sha:
+    if gates:
         files = curve_file(runtime, aid, with_gate=True)
-        if hashlib.sha256(files[GATE_FILES[0]]).hexdigest() != gate_sha:
+        if set(files) != {"curve.json", *names} or not verified(files):
             raise ClusterError("hash_mismatch", 409)
         data = files.pop("curve.json")
     else:

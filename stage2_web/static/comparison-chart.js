@@ -15,7 +15,8 @@ window.ComparisonChart = (() => {
       series[key] = log ? line.values.map(v => v > 0 ? Math.log10(v) : null) : line.values;
       styles.push({key, times: line.times, color: line.color, dashed: line.truth, wrap: line.wrap && !log});
     }
-    const options = {xRange: range, cursorTime: cursor, labelWidth: width, overlays};
+    const options = {xRange: range, cursorTime: cursor, labelWidth: width, overlays,
+      shadeUntil:overlays?.common_start_s, shadeLabel:"시작 전"};
     if (gain) options.yRange = [0, 1];
     if (!styles.some(s => series[s.key].some(Number.isFinite))) {
       series.empty = [null, null];
@@ -64,10 +65,10 @@ window.ComparisonChart = (() => {
   }
 
   const headers = [
-    [["clean_all","교란 없음 · 61초부터"], ["clean_half","교란 없음 · 후반 절반"], ["event","교란 중"],
-     ["clean_event","같은 구간 · 교란 없음"], ["post","종료 뒤 120초"], ["early","초기 교란 · 61초부터"]],
+    [["clean_all","교란 없음 · 추적 시작 이후"], ["clean_half","교란 없음 · 후반 절반"], ["event","교란 중"],
+     ["clean_event","같은 구간 · 교란 없음"], ["post","종료 뒤 120초"], ["early","초기 교란 · 추적 시작 이후"]],
     [["pass_in","통과 중"], ["pass_out","같은 창의 통과 밖"], ["pass_diff","차이"], ["pass_ci","차이의 95 % 구간"],
-     ["init_pass","초기 통과 · 61초부터"]]
+     ["init_pass","초기 통과 · 추적 시작 이후"]]
   ];
   function summaryTable(caption, columns, rows) {
     const table = document.createElement("table");
@@ -82,6 +83,7 @@ window.ComparisonChart = (() => {
     for (const row of rows) {
       const tr = body.insertRow(), th = document.createElement("th");
       th.scope = "row"; th.textContent = row.label; tr.append(th);
+      if (row.fallback_windows != null) th.textContent += ` · 모든 초로 시작한 창 ${row.fallback_windows}개`;
       for (const [key] of columns) {
         const cell = row[key];
         const value = Array.isArray(cell.value) ? cell.value.map(format).join(" ~ ") : format(cell.value);

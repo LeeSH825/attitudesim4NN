@@ -1,6 +1,7 @@
 """실제 학습 원본과 체크포인트로 규칙 조건을 만들고 등록할 때까지 확인한다."""
 
 from contextlib import closing
+from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,6 +24,7 @@ from stage2_web.experiment_comparison import seed_families
 from stage2_web.experiment_metrics import matrix_response
 from stage2_web.experiments import ExperimentManager
 from stage2_web.filter_data import local_datasets
+from stage2_web.stage9_checkpoints import get_stage9_run
 from stage2_web.stage9_sources import training_source
 
 
@@ -103,6 +105,16 @@ class RulePlan(unittest.TestCase):
                              (identity["fingerprint"], 60, list(range(30))))
             body = dict(collection_id=collection["id"], split="VALID", conditions=[rule], reference_id=rule["id"])
             self.assertEqual(manager.preview(body)["conditions"], [rule])
+            self.assertNotIn("window_common_start", manager.preview(body))
+            self.assertNotIn("start_gate_sha256", manager.preview(body)["conditions"][0]["config"])
+            # 시작용 배율이 있는 실행도 원시 시작만 고르면 기존 계획 형식을 쓴다.
+            actual_run = get_stage9_run(rule["stage9"]["id"])
+            pinned = replace(actual_run, start_gate_sha256="a" * 64)
+            plain = dict(id="raw", label="원시 시작", config=dict(stage9_run=pinned.id, initial="raw60"))
+            with patch("stage2_web.experiments.get_stage9_run", return_value=pinned):
+                old_plan = manager.preview(dict(body, conditions=[plain], reference_id=plain["id"]))
+            self.assertNotIn("window_common_start", old_plan)
+            self.assertNotIn("start_gate_sha256", json.dumps(old_plan))
             first = manager.create(body)
             self.assertEqual(first["conditions"], [rule])
             self.assertEqual(fit.call_count, 1)

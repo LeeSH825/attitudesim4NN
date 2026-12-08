@@ -28,6 +28,28 @@ def model_folder(manager, run_id):
     return directory
 
 
+def evaluation_window(manager, run_id, index):
+    """VALID 목록과 선택한 창의 추적 표본을 결과 파일에서 읽는다."""
+    import numpy as np
+    from .filter_data import saved_file
+
+    directory = model_folder(manager, run_id) / "evaluation"
+    result = json.loads(saved_file(directory / "result.json").read_bytes())
+    if result.get("state") != "complete" or result.get("options", {}).get("start") != "trusted60":
+        raise ValueError("믿을 초 시작으로 평가를 마친 실행을 선택하세요.")
+    windows = [dict(id=i, start_s=t, fallback_all=f) for i, t, f in zip(
+        result["window_ids"], result["tracking_start_s"], result["fallback_all"], strict=True)]
+    if not 0 <= index < len(windows):
+        raise ValueError("VALID 평가 결과의 창을 선택하세요.")
+    first = windows[index]["start_s"]
+    with np.load(saved_file(directory / "attitude.npz"), allow_pickle=False) as data:
+        error = data["split_err_deg"][index]
+        q = data["split_q_wxyz"][index]
+    return dict(windows=windows, fallback_windows=result["fallback_windows"],
+                error_deg=[None] * first + error[first:].tolist(),
+                q_wxyz=[None] * first + q[first:].tolist())
+
+
 def model(manager, run_id, expected):
     folder = model_folder(manager, run_id)
     return inspect_checkpoint(folder, identifier=run_id, web=run_id.startswith("web_stage9/"),
@@ -86,8 +108,24 @@ def _files(directory, request):
                     value = doc.get(lane + "_rms_deg")
                     if field in stored:
                         errors = stored[field]
+                        mean = np.mean
+                        if lane == "split" and doc.get("options", {}).get("start") == "trusted60":
+                            starts = doc.get("tracking_start_s")
+                            if (not isinstance(starts, list) or len(starts) != len(ids) or errors.ndim != 2
+                                    or stored["tracking_start_s"].tolist() != starts
+                                    or any(type(t) is not int or not 60 <= t <= 300 or t % 10 or t >= len(e)
+                                           or not np.isnan(e[:t]).all() or not np.isfinite(e[t:]).all()
+                                           for t, e in zip(starts, errors))):
+                                raise ValueError("창별 시작 시각과 자세 추적 구간이 다릅니다.")
+                            flags = doc.get("fallback_all")
+                            if (not isinstance(flags, list) or len(flags) != len(ids)
+                                    or any(type(flag) is not bool for flag in flags)
+                                    or sum(flags) != doc.get("fallback_windows")
+                                    or stored["fallback_all"].tolist() != flags):
+                                raise ValueError("모든 초로 시작한 창의 평가 기록이 다릅니다.")
+                            mean = np.nanmean
                         if (errors.ndim != 2 or len(errors) != len(ids) or value is None
-                                or not np.isclose(value, np.sqrt(np.square(errors).mean(axis=1)).mean(),
+                                or not np.isclose(value, np.sqrt(mean(np.square(errors), axis=1)).mean(),
                                                   rtol=1e-12, atol=0)):
                             raise ValueError("평가 요약과 자세 오차 배열이 다릅니다.")
                     elif value is not None:

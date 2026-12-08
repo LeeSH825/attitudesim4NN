@@ -210,8 +210,11 @@ class ExperimentManager:
                 run = get_stage9_run(params["stage9_run"], params.get("stage9_sha256"))
                 # 등록 시의 학습 구성과 가중치를 함께 고정한다. 이후 결과 조회에는 파일이 필요 없다.
                 condition["stage9"] = run.public()
+                condition["stage9"].pop("start_gate_sha256", None)
                 condition["config"] = {"initial": run.options.get("start", "raw60"), **params,
                                        "stage9_sha256": run.checkpoint_sha256}
+                if condition["config"]["initial"] == "trusted60":
+                    condition["config"].setdefault("start_gate_sha256", run.start_gate_sha256)
                 if "rule_gate" in params:
                     if (not rule_eligible(condition["stage9"])
                             or condition["config"]["initial"] != run.options.get("start", "raw60")):
@@ -266,6 +269,8 @@ class ExperimentManager:
             "available_total": sum(available_by_condition.values()), "available_by_condition": available_by_condition,
             "warnings": [*collection.get("warnings", ()), *(f"{reason} ({n}개 평가)" for reason, n in warnings.items())],
             "checkpoint_sha256": weights, "workers": workers,
+            **({"window_common_start": True} if any(c["config"].get("initial") == "trusted60"
+                                                    for c in conditions) else {}),
         }
 
     def preview(self, payload):
@@ -410,7 +415,7 @@ class ExperimentManager:
                 verify_window_inputs(root, manifest, window_id, gyro, mag)
                 folder, inputs = prepare_window(root, manifest, gyro, window_id, mag_profile=mag)
                 with closing(EvaluationProcess(self.implementation)) as evaluator:
-                    _, replay = evaluator.evaluate(folder, inputs, condition["config"], spec["common_start_s"],
+                    _, replay = evaluator.evaluate(folder, inputs, condition["config"], result["common_start_s"],
                                                    needs_torch=config.calibrated or config.baseline == "split_kalmannet")
             if _weights(config) != weights:
                 raise CollectionConflictError("센서 시계열 복원 중 가중치가 변경되었습니다.")
@@ -419,7 +424,7 @@ class ExperimentManager:
                 if q.shape != previous.shape or not np.array_equal(old["time_s"], new["time_s"]):
                     raise CollectionConflictError("복원한 자세 시계열의 크기 또는 시각이 평가 기록과 다릅니다.")
                 sign = np.where(np.einsum("ij,ij->i", q, previous) < 0, -1, 1)
-                if not np.allclose(q * sign[:, None], previous, rtol=0, atol=1e-8):
+                if not np.allclose(q * sign[:, None], previous, rtol=0, atol=1e-8, equal_nan=config.initial == "trusted60"):
                     raise CollectionConflictError("복원한 자세가 평가 기록과 달라 센서 시계열을 표시할 수 없습니다.")
                 combined = {k: old[k] for k in old.files}
                 for k in (*_GYRO_FIELDS, *_MAG_FIELDS):
@@ -544,6 +549,13 @@ class ExperimentManager:
                             sensor_sha256={p: original["profiles"].get(p, {}).get("sha256") for p in (gyro, mag)})
                 verify_window_inputs(root, manifest, window_id, gyro, mag)
                 folder, inputs = prepare_window(root, manifest, gyro, window_id, mag_profile=mag)
+                if spec.get("window_common_start"):
+                    starts = [meta["common_start_s"]]
+                    for condition in spec["conditions"]:
+                        if condition["config"].get("initial") == "trusted60":
+                            state, _ = evaluator.evaluate(folder, inputs, condition["config"], None, needs_torch=True)
+                            starts.append(state["tracking_start_s"])
+                    meta["common_start_s"] = max(starts)
             except (OSError, ValueError, KeyError) as exc:
                 problem = str(exc) or "창의 원본 입력을 읽을 수 없습니다."
         for condition in pending:
@@ -574,7 +586,7 @@ class ExperimentManager:
             if config.mag_sigma_uT is None:
                 source["mag_sigma_uT"] = inputs["profile_sigmas"][config.mag.profile]["mag_uT"]
         key = fingerprint([self.implementation, source, inputs["gyro_rate_hz"], inputs["mag_rate_hz"],
-                           asdict(config), weights, spec["common_start_s"]])
+                           asdict(config), weights, row["common_start_s"]])
         with self.lock:
             previous = self.db.execute("SELECT metrics FROM evaluations WHERE cache_key=?", (key,)).fetchone()
             if previous:
@@ -582,7 +594,7 @@ class ExperimentManager:
                 row.update(status="done", metrics=json.loads(previous[0]), cached=True)
                 self._commit(spec["id"], row, key, None)
                 return
-        metrics, trace = evaluator.evaluate(folder, inputs, condition["config"], spec["common_start_s"],
+        metrics, trace = evaluator.evaluate(folder, inputs, condition["config"], row["common_start_s"],
                                             needs_torch=config.calibrated or config.baseline == "split_kalmannet")
         if weights != _weights(config):
             raise CollectionConflictError("계산 중 체크포인트가 변경되었습니다. 새 실험으로 평가하세요.")

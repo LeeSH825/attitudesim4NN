@@ -55,6 +55,7 @@ class SplitGainNet(nn.Module):
         self.feature_sources = tuple(options["feature_sources"])
         self.feature_norm = options["feature_norm"]
         self.feature_control = options["feature_control"]
+        self.single_window_roll = options["start"] == "trusted60"
         self.injection = options["injection"]
         self.gyro_nn = options["gyro_nn"]
         self.diagnostic_reason = diagnostic_reason(options)
@@ -143,7 +144,7 @@ class SplitGainNet(nn.Module):
         if hg is None or hg.shape != (hm.shape[0], self.gmean.numel()):
             raise ValueError("자이로 특징의 차원이 투영층 구성과 다릅니다.")
         if self.feature_control == "batch_roll":
-            if hm.shape[0] < 2:
+            if hm.shape[0] < 2 and not self.single_window_roll:
                 raise ValueError("batch_roll에는 묶음마다 창이 두 개 이상 필요합니다.")
             hg, hm = torch.roll(hg, -1, 0), torch.roll(hm, -1, 0)
         gyro = self.project_g((hg - self.gmean) / self.gscale) if self.project_g is not None else None
@@ -272,4 +273,8 @@ def load_gain(path, *, allow_diagnostic=False, allow_mag_gate=False):
     model = build_gain(checkpoint["norm"], context=context, options=options, initial_gain_scale=1.0,
                        seed=options["seed"], **gate_args)
     model.load_state_dict(state, strict=True)
+    if options["start"] == "trusted60":
+        if "start_gate" not in checkpoint:
+            raise ValueError("체크포인트에 시작용 배율이 없습니다.")
+        model.start_gate = checkpoint["start_gate"]
     return model.eval()

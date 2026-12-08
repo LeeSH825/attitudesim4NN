@@ -595,6 +595,14 @@ class Handler(BaseHTTPRequestHandler):
     def _stage9_request(self, path, query):
         manager = self.store.training
         read = self.command in ("GET", "HEAD")
+        if read and path.startswith("/api/stage9/runs/") and path.endswith("/evaluation-window"):
+            from .model_evaluation import evaluation_window
+            identifier = path[len("/api/stage9/runs/"):-len("/evaluation-window")]
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=1)
+            index = params.get("index", ["0"])[0]
+            if params.keys() - {"index"} or not index.isdecimal():
+                raise ValueError("VALID 평가 결과의 창을 선택하세요.")
+            return self._json(200, evaluation_window(manager, identifier, int(index)))
         if read and path.startswith("/api/stage9/runs/") and path.endswith("/curve"):
             from .training_curves import MAX_POINTS, run_curve
             identifier = path[len("/api/stage9/runs/"):-len("/curve")]

@@ -9,6 +9,22 @@ from checks.browser_env import browser_environment, browser_python
 from checks.stage0_runtime import PROJECT, sanitize_diagnostic
 
 
+def observe_start_band(page, canvas_id):
+    """실제로 그린 음영 사각형과 그 안에 찍은 문구를 확인한다."""
+    page.evaluate("""id => {
+        const canvas = document.getElementById(id), ctx = canvas.getContext("2d");
+        const fill = ctx.fillRect.bind(ctx), label = ctx.fillText.bind(ctx);
+        let band;
+        ctx.fillRect = (x, y, w, h) => { band = {x, y, w, h}; return fill(x, y, w, h); };
+        ctx.fillText = (text, x, y, ...rest) => {
+            if (text === "시작 전" && band && x >= band.x && x < band.x + band.w &&
+                    y >= band.y && y <= band.y + band.h)
+                canvas.dataset.startBand = text;
+            return label(text, x, y, ...rest);
+        };
+    }""", canvas_id)
+
+
 def drive(port, dataset, experiment):
     from playwright.sync_api import expect, sync_playwright
 
@@ -43,6 +59,27 @@ def drive(port, dataset, experiment):
             page.locator("#fw-canvas").click(position={"x": 85, "y": 50})
             assert page.locator("#fw-sample").input_value() == internal_sample
 
+            def trusted_result(route):
+                result = route.fetch().json()
+                result["settings"].update(initial="trusted60", tracking_start_s=90, fallback_all=True)
+                trace = result["series"]
+                trace["tracking_time_s"] = [t for t in trace["time_s"] if t > 90]
+                for i, t in enumerate(trace["time_s"]):
+                    if t <= 90:
+                        trace["attitude_error_deg"][i] = None
+                        trace["q_est_wxyz"][i] = [None] * 4
+                route.fulfill(json=result)
+
+            page.route("**/api/filter/run", trusted_result)
+            observe_start_band(page, "fw-canvas")
+            page.locator("#fw-run").click()
+            expect(page.locator("#fw-window option:checked")).to_contain_text("시작 90초 · 모든 초로 시작한 창")
+            for chart in ("error", "rpy", "quaternion"):
+                page.locator("#fw-canvas").evaluate("c => delete c.dataset.startBand")
+                page.locator("#fw-chart").select_option(chart)
+                expect(page.locator("#fw-canvas")).to_have_attribute("data-start-band", "시작 전")
+                page.locator("#fw-sample").press("Home")
+                expect(page.locator("#fw-values dd").first).to_have_text("—")
             page.goto(origin + "#experiments/run/" + experiment)
             page.locator("#ec-load").click()
             panel = page.locator("#ec-internals")

@@ -60,6 +60,8 @@ def require_web_start(payload):
 
 def _validate_training_options(options, *, features, frozen, joint, raw_only):
     values = validate_feature_options(options, features=features, joint=joint)
+    if not frozen and values["start"] == "trusted60":
+        raise ValueError("믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.")
     if not frozen and values["start"] != "raw60":
         raise ValueError("초기화 방식은 센서 고정 Split(C4, C5)에서만 변경할 수 있습니다.")
     if raw_only and any(values[k] != FIELDS[k][0] for k in ("gyro_nn", "mag_nn")):
@@ -153,9 +155,10 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
         raise ValueError("단일 학습의 필터 옵션은 요청에 직접 지정하세요.")
     options = _web_options(option_fields(payload, keep_start=True), features=features, mode=mode)
     gate = web_mag_gate(payload, frozen=mode == "frozen", sigmoid=options.get("injection") == "gain_sigmoid")
-    if gate.get("mag_gate_training") in ("frozen", "finetune") and profile in source.get("mag_gate_no_disturbance_profiles", ()):
+    if gate.get("mag_gate_training") in ("frozen", "finetune") or options.get("start") == "trusted60":
         from srcs.datasets.mag_disturbance import validate_gate_classes
-        validate_gate_classes(False, False)
+        validate_gate_classes(profile not in source.get("mag_gate_no_clean_profiles", ()),
+                              profile not in source.get("mag_gate_no_disturbance_profiles", ()))
     params = dict(name=name.strip() or f"{source['label']} · {profile}", mode=mode, profile=profile,
                   features=features, source_kind=source["kind"], source_id=source["id"],
                   batch=_integer(payload, "batch", 1), threads=_integer(payload, "threads", 1),
@@ -237,9 +240,16 @@ def _group_gate(payload, methods, variants):
                         sigmoid="c5" in methods and any(v.get("injection") == "gain_sigmoid" for v in variants))
 
 
+def _has_trusted_start(payload):
+    start = payload.get("start")
+    return start == "trusted60" or isinstance(start, list) and "trusted60" in start
+
+
 def _source_for_submission(store, payload):
     kwargs = {}
-    if payload.get("mag_gate_training") in ("frozen", "finetune") and isinstance(payload.get("profile"), str):
+    if _has_trusted_start(payload) and "mode" in payload and payload["mode"] != "frozen":
+        raise ValueError("믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.")
+    if (payload.get("mag_gate_training") in ("frozen", "finetune") or _has_trusted_start(payload)) and isinstance(payload.get("profile"), str):
         kwargs["gate_profile"] = payload["profile"]
     return training_source(store, payload.get("source_kind"), payload.get("source_id"), **kwargs)
 
@@ -274,7 +284,7 @@ def expand_group_payload(payload):
         return [payload]
     choices = {}
     orders = {"gyro_nn": GYRO_MODES, "mag_nn": MAG_MODES, "mag_disturbance_loss": MAG_DISTURBANCE_LOSSES,
-              "start": ("raw60", "calibrated60", "direct")}
+              "start": ("raw60", "calibrated60", "direct", "trusted60")}
     count = 1
     for key, value in fields.items():
         values = value if key in axes else [value]
@@ -798,7 +808,8 @@ class TrainingJobs:
             count = len(result["window_ids"])
             return dict(state=state, done=count, total=count, windows=count,
                         split_rms_deg=result.get("split_rms_deg"), mekf_rms_deg=result.get("mekf_rms_deg"),
-                        node_id=result["evaluated_by"].get("node_id"))
+                        node_id=result["evaluated_by"].get("node_id"),
+                        **({"fallback_windows": result["fallback_windows"]} if "fallback_windows" in result else {}))
         if state == "failed":
             return dict(state=state, error=result.get("error") or "평가 프로세스가 정상적으로 끝나지 않았습니다.")
         if state == "skipped":

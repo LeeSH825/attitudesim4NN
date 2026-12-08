@@ -310,8 +310,9 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
     const pad = (hi - lo) * 0.1 || Math.max(Math.abs(lo) * 0.000005, 0.00001);
     return [lo - pad, hi + pad];
   }
-  const leftRange = visibleYRange(series.filter(line => line.axis !== "right"), clock.yRange);
+  let leftRange = visibleYRange(series.filter(line => line.axis !== "right"), clock.yRange);
   const rightRange = visibleYRange(series.filter(line => line.axis === "right"), clock.rightYRange);
+  if (!leftRange && !rightRange && clock.shadeLabel && clock.shadeUntil >= minT) leftRange = [0, 1];
   if (!leftRange && !rightRange) return;
   const bounds = {
     l: 60,
@@ -325,6 +326,14 @@ function drawTrace(canvas, preview, keyOrSeries, clock = {}) {
   if (clock.shadeUntil > minT) {
     ctx.fillStyle = style.getPropertyValue("--plot-shade");
     ctx.fillRect(bounds.l, bounds.t, xx(Math.min(clock.shadeUntil, maxT)) - bounds.l, bounds.b - bounds.t);
+    if (clock.shadeLabel) {
+      ctx.save();
+      ctx.font = "12px sans-serif";
+      ctx.fillStyle = style.getPropertyValue("--ink");
+      ctx.textAlign = "left";
+      ctx.fillText(clock.shadeLabel, bounds.l + 3, bounds.t + 14);
+      ctx.restore();
+    }
   }
   if (clock.overlays) DisturbanceOverlay.draw(canvas, {
     left: bounds.l, right: bounds.r, top: bounds.t, bottom: bounds.b, minT, maxT

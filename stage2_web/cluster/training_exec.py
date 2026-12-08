@@ -262,6 +262,8 @@ def publish(runtime, attempt):
             runs[-1]["evaluation"] = dict(state=evaluation["state"], asset_id=evaluation_asset,
                                           error=_result_error(evaluation.get("error"), True), windows=evaluation.get("windows"),
                                           split_rms_deg=evaluation.get("split_rms_deg"), mekf_rms_deg=evaluation.get("mekf_rms_deg"))
+            if "fallback_windows" in evaluation:
+                runs[-1]["evaluation"]["fallback_windows"] = evaluation["fallback_windows"]
         if "start" in child["request"]:
             runs[-1].update(start=child["request"]["start"], gyro_nn=child["request"].get("gyro_nn", "legacy"))
     if not pending:

@@ -28,6 +28,8 @@ else:
 FIRST = 60
 PRETRAINED_GATE = "mag_gate_pretrained.pt"
 PRETRAIN_LOG = "mag_gate_pretrain.jsonl"
+START_GATE = "start_gate_pretrained.pt"
+START_LOG = "start_gate_pretrain.jsonl"
 
 
 def _labels(size):
@@ -152,14 +154,15 @@ def fit_mag_gate(train, selection, *, form, seed, scales, on_cycle=None):
     return gate, source, history
 
 
-def pretrain_gate(sensor, ds, out, sizes, *, form, seed, start, batch):
+def pretrain_gate(sensor, ds, out, sizes, *, form, seed, start, batch,
+                  filename=PRETRAINED_GATE, log_name=PRETRAIN_LOG):
     scales = mag_gate_scales(sensor, ds, start=start, batch=batch)
     train = (*sensor_stream(sensor, ds, ds.ids("TRAIN")), sizes[0])
     selection = (*sensor_stream(sensor, ds, ds.validation_ids), sizes[1])
-    with (out / PRETRAIN_LOG).open("wb") as log:
+    with (out / log_name).open("wb") as log:
         gate, source, _ = fit_mag_gate(train, selection, form=form, seed=seed, scales=scales,
                                        on_cycle=lambda row: log_record(log, row))
-    path = out / PRETRAINED_GATE
+    path = out / filename
     temporary = None
     try:
         with NamedTemporaryFile(dir=out, delete=False) as stream:

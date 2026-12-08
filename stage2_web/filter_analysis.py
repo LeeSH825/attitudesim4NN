@@ -264,6 +264,19 @@ class _AcquisitionSensors:
 
 
 def _filter_start(data, sigmas, config, sensor, prepared):
+    if config.initial == "trusted60":
+        from srcs.filters.split_filter import trusted_acquisition
+        key = (config.stage9_sha256, "trusted60", sigmas["gyro_rad_s"], sigmas["mag_uT"])
+        cache = prepared.initializations if prepared is not None else {}
+        if key not in cache:
+            model, gain = stage9_models(get_stage9_run(config.stage9_run, config.stage9_sha256))
+            try:
+                cache[key] = trusted_acquisition(data, sigmas, model, gain.start_gate)
+            except RuntimeError as exc:
+                if isinstance(exc.__cause__, InsufficientGeometryError):
+                    raise ValueError("첫 60초의 자기장 방향 변화가 부족해 보정값 60초 초기 자세를 구할 수 없습니다.") from exc
+                raise
+        return cache[key]
     if config.initial == "calibrated60":
         from srcs.training.data import calibrated_acquisition
         key = (sensor.gyro, sensor.mag, sigmas["gyro_rad_s"], sigmas["mag_uT"])
@@ -312,7 +325,7 @@ def _run_split(data, settings, config, *, trace=True, prepared=None):
     sensor = None
     if config.stage9_run:
         sensor, gain = stage9_models(get_stage9_run(config.stage9_run, config.stage9_sha256))
-        if sensor is not None:
+        if sensor is not None and config.initial != "trusted60":
             sensor = _SelectedSensors(sensor, sensor, prepared)
     elif config.split_gain == "checkpoint":
         path = _checkpoint_path(config.split_profile, config.split_weights_set, config.split_model)
@@ -358,10 +371,15 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
         raise ValueError("선택한 데이터와 잡음 설정에서 자세 필터의 행렬 계산을 완료할 수 없습니다.") from exc
     except RuntimeError as exc:
         if isinstance(exc.__cause__, InsufficientGeometryError):
-            label = "보정값 60초" if config.initial == "calibrated60" else "raw60"
+            label = "보정값 60초" if config.initial in ("calibrated60", "trusted60") else "raw60"
             raise ValueError(f"첫 60초의 자기장 방향 변화가 부족해 {label} 초기 자세를 구할 수 없습니다.") from exc
         raise
 
+    trusted = config.initial == "trusted60"
+    if trusted:
+        initial = run["initial"]
+        settings.update(tracking_start_s=initial["T"], trusted_count=initial["trusted_count"],
+                        fallback_all=initial["fallback_all"])
     if config.initial == "calibrated60":
         # 추적기는 61초부터 보정한다. 앞부분에는 같은 자세 초기화에 사용한 측정값을 표시한다.
         initial = run["initial"]
@@ -372,8 +390,10 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
             run["gyro_rate_rad_s"][:len(gyro_prefix)] = gyro_prefix
     q_true = prepared.truth if prepared is not None else None
     need_calibration = config.calibrated and not attitude_only
-    if q_true is None or need_calibration:
+    if q_true is None or need_calibration or trusted:
         with np.load(Path(window_dir) / "truth.npz", allow_pickle=False) as truth:
+            if trusted:
+                tracking_truth = truth["q_true_wxyz"][1:]
             if q_true is None:
                 reference = truth["q_true_wxyz"]
                 if reference.shape != (len(times) + 1, 4):
@@ -397,7 +417,12 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
                                                    settings["tracking_start_s"]),
                     }
     q_est = run["qhat_wxyz"]
-    error_deg = np.rad2deg(qangle(q_est, q_true))
+    if trusted:
+        start = settings["tracking_start_s"]
+        error_deg = np.full(len(times), np.nan)
+        error_deg[start:] = np.rad2deg(qangle(q_est[start:], tracking_truth[start:]))
+    else:
+        error_deg = np.rad2deg(qangle(q_est, q_true))
     if attitude_only:
         # The propagation rate, posterior bias, and magnetometer input have distinct clocks.
         mekf = config.baseline == "mekf"
@@ -405,7 +430,11 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
         first_corrected = len(times)
         if config.mag.model != "none":
             first_corrected = RAW60_SECONDS if config.initial == "raw60" else 0
+            if trusted:
+                first_corrected = start
         return {"time_s": times, "q_est_wxyz": q_est, "q_true_wxyz": q_true, "attitude_error_deg": error_deg,
+                **({"tracking_start_s": start, "fallback_all": settings["fallback_all"],
+                    "trusted_count": settings["trusted_count"]} if trusted else {}),
                 "gyro_time_s": data["gyro_t_s"], "rate_est_rad_s": run["gyro_rate_rad_s" if mekf else "gyro_used_rad_s"],
                 "bias_time_s": run["trace_mag_t_s"] if mekf else np.empty(0),
                 "bias_est_rad_s": run["bias_post_rad_s"] if mekf else np.empty((0, 3)),
@@ -421,12 +450,12 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
     else:
         tracking_times = trace.get("time", np.empty(0))
         settings["initial_q_wxyz"] = run["initial"]["q_wxyz"].tolist()
-        final_q = q_est[-1]
+        final_q = run["initial"]["q_wxyz"] if trusted and not len(tracking_times) else q_est[-1]
     innovations = np.linalg.norm(trace["innovation_uT"], axis=1) if trace else np.empty(0)
     metrics = {
         "tracking_rmse_deg": _rms(tracking_error),
         "tracking_max_deg": float(tracking_error.max()) if tracking_error.size else None,
-        "final_error_deg": float(error_deg[-1]),
+        "final_error_deg": None if trusted and not len(tracking_times) else float(error_deg[-1]),
         "tracking_samples": len(tracking_times),
         "tracking_innovation_rms_uT": _rms(innovations),
         "final_q_wxyz": final_q.tolist(),
@@ -439,9 +468,10 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
         "metrics": metrics,
         "series": {
             "time_s": times.tolist(),
-            "q_est_wxyz": q_est.tolist(),
+            "q_est_wxyz": ([[None] * 4 for _ in range(start)] + q_est[start:].tolist()
+                           if trusted else q_est.tolist()),
             "q_true_wxyz": q_true.tolist(),
-            "attitude_error_deg": error_deg.tolist(),
+            "attitude_error_deg": [None] * start + error_deg[start:].tolist() if trusted else error_deg.tolist(),
             "tracking_time_s": tracking_times.tolist(),
             "innovation_norm_uT": innovations.tolist(),
             "bias_rad_s": trace["bias_post_rad_s"].tolist() if "bias_post_rad_s" in trace else [],

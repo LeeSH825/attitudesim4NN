@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .data import calibrated_acquisition, make_batch, start_offset
+from .data import acquisition_for_start, calibrated_acquisition, make_batch, start_offset
 from .options import DIAGNOSTIC_SOURCES
 
 if "." in __package__:
@@ -214,17 +214,23 @@ def pretrain_sensor(sensor, ds, scales, updates=300, lr=1e-4, batch=128, *, on_r
     return dict(updates=updates, selected_step=selected_step, records=records, validation=validation)
 
 
-def _context_offsets(window_s, normalization):
+def _context_offsets(window_s, normalization, first=60):
     if normalization == "legacy":
-        return (60,)
-    return np.linspace(60, window_s - 10, 8, dtype=int)
+        return (first,)
+    return np.linspace(first, window_s - 10, 8, dtype=int)
 
 
-def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60"):
+def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60", acquisition=None):
     """학습 시작 자세에서 이어 전파한 각 측정 갱신 직전의 자세를 모은다."""
     first = start_offset(start)
     windows = [ds.measurements(i) for i in ids]
-    if start == "raw60":
+    if start == "trusted60":
+        records = [acquisition(i) for i in ids]
+        first = records[0]["T"]
+        if any(record["T"] != first for record in records):
+            raise ValueError("검사값 사전 자세를 함께 계산할 창은 추적 시작 초가 같아야 합니다.")
+        q0 = [record["q_T"] for record in records]
+    elif start == "raw60":
         q0 = [ds.acquisition(i, measurements=w)["q60"] for i, w in zip(ids, windows)]
     elif start == "calibrated60":
         q0 = [calibrated_acquisition(w, ds.sigmas, sensor)["q60"] for w in windows]
@@ -286,6 +292,14 @@ def refit_context(gain, sensor, ds, *, mag_nn="legacy", start="raw60"):
     net = gain.split
     sources = net.feature_sources if net.use_context else ("hidden",)
     offsets = _context_offsets(ds.window_s, net.feature_norm)
+    acquisition = None
+    if start == "trusted60":
+        acquisition = acquisition_for_start(ds, start, sensor, start_gate=gain.start_gate)
+        chosen = [i for i in chosen if acquisition(i)["T"] + 10 <= ds.window_s]
+        if not chosen:
+            raise ValueError("특징 정규화에는 추적 시작 뒤에 10초가 남은 TRAIN 창이 필요합니다.")
+        first_s = {i: acquisition(i)["T"] for i in chosen}
+        offsets = {i: _context_offsets(ds.window_s, net.feature_norm, first_s[i]) for i in chosen}
     if "mag_check" not in sources:
         sensor.eval()
         return _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn)
@@ -294,31 +308,56 @@ def refit_context(gain, sensor, ds, *, mag_nn="legacy", start="raw60"):
     try:
         gain.eval()
         sensor.eval()
-        lanes = np.array_split(chosen, math.ceil(len(chosen) / 16))
-        end_s = max(offsets) + 10
-        priors = torch.cat([_mag_check_priors(gain, sensor, ds, ids, end_s, start=start) for ids in lanes])
+        if acquisition is None:
+            lanes = np.array_split(chosen, math.ceil(len(chosen) / 16))
+            end_s = max(offsets) + 10
+            priors = torch.cat([_mag_check_priors(gain, sensor, ds, ids, end_s, start=start) for ids in lanes])
+            first_s = start_offset(start)
+        else:
+            priors = {}
+            for first in sorted(set(first_s.values())):
+                members = [i for i in chosen if first_s[i] == first]
+                for pos in range(0, len(members), 16):
+                    lane = members[pos:pos + 16]
+                    end_s = max(offsets[lane[0]]) + 10
+                    rows = _mag_check_priors(gain, sensor, ds, lane, end_s, start=start, acquisition=acquisition)
+                    priors.update(zip(lane, rows, strict=True))
     finally:
         for module, training in modes:
             module.training = training
     # 기존 경로처럼 통계를 구한 뒤 센서 모델은 eval 상태로 둔다.
     sensor.eval()
-    return _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors, start_offset(start))
+    return _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors, first_s)
 
 
 def _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors=None, first_s=RAW60_SECONDS):
     other_sources = tuple(s for s in sources if s != "mag_check") if priors is not None else sources
     moments = {}
     for i in range(0, len(chosen), 4):
-        for k, off in enumerate(offsets):
-            inputs, labels = make_batch(ds, chosen[i:i + 4], off, 10, sensor_only=not net.needs_details,
-                                        include_qinit=False)
+        ids = chosen[i:i + 4]
+        variable = isinstance(offsets, dict)
+        for k, off in enumerate(offsets[ids[0]] if variable else offsets):
+            if variable:
+                samples = [make_batch(ds, [j], offsets[j][k], 10, sensor_only=not net.needs_details,
+                                      include_qinit=False) for j in ids]
+                # 각 창의 추적 시작은 60초 이후여서 모두 같은 길이의 자이로 이력을 가진다.
+                inputs = {key: (torch.cat([x[key] for x, _ in samples]) if key != "active_start" else value)
+                          for key, value in samples[0][0].items()}
+                labels = {key: torch.cat([y[key] for _, y in samples]) for key in samples[0][1]}
+            else:
+                inputs, labels = make_batch(ds, ids, off, 10, sensor_only=not net.needs_details,
+                                            include_qinit=False)
             outputs = sensor_outputs(sensor, inputs, return_hidden="hidden" in sources, details=net.needs_details)
             if i == 0 and k == 0:
                 scales = _scales(*_loss_terms(outputs, labels, mag_nn))
             samples = _normalization_samples(other_sources, outputs, inputs, labels)
             if priors is not None:
-                start = off - first_s
-                attitudes = priors[i:i + 4, start:start + 10]
+                if variable:
+                    starts = [offsets[j][k] - first_s[j] for j in ids]
+                    attitudes = torch.stack([priors[j][pos:pos + 10] for j, pos in zip(ids, starts)])
+                else:
+                    start = off - first_s
+                    attitudes = priors[i:i + 4, start:start + 10]
                 checks = _normalization_samples(("mag_check",), outputs, inputs, None, attitudes=attitudes)
                 samples = chain(samples, checks)
             for key, active in samples:

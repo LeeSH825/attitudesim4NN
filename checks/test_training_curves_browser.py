@@ -39,6 +39,7 @@ def drive():
 
     def node_data():
         return dict(pretrain=[dict(step=1, validation=.3)], training=[dict(round=1, loss=1)],
+                    start_gate_pretrain=[dict(cycle=1, train_loss=.7, selection_loss=.8)],
                     mag_gate_pretrain=[dict(cycle=1, train_loss=.5, selection_loss=.6),
                                        dict(cycle=2, train_loss=.4, selection_loss=.45),
                                        dict(cycle=3, train_loss=.3, selection_loss=.45)],
@@ -159,6 +160,8 @@ def drive():
             expect(form.locator(".curve-note")).to_contain_text("가져오지 않았습니다")
             form.get_by_role("button", name="곡선만 가져오기").click()
             expect(form.locator(".curve-note")).to_contain_text("노드에서 가져온 실행에는 없음")
+            start_gate = charts.filter(has_text="시작용 배율")
+            expect(start_gate.locator(".curve-legend span")).to_have_text(["TRAIN 손실", "선택 VAL 손실", "선택 주기 1"])
             gate = charts.filter(has_text="자력계 배율 사전학습")
             expect(gate.locator(".curve-legend span")).to_have_text(["TRAIN 손실", "선택 VAL 손실", "선택 주기 2"])
             expect(gate.locator("canvas")).to_have_attribute("data-selected", "2")
@@ -175,7 +178,7 @@ def drive():
 
             page.evaluate("() => ClusterResults.open(get('node-result'), 'node', new AbortController().signal)")
             page.get_by_role("button", name="VALID 곡선").click()
-            expect(page.locator("#node-result .curve-panel")).to_have_count(4)
+            expect(page.locator("#node-result .curve-panel")).to_have_count(5)
             expect(page.locator("#node-result .curve-note")).to_contain_text("노드에서 가져온 실행에는 없음")
             assert not errors, errors
         finally:

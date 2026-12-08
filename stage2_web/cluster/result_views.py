@@ -223,8 +223,9 @@ def verified_chunks(stream, row, count=lambda n: None):
 def _files(manifest, part):
     names = NAMES["curve"] if part == "curve_file" else NAMES.get(part)
     if part == "curve_bundle":
-        from .training_curve import GATE_FILES
-        names = ("curve.json", *GATE_FILES)
+        from .training_curve import GATE_BUNDLES
+        paths = {row["path"] for row in manifest["files"]}
+        names = ("curve.json", *(name for bundle in GATE_BUNDLES if bundle[0] in paths for name in bundle))
         if {r["path"] for r in manifest["files"]} != set(names):
             raise ClusterError("protocol_error", 502)
     if part == "model":

@@ -12,7 +12,7 @@ from srcs.training.options import WEB_RECORDED
 
 from .artifacts import (ChangedDuringScan, UnsupportedPath, asset_manifest, provenance_bytes, read_provenance, validate_model_id, validate_path)
 from . import disturbance_files
-from .training_curve import GATE_FILES, curve_bytes
+from .training_curve import curve_bytes, gate_artifacts
 
 
 def _plain(path):
@@ -156,7 +156,7 @@ def _arrays(row, disturbed=False):
 
 def _dataset(ctx, key):
     from ..filter_data import recorded_sensor_profiles
-    from ..stage9_sources import recorded_disturbance_profiles
+    from ..stage9_sources import gate_class_summary
     from srcs.datasets.collection_split import fingerprint
 
     root, name, source = _dataset_location(ctx, key)
@@ -290,9 +290,8 @@ def _dataset(ctx, key):
             and profiles)
         if item["usable_for_training"]:
             rows = {r["id"]: r for r in doc["records"]}
-            recorded = [recorded_disturbance_profiles(rows[i] for i in lock[k] if i in rows)
-                        for k in ("train", "validation_selection_ids")]
-            info["mag_gate_no_disturbance_profiles"] = sorted(set(profiles) - (recorded[0] & recorded[1]))
+            windows = [[(root, rows[i]) for i in lock[k] if i in rows] for k in ("train", "validation_selection_ids")]
+            info.update(gate_class_summary(windows, profiles, width))
     return item
 
 
@@ -326,14 +325,14 @@ def _collection(ctx, key):
     from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
-    from ..stage9_sources import _profiles, recorded_disturbance_profiles
+    from ..stage9_sources import _profiles, gate_class_summary
 
     _observe(layout_for(ctx.store).collections / key / "manifest.json")
     doc = get_collection(ctx.store, key)
     item = _item("collection", key, doc["name"], "READY")
     deps, details, results = {}, [], []
     profiles, widths, counts = None, set(), {"TRAIN": 0, "VALID": 0}
-    recorded = {"TRAIN": set(), "VALID": set()}
+    gate_windows = {"TRAIN": [], "VALID": []}
     nvalid = sum(len(m["windows"]) for m in doc["members"] if m.get("split") == "VALID")
     selected = set(np.linspace(0, nvalid - 1, min(nvalid, VALIDATION_SELECTION_LIMIT), dtype=int))
     member_ids = set()
@@ -367,12 +366,13 @@ def _collection(ctx, key):
             counts[member["split"]] += len(member["windows"])
             widths.add(member["window_s"])
             try:
-                raw = _json(_dataset_location(ctx, local_id)[0] / "manifest.json")
+                dataset_root = _dataset_location(ctx, local_id)[0]
+                raw = _json(dataset_root / "manifest.json")
                 current_profiles = _profiles(raw)
                 rows = {r["id"]: r for r in raw["records"]}
                 ids = (ref["id"] for i, ref in enumerate(member["windows"], first)
                        if member["split"] == "TRAIN" or i in selected)
-                recorded[member["split"]].update(recorded_disturbance_profiles(rows[i] for i in ids if i in rows))
+                gate_windows[member["split"]].extend((dataset_root, rows[i]) for i in ids if i in rows)
                 profiles = current_profiles if profiles is None else {
                     k: v for k, v in profiles.items() if current_profiles.get(k) == v}
             except (FileNotFoundError, ValueError, KeyError, OSError):
@@ -397,8 +397,7 @@ def _collection(ctx, key):
         item["usable_for_training"] = bool(all(counts.values()) and len(widths) == 1 and profiles
                                            and all(w >= 70 and (w - 60) % 10 == 0 for w in widths))
         if item["usable_for_training"]:
-            item["summary"]["mag_gate_no_disturbance_profiles"] = sorted(
-                profiles.keys() - (recorded["TRAIN"] & recorded["VALID"]))
+            item["summary"].update(gate_class_summary(gate_windows.values(), profiles, item["summary"]["window_s"]))
     return [*results, item]
 
 
@@ -544,8 +543,13 @@ def _model(ctx, identifier, directory, item):
     filename = "best.pt" if "sensor_nn" in cfg else "pretrain_selected.pt"
     web = identifier.startswith("web_stage9/")
     names = ["config.json", filename] + (["web_result.json"] if web else [])
-    if "mag_gate_file" in cfg:
-        names.extend(GATE_FILES)
+    try:
+        gates = gate_artifacts(cfg)
+    except ValueError:
+        item["reason"] = "source_mismatch"
+        return
+    for bundle in gates:
+        names.extend(bundle)
     _track(ctx, item["kind"], item["local_id"])
     files, missing = [], []
     for name in names:
@@ -567,8 +571,8 @@ def _model(ctx, identifier, directory, item):
         item["reason"] = "source_mismatch"
         return
     kind = record["kind"]
-    if "mag_gate_file" in cfg and (cfg["mag_gate_file"] != GATE_FILES[0]
-                                   or cfg.get("mag_gate_sha256") != files[-2]["sha256"]):
+    hashes = {row["path"]: row["sha256"] for row in files}
+    if any(hashes[bundle[0]] != digest for bundle, digest in gates.items()):
         item["reason"] = "source_mismatch"
         return
     item["asset"] = _asset(ctx, "training_result", f"stage9-{kind}/1", files)
@@ -619,6 +623,8 @@ def _evaluation(ctx, key, model, directory, expected):
         for field in ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256"):
             if doc.get(field):
                 item["summary"][field] = doc[field]
+        if "fallback_windows" in doc:
+            item["summary"]["fallback_windows"] = doc["fallback_windows"]
         item["summary"]["node_id"] = (doc.get("evaluated_by") or {}).get("node_id")
         item["asset"] = _asset(ctx, "evaluation_result", "orbit-studio-evaluation/1", files, dependency)
         return [item]
@@ -650,12 +656,12 @@ def _training_job(ctx, job):
         _export(path, data)
         _track(ctx, "training_curve", key)
         files = [_file(ctx, "curve.json", path)]
-        if (item["asset"] and _exists(directory / GATE_FILES[0])
-                and _json(directory / "config.json").get("mag_gate_file") == GATE_FILES[0]):
-            for name in GATE_FILES:
-                target = path.parent / name
-                _export(target, _plain(directory / name).read_bytes())
-                files.append(_file(ctx, name, target))
+        if item["asset"]:
+            for bundle in gate_artifacts(_json(directory / "config.json")):
+                for name in bundle:
+                    target = path.parent / name
+                    _export(target, _plain(directory / name).read_bytes())
+                    files.append(_file(ctx, name, target))
         curve["asset"] = _asset(ctx, "training_curve", "orbit-studio-training-curve/1", files)
         item["history"]["curve_asset_id"] = curve["asset"]["asset_id"]
         items = [item, curve]

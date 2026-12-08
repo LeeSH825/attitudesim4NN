@@ -31,7 +31,7 @@ def curve_values(times, values, *, sensor, start, end, at=None):
         i = np.searchsorted(times, at - 1e-8)
         if i == len(times) or abs(times[i] - at) > 1e-8:
             return [], []
-        return [float(times[i])], [float(values[i])]
+        return [float(times[i])], [float(values[i]) if np.isfinite(values[i]) else None]
     lower, upper = times.searchsorted(start), times.searchsorted(end, side="right")
     times, values = times[lower:upper], values[lower:upper]
     if len(times) > MAX_POINTS:
@@ -44,7 +44,7 @@ def curve_values(times, values, *, sensor, start, end, at=None):
         else:
             ix = np.linspace(0, len(times) - 1, MAX_POINTS, dtype=int)
             times, values = times[ix], values[ix]
-    return times.tolist(), values.tolist()
+    return times.tolist(), np.where(np.isfinite(values), values, None).tolist()
 
 
 def comparison_curves(store, experiment, dataset_id, window, params):
@@ -98,12 +98,16 @@ def comparison_curves(store, experiment, dataset_id, window, params):
     label = condition["label"]
     if not sensor:
         trace = manager.trace(experiment["id"], dataset_id, window, condition_id)
+        active = np.isfinite(trace["q_est_wxyz"]).all(axis=1)
         if view == "error":
             values = trace["attitude_error_deg"]
         elif view == "rpy":
-            values = attitude_rpy_deg(trace["q_est_wxyz"])[:, axis]
+            values = np.full(len(active), np.nan)
+            if active.any():
+                values[active] = attitude_rpy_deg(trace["q_est_wxyz"][active])[:, axis]
         else:
-            values = axis_error_deg(trace["q_est_wxyz"], trace["q_true_wxyz"])[:, axis]
+            values = np.full(len(active), np.nan)
+            values[active] = axis_error_deg(trace["q_est_wxyz"][active], trace["q_true_wxyz"][active])[:, axis]
         add("estimate", label, trace["time_s"], values, wrap=view != "error" and axis != 1)
     elif view in {"mag", "magError"}:
         data = manager.mag_trace(experiment, dataset_id, window, condition_id)

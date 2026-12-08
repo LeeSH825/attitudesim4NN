@@ -194,6 +194,70 @@ class PretrainingRuns(unittest.TestCase):
                 for left, right in ((mag, out.mag), (field, inputs["BI"]), (turn, expected)):
                     self.assertTrue(torch.equal(left[:, lo:hi], right))
 
+    def test_trusted_start_gate_files_and_resume(self):
+        ds = self.ds
+        common = dict(sensor_nn=True, threads=1, batch=2, pretrain_updates=0, validate_every=1)
+        frozen = dict(mag_gate="log_linear", mag_gate_training="frozen")
+        reference = self.root / "calibrated"
+        runner.train(ds, reference, rounds=1, options={"start": "calibrated60"},
+                     mag_gate=frozen, pretrain_mag_gate=True, **common)
+        reference_file = (reference / pretraining.PRETRAINED_GATE).read_bytes()
+        reference_log = (reference / pretraining.PRETRAIN_LOG).read_bytes()
+
+        for form, method in (("log_linear", "frozen"), ("log_linear", "finetune"), ("mlp", "frozen"), (None, None)):
+            with self.subTest(form=form, method=method):
+                out = self.root / f"trusted-{form}-{method}"
+                shared = form == "log_linear"
+                kwargs = (dict(mag_gate=dict(mag_gate=form, mag_gate_training=method), pretrain_mag_gate=True)
+                          if form else {})
+                saved_first_round = []
+                train_segment = runner.trusted_round
+
+                def capture(*args, **kwargs):
+                    if args[8] == 1:
+                        saved_first_round.append((out / "resume.pt").read_bytes())
+                    return train_segment(*args, **kwargs)
+
+                with (patch.object(runner, "trusted_round", capture),
+                      patch.object(pretraining, "pretrain_gate", wraps=pretraining.pretrain_gate) as trained):
+                    runner.train(ds, out, rounds=2, options={"start": "trusted60"}, **kwargs, **common)
+                self.assertEqual(trained.call_count, 2 if form == "mlp" else 1)
+                self.assertTrue(all(c.kwargs["start"] == "calibrated60" for c in trained.call_args_list))
+                cfg = json.loads((out / "config.json").read_bytes())
+                name = pretraining.PRETRAINED_GATE if shared else pretraining.START_GATE
+                log = pretraining.PRETRAIN_LOG if shared else pretraining.START_LOG
+                self.assertEqual(cfg["start_gate_file"], name)
+                self.assertIs(cfg["start_gate_shared"], shared)
+                self.assertEqual(cfg["start_gate_sha256"], sha256(reference_file).hexdigest())
+                path = out / name
+                self.assertEqual(path.read_bytes(), reference_file)
+                self.assertEqual((out / log).read_bytes(), reference_log)
+                self.assertEqual((out / pretraining.START_GATE).is_file(), not shared)
+                self.assertEqual((out / pretraining.PRETRAINED_GATE).is_file(), bool(form))
+                gate, _ = read_mag_gate(path, "log_linear", cfg["start_gate_sha256"])
+                for model in ("joint_initial.pt", "resume.pt", "best.pt"):
+                    state = load_checkpoint(out / model)["start_gate"]
+                    self.assertEqual(state.keys(), gate.state_dict().keys())
+                    for key, value in gate.state_dict().items():
+                        self.assertTrue(torch.equal(state[key], value))
+                if method == "finetune":
+                    # 실행 배율이 바뀌어도 시작용 상태는 사전학습 결과로 고정한다.
+                    final = load_checkpoint(out / "resume.pt")
+                    self.assertFalse(torch.equal(final["gain"]["mag_gate.u"], final["start_gate"]["u"]))
+                if form is None:
+                    expected = load_checkpoint(out / "resume.pt")
+                    expected_logs = [(out / key).read_bytes() for key in ("training.jsonl", "validation.jsonl")]
+                    (out / "resume.pt").write_bytes(saved_first_round[0])
+                    path.write_bytes(reference_file + b"!")
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        runner.resume_training(ds, out)
+                    path.write_bytes(reference_file)
+                    with patch.object(pretraining, "pretrain_gate", side_effect=AssertionError("재개 중 사전학습")):
+                        runner.resume_training(ds, out)
+                    compare_values(expected, load_checkpoint(out / "resume.pt"), "믿을 초 재개")
+                    self.assertEqual(expected_logs, [(out / key).read_bytes()
+                                                     for key in ("training.jsonl", "validation.jsonl")])
+
     def test_missing_class_before_any_training(self):
         ds = self.ds
         original = ds.mag_disturbance_size
@@ -209,6 +273,9 @@ class PretrainingRuns(unittest.TestCase):
                     runner.train(ds, self.root / "rejected", sensor_nn=True, threads=1, rounds=1,
                                  mag_gate=dict(mag_gate="log_linear", mag_gate_training="frozen"),
                                  pretrain_mag_gate=True)
+                with patch.object(ds, "mag_disturbance_size", sizes), self.assertRaisesRegex(ValueError, message):
+                    runner.train(ds, self.root / "rejected", sensor_nn=True, threads=1, rounds=1,
+                                 options={"start": "trusted60"})
                 self.assertFalse((self.root / "rejected").exists())
 
     def test_artifacts_freeze_finetune_and_resume(self):

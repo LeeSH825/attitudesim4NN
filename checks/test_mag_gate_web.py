@@ -271,6 +271,13 @@ class MagGateWeb(unittest.TestCase):
             self.assertEqual(response.status, 400)
             self.assertIn("방법 A, B, C", json.load(response)["error"])
         before = len(self.store.training.list())
+        for mode in ("raw", "joint", "sensor", "frozen"):
+            with self.subTest(mode=mode), self.assertRaises(HTTPError) as caught:
+                self.request("stage9/jobs", dict(self.params, mode=mode, features=False, start="trusted60"))
+            with caught.exception as response:
+                self.assertEqual(response.status, 400)
+                reason = "2 µT 이상 교란 초" if mode == "frozen" else "보정 NN을 고정한 학습에서만"
+                self.assertIn(reason, json.load(response)["error"])
         for endpoint, params in (("jobs", dict(mode="frozen", features=False)), ("groups", dict(methods=["c5"]))):
             for method in ("frozen", "finetune"):
                 with self.assertRaises(HTTPError) as caught:

@@ -69,8 +69,8 @@
         <a class="button secondary" id="cv-download" data-help-key="cv-download" download>요약 표 CSV 내려받기</a></div>
       <div id="cv-summary" class="exp-table-scroll" aria-live="polite"></div>
       <p class="hint" id="cv-summary-note"></p>
-      <p class="hint">표. 모든 평가 창에서 해당 초의 자세 오차 RMS를 창별로 구한 뒤 창에 같은 가중치를 주어 평균합니다. n은 창 수입니다. 교란 없는 창은 61초 이후와 후반 절반을 따로 집계합니다. 교란 중 열은 61초 이후이면서 수렴 제외 시간 뒤에 시작한 교란을 쓰며, 짝 실험의 같은 초와 교란이 끝난 뒤 120초를 함께 비교합니다. 초기화 60초에 교란이 걸친 창은 61초 이후 전체를 따로 집계합니다.</p>
-      <p class="hint">값의 정의. 통과 표는 교란 없는 창에서 수렴 제외 시간 뒤의 통과 중과 통과 밖이 각각 60초 이상일 때 두 RMS와 창별 차이를 구합니다. 마지막 열은 초기화 60초에 통과가 걸친 창의 61초 이후 전체입니다. 표와 선택 시각의 값은 줄이기 전 표본에서 계산합니다.</p>`;
+      <p class="hint">창별 자세 오차 RMS에 같은 가중치를 주어 평균합니다. n은 창 수입니다. 교란 없는 창은 추적 시작 이후와 후반 절반을 따로 집계합니다. 교란 중 열은 추적 시작 이후이면서 수렴 제외 시간 뒤에 시작한 교란을 씁니다. 짝 실험의 같은 초와 교란 종료 뒤 120초도 비교합니다. 추적 시작 전 구간에 교란이 걸친 창은 따로 집계합니다. 시작 시각이 다른 조건을 비교할 때는 각 창에서 가장 늦은 공통 시작을 기준으로 분류합니다.</p>
+      <p class="hint">교란 없는 창에서 수렴 제외 시간 뒤의 통과 중과 통과 밖이 각각 60초 이상이면 두 RMS와 창별 차이를 구합니다. 마지막 열은 추적 시작 전 구간에 통과가 걸친 창의 추적 시작 이후 전체입니다. 표와 선택 시각의 값은 줄이기 전 표본에서 계산합니다.</p>`;
     host.prepend(panel);
     const el = key => panel.querySelector("#cv-" + key);
     const values = Object.entries(views).map(([k,v]) => [k,v[0]]);
@@ -85,7 +85,8 @@
       const start = Number.isFinite(epochMs) ? new Date(epochMs).toISOString().replace(".000Z"," UTC") : `시작 ${w.start_s}초`;
       const disturbance = d ? `교란 ${d.start_s}초 · ${d.size || [d.magnitude, d.unit].filter(x => x != null).join(" ")}` + (extra ? ` 외 ${extra}개` : "") : "교란 없음";
       const passes = w.passes_known === false ? "통과 기록 없음" : `통과 ${w.passes.length}개`;
-      return `${start} · 창 ${w.window_id} · ${disturbance} · ${passes}`;
+      const tracking = w.common_start_s == null ? "" : ` · 시작 ${w.common_start_s}초${w.fallback_all ? " · 모든 초로 시작한 창" : ""}`;
+      return `${start} · 창 ${w.window_id}${tracking} · ${disturbance} · ${passes}`;
     }
     function windows() {
       const visible = windowList();
@@ -155,7 +156,7 @@
       }
       if (active !== "all" && intervals.length) {
         const first = Math.min(...intervals.map(d => d.start_s)), last = Math.max(...intervals.map(d => d.end_s));
-        range = active === "event" && first <= 60 ? [0, Math.min(width,900)]
+        range = active === "event" && first <= (current.common_start_s ?? 60) ? [0, Math.min(width,900)]
           : [Math.max(0, first-180), Math.min(width, last+(active === "event" ? 420 : 180))];
       }
       setRange(active);
@@ -179,7 +180,7 @@
     }
     function draw() {
       if (closed || !current || !range) return;
-      const overlays = {disturbances:current.disturbances, passes:current.passes};
+      const overlays = {disturbances:current.disturbances, passes:current.passes, common_start_s:current.common_start_s};
       bounds = ComparisonChart.plot(el("main"), lines, range, cursor, state.scale === "log", overlays);
       if (!el("gain-block").hidden) gainBounds = ComparisonChart.plot(el("gain"), gainLines, range, cursor, false, overlays, true);
       for (const key of ["main", "gain"]) {

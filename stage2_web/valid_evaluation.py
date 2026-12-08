@@ -225,8 +225,13 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     baseline = gain is None and sensor is None
     if baseline:
         start = "raw60"
-    acquisition = acquisition_for_start(ds, start, sensor)
-    rolled = gain is not None and gain.split.feature_control == "batch_roll"
+    trusted = start == "trusted60"
+    if trusted:
+        acquisition = acquisition_for_start(ds, start, sensor, start_gate=gain.start_gate)
+        mekf_start = acquisition_for_start(ds, "calibrated60", sensor)
+    else:
+        acquisition = acquisition_for_start(ds, start, sensor)
+    rolled = gain is not None and gain.split.feature_control == "batch_roll" and not trusted
     oracle = gain is not None and bool(DIAGNOSTIC_SOURCES.intersection(gain.split.feature_sources))
     center = _mean_attitude(ds, rows) if baseline else None
     if not baseline and not rolled and len(ds.ids("VALID")) < 2:
@@ -238,7 +243,7 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     arrays, metrics = defaultdict(list), defaultdict(list)
     agreement = {}
     # 보정값 60초 평가는 작업대와 같은 단일 창 텐서로 계산해 배치 크기에 따른 반올림 차이를 없앤다.
-    lane_size = 1 if start == "calibrated60" else 4
+    lane_size = 1 if start in ("calibrated60", "trusted60") else 4
     lanes = roll_lanes(ids, rows) if rolled else [work[off:off + lane_size] for off in range(0, len(work), lane_size)]
     tasks = []
     done = 0
@@ -250,17 +255,28 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
         for pos, i in enumerate(lane):
             data = _web_data(ds.window(i))
             truth = data["q_true_wxyz"][1:]
-            initial = acquisition(i) if start == "calibrated60" else start
+            initial = acquisition(i) if start in ("calibrated60", "trusted60") else start
+            first = initial["T"] if trusted else 0
             if gain is not None:
                 if i in checked:
                     expected = run_split(data, ds.sigmas, gain, sensor, chunk_s=30, initial=initial,
-                                         allow_diagnostic=oracle)
-                    diff = _agreement(split_q[pos], expected["qhat_wxyz"])
+                                         allow_diagnostic=oracle or trusted)
+                    if trusted and not np.array_equal(split_q[pos], expected["qhat_wxyz"], equal_nan=True):
+                        raise EvaluationError("믿을 초 시작의 단일 창 자세가 웹 추론과 다릅니다.")
+                    diff = _agreement(split_q[pos, first:], expected["qhat_wxyz"][first:])
                     agreement["split"] = max(agreement.get("split", 0.), diff)
                 if i in selected:
-                    arrays["split_err_deg"].append(np.rad2deg(qangle(split_q[pos], truth)))
+                    if trusted:
+                        error = np.full(len(truth), np.nan)
+                        error[first:] = np.rad2deg(qangle(split_q[pos, first:], truth[first:]))
+                        arrays["split_err_deg"].append(error)
+                        arrays["split_q_wxyz"].append(split_q[pos])
+                    else:
+                        arrays["split_err_deg"].append(np.rad2deg(qangle(split_q[pos], truth)))
             if sensor is not None or baseline:
                 corrected = None if baseline else (gyro[pos], mag[pos])
+                if trusted:
+                    initial = mekf_start(i)
                 if start == "direct":
                     initial = _direct_mekf_state()
                 expected = None
@@ -285,6 +301,11 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     identity = dict(window_ids=ids, dataset_ids=[rows[i]["dataset_id"] for i in ids],
                     epochs=[rows[i]["epoch_utc"] for i in ids])
     details = {}
+    if trusted:
+        starts = [acquisition(i) for i in ids]
+        details = dict(tracking_start_s=[s["T"] for s in starts],
+                       fallback_all=[s["fallback_all"] for s in starts],
+                       fallback_windows=sum(bool(s["fallback_all"]) for s in starts))
     if rolled:
         # 실행 순서와 무관하게 저장한 모든 배열은 원래 VALID 목록과 같은 순서다.
         positions = {i: k for k, i in enumerate(i for lane in lanes for i in lane)}
@@ -295,7 +316,8 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
                        agreement_skip_reason="batch_roll은 다른 창의 특징이 필요해 창 하나의 웹 추론에 해당하지 않습니다.")
     method = "split" if gain is not None else "raw_mekf" if baseline else "sensor_mekf"
     primary = np.stack(arrays["split_err_deg" if gain is not None else "mekf_err_deg"])
-    if not all(np.isfinite(values).all() for values in arrays.values()):
+    if not all(np.isfinite(v[details["tracking_start_s"][i]:] if trusted and k in ("split_err_deg", "split_q_wxyz") else v).all()
+               for k, values in arrays.items() for i, v in enumerate(values)):
         raise FloatingPointError("유한하지 않은 자세 오차가 있습니다.")
     maximum = None if rolled else max(agreement.values(), default=0.)
     packed = dict(**identity, **arrays, method=method,
@@ -305,13 +327,22 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     _save_arrays(folder, "attitude.npz", packed, compact)
     if metrics:
         _save_arrays(folder, "sensor.npz", dict(**identity, **metrics), compact)
+    if trusted:
+        window_rms = [np.sqrt(np.square(errors[first:]).mean())
+                      for errors, first in zip(primary, details["tracking_start_s"], strict=True)]
+        rms = float(np.mean(window_rms))
+    else:
+        rms = float(np.sqrt(np.square(primary).mean(axis=1)).mean())
     summary = {}
     if compact:
         for name in ("split", "mekf"):
             key = f"{name}_err_deg"
             if key in arrays:
-                summary[f"{name}_rms_deg"] = float(np.sqrt(np.square(arrays[key]).mean(axis=1)).mean())
-    return dict(**summary, rms_deg=float(np.sqrt(np.square(primary).mean(axis=1)).mean()),
+                if trusted and name == "split":
+                    summary["split_rms_deg"] = rms
+                else:
+                    summary[f"{name}_rms_deg"] = float(np.sqrt(np.square(arrays[key]).mean(axis=1)).mean())
+    return dict(**summary, rms_deg=rms,
                 agreement_max_rad=maximum, agreement_by_method_rad=agreement, agreement_window_ids=checked,
                 train_mean_wxyz=None if center is None else center.tolist(), **details)
 

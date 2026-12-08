@@ -53,6 +53,7 @@ class Stage9Run:
     training_source: dict | None
     verified_folder: InitVar[Path | None] = None
     options: dict = field(default_factory=dict)
+    start_gate_sha256: str | None = None
 
     def __post_init__(self, verified_folder):
         object.__setattr__(self, "_folder", verified_folder)
@@ -61,6 +62,8 @@ class Stage9Run:
         record = asdict(self)
         if not self.options:
             del record["options"]
+        if self.start_gate_sha256 is None:
+            del record["start_gate_sha256"]
         return record
 
     @property
@@ -192,7 +195,7 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         label = f"Split · {mode}"
         if features:
             label += " · " + INJECTION_LABELS[options["injection"]]
-        if gate_options:
+        if "mag_gate" in gate_options:
             label += " · " + mag_gate_label(gate_options)
     else:
         if (saved.get("kind") != "stage9_pretrained_sensor" or not isinstance(saved["sensor"], dict)
@@ -214,6 +217,7 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         split_sha256=cfg["dataset"]["split_sha256"], training_source=cfg.get("training_source"),
         verified_folder=None if folder == runs_root() / identifier else folder,
         options=nondefault_options(options, features=features, keep=cfg.keys() & WEB_RECORDED) | gate_options,
+        start_gate_sha256=cfg["start_gate_sha256"] if kind == "split" and "start_gate" in saved else None,
     )
 
 
@@ -305,6 +309,8 @@ def _models(path, digest, kind, features, sensor_nn, allow_diagnostic=False):
                                   seed=options["seed"], options=options)
                 gain.load_state_dict(saved["gain"], strict=True)
             gain.eval().requires_grad_(False)
+            if "start_gate" in saved:
+                gain.start_gate = saved["start_gate"]
         if sensor_nn:
             # 만들어 둔 모듈의 초기 가중치는 저장된 버퍼·파라미터로 전부 교체한다.
             sensor = build_sensor(saved["norm"])

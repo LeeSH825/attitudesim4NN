@@ -67,11 +67,17 @@ def workbench_internals(folder, manifest, config, *, hidden=False, store=None):
     return _response(arrays, config, None)
 
 
-def _verify_attitude(arrays, saved):
+def _verify_attitude(arrays, saved, trusted=False):
     q, previous = arrays["q_est_wxyz"], saved["q_est_wxyz"]
     if (q.shape != previous.shape or q.shape != (len(saved["time_s"]), 4)
             or not np.array_equal(arrays["attitude_time_s"], saved["time_s"])):
         raise CollectionConflictError(_MISMATCH)
+    if trusted:
+        # 첫 갱신 직전까지는 두 결과에 모두 추정 자세가 없다.
+        first = int(arrays["time_s"][0] - 1) if len(arrays["time_s"]) else len(q)
+        if not (np.isnan(q[:first]).all() and np.isnan(previous[:first]).all()):
+            raise CollectionConflictError(_MISMATCH)
+        q, previous = q[first:], previous[first:]
     norms = np.linalg.norm(q, axis=1, keepdims=True)
     old_norms = np.linalg.norm(previous, axis=1, keepdims=True)
     if not (np.isfinite(norms).all() and np.isfinite(old_norms).all() and norms.all() and old_norms.all()):
@@ -123,7 +129,7 @@ def _cached(manager, path, config, saved):
             return None
     if not _PRIVATE.issubset(arrays):
         return None
-    return _response(arrays, config, _verify_attitude(arrays, saved))
+    return _response(arrays, config, _verify_attitude(arrays, saved, config.initial == "trusted60"))
 
 
 def experiment_internals(manager, identifier, dataset_id, window_id, condition_id, *, hidden=False):
@@ -159,7 +165,7 @@ def experiment_internals(manager, identifier, dataset_id, window_id, condition_i
                 verify_window_inputs(root, manifest, window_id, gyro, mag)
                 folder, manifest = prepare_window(root, manifest, gyro, window_id, mag_profile=mag)
                 arrays = _replay(folder, manifest, config, hidden, layout_for(manager.store))
-            difference = _verify_attitude(arrays, saved)
+            difference = _verify_attitude(arrays, saved, config.initial == "trusted60")
             if "bias_deg_h" in arrays and "bias_est_rad_s" in saved and "bias_time_s" in saved:
                 if not np.array_equal(arrays["time_s"], saved["bias_time_s"]):
                     raise CollectionConflictError(_MISMATCH)

@@ -15,11 +15,12 @@ def _choice(*values):
 
 GYRO_MODES = ("legacy", "affine", "affine_cnn", "legacy_uncapped")
 MAG_MODES = ("legacy", "direction")
-START_MODES = ("raw60", "direct", "calibrated60")
+START_MODES = ("raw60", "direct", "calibrated60", "trusted60")
 START_LABELS = {
     "raw60": "원시 60초 초기화 (기존 방식)",
     "calibrated60": "보정값 60초 초기화",
     "direct": "0초 직접 시작",
+    "trusted60": "믿을 초 60개 시작",
 }
 MAG_DISTURBANCE_LOSSES = ("include", "exclude")
 MAG_GATE_FORMS = ("none", "log_linear", "square_linear", "mlp")

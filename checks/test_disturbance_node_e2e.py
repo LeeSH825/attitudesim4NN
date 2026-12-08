@@ -68,45 +68,59 @@ class DisturbanceNodeTests(unittest.TestCase):
                 version=1, init_window="allow",
                 manual=[dict(kind="bias_step", sensor="mag", profile="*", unit="uT", axis="y",
                              magnitude=3, start_s=69, duration_s=None)])
-            request = dict(name="배율 학습 자료", base_config=base, duration_s=80, window_s=80, count=2,
+            request = dict(name="배율 학습 자료", base_config=base, duration_s=310, window_s=310, count=2,
                            replicas=1, spacing_s=86400, ratios={"TRAIN": 50, "VALID": 50, "TEST": 0}, sensor_seed=173)
             collection = local_batch(origin, request)["collection_id"]
             origin.ok("shares", {"selected": [dict(scope="collection", local_id=collection)]})
             origin.ok("rescan", {})
             source = wait_for("묶음 광고", lambda: next((a["asset_id"] for a in origin.ok("catalog?kind=collection")["assets"]
                               if any(alias["local_id"] == collection for alias in a["aliases"])), None), 90)
-            gate = dict(mag_gate="log_linear", mag_gate_training="frozen")
-            job = submit(origin, node_id, "train_single", dict(BUDGET, **gate, name="배율 방법 B", features=False,
-                         source=dict(kind="collection", asset_id=source), profile=PROFILE, mode="frozen"))
-            self.assertEqual(job["result"]["node_id"], node_id)
-            for key, value in gate.items():
-                self.assertEqual(job["spec"]["params"]["training"][key], value)
-            model = job["result"]["run"]["result_asset_id"]
-            body = dict(kind="training_result", asset_id=model)
+            fixed = dict(mag_gate="log_linear", mag_gate_training="frozen")
+            for name, options in (("배율 방법 B", fixed), ("믿을 초 60개 시작", dict(start="trusted60"))):
+                with self.subTest(name=name):
+                    params = dict(BUDGET, name=name, features=False, source=dict(kind="collection", asset_id=source),
+                                  profile=PROFILE, mode="frozen")
+                    params.update(options)
+                    job = submit(origin, node_id, "train_single", params)
+                    self.assertEqual(job["result"]["node_id"], node_id)
+                    for key, value in options.items():
+                        self.assertEqual(job["spec"]["params"]["training"][key], value)
+                    self.check_gate_import(origin, job["result"]["run"]["result_asset_id"], params["start"])
 
-            def imported():
-                status, result = origin.raw("import", body, timeout=90)
-                self.assertTrue(200 <= status < 300, result)
-                self.assertNotEqual(result["state"], "failed", result)
-                return result if result["state"] == "imported" else None
+    def check_gate_import(self, origin, model, start):
+        body = dict(kind="training_result", asset_id=model)
 
-            run_id = wait_for("배율 학습 결과 받기", imported, 180)["local_id"]
-            run = origin.state / "runs" / run_id
-            config = read(run / "config.json")
-            gate_file = run / "mag_gate_pretrained.pt"
-            curve_file = run / "mag_gate_pretrain.jsonl"
-            self.assertEqual(sha256_file(gate_file), config["mag_gate_sha256"])
-            rows = [json.loads(line) for line in curve_file.read_bytes().splitlines()]
+        def imported():
+            status, result = origin.raw("import", body, timeout=90)
+            self.assertTrue(200 <= status < 300, result)
+            self.assertNotEqual(result["state"], "failed", result)
+            return result if result["state"] == "imported" else None
+
+        run_id = wait_for("배율 학습 결과 받기", imported, 180)["local_id"]
+        run = origin.state / "runs" / run_id
+        config = read(run / "config.json")
+        gate = "start_gate" if start == "trusted60" else "mag_gate"
+        gate_file = run / (gate + "_pretrained.pt")
+        curve_file = run / (gate + "_pretrain.jsonl")
+        self.assertEqual(sha256_file(gate_file), config[gate + "_sha256"])
+        rows = [json.loads(line) for line in curve_file.read_bytes().splitlines()]
+        self.assertTrue(rows)
+        if start == "trusted60":
+            self.assertFalse(config["start_gate_shared"])
+            self.assertEqual(config["start_gate_file"], gate_file.name)
+            curve = read(run / "curve.json")["start_gate_pretrain"]
+            self.assertEqual([row["selection_loss"] for row in curve], [row["selection_loss"] for row in rows])
+        else:
             self.assertEqual(len(rows), config["mag_gate_source"]["cycles"])
             self.assertEqual(min(row["selection_loss"] for row in rows), config["mag_gate_source"]["selection_loss"])
-            expected = {p: p.read_bytes() for p in (gate_file, curve_file, run / "curve.json")}
-            for path in expected:
-                path.unlink()
-            status, repaired = origin.raw("import", dict(body, curve_only=True), timeout=90)
-            self.assertEqual(status, 200, repaired)
-            self.assertTrue(repaired["curve_available"])
-            for path, content in expected.items():
-                self.assertEqual(path.read_bytes(), content, path.name)
+        expected = {p: p.read_bytes() for p in (gate_file, curve_file, run / "curve.json")}
+        for path in expected:
+            path.unlink()
+        status, repaired = origin.raw("import", dict(body, curve_only=True), timeout=90)
+        self.assertEqual(status, 200, repaired)
+        self.assertTrue(repaired["curve_available"])
+        for path, content in expected.items():
+            self.assertEqual(path.read_bytes(), content, path.name)
 
     def check_dataset(self, remote, cached, local, seed):
         manifest = read(cached / "manifest.json")

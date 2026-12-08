@@ -16,7 +16,7 @@ def _numbers(row, fields):
 
 
 def _point(series, row):
-    if series == "mag_gate_pretrain":
+    if series in ("mag_gate_pretrain", "start_gate_pretrain"):
         return _numbers(row, ("cycle", "train_loss", "selection_loss"))
     if series == "pretrain":
         if isinstance(row.get("validation"), dict):
@@ -116,8 +116,9 @@ def parse_curve_asset(data):
         if not all(isinstance(document[name], list) for name in SERIES):
             raise ValueError
         curve = {name: [_point(name, row) for row in document[name]] for name in SERIES}
-        if "mag_gate_pretrain" in document:
-            curve["mag_gate_pretrain"] = [_point("mag_gate_pretrain", row) for row in document["mag_gate_pretrain"]]
+        for name in ("mag_gate_pretrain", "start_gate_pretrain"):
+            if name in document:
+                curve[name] = [_point(name, row) for row in document[name]]
         curve.update(_numbers(document, ("selected_step", "selected_round")))
         return curve
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
@@ -150,7 +151,10 @@ def imported_curve_runs(store):
             model = inspect_checkpoint(directory, identifier=identifier, web=(directory / "web_result.json").is_file())
         except ValueError:
             continue
-        models.append(dict(id=identifier, name=model.label, asset_id=assets.get(identifier)))
+        result = dict(id=identifier, name=model.label, asset_id=assets.get(identifier))
+        if getattr(model, "start_gate_sha256", None) and (directory / "evaluation/result.json").is_file():
+            result["trusted_evaluation"] = True
+        models.append(result)
     return models
 
 
@@ -178,9 +182,10 @@ def run_curve(store, run_id, *, max_points=MAX_POINTS):
     else:
         for name in SERIES:
             curve[name] = [_point(name, row) for row in _rows(_file(directory, name + ".jsonl"))]
-        gate_log = _file(directory, "mag_gate_pretrain.jsonl")
-        if gate_log.is_file():
-            curve["mag_gate_pretrain"] = [_point("mag_gate_pretrain", row) for row in _rows(gate_log)]
+        for name in ("mag_gate_pretrain", "start_gate_pretrain"):
+            gate_log = _file(directory, name + ".jsonl")
+            if gate_log.is_file():
+                curve[name] = [_point(name, row) for row in _rows(gate_log)]
         path = _file(directory, "web_result.json")
         result = json.loads(path.read_bytes()) if path.is_file() else {}
         if "selected_step" in result:

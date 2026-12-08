@@ -92,7 +92,10 @@ def seed_families(conditions):
                     # 실행에서 계산한 배율의 척도와 선택 결과는 시드에 따라 달라진다.
                     ignored |= {"mag_gate_scales", "mag_gate_source", "mag_gate_sha256"}
                 train = {k: v for k, v in cfg.items() if k not in ignored}
+                train.pop("start_gate_sha256", None)
                 comparison = _filter_config(condition)
+                if "start_gate_sha256" in comparison:
+                    comparison.pop("start_gate_sha256")
                 if "rule_gate" in comparison:
                     # 각 시드가 고정 센서로 맞춘 두 임계값은 학습의 결과다.
                     comparison["rule_gate"] = {k: v for k, v in comparison["rule_gate"].items()
@@ -186,7 +189,18 @@ def _window_set(store, spec):
                                     start_s=start, window_s=end-start, **overlays_for_row(records, row, profiles)))
     # A collection may intentionally contain two copies of the same physical window.
     counts = Counter()
+    starts = {}
+    if spec.get("window_common_start"):
+        for result in store.experiments.rows(spec["id"]):
+            key = result["dataset_id"], result["window_id"]
+            if result["status"] == "done":
+                start = starts.setdefault(key, dict(common_start_s=result["common_start_s"], fallback_all=False,
+                                                    fallback_conditions=[]))
+                if result["metrics"].get("fallback_all"):
+                    start["fallback_all"] = True
+                    start["fallback_conditions"].append(result["condition_id"])
     for window in sorted(windows, key=lambda w: w["dataset_id"]):
+        window.update(starts.get((window["dataset_id"], window["window_id"]), {}))
         sig = window.pop("signature")
         window["key"] = f"{sig}-{counts[sig]}"
         counts[sig] += 1
@@ -196,7 +210,8 @@ def _window_set(store, spec):
 def _comparison(store, spec):
     window_sets = {}
     def read_windows(experiment):
-        source = (experiment["collection_id"], experiment["split"], experiment["gyro_profile"], experiment["mag_profile"])
+        source = (experiment["collection_id"], experiment["split"], experiment["gyro_profile"], experiment["mag_profile"],
+                  experiment["id"] if experiment.get("window_common_start") else None)
         if source not in window_sets:
             window_sets[source] = _window_set(store, experiment)
         return window_sets[source]
@@ -256,11 +271,12 @@ def _add(group, column, value):
 def _attitude(group, trace, window, eligible):
     times, errors = trace
     spans = window["disturbances"]
+    start = window.get("common_start_s", 60)
     if not spans:
-        _add(group, "clean_all", _rms(errors, times >= 61))
-        _add(group, "clean_half", _rms(errors, times > window["window_s"] / 2))
-    if any(span["start_s"] <= 60 for span in spans):
-        _add(group, "early", _rms(errors, times >= 61))
+        _add(group, "clean_all", _rms(errors, times > start))
+        _add(group, "clean_half", _rms(errors, times > max(window.get("common_start_s", 0), window["window_s"] / 2)))
+    if any(span["start_s"] <= start for span in spans):
+        _add(group, "early", _rms(errors, times > start))
     if eligible:
         _add(group, "event", _rms(errors, _mask(times, eligible)))
         after = np.zeros(times.shape, dtype=bool)
@@ -272,10 +288,13 @@ def _attitude(group, trace, window, eligible):
 def _passes(group, trace, window, settled):
     times, errors = trace
     spans = window["passes"]
-    if any(s["start_s"] <= 60 and s["end_s"] >= 0 for s in spans):
-        _add(group, "init_pass", _rms(errors, times >= 61))
+    start = window.get("common_start_s", 60)
+    if any(s["start_s"] <= start and s["end_s"] >= 0 for s in spans):
+        _add(group, "init_pass", _rms(errors, times > start))
     inside = _mask(times, spans)
     valid = (times >= settled) & np.isfinite(errors)
+    if "common_start_s" in window:
+        valid &= times > start
     on, off = valid & inside, valid & ~inside
     if min(on.sum(), off.sum()) >= 60:
         during, outside = _rms(errors, on), _rms(errors, off)
@@ -301,7 +320,7 @@ def summary_row(condition, windows, clean_windows, settled, read, read_clean):
     group = defaultdict(list)
     for window in windows:
         trace = read(window)
-        eligible = [s for s in window["disturbances"] if s["start_s"] >= max(61, settled)]
+        eligible = [s for s in window["disturbances"] if s["start_s"] >= max(window.get("common_start_s", 60) + 1, settled)]
         if trace is not None:
             _attitude(group, trace, window, eligible)
         if window["disturbances"]:
@@ -309,7 +328,7 @@ def summary_row(condition, windows, clean_windows, settled, read, read_clean):
             clean_trace = read_clean(clean) if clean else None
             if clean_trace is not None:
                 times, errors = clean_trace
-                _add(group, "clean_event", _rms(errors, _mask(times, eligible)))
+                _add(group, "clean_event", _rms(errors, _mask(times, eligible) & (times > clean.get("common_start_s", -1))))
                 _passes(group, clean_trace, clean, settled)
         elif trace is not None:
             _passes(group, trace, window, settled)
@@ -322,6 +341,8 @@ def summary_row(condition, windows, clean_windows, settled, read, read_clean):
             values = group[column]
             cells[column] = dict(n=len(values), value=float(np.mean(values)) if values else None)
     row = dict(condition_id=condition["id"], label=condition["label"], **cells)
+    if condition.get("config", {}).get("initial") == "trusted60":
+        row["fallback_windows"] = sum(condition["id"] in w.get("fallback_conditions", ()) for w in windows)
     if rule := condition.get("config", {}).get("rule_gate"):
         row["rule_gate"] = {key: rule[key] for key in RULE_CSV_KEYS}
     return row

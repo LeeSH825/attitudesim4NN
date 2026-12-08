@@ -177,7 +177,7 @@ class TrainingData:
 def start_offset(start):
     if start == "direct":
         return 0
-    if start in ("raw60", "calibrated60"):
+    if start in ("raw60", "calibrated60", "trusted60"):
         return RAW60_SECONDS
     raise ValueError(f"알 수 없는 필터 시작 방식: {start!r}")
 
@@ -192,8 +192,8 @@ def calibrated_acquisition(window, sigmas, sensor):
                             mag_t_s=np.arange(1, RAW60_SECONDS + 1))
 
 
-def acquisition_for_start(ds, start, sensor=None):
-    """한 실행의 고정 센서에 대해 창별 60초 초기화 결과를 재사용한다."""
+def acquisition_for_start(ds, start, sensor=None, *, start_gate=None):
+    """한 실행의 고정 센서에 대해 창별 초기화 결과를 재사용한다."""
     if start_offset(start) == 0:
         return None
     if start == "raw60":
@@ -201,6 +201,20 @@ def acquisition_for_start(ds, start, sensor=None):
     if sensor is None:
         raise ValueError("보정값 60초 초기화에는 고정된 센서 모델이 필요합니다.")
     sensor.eval()
+
+    if start == "trusted60":
+        if start_gate is None:
+            raise ValueError("믿을 초 60개 시작에는 사전학습한 시작용 배율이 필요합니다.")
+        if "." in __package__:
+            from ..filters.split_filter import trusted_acquisition
+        else:
+            from filters.split_filter import trusted_acquisition
+
+        @lru_cache(maxsize=None)
+        def trusted(window_id):
+            return trusted_acquisition(ds.measurements(window_id), ds.sigmas, sensor, start_gate)
+
+        return trusted
 
     @lru_cache(maxsize=None)
     def calibrated(window_id):
