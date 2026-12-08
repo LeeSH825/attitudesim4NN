@@ -112,6 +112,26 @@ class TrustedWindowTrainingTest(unittest.TestCase):
             if ref.grad is not None:
                 self.assertTrue(torch.equal(p.grad, ref.grad))
 
+    def test_trusted_start_rejects_rolled_features(self):
+        message = "다른 창의 특징으로 바꿔 넣기는 믿을 초 60개 시작과 함께 쓸 수 없습니다."
+        options = dict(feature_control="batch_roll")
+        with self.assertRaises(ValueError) as error:
+            train(self.ds, self.ds.path.parent / "invalid", sensor_nn=True, features=True,
+                  options=dict(options, start="trusted60"))
+        self.assertEqual(str(error.exception), message)
+
+        gain = build_gain(self.norm, context=True, options=options)
+        optimizer, _ = make_optimizers(gain)
+        with self.assertRaises(ValueError) as error:
+            trusted_round(gain, self.sensor, optimizer, self.ds, self.ds.ids("TRAIN"), 60, {},
+                          self.acquire, 0, ATTITUDE_LOSS_SCALE)
+        self.assertEqual(str(error.exception), message)
+        initial = self.acquire(self.ds.ids("VAL")[0])
+        for start in ("trusted60", initial):
+            with self.assertRaisesRegex(ValueError, "batch_roll"):
+                run_split(self.web_data(self.ds.ids("VAL")[0]), self.ds.sigmas, gain, self.sensor,
+                          initial=start, allow_diagnostic=True)
+
     def test_disturbance_exclusion_requires_joint_training(self):
         options = dict(start="trusted60", mag_disturbance_loss="exclude")
         message = "자력계 교란 초 제외는 센서와 이득망의 연계 학습에서만 선택할 수 있습니다."

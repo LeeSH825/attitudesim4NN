@@ -326,7 +326,7 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
             initial = "raw60"
         else:
             raise ValueError("계산된 raw60 초기화에 q_prefix와 q60이 필요합니다.")
-    if reason and (not allow_diagnostic or (gain.split.feature_control == "batch_roll" and initial != "trusted60")):
+    if reason and (not allow_diagnostic or gain.split.feature_control == "batch_roll"):
         raise ValueError(reason)
     if initial not in ("direct", "raw60", "trusted60"):
         raise ValueError("initial은 'direct' 또는 'raw60'이어야 합니다.")

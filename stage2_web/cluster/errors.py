@@ -2,6 +2,8 @@
 
 import sys
 
+from srcs.training.options import TrustedStartRollError
+
 
 MESSAGES = {
     "invite_unknown": "등록되지 않은 초대입니다.",
@@ -85,6 +87,7 @@ MESSAGES = {
     "pretrained_mismatch": "사전학습 센서가 선택한 입력 또는 프로파일과 일치하지 않습니다.",
     "training_mismatch": "대상의 학습 설정이 제출한 명세와 다릅니다.",
     "invalid_generation": "생성 설정을 확인하세요.",
+    "trusted_start_batch_roll": TrustedStartRollError.message,
     "invalid_request": "요청 형식이나 값을 확인하세요.",
     "not_found": "요청한 클러스터 경로를 찾을 수 없습니다.",
     "login_invalid": "로그인 코드가 올바르지 않거나 이미 사용되었습니다.",

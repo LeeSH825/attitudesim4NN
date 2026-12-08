@@ -29,7 +29,7 @@ from checks.test_stage2_inventory_e2e import completed, isolate_caches, support_
 from checks.test_stage4_jobs_e2e import cleanup_tree, short_generation
 
 
-CODE_SHA256 = "977b2a7fc371e838835d9145ae9eaa2e771491d781adcbcd15fba0f5b261b287"
+CODE_SHA256 = "96c86b5f630eb490ae8906a6dcc22bc7e92b7815c9589f56ac6ce4aca7ce4890"
 ID = r"[a-f0-9]{32}"
 DIGEST = r"[a-f0-9]{64}"
 COMPONENT = r"[A-Za-z0-9_][A-Za-z0-9._-]*"

@@ -18,6 +18,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from srcs.training.options import config_options, option_fields
+from stage2_web.cluster.errors import ClusterError
+from stage2_web.cluster.jobs import validate_spec
 from stage2_web.collections import CollectionConflictError
 from stage2_web.server import Handler
 from stage2_web.stage9_jobs import TrainingJobs, _group_plan, _settings, expand_group_payload, preview_group_payload
@@ -271,6 +273,35 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
         self.assertEqual(len([j for j in jobs if j["method"] != "c2"]), 32)
         with self.assertRaisesRegex(ValueError, "32개"):
             _group_plan(dict(payload, methods=["c4", "c5", "c7"]), SOURCE)
+
+    def test_trusted_start_rejects_roll_in_single_and_group_requests(self):
+        message = "다른 창의 특징으로 바꿔 넣기는 믿을 초 60개 시작과 함께 쓸 수 없습니다."
+        roll = dict(feature_control="batch_roll")
+        group = dict(GROUP, filter_variants=[{}, roll])
+        with self.assertRaises(ValueError) as single:
+            _settings(dict(SINGLE, features=True, start="trusted60", **roll), SOURCE)
+        with self.assertRaises(ValueError) as plan:
+            _group_plan(dict(group, start="trusted60"), SOURCE)
+        with self.assertRaises(ValueError) as expanded:
+            expand_group_payload(dict(group, start=["calibrated60", "trusted60"]))
+        for error in (single, plan, expanded):
+            self.assertEqual(str(error.exception), message)
+
+        for row in json.loads((ROOT / "checks/fixtures/stage5_jobs.json").read_bytes()):
+            spec = row["spec"]
+            cfg = spec["params"]["training"]
+            cfg.update(batch=2, start="calibrated60", gyro_nn="legacy")
+            if spec["kind"] == "train_single":
+                cfg.update(mode="frozen", features=True, pretrain_updates=1, **roll)
+            else:
+                cfg["filter_variants"] = [{}, roll]
+            with self.subTest(kind=spec["kind"]):
+                self.assertEqual(validate_spec(spec), spec)
+                cfg["start"] = "trusted60"
+                with self.assertRaises(ClusterError) as rejected:
+                    validate_spec(spec)
+                self.assertEqual(rejected.exception.status, 400)
+                self.assertEqual(rejected.exception.payload()["error"], message)
 
     def test_single_features_and_batch_shape(self):
         options = {"feature_sources": ["physical", "hidden"], "feature_norm": "spread"}

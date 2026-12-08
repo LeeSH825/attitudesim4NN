@@ -165,8 +165,18 @@ def options_for_record(options, *, config=None):
     return record
 
 
+class TrustedStartRollError(ValueError):
+    message = "다른 창의 특징으로 바꿔 넣기는 믿을 초 60개 시작과 함께 쓸 수 없습니다."
+
+
+def validate_start_control(start, control):
+    if start == "trusted60" and control == "batch_roll":
+        raise TrustedStartRollError(TrustedStartRollError.message)
+
+
 def validate_feature_options(options, *, features, joint=None):
     values = resolve_options(options, features=features)
+    validate_start_control(values["start"], values["feature_control"])
     if joint is False and values["mag_disturbance_loss"] == "exclude":
         raise ValueError("자력계 교란 초 제외는 센서와 이득망의 연계 학습에서만 선택할 수 있습니다.")
     if values["gyro_nn"] == "legacy_uncapped" and "calibrator" in values["feature_sources"]:

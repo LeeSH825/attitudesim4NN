@@ -53,6 +53,7 @@ window.Stage9Training = (() => {
     if (info?.mag_gate_no_clean_profiles?.includes(profile)) return "이 데이터에는 교란 없는 초가 없어 방법 B·C를 쓸 수 없습니다.";
     return "";
   }
+  const trustedRollNote = "다른 창의 특징으로 바꿔 넣기는 믿을 초 60개 시작과 함께 쓸 수 없습니다.";
   function trustedReason(frozen, info, profile) {
     return frozen ? gateDataReason(info, profile) : "믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.";
   }
@@ -287,6 +288,7 @@ window.Stage9Training = (() => {
               `<option value="${value}">${label}</option>`).join(""))).join("")}</div>
           <p class="hint">이득 배율은 특징에 따라 이득 행렬의 행과 열을 키우거나 줄입니다. 어텐션은 최근 32초의 특징을 함께 봅니다.</p>
           ${magGateHints}
+          <p class="hint" data-role="trusted-roll-note" hidden>${trustedRollNote}</p>
           <p class="hint" data-role="diagnostic-note" hidden>${diagnosticNote}</p>
           <p class="hint" data-role="feature-error" role="status" hidden></p>
         </fieldset>
@@ -347,15 +349,20 @@ window.Stage9Training = (() => {
     }
     function state() {
       const mode = input("mode").value;
-      const reason = trustedReason(mode === "frozen", info, input("profile").value);
+      const gain = mode !== "sensor", sensor = mode !== "raw", both = gain && sensor;
+      const film = both && input("features").value === "on", variant = selectedVariant();
+      const trusted = input("start").value === "trusted60";
+      const roll = film && variant.feature_control === "batch_roll";
+      input("feature_control").querySelector('[value="batch_roll"]').disabled = trusted;
+      role("trusted-roll-note").hidden = !trusted || !film;
+      const reason = roll ? trustedRollNote : trustedReason(mode === "frozen", info, input("profile").value);
       document.getElementById(host.id + "-start-note").textContent = [startNote, reason].filter(Boolean).join(" ");
       for (const option of input("start").options) {
         option.disabled = option.value === "trusted60" ? Boolean(reason) : Boolean(option.value && option.value !== "raw60" && mode !== "frozen");
       }
       const invalidStart = input("start").selectedOptions[0]?.disabled;
       input("start").setAttribute("aria-invalid", String(Boolean(invalidStart)));
-      role("start-error").hidden = !invalidStart;
-      const gain = mode !== "sensor", sensor = mode !== "raw", both = gain && sensor;
+      role("start-error").hidden = !invalidStart || (trusted && roll);
       const reuse = both && Boolean(input("pretrained").value);
       setField("features", both); setField("pretrained", both); setField("pretrain_updates", sensor && !reuse);
       const saved = reuse && info?.pretrained?.find(run => run.id === input("pretrained").value);
@@ -368,7 +375,6 @@ window.Stage9Training = (() => {
         if (saved) input(key).value = saved.options?.[key] ?? "legacy";
         input(key).disabled = !sensor || reuse;
       }
-      const film = both && input("features").value === "on", variant = selectedVariant();
       const gate = gateState(form, mode === "frozen", film && variant.injection === "gain_sigmoid", info, input("profile").value);
       role("disturbance-hint").hidden = mode !== "joint";
       role("feature-settings").disabled = !film;
@@ -648,5 +654,5 @@ window.Stage9Training = (() => {
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
     trainingRowLabels, startChoices, startLabel, startWarning, sensorStartLabel, startNote, uncappedNote, evaluationText, errorText,
     checked, diagnostic, diagnosticNote, affineNote, magGateHints, calibrationDefaults, disturbanceHint, disturbanceLabel,
-    gateLabel, gateFields, gateState, trustedReason};
+    gateLabel, gateFields, gateState, trustedReason, trustedRollNote};
 })();

@@ -2,7 +2,8 @@
 import re
 from urllib.parse import urlencode
 
-from srcs.training.options import FIELDS, MAG_GATE_FIELDS, WEB_RECORDED, nondefault_options, validate_feature_options
+from srcs.training.options import (FIELDS, MAG_GATE_FIELDS, WEB_RECORDED, TrustedStartRollError,
+                                   nondefault_options, validate_feature_options)
 from ..mag_gate_options import web_mag_gate
 
 from . import grants
@@ -79,6 +80,8 @@ def validate(kind, inputs, params):
         keep = WEB_RECORDED if "start" in options else ()
         _require(gate == {k: cfg[k] for k in MAG_GATE_FIELDS if k in cfg})
         _require(nondefault_options(options, features=cfg["features"] if single else False, keep=keep) == options)
+    except TrustedStartRollError as exc:
+        raise ClusterError("trusted_start_batch_roll") from exc
     except ValueError as exc:
         raise ClusterError("invalid_request") from exc
     for key in BUDGET:

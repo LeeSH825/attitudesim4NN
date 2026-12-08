@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from .data import acquisition_for_start, make_batch, start_offset
+from .options import validate_start_control
 from .sensors import (SensorOutputs, check_loss_scales, clip_gradients, direction_loss,
                       losses_from_outputs, mean_or_zero, sensor_outputs)
 
@@ -225,6 +226,7 @@ def _squared_angle_deg(posterior, truth):
 
 def trusted_round(gain, sensor, optimizer, ds, ids, off, states, acquisition, round_index, scale):
     """시작한 창만 전파하고 포함한 모든 창·초의 평균으로 이득을 한 번 갱신한다."""
+    validate_start_control("trusted60", gain.split.feature_control)
     groups = {}
     for i in ids:
         first = acquisition(i)["T"]

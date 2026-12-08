@@ -18,7 +18,7 @@ from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import (
     FEATURE_FIELDS, FIELDS, GYRO_MODES, MAG_DISTURBANCE_LOSSES, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
-    nondefault_options, option_fields, resolve_options, validate_feature_options,
+    nondefault_options, option_fields, resolve_options, validate_feature_options, validate_start_control,
 )
 
 from .collections import CollectionConflictError
@@ -110,6 +110,8 @@ def group_filter_variants(payload, methods):
     for row in rows:
         if not isinstance(row, dict) or row.keys() - FILTER_FIELDS:
             raise ValueError("필터 조합에는 알려진 필터 옵션만 지정하세요.")
+        if _has_trusted_start(payload):
+            validate_start_control("trusted60", row.get("feature_control"))
         variant = _web_options(row, features=True)
         if variant in variants:
             raise ValueError("필터 조합 목록에 같은 조합이 있습니다.")
@@ -247,8 +249,10 @@ def _has_trusted_start(payload):
 
 def _source_for_submission(store, payload):
     kwargs = {}
-    if _has_trusted_start(payload) and "mode" in payload and payload["mode"] != "frozen":
-        raise ValueError("믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.")
+    if _has_trusted_start(payload) and "mode" in payload:
+        validate_start_control("trusted60", payload.get("feature_control"))
+        if payload["mode"] != "frozen":
+            raise ValueError("믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.")
     if (payload.get("mag_gate_training") in ("frozen", "finetune") or _has_trusted_start(payload)) and isinstance(payload.get("profile"), str):
         kwargs["gate_profile"] = payload["profile"]
     return training_source(store, payload.get("source_kind"), payload.get("source_id"), **kwargs)

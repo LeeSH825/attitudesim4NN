@@ -83,7 +83,7 @@ window.FilterTrainingGroups = (() => {
   async function builder(v, methods, sources, mode, id) {
     const {calibration, startChoices, startNote, uncappedNote, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
       sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, magGateHints,
-      batchRollError, calibrationDefaults, disturbanceHint} = window.Stage9Training;
+      batchRollError, calibrationDefaults, disturbanceHint, trustedRollNote} = window.Stage9Training;
     const calibrationFields = Object.entries(calibration).map(([key, spec]) =>
       `<fieldset id="ft-${key}" class="ft-calibration"><legend>${spec.label}</legend>
         ${Object.entries(spec.choices).map(([value, label]) => `<label class="exp-choice">
@@ -114,6 +114,7 @@ window.FilterTrainingGroups = (() => {
           ${Object.entries(spec.choices).map(([value, [label]]) => `<label class="exp-choice">
             <input type="checkbox" name="${key}" value="${value}" ${value === featureDefaults[key] ? "checked" : ""}>
             <span>${label}</span></label>`).join("")}</fieldset>`).join("")}</div>
+      <p id="ft-trusted-roll-note" class="hint" hidden>${trustedRollNote}</p>
       <p id="ft-affine-note" class="hint" hidden>${affineNote}</p>
       ${magGateHints}
       <p id="ft-diagnostic-note" class="hint" hidden>${diagnosticNote}</p></section>
@@ -187,12 +188,16 @@ window.FilterTrainingGroups = (() => {
       const seeds = tokens.map(Number);
       selected.seed = seeds;
       const frozen = chosen.some(method => method === "c4" || method === "c5");
-      const reason = window.Stage9Training.trustedReason(frozen, info, el("profile").value);
+      selected.start = checked(el("start-options"));
+      const trusted = selected.start.includes("trusted60");
+      const roll = el("feature_control").querySelector('[value="batch_roll"]');
+      roll.disabled = trusted && !roll.checked;
+      el("trusted-roll-note").hidden = !trusted;
+      const reason = roll.checked ? trustedRollNote : window.Stage9Training.trustedReason(frozen, info, el("profile").value);
       el("start-note").textContent = [startNote, reason].filter(Boolean).join(" ");
       for (const box of el("start-options").querySelectorAll("input")) {
         box.disabled = (box.value === "trusted60" ? Boolean(reason) : !frozen && box.value !== "raw60") && !box.checked;
       }
-      selected.start = checked(el("start-options"));
       const count = Object.values(selected).reduce((n, values) => n * values.length, 1);
       let error = "";
       if (tokens.some((token, i) => !/^\d+$/.test(token) || !validSeed(seeds[i])))
