@@ -227,6 +227,24 @@ function sensorControls(settings) {
         number("stage3-seed", "난수 시드", settings.seed, 0, 1) +
         number("stage3-scale", "백색 잡음 배율", settings.noise_scale, 0), 3));
 }
+function orbitPresetButtons(fields) {
+  // A button only fills the visible fields; the run records the field values like any typed input.
+  const presets = state.options?.orbit_element_presets || [];
+  return presets.map((p) => `<div class="orbit-preset">
+      <button type="button" class="mini-button" data-orbit-preset="${esc(p.id)}">${esc(p.label)} 값 채우기</button>
+      <p class="hint">${esc(Object.entries(p.values).map(([key, value]) => `${fields.find(([name]) => name === key)[1]} ${fmt(value)}`).join(", "))}.
+        ${esc(p.note)} <a href="${esc(p.source_url)}" target="_blank" rel="noopener noreferrer">출처</a></p>
+    </div>`).join("");
+}
+function applyOrbitPreset(id) {
+  const preset = (state.options?.orbit_element_presets || []).find((p) => p.id === id);
+  if (!preset) return;
+  for (const [key, value] of Object.entries(preset.values)) {
+    const input = get("el-" + key);
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+}
 function renderForms() {
   const d = state.settings,
     a = d.attitude,
@@ -320,7 +338,8 @@ function renderForms() {
         ) +
         sub(
           "source-elements",
-          grid(elements.map(([key, title]) => number("el-" + key, title, o[key])).join(""), 3)
+          grid(elements.map(([key, title]) => number("el-" + key, title, o[key])).join(""), 3) +
+            orbitPresetButtons(elements)
         ) +
         sub(
           "source-cartesian",
@@ -1792,6 +1811,7 @@ function installListeners() {
       sync();
     }
     if (button.dataset.tab) selectTab(button.dataset.tab);
+    if (button.dataset.orbitPreset) applyOrbitPreset(button.dataset.orbitPreset);
     if (button.id === "save-spacecraft") saveSpacecraft();
     if (button.id === "save-ground-station") saveStation();
     if (button.id === "open-ground-station") showStationEditor();

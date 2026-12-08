@@ -36,7 +36,7 @@ from .collections import (
     CollectionConflictError, collection_display, create_collection, experiment_list_display, get_collection, list_collections,
     list_sources, preview_collection, read_collection, verify_member, verify_window_inputs,
 )
-from .configuration import options
+from .configuration import add_released_spacecraft, options
 from .experiment_limits import worker_limits
 from .experiment_metrics import matrix_response, ci_group_reason, summarize
 from .experiment_view import (
@@ -868,6 +868,11 @@ def main():
                 print(f"저장 위치를 준비할 수 없습니다: {exc.filename or args.data_dir}", file=sys.stderr)
                 return 1
             set_layout(layout)
+            try:
+                # Catalogs seeded by an earlier release do not list spacecraft added later.
+                add_released_spacecraft()
+            except (OSError, ValueError) as exc:
+                print(f"새 버전의 위성 물성을 위성 목록에 더하지 못했습니다: {exc}", file=sys.stderr)
             if settings.enabled and any((layout.generation, layout.training, layout.analysis)):
                 settings = read_cluster_settings(args.data_dir)
             startup = cluster = None

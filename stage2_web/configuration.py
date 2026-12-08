@@ -25,7 +25,11 @@ from srcs.configs.ground_stations import (
 )
 from srcs.configs.orbit import SCENARIO_CONFIG, TLE_CONFIG
 from srcs.configs.reaction_wheels import load_reaction_wheel_catalog
-from srcs.configs.spacecraft import SPACECRAFT_CATALOG_PATH, get_spacecraft_profile
+from srcs.configs.paths import PROJECT_ROOT
+from srcs.configs.spacecraft import (
+    SPACECRAFT_CATALOG_PATH, DuplicateSpacecraftError, add_spacecraft_profile, get_spacecraft_profile,
+    load_spacecraft_catalog,
+)
 from srcs.configs.truth import TRUTH_CONFIG
 from srcs.dynamics.gravity import _BODY_BY_TARGET, spice_target_names
 from srcs.dynamics.inertia import inertia_tensor
@@ -154,6 +158,38 @@ def _defaults(catalog_path, station_catalog, spacecraft_profile=None, ground_sta
     })
 
 
+# Published nominal orbits offered as buttons in the orbit-elements form. A button only fills the
+# visible fields; the run records whatever values the fields hold when it starts.
+ORBIT_ELEMENT_PRESETS = (
+    {
+        "id": "GRACE-FO",
+        "label": "GRACE-FO 공칭 궤도",
+        "values": {"altitude_m": 490_000, "eccentricity": 0.0, "inclination_deg": 89.0},
+        "note": "고도 약 490 km의 근원형 극궤도(경사각 89°)를 원 궤도로 둡니다. "
+                "승교점 적경, 근지점 인수, 진근점 이각은 바꾸지 않습니다.",
+        "source_url": "https://www.jpl.nasa.gov/news/press_kits/grace-fo/download/grace-fo_launch_press_kit.pdf",
+    },
+)
+
+
+def add_released_spacecraft(path=SPACECRAFT_CATALOG_PATH):
+    """Copy spacecraft a newer release ships into a catalog that an earlier release seeded."""
+    shipped = PROJECT_ROOT / "config" / "spacecraft.json"
+    if Path(path).resolve() == shipped.resolve():
+        return []
+    known = {row["model_tag"].casefold() for row in load_spacecraft_catalog(path)["spacecraft"]}
+    added = []
+    for row in load_spacecraft_catalog(shipped)["spacecraft"]:
+        if row["model_tag"].casefold() in known:
+            continue
+        try:
+            add_spacecraft_profile(row, path=path)
+        except DuplicateSpacecraftError:
+            continue
+        added.append(row["model_tag"])
+    return added
+
+
 def options(*, catalog_path=SPACECRAFT_CATALOG_PATH, ground_station_catalog_path=GROUND_STATION_CATALOG_PATH):
     """Return editable presets and TLE epochs, with paths confined to the project configuration."""
     default_id, histories = load_tle_histories()
@@ -188,6 +224,7 @@ def options(*, catalog_path=SPACECRAFT_CATALOG_PATH, ground_station_catalog_path
         defaults["actuator"]["wheel"].update(product["wheel"])
     return {"defaults": defaults, "tle_records": history_options[default_id]["records"],
             "tle_histories": list(history_options.values()), "choices": choices,
+            "orbit_element_presets": deepcopy(ORBIT_ELEMENT_PRESETS),
             "reaction_wheel_products": wheels["products"], "reaction_wheel_custom": ACTUATOR_CONFIG["wheel"].copy()}
 
 

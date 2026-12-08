@@ -32,6 +32,31 @@
       "srp_surface": null,
       "form_factor": "3U",
       "source_url": "https://www.kari.re.kr/kor/contents/51"
+    },
+    {
+      "model_tag": "GRACE-FO",
+      "mass_kg": 600.2,
+      "uniform_box_m": null,
+      "inertia_kg_m2": [
+        [
+          134.45,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          515.95,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          594.14
+        ]
+      ],
+      "drag_surface": null,
+      "srp_surface": null,
+      "source_url": "https://www.jpl.nasa.gov/news/press_kits/grace-fo/download/grace-fo_launch_press_kit.pdf"
     }
   ]
 }
