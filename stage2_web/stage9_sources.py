@@ -8,6 +8,7 @@ import numpy as np
 from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
+from srcs.filters.mekf import sensor_variances
 from .collections import CollectionConflictError, list_collections, read_collection, verify_member
 from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, saved_file
 from .runs import read_json
@@ -21,15 +22,26 @@ def training_sources(store):
 
 def _profiles(manifest):
     channels = recorded_sensor_profiles(manifest)
+    if manifest.get("schema") == "bee-profile-data-v2":
+        for sigmas in manifest["profile_sigmas"].values():
+            sensor_variances(sigmas)
     return {name: sigmas for name, sigmas in manifest["profile_sigmas"].items()
             if name in channels.get("gyro", ()) and name in channels.get("mag", ())}
 
 
-def observation_count(root, manifest, ids):
+def observation_count(root, manifest, ids, *, member_split=None):
     """선택한 창의 기준장 시각으로 학습·검증 일정에 쓸 자력계 표본 수를 구한다."""
     if "gyro_nominal_hz" not in manifest:
         return manifest["window_s"]
     rows = {r["id"]: r for r in manifest["records"]}
+    if manifest.get("schema") == "bee-profile-data-v2":
+        ids = tuple(ids)
+        expected = "VAL" if member_split == "VALID" else member_split
+        for i in ids:
+            if rows[i]["split"] == "TEST":
+                raise PermissionError("학습 중 실측 TEST 창을 읽을 수 없습니다.")
+            if expected is not None and rows[i]["split"] != expected:
+                raise ValueError("실측 창의 고정 분할을 다른 묶음에서 바꿀 수 없습니다.")
     counts = set()
     for i in ids:
         path = saved_file(root / rows[i]["field"])
@@ -154,7 +166,8 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                 if "gyro_nominal_hz" in manifest:
                     timing_fields["gyro_nominal_hz"] = manifest["gyro_nominal_hz"]
                 current = _profiles(manifest)
-                sample_counts.add(observation_count(directory, manifest, (ref["id"] for ref in member["windows"])))
+                sample_counts.add(observation_count(directory, manifest, (ref["id"] for ref in member["windows"]),
+                                                    member_split=member["split"]))
                 if len(sample_counts) > 1:
                     raise ValueError("한 묶음의 TRAIN과 VALID에는 같은 자력계 표본 수가 필요합니다.")
                 profiles = current if profiles is None else {

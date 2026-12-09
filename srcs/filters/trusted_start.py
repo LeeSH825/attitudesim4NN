@@ -42,7 +42,7 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
     for stop in STOP_TIMES:
         if min(len(timing.mag), len(mag), len(B_I)) < stop:
             raise ValueError(f"믿을 초 60개 시작에서 다음 확인 시점인 자력계 관측 {stop}개가 필요합니다.")
-        left, right = timing.counts[first], timing.counts[stop]
+        left, right = timing.counts[first] if first else 0, timing.counts[stop]
         rates = np.asarray(gyro[left:right], dtype=np.float64)
         measured = np.asarray(mag[first:stop], dtype=np.float64)
         reference = np.asarray(B_I[first:stop], dtype=np.float64)
@@ -105,4 +105,8 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
               "trusted_count": trusted_count, "fallback_all": fallback_all, "w": weights[:stop].copy()}
     if not timing.legacy:
         result["tracking_start_s"] = float(timing.mag[stop - 1])
+    if timing.extended:
+        held = timing.prefix_hold(stop, gyro)
+        if held is not None:
+            result["gyro_prefix_hold"] = held
     return result

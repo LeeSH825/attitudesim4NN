@@ -113,7 +113,7 @@ class SensorTimingTest(unittest.TestCase):
 
     def test_time_validation(self):
         values = dict(gyro_t_s=np.arange(1, 25) / 8, mag_t_s=np.arange(2) + .598, gyro_nominal_hz=8)
-        for key, value in (("gyro_arrival_s", values["gyro_t_s"] + .001), ("gyro_start_s", values["gyro_t_s"]),
+        for key, value in (("gyro_arrival_s", values["gyro_t_s"] - .001), ("gyro_start_s", values["gyro_t_s"]),
                            ("gyro_nominal_hz", None), ("gyro_nominal_hz", False), ("gyro_nominal_hz", np.inf),
                            ("mag_t_s", [0., 1.]), ("mag_t_s", [1.5, 1.4]), ("mag_t_s", [1., 2.0011]),
                            ("time_s", values["mag_t_s"] + .001)):
@@ -133,8 +133,10 @@ class SensorTimingTest(unittest.TestCase):
         np.testing.assert_array_equal(timing.arrival, np.arange(1, 31) / 10)
         np.testing.assert_array_equal(timing.counts[1:], np.searchsorted(timing.arrival, timing.mag, side="right"))
         arrival[9] = np.nextafter(end[9], np.inf)
-        with self.assertRaisesRegex(ValueError, "^이번 판은 자이로 값이 측정 구간 끝에 도착한 자료만 받습니다$"):
-            stored_window_timing(raw, raw["mag_t_s"], left, 3)
+        delayed = stored_window_timing(raw, raw["mag_t_s"], left, 3, 10)
+        self.assertFalse(delayed.legacy)
+        self.assertEqual(delayed.counts[1], 9)
+        self.assertEqual(delayed.arrival[9], arrival[9] - left)
 
     def test_v1_integer_rates_against_reference_reader(self):
         reference = Path(__file__).resolve().parents[1] / ".tmp/base-026e6cc/srcs/datasets/windows.py"
@@ -201,8 +203,12 @@ class SensorTimingTest(unittest.TestCase):
             self.assertFalse(timing.legacy)
             self.assertEqual(timing.counts[1], count)
             self.assertEqual(timing.groups[0][-1].kind, kind)
-            with self.assertRaisesRegex(ValueError, "도착"):
-                stored_window_timing({**raw, "gyro_arrival_s": original}, mag, left, 2, 10)
+            if direction == np.inf:
+                with self.assertRaisesRegex(ValueError, "도착"):
+                    stored_window_timing({**raw, "gyro_arrival_s": original}, mag, left, 2, 10)
+            else:
+                delayed = stored_window_timing({**raw, "gyro_arrival_s": original}, mag, left, 2, 10)
+                self.assertEqual(delayed.counts[1], 10)
         timing = stored_window_timing(dict(gyro_t_s=original, mag_t_s=mag), mag, left, 2)
         self.assertTrue(timing.legacy)
 

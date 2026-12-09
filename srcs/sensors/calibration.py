@@ -50,11 +50,14 @@ class JointSensors(nn.Module):
         affine = mag @ self.affine_C.T + self.affine_d
         return affine, residual, log_variance, hidden
 
-    def outputs(self, g, m, *, active_start=0, return_hidden=True, details=False, gyro_dt=None, lengths=None):
+    def outputs(self, g, m, *, active_start=0, return_hidden=True, details=False, gyro_dt=None, lengths=None,
+                gyro_left_pad=None):
         """두 센서를 한 번씩 계산해 필터와 손실이 공유할 출력을 만든다."""
         time_args = {"gyro_dt": gyro_dt} if getattr(self.gyro, "gyro_dt_input", None) else {}
         if lengths is not None:
             time_args["lengths"] = lengths
+        if gyro_left_pad is not None and hasattr(self.gyro, "cnn"):
+            time_args["left_pad"] = gyro_left_pad
         gyro_result = self.gyro(g, active_start=active_start, return_hidden=return_hidden, details=details,
                                 **time_args)
         gyro, hg = gyro_result[:2]

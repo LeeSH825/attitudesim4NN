@@ -10,7 +10,7 @@ from .common import on_grid
 
 LEGACY_GYRO_HZ = 10
 LEGACY_DT = 1 / LEGACY_GYRO_HZ
-FULL, HOLD, REMAINDER = range(3)
+FULL, HOLD, REMAINDER, CORRECTION = range(4)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,17 +23,37 @@ class Piece:
     hold_index: int = -1
     full_dt: float = 0.
     held_dt: float = 0.
+    hold_group: int = -1
+    earlier_holds: tuple = ()
+
+    def _hold(self, gyro, index, group, prefix):
+        if prefix is not None:
+            if len(prefix) == 2 and prefix[0] == index:
+                return prefix[1]
+            if len(prefix) > 2 and group in prefix[2]:
+                return prefix[2][group]
+        return gyro[index] if index >= 0 else np.zeros(3)
+
+    def _remaining_angle(self, gyro, prefix):
+        hold = self._hold(gyro, self.hold_index, self.hold_group, prefix)
+        angle = gyro[self.index] * self.full_dt - hold * self.held_dt
+        for group, index, duration in self.earlier_holds:
+            angle -= self._hold(gyro, index, group, prefix) * duration
+        return angle
 
     def rate(self, gyro, prefix_hold=None):
         if self.kind == FULL:
             return gyro[self.index]
-        if prefix_hold is not None and prefix_hold[0] == self.hold_index:
-            hold = prefix_hold[1]
-        else:
-            hold = gyro[self.hold_index] if self.hold_index >= 0 else np.zeros(3)
         if self.kind == HOLD:
-            return hold
-        return (gyro[self.index] * self.full_dt - hold * self.held_dt) / self.dt
+            return self._hold(gyro, self.hold_index, self.hold_group, prefix_hold)
+        if self.kind == CORRECTION:
+            raise ValueError("길이가 0인 보정 조각은 회전각으로 적용해야 합니다.")
+        return self._remaining_angle(gyro, prefix_hold) / self.dt
+
+    def angle(self, gyro, prefix_hold=None):
+        if self.kind == CORRECTION:
+            return self._remaining_angle(gyro, prefix_hold)
+        return self.rate(gyro, prefix_hold) * self.dt
 
 
 @dataclass(frozen=True)
@@ -46,9 +66,37 @@ class Timing:
     legacy: bool
 
     @cached_property
+    def extended(self):
+        return bool(self.start.size and self.start[0] < 0 or not np.array_equal(self.arrival, self.end))
+
+    @cached_property
     def counts(self):
         """counts[k]는 앞 k개 자력계 관측을 처리할 때까지 도착한 자이로 수다."""
-        return np.r_[0, np.searchsorted(self.arrival, self.mag, side="right")]
+        return np.searchsorted(self.arrival, np.r_[0., self.mag], side="right")
+
+    @cached_property
+    def history_count(self):
+        """0초까지 측정을 끝낸 과거 구간의 수다. 아직 도착하지 않은 값도 포함한다."""
+        return int(np.searchsorted(self.end, 0., side="right"))
+
+    @cached_property
+    def _group_starts(self):
+        starts = np.maximum(0, self.counts[:-1] - 1)
+        for k, group in enumerate(self.groups):
+            for p in group:
+                for index in (p.index if p.kind != HOLD else -1, p.hold_index,
+                              *(i for _, i, _ in p.earlier_holds)):
+                    if index >= 0 and index < starts[k]:
+                        starts[k] = index
+        return starts
+
+    def gyro_slice_start(self, offset, length):
+        """조각과 마지막 도착 표본의 특징을 계산할 때 필요한 첫 자이로 순번이다."""
+        if self.legacy:
+            return int(self.counts[offset])
+        if not self.extended or not length:
+            return max(0, int(self.counts[offset]) - 1)
+        return int(self._group_starts[offset:offset + length].min())
 
     def prefix_hold(self, count, gyro):
         """초기화가 자이로 구간 안에서 끝났으면 이미 적분한 유지값을 보관한다."""
@@ -57,11 +105,24 @@ class Timing:
         following = self.counts[count]
         if 0 < following < len(self.end) and self.start[following] < self.mag[count - 1]:
             index = int(following - 1)
-            return index, np.asarray(gyro[index], dtype=np.float64).copy()
+            raw = np.asarray(gyro[index], dtype=np.float64).copy()
+            if not self.extended:
+                return index, raw
+            # 아직 도착하지 않은 각 구간에 대해 시작 계산이 실제 사용한 값을 보관한다.
+            used = {}
+            for k in range(count - 1, -1, -1):
+                if not any(p.kind == HOLD and p.index >= following for p in self.groups[k]):
+                    break
+                i = self.counts[k + 1] - 1
+                used[k] = np.asarray(gyro[i], dtype=np.float64).copy() if i >= 0 else np.zeros(3)
+            if used:
+                return index, raw, used
         return None
 
     @cached_property
     def _pieces(self):
+        if self.extended:
+            return self._arrival_pieces()
         groups = [[] for _ in self.mag]
         tail = []
         k = 0
@@ -82,6 +143,34 @@ class Timing:
             if k < len(self.mag) and self.mag[k] == e and self.counts[k + 1] > i:
                 k += 1
         return groups, tail
+
+    def _arrival_pieces(self):
+        # 마지막 자력계 뒤에는 남은 모든 자이로가 도착했을 때의 적분을 보관한다.
+        rows = [[] for _ in range(len(self.mag) + 1)]
+        arrived_in = np.searchsorted(self.mag, self.arrival, side="left")
+        boundaries = np.searchsorted(self.mag, np.maximum(self.start, 0.), side="right")
+        for i in range(self.history_count, len(self.end)):
+            s, e = max(0., self.start[i]), self.end[i]
+            left = s
+            k = boundaries[i]
+            holds = []
+            while k < arrived_in[i] and left < e:
+                right = min(e, self.mag[k])
+                index = int(self.counts[k + 1] - 1)
+                duration = right - left
+                rows[k].append(Piece(i, HOLD, duration, index, hold_group=k))
+                holds.append((k, index, duration))
+                left = right
+                k += 1
+            if not holds:
+                rows[k].append(Piece(i, FULL, e - s))
+                continue
+            group, index, duration = holds.pop()
+            remaining = e - left
+            kind = REMAINDER if remaining else CORRECTION
+            rows[arrived_in[i]].append(Piece(i, kind, remaining, index, e - s, duration,
+                                             group, tuple(holds)))
+        return rows[:-1], rows[-1]
 
     @property
     def groups(self):
@@ -127,13 +216,15 @@ def window_timing(window, gyro_nominal_hz=None, window_s=None, *, origin=0., res
     default_start = np.r_[origin, end[:-1]] if end.size else end
     start = _times(window.get("gyro_start_s", default_start), "자이로 시작")
     arrival = _times(window.get("gyro_arrival_s", end), "자이로 도착")
-    if not np.array_equal(start, default_start) or np.any(end <= start):
-        raise ValueError("자이로 구간은 0초부터 빈틈없이 이어지고 길이가 양수여야 합니다.")
-    if not np.array_equal(arrival, end):
-        raise ValueError("이번 판은 자이로 값이 측정 구간 끝에 도착한 자료만 받습니다")
+    if (start.shape != end.shape or (start.size and start[0] > origin)
+            or not np.array_equal(start[1:], end[:-1]) or np.any(end <= start)):
+        raise ValueError("자이로 구간은 창 시작이나 그 전부터 빈틈없이 이어지고 길이가 양수여야 합니다.")
+    if arrival.shape != end.shape or np.any(arrival < end) or np.any(np.diff(arrival) < 0):
+        raise ValueError("자이로 도착 시각은 구간 끝보다 이르거나 앞 표본의 도착 시각보다 이를 수 없습니다.")
     if "time_s" in window and not np.array_equal(window["time_s"], mag):
         raise ValueError("기준장 시각은 자력계 측정 시각과 같아야 합니다.")
-    stored_grid_hz = recorded_integer_hz(end, mag, origin) if restore_grid else None
+    extended = (start.size and start[0] < origin) or not np.array_equal(arrival, end)
+    stored_grid_hz = recorded_integer_hz(end, mag, origin) if restore_grid and not extended else None
     if origin:
         start, end, arrival, mag = (axis - origin for axis in (start, end, arrival, mag))
     if stored_grid_hz is not None:
@@ -146,7 +237,12 @@ def window_timing(window, gyro_nominal_hz=None, window_s=None, *, origin=0., res
     delta = np.diff(mag)
     if np.any(delta <= 0) or np.any(mag[1:] < mag[:-1] + .999) or np.any(mag[1:] > mag[:-1] + 1.001):
         raise ValueError("자력계 측정은 1초마다 있어야 하며 허용 오차는 1밀리초입니다.")
-    legacy = (len(end) == len(mag) * LEGACY_GYRO_HZ
+    if extended and len(mag):
+        first = np.searchsorted(mag, end, side="left")
+        deadline = first[first + 1 < len(mag)] + 1
+        if np.any(arrival[first + 1 < len(mag)] > mag[deadline]):
+            raise ValueError("자이로 값은 유지한 뒤 다음 자력계 관측까지 도착해야 합니다.")
+    legacy = (not extended and len(end) == len(mag) * LEGACY_GYRO_HZ
               and np.array_equal(end, np.arange(1, len(end) + 1) / LEGACY_GYRO_HZ)
               and np.array_equal(mag, np.arange(1, len(mag) + 1)))
     if hz is None:
@@ -205,9 +301,23 @@ def pack_pieces(timings, off_s, length_s, gyro_starts=None, *, prefix_holds=None
     packed["hold_index"].fill(-1)
     packed["first_index"] = np.empty(shape[:2], dtype=np.int64)
     packed["last_index"] = np.empty(shape[:2], dtype=np.int64)
+    extra = max((len(p.earlier_holds) for t, row in zip(timings, groups) if t.extended
+                 for group in row for p in group), default=0)
+    if extra:
+        packed["earlier_index"] = np.full((*shape, extra), -1, dtype=np.int64)
+        packed["earlier_dt"] = np.zeros((*shape, extra))
+    extended_prefix = prefix_holds is not None and any(p is not None and len(p) > 2 for p in prefix_holds)
+    if extended_prefix:
+        packed["prefix_mask"] = np.zeros(shape, dtype=bool)
+        packed["prefix_rate"] = np.zeros((*shape, 3))
+        if extra:
+            packed["earlier_prefix_mask"] = np.zeros((*shape, extra), dtype=bool)
+            packed["earlier_prefix_rate"] = np.zeros((*shape, extra, 3))
     for b, (timing, row, start, off) in enumerate(zip(timings, groups, gyro_starts, offsets, strict=True)):
+        prefix = prefix_holds[b] if prefix_holds is not None else None
+        old = prefix[2] if prefix is not None and len(prefix) > 2 else {}
         for k, group in enumerate(row):
-            packed["first_index"][b, k] = timing.counts[off + k] - start
+            packed["first_index"][b, k] = max(timing.counts[off + k], timing.history_count) - start
             packed["last_index"][b, k] = timing.counts[off + k + 1] - 1 - start
             for j, piece in enumerate(group):
                 at = b, k, j
@@ -219,9 +329,19 @@ def pack_pieces(timings, off_s, length_s, gyro_starts=None, *, prefix_holds=None
                 packed["full_dt"][at] = piece.full_dt
                 packed["held_dt"][at] = piece.held_dt
                 packed["mask"][at] = True
+                if piece.hold_group in old:
+                    packed["prefix_mask"][at] = True
+                    packed["prefix_rate"][at] = old[piece.hold_group]
+                for n, (g, index, duration) in enumerate(piece.earlier_holds):
+                    where = (*at, n)
+                    packed["earlier_index"][where] = index - start if index >= 0 else -1
+                    packed["earlier_dt"][where] = duration
+                    if g in old:
+                        packed["earlier_prefix_mask"][where] = True
+                        packed["earlier_prefix_rate"][where] = old[g]
     if prefix_holds is not None:
         for b, old in enumerate(prefix_holds):
-            if old is None:
+            if old is None or len(old) > 2:
                 continue
             index = old[0] - gyro_starts[b]
             if index < 0:
@@ -236,8 +356,8 @@ def pack_pieces(timings, off_s, length_s, gyro_starts=None, *, prefix_holds=None
     return packed
 
 
-def piece_rates(gyro, pieces):
-    """보정한 자이로에서 각 조각의 각속도를 꺼낸다. gyro는 (묶음, 표본, 3)이다."""
+def _piece_values(gyro, pieces):
+    """양의 길이 조각은 각속도, 길이 0의 보정 조각은 남은 회전각을 반환한다."""
     import torch
 
     if not gyro.shape[1]:
@@ -250,6 +370,26 @@ def piece_rates(gyro, pieces):
         hold = torch.where(pieces["prefix_mask"][..., None], pieces["prefix_rate"], hold)
     kind = pieces["kind"][..., None]
     remainder_dt = torch.where(kind == REMAINDER, pieces["dt"][..., None], 1.)
-    remainder = (measured * pieces["full_dt"][..., None] - hold * pieces["held_dt"][..., None]) / remainder_dt
+    remaining = measured * pieces["full_dt"][..., None] - hold * pieces["held_dt"][..., None]
+    if "earlier_index" in pieces:
+        for j, hi in enumerate(pieces["earlier_index"].unbind(-1)):
+            previous = torch.where(hi[..., None] >= 0, gyro[batch, hi.clamp_min(0)], 0.)
+            if "earlier_prefix_mask" in pieces:
+                previous = torch.where(pieces["earlier_prefix_mask"][..., j, None],
+                                       pieces["earlier_prefix_rate"][..., j, :], previous)
+            remaining = remaining - previous * pieces["earlier_dt"][..., j, None]
+    remainder = remaining / remainder_dt
     rate = torch.where(kind == FULL, measured, torch.where(kind == HOLD, hold, remainder))
     return torch.where(pieces["mask"][..., None], rate, 0.)
+
+
+def piece_rates(gyro, pieces):
+    """유한 시간 전파의 각속도다. 순간 보정의 회전각은 piece_angles에 포함한다."""
+    return _piece_values(gyro, pieces).masked_fill((pieces["kind"] == CORRECTION)[..., None], 0.)
+
+
+def piece_angles(gyro, pieces):
+    import torch
+
+    values = _piece_values(gyro, pieces)
+    return torch.where((pieces["kind"] == CORRECTION)[..., None], values, values * pieces["dt"][..., None])

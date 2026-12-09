@@ -85,7 +85,7 @@ def _increment_errors(gyro, truth, timing, prefix_hold=None):
     else:
         seconds = np.empty((len(timing.mag), 4))
         for k, pieces in enumerate(timing.groups):
-            rotations = qexp(np.stack([p.dt * p.rate(gyro, prefix_hold) for p in pieces]))
+            rotations = qexp(np.stack([p.angle(gyro, prefix_hold) for p in pieces]))
             rotation = rotations[0]
             for step in rotations[1:]:
                 rotation = qmul(rotation, step)
@@ -122,7 +122,7 @@ def sensor_metrics(window, gyro, mag, norm, *, prefix_hold=None):
         axis = None if isinstance(axes, tuple) else 0
         empty = np.nan if axis is None else np.full(3, np.nan)
         return np.asarray([values[a:b].mean(axis=axis) if b > a else empty
-                           for a, b in zip(timing.counts[:-1], timing.counts[1:])])
+                           for a, b in zip(np.maximum(timing.counts[:-1], timing.history_count), timing.counts[1:])])
 
     cap_fraction = np.full(len(mag), np.nan)
     if mode in ("legacy", "affine_cnn"):

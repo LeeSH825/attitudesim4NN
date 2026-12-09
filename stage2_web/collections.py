@@ -14,7 +14,8 @@ from srcs.datasets.metadata import sha256_file
 from srcs.datasets.split import as_utc
 from srcs.datasets.windows import profile_filename
 
-from .filter_data import dataset_candidates, open_dataset, recorded_sensor_profiles, saved_file, validate_input_profiles
+from .filter_data import (dataset_candidates, open_dataset, recorded_sensor_profiles, require_analysis_window,
+                          saved_file, validate_input_profiles)
 from .runs import inventory_changed, read_json, saved_settings
 
 
@@ -386,6 +387,11 @@ def verify_member(collection, dataset_id, manifest, root, window_id=None, split=
     if window_id is not None:
         if type(window_id) is not int or not any(row["id"] == window_id for row in member["windows"]):
             raise ValueError("이 창은 선택한 묶음 버전에 포함되지 않습니다.")
+        if manifest.get("schema") == "bee-profile-data-v2":
+            row = next((r for r in manifest["records"] if r["id"] == window_id), None)
+            if row is None:
+                raise ValueError("선택한 창이 원본 데이터에 없습니다.")
+            require_analysis_window(manifest, row)
     return member
 
 
@@ -397,6 +403,7 @@ def verify_window_inputs(root, manifest, window_id, gyro_profile, mag_profile):
     row = next((item for item in manifest["records"] if item["id"] == window_id), None)
     if row is None or row["split"] == "GUARD":
         raise ValueError("이 창에는 저장된 평가 데이터가 없습니다.")
+    require_analysis_window(manifest, row)
     folder = root / "windows" / f"{window_id:04d}"
     files = {folder / "truth.npz": row.get("truth_sha256"),
              folder / "field_reference.npz": row.get("field_sha256")}

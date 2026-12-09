@@ -8,6 +8,7 @@ import json
 from numbers import Integral
 from operator import index
 from pathlib import Path
+from sys import getsizeof
 import warnings
 
 import numpy as np
@@ -43,6 +44,8 @@ def _verified_arrays(root, relative, digest, names):
     with np.load(BytesIO(payload), allow_pickle=False) as archive:
         optional = ("gyro_start_s", "gyro_arrival_s") if "gyro_t_s" in names else ()
         keys = (*names, *(key for key in optional if key in archive))
+        if "mag_torquer_current_mA" in names and "mag_torquer_current_mA" not in archive.files:
+            raise ValueError("실측 창의 기준장 파일에 토커 전류가 없습니다.")
         return {name: np.asarray(archive[name], dtype=np.float64) for name in keys}
 
 
@@ -55,11 +58,12 @@ class TrainingData:
             raise ValueError("창 캐시 예산은 0 이상의 정수 MiB여야 합니다.")
         self.path = Path(path)
         self._member_roots = member_roots
-        self._member_rates = {}
+        self._member_metadata = {}
         self.profile = profile
         manifest_bytes = (self.path / "manifest.json").read_bytes()
         self.manifest_sha256 = sha256(manifest_bytes).hexdigest()
         manifest = json.loads(manifest_bytes)
+        self._measured_v2 = manifest.get("schema") == "bee-profile-data-v2"
         lock_bytes = (self.path / "split_lock.json").read_bytes()
         self.split_sha256 = sha256(lock_bytes).hexdigest()
         if "split_sha256" not in manifest:
@@ -105,10 +109,41 @@ class TrainingData:
             window_elements += (self.gyro_nominal_hz * 12 + 3) * self.window_s
         window_bytes = np.dtype(np.float64).itemsize * window_elements
         self.cache_mib = int(cache_mib)
+        if self._measured_v2 and self.cache_mib and (lock["train"] or lock["valid"]):
+            # 실측 창은 과거 행과 길이 0 조각까지 캐시에 남는다. 허용된 가장 긴 창으로 예산을 추정한다.
+            sample = max((*lock["train"], *lock["valid"]), key=lambda i: self._records[i].get("gyro_samples", 0))
+            window_bytes = self._measured_cache_bytes(sample)
         self.cache_windows = min(len(lock["train"]) + len(lock["valid"]),
                                  int((self.cache_mib * 1024**2) // window_bytes))
         self._cached_window = lru_cache(maxsize=self.cache_windows)(self._read_window)
         self._acquisitions = {}
+
+    def _measured_cache_bytes(self, window_id):
+        from dataclasses import fields
+
+        window = self._read_window(window_id)
+        timing = window["_timing"]
+        timing.gyro_slice_start(0, len(timing.mag))
+        seen = set()
+
+        def size(value):
+            if id(value) in seen:
+                return 0
+            seen.add(id(value))
+            total = getsizeof(value)
+            if isinstance(value, np.ndarray) and value.base is not None:
+                return total + size(value.base)
+            if isinstance(value, dict):
+                return total + sum(size(item) for item in value.values())
+            if isinstance(value, (list, tuple)):
+                return total + sum(size(item) for item in value)
+            if value is timing:
+                return total + size(vars(timing))
+            if hasattr(type(value), "__dataclass_fields__"):
+                return total + sum(size(getattr(value, f.name)) for f in fields(value))
+            return total
+
+        return size(window)
 
     def ids(self, split):
         split = split.upper()
@@ -133,16 +168,24 @@ class TrainingData:
         profile_file = row["profiles"][self.profile]
         raw = _verified_arrays(root, profile_file["path"], profile_file["sha256"],
                                ("gyro_raw_rad_s", "mag_raw_uT", "gyro_t_s", "mag_t_s"))
-        field = _verified_arrays(root, row["field"], row["field_sha256"], ("B_I_uT", "time_s"))
+        hz = self._declared_gyro_hz
+        has_torquer_current = self._measured_v2
+        if self._member_roots and hz is not None:
+            if root not in self._member_metadata:
+                member = json.loads((root / "manifest.json").read_bytes())
+                self._member_metadata[root] = member.get("gyro_nominal_hz"), member.get("schema")
+            hz, schema = self._member_metadata[root]
+            has_torquer_current = schema == "bee-profile-data-v2"
+        field_keys = ("B_I_uT", "time_s")
+        if self._measured_v2:
+            field_keys += ("q_nominal_start_wxyz", "r_I_m")
+        if has_torquer_current:
+            field_keys += ("mag_torquer_current_mA",)
+        field = _verified_arrays(root, row["field"], row["field_sha256"], field_keys)
         truth = {}
         if include_truth:
             truth = _verified_arrays(root, row["truth"], row["truth_sha256"],
                                      ("q_true_wxyz", "mag_true_B_uT", "gyro_true_rad_s"))
-        hz = self._declared_gyro_hz
-        if self._member_roots and hz is not None:
-            if root not in self._member_rates:
-                self._member_rates[root] = json.loads((root / "manifest.json").read_bytes()).get("gyro_nominal_hz")
-            hz = self._member_rates[root]
         timing = stored_window_timing(raw, field["time_s"], row["start_s"], self.duration_s, hz)
         if len(timing.mag) != self.window_s:
             raise ValueError("같은 학습 일정에 쓰는 모든 창의 자력계 표본 수가 같아야 합니다.")
@@ -151,6 +194,14 @@ class TrainingData:
         g, m = len(timing.end), self.window_s
         shapes = {"gyro_raw_rad_s": (g, 3), "gyro_true_rad_s": (g, 3), "q_true_wxyz": (m + 1, 4),
                   "mag_raw_uT": (m, 3), "B_I_uT": (m, 3), "mag_true_B_uT": (m, 3)}
+        if self._measured_v2:
+            if g != row.get("gyro_samples", g) or m != self.duration_s:
+                raise ValueError("실측 창의 자이로 행 수 또는 자력계 표본 수가 묶음 기록과 다릅니다.")
+            arrays.update(q_nominal_start_wxyz=field["q_nominal_start_wxyz"], r_I_m=field["r_I_m"])
+            shapes.update(q_nominal_start_wxyz=(4,), r_I_m=(m, 3))
+        if has_torquer_current:
+            arrays["mag_torquer_current_mA"] = field["mag_torquer_current_mA"]
+            shapes["mag_torquer_current_mA"] = (m, 6)
         for key, shape in shapes.items():
             if key in arrays and (arrays[key].shape != shape or not np.isfinite(arrays[key]).all()):
                 raise ValueError(f"창 {window_id}의 {key}에는 {shape} 모양의 유한한 배열이 필요합니다.")
@@ -295,7 +346,7 @@ def _padded_gyro_batch(windows, timings, offsets, length_s, *, sensor_only, raw_
     ends = [int(t.counts[off + length_s]) for off, t in zip(offsets, timings)]
     arrived = [int(t.counts[off]) for off, t in zip(offsets, timings)]
     # 경계에 걸친 구간의 유지와 나머지 보정에는 직전 표본의 보정값도 필요하다.
-    starts = [count if timing.legacy else max(0, count - 1) for timing, count in zip(timings, arrived)]
+    starts = [t.gyro_slice_start(off, length_s) for off, t in zip(offsets, timings)]
     history = [max(0, start - GYRO_HISTORY_SAMPLES) for start in starts]
     cuts = [slice(a, b) for a, b in zip(history, ends)]
     lengths = [cut.stop - cut.start for cut in cuts]
@@ -306,11 +357,15 @@ def _padded_gyro_batch(windows, timings, offsets, length_s, *, sensor_only, raw_
                         for w, t, off in zip(windows, timings, offsets)]
     packed = pack_pieces(timings, offsets, length_s, gyro_starts=starts, prefix_holds=prefix_holds)
     pieces = {key: torch.from_numpy(value) for key, value in packed.items()}
-    active_mask = _pad_gyro([np.arange(start, stop) >= count for start, stop, count in zip(starts, ends, arrived)])
+    active_mask = _pad_gyro([(np.arange(start, stop) >= count) & (t.end[start:stop] > 0)
+                             for start, stop, count, t in zip(starts, ends, arrived, timings)])
     inputs = dict(g=g, g_lengths=lengths, active_start=[s - h for s, h in zip(starts, history)],
                   gyro_mask=torch.arange(g.shape[1])[None, :] < torch.tensor(lengths)[:, None],
                   gyro_dt=_pad_gyro([(t.end[cut] - t.start[cut]) for t, cut in zip(timings, cuts)]),
                   pieces=pieces, active_mask=active_mask)
+    if any(t.start.size and t.start[0] < 0 for t in timings):
+        inputs["gyro_left_pad"] = [GYRO_HISTORY_SAMPLES - active if t.start.size and t.start[0] < 0
+                                   else GYRO_HISTORY_SAMPLES for t, active in zip(timings, inputs["active_start"])]
     labels = dict(pieces=pieces, active_mask=active_mask)
     if not sensor_only:
         labels["gyro"] = _pad_gyro([w["gyro_true_rad_s"][a:b] for w, a, b in zip(windows, starts, ends)])
@@ -370,7 +425,8 @@ class _GyroAffineFit:
             block_samples = min(self.block_s * LEGACY_GYRO_HZ, len(gyro))
             blocks = [slice(a, a + block_samples) for a in range(0, len(gyro) - block_samples + 1, block_samples)]
         else:
-            blocks = self._blocks(timing.end, self.block_s) or [slice(0, len(gyro))]
+            end = timing.end[timing.history_count:]
+            blocks = self._blocks(end, self.block_s) or [slice(0, len(gyro))]
         for block in blocks:
             start = block.start
             # 첫 표본을 먼저 빼면 일정한 구간의 중심화 결과가 정확히 0이다.
@@ -392,11 +448,11 @@ class _GyroAffineFit:
             self.raw_blocks.append(gyro[:n].reshape(-1, width, 3).mean(axis=1))
             self.true_blocks.append(truth[:n].reshape(-1, width, 3).mean(axis=1))
         else:
-            seconds = np.arange(np.ceil(timing.end[-1]))
-            sample = np.searchsorted(timing.end, seconds, side="right")
-            present = (sample < len(gyro)) & (timing.end[sample.clip(max=len(gyro) - 1)] <= seconds + 1)
+            seconds = np.arange(np.ceil(end[-1]))
+            sample = np.searchsorted(end, seconds, side="right")
+            present = (sample < len(gyro)) & (end[sample.clip(max=len(gyro) - 1)] <= seconds + 1)
             self.raw_subset.append(gyro[sample[present]])
-            blocks = self._blocks(timing.end, RAW60_SECONDS)
+            blocks = self._blocks(end, RAW60_SECONDS)
             self.raw_blocks.append(np.asarray([gyro[b].mean(axis=0) for b in blocks]).reshape(-1, 3))
             self.true_blocks.append(np.asarray([truth[b].mean(axis=0) for b in blocks]).reshape(-1, 3))
 
@@ -472,10 +528,14 @@ def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None):
         window = ds.window(window_id)
         gyro, mag = window["gyro_raw_rad_s"], window["mag_raw_uT"]
         timing = window_timing(window) if gyro_dt_input or (affine_fit is not None and "gyro_t_s" in window) else None
+        # 창 앞 측정은 CNN 이력·유지값에만 쓰며 TRAIN 정규화와 회귀 표본에서는 제외한다.
+        end = window.get("gyro_t_s")
+        first = int(np.searchsorted(end, 0., side="right")) if end is not None else 0
+        gyro = gyro[first:]
         if affine_fit is not None:
-            affine_fit.add(gyro, window["gyro_true_rad_s"], timing)
+            affine_fit.add(gyro, window["gyro_true_rad_s"][first:], timing)
         if gyro_dt_input:
-            dt = timing.end - timing.start
+            dt = timing.end[first:] - timing.start[first:]
             mean_dt = dt.mean()
             count = dt_count + len(dt)
             dt_m2 += np.square(dt - mean_dt).sum() + (mean_dt - dt_mean)**2 * dt_count * len(dt) / count

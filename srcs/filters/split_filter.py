@@ -402,13 +402,13 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     )
     gyro_used, mag_used = gyro.copy(), mag.copy()
     held = initialization.get("gyro_prefix_hold")
-    if held is not None:
+    if held is not None and not timing.extended:
         gyro_used[held[0]] = held[1]
     history = {}
     for start_s in range(start_time_s, seconds, chunk_s):
         stop_s = min(start_s + chunk_s, seconds)
         arrived, stop = timing.counts[[start_s, stop_s]]
-        start = arrived if timing.legacy else max(0, arrived - 1)
+        start = timing.gyro_slice_start(start_s, stop_s - start_s)
         pieces = None
         if not timing.legacy:
             packed = pack_pieces([timing], start_s, stop_s - start_s, [start],
@@ -424,7 +424,8 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
             if gain.split.needs_details:
                 outputs = type(corrected)(*(v.to(state.q) if v is not None else None for v in corrected))
             g, hg, m, hm = corrected[:4]
-            gyro_used[arrived:stop] = g[0, arrived-start:].cpu().numpy()
+            first_used = start if timing.extended and start_s == start_time_s == 0 else arrived
+            gyro_used[first_used:stop] = g[0, first_used-start:].cpu().numpy()
             mag_used[start_s:stop_s] = m[0].cpu().numpy()
         if reason and allow_diagnostic:
             if "gyro_true_rad_s" not in data or "mag_true_B_uT" not in data:

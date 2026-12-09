@@ -191,7 +191,7 @@ class IrregularTrainingTest(unittest.TestCase):
         path = data / row["path"]
         with np.load(path) as source:
             arrays = dict(source)
-        arrays["gyro_arrival_s"][0] += .01
+        arrays["gyro_arrival_s"][0] -= .01
         np.savez(path, **arrays)
         row["sha256"] = sha256_file(path)
         write_json(data / "manifest.json", manifest)

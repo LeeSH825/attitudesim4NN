@@ -172,7 +172,7 @@ def _split_settings(params, baseline, gyro_profile, default_weights, film):
     return {"split_gain": mode, "mag_scale_uT": scale, "initial_gain_scale": alpha}
 
 
-def parse_filter_config(params, window_s):
+def parse_filter_config(params, window_s, *, manifest=None):
     """기존 단일 프로파일 요청과 센서별 요청을 같은 실행 설정으로 변환한다."""
     common = {"dataset", "window", "initial", "gyro_sigma_rad_s", "mag_sigma_uT", "q0"}
     legacy_fields = {"profile", "method", "weights_set"}
@@ -194,14 +194,19 @@ def parse_filter_config(params, window_s):
     if initial != "direct" and "q0" in params:
         raise ValueError("초기 자세 q0를 직접 지정하려면 기본 초기값으로 시작을 선택하세요.")
     q0 = _direct_q0(params["q0"]) if "q0" in params else None
+    source_noise = preset or (manifest is not None and manifest.get("schema") == "bee-profile-data-v2")
+    def sigma(key, label, default):
+        if source_noise and key not in params:
+            return None
+        return _assumed_sigma(params.get(key, default), label)
+    gyro_sigma = sigma("gyro_sigma_rad_s", "자이로(rad/s)", DEFAULT_GYRO_SIGMA_RAD_S)
+    mag_sigma = sigma("mag_sigma_uT", "자력계(µT)", DEFAULT_MAG_SIGMA_UT)
     if preset:
         run = get_stage9_run(params["stage9_run"], params.get("stage9_sha256"))
         gyro_profile = params.get("gyro_profile", run.profile)
         mag_profile = params.get("mag_profile", run.profile)
         for profile in (gyro_profile, mag_profile):
             profile_filename(profile)
-        gyro_sigma = _assumed_sigma(params["gyro_sigma_rad_s"], "자이로(rad/s)") if "gyro_sigma_rad_s" in params else None
-        mag_sigma = _assumed_sigma(params["mag_sigma_uT"], "자력계(µT)") if "mag_sigma_uT" in params else None
         model = "stage9" if run.sensor_nn else "none"
         gyro = SensorSelection(gyro_profile, model, run.id)
         mag = SensorSelection(mag_profile, model, run.id)
@@ -228,8 +233,6 @@ def parse_filter_config(params, window_s):
                             split_profile=run.profile if is_split else None, split_weights_set=run.id if is_split else None,
                             split_model="stage9" if is_split else None, stage9_run=run.id,
                             stage9_sha256=run.checkpoint_sha256, **rule_args)
-    gyro_sigma = _assumed_sigma(params.get("gyro_sigma_rad_s", DEFAULT_GYRO_SIGMA_RAD_S), "자이로(rad/s)")
-    mag_sigma = _assumed_sigma(params.get("mag_sigma_uT", DEFAULT_MAG_SIGMA_UT), "자력계(µT)")
     default_weights = "3600s" if window_s == 3600 else "600s"
     if legacy:
         method = params.get("method", "raw_mekf")

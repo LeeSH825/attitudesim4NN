@@ -98,7 +98,7 @@ class _GyroCNN(nn.Module):
             normalized = torch.cat((normalized, interval.unsqueeze(-1)), dim=-1)
         return base, normalized
 
-    def _masked_forward(self, g, gyro_dt, starts, lengths, return_hidden, details):
+    def _masked_forward(self, g, gyro_dt, starts, lengths, return_hidden, details, left_pad):
         indices, active = _active_indices(g, starts, lengths)
         if not indices.shape[1]:
             return self._empty_output(g[:, :0], return_hidden, details)
@@ -111,19 +111,29 @@ class _GyroCNN(nn.Module):
             gyro_dt = torch.where(real, gyro_dt, 0.)
         base, normalized = self._inputs(g, gyro_dt)
         # 0번 이전은 행마다 자기 첫 값을 복제한다. index + shift가 각 층에서의 표본 위치다.
-        shift = GYRO_HISTORY_SAMPLES if self.training else max(0, GYRO_HISTORY_SAMPLES - min(starts))
-        x = F.pad(normalized.transpose(1, 2), (shift, 0), mode="replicate")
+        individual_padding = self.training and left_pad is not None
+        if individual_padding:
+            # 부족한 이력만 복제해 각 행의 첫 입력을 왼쪽에 맞춘다. 행 끝의 채움은 BN에서 뺀다.
+            shift = torch.as_tensor(left_pad, device=g.device)[:, None]
+            width = int((lengths + shift[:, 0]).max())
+            at = torch.arange(width, device=g.device) - shift
+            rows = torch.arange(len(g), device=g.device)[:, None]
+            padded = normalized[rows, at.clamp(0, g.shape[1] - 1)]
+            x = torch.where(at[..., None] < lengths[:, None, None], padded, 0.).transpose(1, 2)
+        else:
+            shift = GYRO_HISTORY_SAMPLES if self.training else max(0, GYRO_HISTORY_SAMPLES - min(starts))
+            x = F.pad(normalized.transpose(1, 2), (shift, 0), mode="replicate")
 
         def active_channels(layer_output):
             # 활성 구간이 같으면 기존 슬라이스와 역전파의 누적 순서도 유지한다.
-            if rectangular:
+            if rectangular and not individual_padding:
                 return layer_output[..., -indices.shape[1]:].transpose(1, 2)
             return _gather_active(layer_output.transpose(1, 2), indices + shift, active)
 
         hidden = []
         for layer in list(self.cnn.children())[1:]:
             if isinstance(layer, nn.Conv1d):
-                shift -= (layer.kernel_size[0] - 1) * layer.dilation[0]
+                shift = shift - (layer.kernel_size[0] - 1) * layer.dilation[0]
             if isinstance(layer, _GyroBatchNorm) and self.training:
                 at = torch.arange(x.shape[-1], device=g.device) - shift
                 # 단독 학습에서도 왼쪽 복제는 BN에 들어간다. 오른쪽 채움과 빈 행만 뺀다.
@@ -140,14 +150,15 @@ class _GyroCNN(nn.Module):
         result = empty, features
         return (*result, empty, empty if self._use_residual_cap else None) if details else result
 
-    def forward(self, g, *, active_start=0, return_hidden=True, details=False, gyro_dt=None, lengths=None):
+    def forward(self, g, *, active_start=0, return_hidden=True, details=False, gyro_dt=None, lengths=None,
+                left_pad=None):
         """선행 이력 뒤의 보정값과 선택한 은닉 특징을 반환한다.
 
         eval에서는 첫 활성 표본의 수용영역보다 앞선 입력을 생략한다. train에서는
         BN 통계와 Dropout 난수의 순서를 보존하기 위해 기존의 전체 구간을 계산한다.
         """
         if lengths is not None:
-            return self._masked_forward(g, gyro_dt, active_start, lengths, return_hidden, details)
+            return self._masked_forward(g, gyro_dt, active_start, lengths, return_hidden, details, left_pad)
         if active_start == g.shape[1]:
             return self._empty_output(g[:, active_start:], return_hidden, details)
         if not 0 <= active_start < g.shape[1]:

@@ -161,7 +161,7 @@ def _rms(errors):
 
 def evaluate_window(window_dir, manifest, config, common_start_s, *, prepared=None):
     """Score at native cadence and return NumPy traces for optional stored-window inspection."""
-    config = parse_filter_config(config, manifest["window_s"])
+    config = parse_filter_config(config, manifest["window_s"], manifest=manifest)
     native_start = config.tracking_start_s
     if not isfinite(common_start_s) or common_start_s < native_start:
         raise ValueError("공통 추적 구간은 모든 필터의 초기화가 끝난 후에 시작해야 합니다.")
@@ -178,9 +178,9 @@ def evaluate_window(window_dir, manifest, config, common_start_s, *, prepared=No
               for k, x in series.items())
     if not all(np.isfinite(x).all() for x in values):
         raise ValueError("창의 자세 추정 또는 오차에 유한하지 않은 값이 있습니다.")
-    if not np.allclose(times, np.arange(1, len(times) + 1), rtol=0, atol=1e-8):
+    if manifest.get("schema") != "bee-profile-data-v2" and not np.allclose(times, np.arange(1, len(times) + 1), rtol=0, atol=1e-8):
         raise ValueError("참값과 자세 추정의 1 Hz 시간축이 일치하지 않습니다.")
-    # The reference stores one quaternion per integer second, starting at zero.
+    # 시작 규칙의 길이는 창 안의 자력계 표본 수다.
     seconds = np.arange(1, len(times) + 1)
     common = errors[seconds > common_start_s]
     native = errors[seconds > native_start]

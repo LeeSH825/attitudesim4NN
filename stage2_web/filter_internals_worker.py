@@ -102,9 +102,15 @@ def collect(folder, manifest, config, hidden):
 
     positions = np.searchsorted(data["mag_t_s"], times)
     if config.gyro.model != "none":
-        hz = int(manifest["gyro_rate_hz"])
+        timing = analysis.window_timing(data)
         delta = data["gyro_raw_rad_s"] - run["gyro_used_rad_s"]
-        arrays["gyro_correction_deg_s"] = np.rad2deg(delta.reshape(-1, hz, 3)[positions].mean(axis=1))
+        if timing.legacy:
+            correction = delta.reshape(-1, int(timing.nominal_hz), 3)[positions].mean(axis=1)
+        else:
+            correction = [delta[a:b].mean(axis=0) if a < b else np.full(3, np.nan)
+                          for a, b in zip(np.maximum(timing.counts[positions], timing.history_count),
+                                          timing.counts[positions + 1])]
+        arrays["gyro_correction_deg_s"] = np.rad2deg(correction)
     if config.mag.model != "none":
         arrays["mag_correction_uT"] = (data["mag_raw_uT"] - run["mag_used_uT"])[positions]
         if "log_variance" in observed:

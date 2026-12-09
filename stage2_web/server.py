@@ -44,7 +44,7 @@ from .experiment_view import (
     window_truth, write_experiment_csv,
 )
 from .filter_analysis import analyze_window, filter_settings
-from .filter_data import dataset_details, list_datasets, open_dataset, prepare_window
+from .filter_data import MeasuredTestLocked, dataset_details, list_datasets, open_dataset, prepare_window
 from .filter_options import filter_options, parse_filter_config
 from .runs import IDENTIFIER, RunBusyError, RunStore, own_storage, saved_settings
 from .release_updates import ReleaseUpdates
@@ -746,7 +746,7 @@ class Handler(BaseHTTPRequestHandler):
                             for window in member["windows"]
                         ]
                 else:
-                    config = parse_filter_config(params, manifest["window_s"])
+                    config = parse_filter_config(params, manifest["window_s"], manifest=manifest)
                     if collection is not None and not read_only:
                         verify_window_inputs(root, manifest, params["window"], config.gyro.profile, config.mag.profile)
                     folder, manifest = prepare_window(root, manifest, config.gyro.profile, params.get("window"),
@@ -769,6 +769,8 @@ class Handler(BaseHTTPRequestHandler):
                     result.update(collection_id=collection_id, split=split)
         except FileNotFoundError:
             raise ClientError(404, "선택한 센서 데이터셋 또는 저장 파일을 찾을 수 없습니다.") from None
+        except MeasuredTestLocked:
+            raise
         except PermissionError:
             raise ClientError(403, "워크벤치가 선택한 센서 데이터 파일을 읽을 권한이 없습니다.") from None
         self._json(200, result)
@@ -812,6 +814,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._route()
         except ClientError as exc:
             self._json(exc.status, {"error": str(exc)})
+        except MeasuredTestLocked as exc:
+            self._json(403, {"error": str(exc)})
         except CollectionConflictError as exc:
             self._json(409, {"error": str(exc)})
         except ResourceUnavailable as exc:

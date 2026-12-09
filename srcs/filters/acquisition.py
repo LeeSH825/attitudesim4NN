@@ -6,11 +6,11 @@ from scipy.spatial.transform import Rotation
 from .mekf import propagate_attitude, sensor_variances
 
 if "." in __package__:
-    from ..attitude.quaternion import qmul, qnormalize, rotmat, skew
-    from ..sensors.timing import LEGACY_GYRO_HZ, window_timing
+    from ..attitude.quaternion import qexp, qmul, qnormalize, rotmat, skew
+    from ..sensors.timing import CORRECTION, LEGACY_GYRO_HZ, window_timing
 else:
-    from attitude.quaternion import qmul, qnormalize, rotmat, skew
-    from sensors.timing import LEGACY_GYRO_HZ, window_timing
+    from attitude.quaternion import qexp, qmul, qnormalize, rotmat, skew
+    from sensors.timing import CORRECTION, LEGACY_GYRO_HZ, window_timing
 
 
 # 직접 시작은 t=0에 본체 축과 관성 축이 정렬됐다고 가정한다 (w, x, y, z).
@@ -73,11 +73,14 @@ def acquisition_timing(gyro, mag, gyro_t_s, mag_t_s, gyro_nominal_hz):
 
 
 def transport_pieces(rel, gyro, pieces, m):
-    """갱신 사이의 전체·유지·나머지 조각을 차례대로 적분한다."""
+    """갱신 사이의 자이로 조각을 구간 순서대로 적분한다."""
     rel = qnormalize(rel)
     zero_bias = np.zeros(3)
     for piece in pieces:
-        rel, _ = propagate_attitude(rel, zero_bias, piece.rate(gyro), piece.dt)
+        if piece.kind == CORRECTION:
+            rel = qnormalize(qmul(rel, qexp(piece.angle(gyro))))
+        else:
+            rel, _ = propagate_attitude(rel, zero_bias, piece.rate(gyro), piece.dt)
     return rel, rotmat(rel) @ m
 
 

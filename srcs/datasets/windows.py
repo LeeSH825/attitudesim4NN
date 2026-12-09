@@ -166,15 +166,15 @@ def to_run_input(window_dir, profile, *, mag_profile=None):
     # v1은 창 폴더만 내보내도 첫 자력계 시각과 두 센서의 표본 수로 복원할 수 있다.
     left, width = round(float(mag_t[0])) - 1, len(mag_t)
     grid_hz = recorded_integer_hz(raw["gyro_t_s"], mag_t, left)
+    manifest = {}
+    if root.parent.name == "windows":
+        manifest_path = root.parent.parent / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if grid_hz is not None:
         left = _second(left)
         nominal_hz = grid_hz
     else:
-        manifest = {}
-        if root.parent.name == "windows":
-            manifest_path = root.parent.parent / "manifest.json"
-            if manifest_path.is_file():
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         nominal_hz = manifest.get("gyro_nominal_hz")
         left, width = 0, manifest.get("window_s", width)
         receipt_path = root / "receipt.json"
@@ -184,9 +184,17 @@ def to_run_input(window_dir, profile, *, mag_profile=None):
     with np.load(root / "field_reference.npz", allow_pickle=False) as field:
         timing = stored_window_timing(raw, field["time_s"], left, width, nominal_hz)
         field_I = _rows(field["B_I_uT"], (len(mag_t), 3), "B_I_uT")
+        extra = {}
+        if "q_nominal_start_wxyz" in field:
+            extra["q_nominal_start_wxyz"] = _rows(field["q_nominal_start_wxyz"], (4,), "q_nominal_start_wxyz")
+            extra["r_I_m"] = _rows(field["r_I_m"], (len(mag_t), 3), "r_I_m")
+        if "mag_torquer_current_mA" in field:
+            extra["mag_torquer_current_mA"] = _rows(field["mag_torquer_current_mA"], (len(mag_t), 6), "토커 전류")
+        elif manifest.get("schema") == "bee-profile-data-v2":
+            raise ValueError("실측 창의 기준장 파일에 토커 전류가 없습니다.")
     result = {
         "gyro_t_s": timing.end.copy(), "gyro_raw_rad_s": gyro,
-        "mag_t_s": timing.mag.copy(), "mag_raw_uT": mag, "B_I_uT": field_I,
+        "mag_t_s": timing.mag.copy(), "mag_raw_uT": mag, "B_I_uT": field_I, **extra,
     }
     if not timing.legacy:
         result["gyro_nominal_hz"] = timing.nominal_hz

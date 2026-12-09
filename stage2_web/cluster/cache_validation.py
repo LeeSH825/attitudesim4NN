@@ -9,7 +9,7 @@ import re
 import stat
 import zipfile
 
-from .artifacts import read_provenance, validate_path
+from .artifacts import SCHEMAS, read_provenance, validate_path
 from . import disturbance_files
 from .training_curve import GATE_BUNDLES, gate_artifacts
 
@@ -253,8 +253,8 @@ def _check_entries(record, hashes, *, optional=False, disturbed=False):
     return names
 
 
-def _dataset(root, doc, hashes):
-    if doc.get("schema") != "bee-profile-data-v1" or doc.get("status") != "READY":
+def _dataset(root, doc, hashes, schema):
+    if schema not in SCHEMAS["dataset"] or doc.get("schema") != schema or doc.get("status") != "READY":
         raise CacheValidationError("protocol_error")
     disturbed = "disturbances" in doc
     if disturbed:
@@ -375,7 +375,7 @@ def verify_tree(root, manifest, lease):
                 if doc.get("checkpoint_sha256") != model["origin"]["sha256"]:
                     raise CacheValidationError("source_mismatch")
         elif manifest["kind"] == "dataset" and not deps:
-            restriction = _dataset(root, json.loads((root / "manifest.json").read_bytes()), hashes)
+            restriction = _dataset(root, json.loads((root / "manifest.json").read_bytes()), hashes, manifest["schema"])
         elif manifest["kind"] == "collection":
             members = collection_document(root)["members"]
             if not deps or len(members) != len(deps) or {m["id"] for m in members} != deps.keys():

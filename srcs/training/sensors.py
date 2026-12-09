@@ -37,6 +37,8 @@ def sensor_outputs(sensor, inputs, *, return_hidden=True, details=False):
     dt_arg = {"gyro_dt": inputs["gyro_dt"]} if "gyro_dt" in inputs else {}
     if "g_lengths" in inputs:
         dt_arg["lengths"] = inputs["g_lengths"]
+    if "gyro_left_pad" in inputs:
+        dt_arg["gyro_left_pad"] = inputs["gyro_left_pad"]
     return sensor.outputs(inputs["g"], inputs["m"], active_start=inputs["active_start"],
                           return_hidden=return_hidden, details=details, **dt_arg)
 
@@ -261,8 +263,15 @@ def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60", acquisitio
             calibrated = sensor_outputs(sensor, inputs, return_hidden=False)
             gyro = calibrated.gyro.detach().cpu().numpy()
             mag = calibrated.mag.detach().cpu().numpy()
-            q0 = [initialize_raw60(gyro[i, :t.counts[RAW60_SECONDS]], mag[i], w["B_I_uT"], ds.sigmas,
-                                   timing=t)["q60"] for i, (t, w) in enumerate(zip(timings, windows))]
+            q0 = []
+            for i, (t, w) in enumerate(zip(timings, windows)):
+                first_row = t.gyro_slice_start(0, RAW60_SECONDS)
+                stop_row = t.counts[RAW60_SECONDS]
+                prefix = gyro[i, :stop_row - first_row]
+                if first_row:
+                    # 조각 순번은 과거 이력을 포함한 원본 파일 기준이다.
+                    prefix = np.concatenate((w["gyro_raw_rad_s"][:first_row], prefix))
+                q0.append(initialize_raw60(prefix, mag[i], w["B_I_uT"], ds.sigmas, timing=t)["q60"])
     else:
         q0 = [DEFAULT_INITIAL_Q_WXYZ] * len(ids)
     state = gain.initial_state(np.stack(q0))

@@ -74,7 +74,7 @@ def _verify_attitude(arrays, saved, trusted=False):
         raise CollectionConflictError(_MISMATCH)
     if trusted:
         # 첫 갱신 직전까지는 두 결과에 모두 추정 자세가 없다.
-        first = int(arrays["time_s"][0] - 1) if len(arrays["time_s"]) else len(q)
+        first = int(np.searchsorted(arrays["attitude_time_s"], arrays["time_s"][0])) if len(arrays["time_s"]) else len(q)
         if not (np.isnan(q[:first]).all() and np.isnan(previous[:first]).all()):
             raise CollectionConflictError(_MISMATCH)
         q, previous = q[first:], previous[first:]
@@ -164,6 +164,8 @@ def experiment_internals(manager, identifier, dataset_id, window_id, condition_i
                 gyro, mag = config.gyro.profile, config.mag.profile
                 verify_window_inputs(root, manifest, window_id, gyro, mag)
                 folder, manifest = prepare_window(root, manifest, gyro, window_id, mag_profile=mag)
+                if manifest.get("schema") == "bee-profile-data-v2":
+                    config = parse_filter_config(condition["config"], manifest["window_s"], manifest=manifest)
                 arrays = _replay(folder, manifest, config, hidden, layout_for(manager.store))
             difference = _verify_attitude(arrays, saved, config.initial == "trusted60")
             if "bias_deg_h" in arrays and "bias_est_rad_s" in saved and "bias_time_s" in saved:

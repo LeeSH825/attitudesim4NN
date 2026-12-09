@@ -96,7 +96,7 @@ def main():
                 torch.set_num_interop_threads(1)
                 torch_configured = True
             if request["common_start"] is None:
-                config = parse_filter_config(request["config"], inputs["window_s"])
+                config = parse_filter_config(request["config"], inputs["window_s"], manifest=inputs)
                 settings = filter_settings(inputs, config=config)
                 sigmas = dict(gyro_rad_s=settings["gyro_sigma_rad_s"], mag_uT=settings["mag_sigma_uT"])
                 state = _filter_start(prepared.inputs(folder, config), sigmas, config, None, prepared)

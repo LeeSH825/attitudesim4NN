@@ -10,7 +10,7 @@ from .ledger import canonical_json
 FORMAT = "orbit-studio-asset/1"
 PROVENANCE = "orbit-studio-provenance/1"
 SCHEMAS = {
-    "dataset": {"bee-profile-data-v1"},
+    "dataset": {"bee-profile-data-v1", "bee-profile-data-v2"},
     "collection": {"scenario-collection-v1"},
     "training_result": {"stage9-sensor/1", "stage9-split/1"},
     "evaluation_result": {"orbit-studio-evaluation/1"},

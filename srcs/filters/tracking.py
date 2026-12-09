@@ -8,11 +8,11 @@ from . import acquisition
 from .mekf import mekf_propagate, mekf_update, sensor_variances
 
 if "." in __package__:
-    from ..attitude.quaternion import qnormalize
-    from ..sensors.timing import FULL, HOLD, LEGACY_GYRO_HZ, recorded_legacy_grid, window_timing
+    from ..attitude.quaternion import qexp, qmul, qnormalize
+    from ..sensors.timing import CORRECTION, FULL, HOLD, LEGACY_GYRO_HZ, recorded_legacy_grid, window_timing
 else:
-    from attitude.quaternion import qnormalize
-    from sensors.timing import FULL, HOLD, LEGACY_GYRO_HZ, recorded_legacy_grid, window_timing
+    from attitude.quaternion import qexp, qmul, qnormalize
+    from sensors.timing import CORRECTION, FULL, HOLD, LEGACY_GYRO_HZ, recorded_legacy_grid, window_timing
 
 
 def _sensor_data(data, t0_s):
@@ -52,6 +52,13 @@ def _track(data, timing, q, b, P, *, Q, R, Qb, trace, offset=0, t0_s=0., gyro_di
     for j in range(offset, len(mag_t) + 1):
         group = timing.groups[j] if j < len(mag_t) else timing.tail
         for piece in group:
+            if piece.kind == CORRECTION:
+                angle = piece.angle(gyro, prefix_hold)
+                q = qnormalize(qmul(q, qexp(angle)))
+                if gyro_diagnostics:
+                    integrated[piece.index] += angle
+                    rates[piece.index] = integrated[piece.index] / piece.full_dt
+                continue
             omega = piece.rate(gyro, prefix_hold)
             if gyro_diagnostics:
                 if piece.kind == FULL:

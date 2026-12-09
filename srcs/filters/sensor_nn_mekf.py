@@ -75,6 +75,9 @@ def corrected_arrays(sensor, gyro, mag, chunk_s=30, *, start_s=RAW60_SECONDS, ti
     for chunk_start in chunks:
         stop_s = min(chunk_start + chunk_s, len(mag))
         start = timing.counts[chunk_start]
+        if timing.extended and chunk_start == start_s:
+            # 직접 시작의 과거 유지값도 같은 CNN으로 보정한다.
+            start = 0 if start_s == 0 else timing.gyro_slice_start(chunk_start, stop_s - chunk_start)
         stop = len(gyro) if stop_s == len(mag) else timing.counts[stop_s]
         corrected_g, _, corrected_m, _ = sensor_chunk(sensor, raw_g, raw_m, chunk_start, stop_s,
                                                       return_hidden=False, timing=timing, gyro_start=start, gyro_stop=stop)
@@ -98,7 +101,7 @@ def run_sensor_nn_mekf(data, sigmas, sensor, trace=False, *, initial="raw60", gy
     correction_start = RAW60_SECONDS if "q_prefix" in initial else 0
     gyro_used, mag_used = corrected_arrays(sensor, gyro, mag, start_s=correction_start, timing=timing)
     held = initial.get("gyro_prefix_hold")
-    if held is not None:
+    if held is not None and not timing.extended:
         gyro_used[held[0]] = held[1]
     corrected_data = {**data, "gyro_raw_rad_s": gyro_used, "mag_raw_uT": mag_used}
     result = run_mekf_window(corrected_data, sigmas, initial=initial, trace=trace,

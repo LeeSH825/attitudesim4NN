@@ -9,7 +9,9 @@ import numpy as np
 
 from srcs.datasets.windows import profile_filename
 from srcs.configs.paths import current_layout
+from srcs.filters.mekf import sensor_variances
 
+from .cluster.artifacts import SCHEMAS
 from .runs import IDENTIFIER, read_json, saved_settings
 
 
@@ -128,7 +130,7 @@ def open_dataset(store, dataset_id):
         else:
             raise FileNotFoundError
         manifest = read_json(saved_file(root / "manifest.json"))
-        if manifest.get("status") != "READY" or manifest.get("schema") != "bee-profile-data-v1":
+        if manifest.get("status") != "READY" or manifest.get("schema") not in SCHEMAS["dataset"]:
             raise ValueError("선택한 센서 데이터셋이 준비되지 않았습니다.")
         yield root, manifest, info
 
@@ -188,6 +190,19 @@ def validate_input_profiles(manifest, gyro_profile, mag_profile):
         if not isinstance(name, str) or name not in channels.get(kind, ()):
             raise ValueError(f"선택한 데이터셋에서 생성한 {kind} 프로파일을 선택하세요.")
         profile_filename(name)
+    if manifest.get("schema") == "bee-profile-data-v2":
+        sigmas = manifest["profile_sigmas"]
+        sensor_variances({"gyro_rad_s": sigmas[gyro_profile]["gyro_rad_s"],
+                          "mag_uT": sigmas[mag_profile]["mag_uT"]})
+
+
+class MeasuredTestLocked(PermissionError):
+    """실측 TEST 창은 센서와 기준값을 읽기 전에 잠근다."""
+
+
+def require_analysis_window(manifest, row):
+    if manifest.get("schema") == "bee-profile-data-v2" and row["split"] == "TEST":
+        raise MeasuredTestLocked("실측 TEST 창은 필터 실행이나 분석에 쓸 수 없습니다.")
 
 
 def prepare_window(root, manifest, profile, window_id=None, *, mag_profile=None):
@@ -204,6 +219,7 @@ def prepare_window(root, manifest, profile, window_id=None, *, mag_profile=None)
         row = next((row for row in rows if row["id"] == window_id), None)
         if row is None:
             raise ValueError("선택한 창이 데이터셋에 없습니다.")
+    require_analysis_window(manifest, row)
     folder = root / "windows" / f"{row['id']:04d}"
     gyro_file = saved_file(folder / profile_filename(profile))
     mag_file = saved_file(folder / profile_filename(mag_profile))

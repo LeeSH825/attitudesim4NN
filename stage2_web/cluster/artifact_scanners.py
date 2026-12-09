@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 from srcs.configs.paths import layout_for, storage_layout
 from srcs.training.options import WEB_RECORDED
 
-from .artifacts import (ChangedDuringScan, UnsupportedPath, asset_manifest, provenance_bytes, read_provenance, validate_model_id, validate_path)
+from .artifacts import (SCHEMAS, ChangedDuringScan, UnsupportedPath, asset_manifest, provenance_bytes, read_provenance, validate_model_id, validate_path)
 from . import disturbance_files
 from .training_curve import curve_bytes, gate_artifacts
 
@@ -162,7 +162,7 @@ def _dataset(ctx, key):
     root, name, source = _dataset_location(ctx, key)
     doc = _json(root / "manifest.json")
     item = _item("dataset", key, name, doc.get("status", "unknown"))
-    if doc.get("status") != "READY" or doc.get("schema") != "bee-profile-data-v1":
+    if doc.get("status") != "READY" or doc.get("schema") not in SCHEMAS["dataset"]:
         return dict(item, reason="not_ready")
     if source == "workbench" and _json(root.parent.parent / "job.json").get("status") != "done":
         return dict(item, reason="not_ready")
@@ -283,13 +283,19 @@ def _dataset(ctx, key):
         info["gyro_nominal_hz"] = doc["gyro_nominal_hz"]
     from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
     profiles = sorted(set(channels.get("gyro", ())) & set(channels.get("mag", ())) & set(doc.get("profile_sigmas", ())))
+    selected = len(lock.get("validation_selection_ids", []))
     info.update(window_s=width, train_windows=len(lock.get("train", [])),
-                validation_windows=min(VALIDATION_SELECTION_LIMIT, len(lock.get("validation_selection_ids", []))),
+                validation_windows=selected if doc["schema"] == "bee-profile-data-v2" else min(VALIDATION_SELECTION_LIMIT, selected),
                 profiles=profiles)
     if "scenario_group" in (lock.get("window_policy"), doc.get("window_policy")):
         item["reason"] = "collection_only"
     else:
-        item["usable_for_training"] = bool(lock.get("train") and lock.get("validation_selection_ids")
+        noise_ready = (doc["schema"] != "bee-profile-data-v2" or
+                       all(doc["profile_sigmas"][profile].get(key) is not None for profile in profiles
+                           for key in ("gyro_rad_s", "mag_uT")))
+        if not noise_ready:
+            item["reason"] = "filter_noise_pending"
+        item["usable_for_training"] = bool(noise_ready and lock.get("train") and lock.get("validation_selection_ids")
             and isinstance(width, (int, float)) and width >= 70 and (width - 60) % 10 == 0
             and profiles)
         if item["usable_for_training"]:
@@ -338,6 +344,7 @@ def _collection(ctx, key):
     profiles, widths, counts = None, set(), {"TRAIN": 0, "VALID": 0}
     durations, frequencies = set(), set()
     gate_windows = {"TRAIN": [], "VALID": []}
+    noise_pending = False
     nvalid = sum(len(m["windows"]) for m in doc["members"] if m.get("split") == "VALID")
     selected = set(np.linspace(0, nvalid - 1, min(nvalid, VALIDATION_SELECTION_LIMIT), dtype=int))
     member_ids = set()
@@ -367,6 +374,7 @@ def _collection(ctx, key):
                           asset_id=(prior.get("asset") or {}).get("asset_id"))
         details.append(detail)
         if member.get("split") in counts and local_id in deps:
+            noise_pending |= current.get("reason") == "filter_noise_pending"
             first = counts[member["split"]]
             counts[member["split"]] += len(member["windows"])
             durations.add(member["window_s"])
@@ -374,7 +382,8 @@ def _collection(ctx, key):
                 dataset_root = _dataset_location(ctx, local_id)[0]
                 raw = _json(dataset_root / "manifest.json")
                 frequencies.add(raw.get("gyro_nominal_hz", 10))
-                widths.add(observation_count(dataset_root, raw, (ref["id"] for ref in member["windows"])))
+                widths.add(observation_count(dataset_root, raw, (ref["id"] for ref in member["windows"]),
+                                             member_split=member["split"]))
                 current_profiles = _profiles(raw)
                 rows = {r["id"]: r for r in raw["records"]}
                 ids = (ref["id"] for i, ref in enumerate(member["windows"], first)
@@ -405,6 +414,9 @@ def _collection(ctx, key):
             item["summary"]["gyro_nominal_hz"] = next(iter(frequencies))
         item["usable_for_training"] = bool(all(counts.values()) and len(widths) == len(durations) == len(frequencies) == 1 and profiles
                                            and all(w >= 70 and (w - 60) % 10 == 0 for w in widths))
+        if noise_pending:
+            item["reason"] = "filter_noise_pending"
+            item["usable_for_training"] = False
         if item["usable_for_training"]:
             item["summary"].update(gate_class_summary(gate_windows.values(), profiles, item["summary"]["window_s"]))
     return [*results, item]

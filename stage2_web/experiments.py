@@ -574,13 +574,13 @@ class ExperimentManager:
             self._commit(spec["id"], row, None, None)
 
     def _evaluate(self, spec, row, condition, folder, inputs, evaluator):
-        config = parse_filter_config(condition["config"], row["window_s"])
+        config = parse_filter_config(condition["config"], row["window_s"], manifest=inputs)
         weights = _weights(config)
         row["checkpoint_sha256"] = weights
         if any(digest != spec["checkpoint_sha256"].get(key) for key, digest in weights.items()):
             raise CollectionConflictError("등록 후 체크포인트가 변경되었습니다. 새 실험으로 평가하세요.")
         source = {k: row[k] for k in ("truth_sha256", "field_sha256", "sensor_sha256", "window_s", "protocol_sha256")}
-        if config.stage9_run:
+        if config.stage9_run or inputs.get("schema") == "bee-profile-data-v2":
             if config.gyro_sigma_rad_s is None:
                 source["gyro_sigma_rad_s"] = inputs["profile_sigmas"][config.gyro.profile]["gyro_rad_s"]
             if config.mag_sigma_uT is None:

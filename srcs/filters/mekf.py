@@ -10,6 +10,8 @@ else:
 
 def sensor_variances(sigmas):
     """프로파일의 표본 표준편차를 자이로·자력계의 축별 분산으로 바꾼다."""
+    if sigmas["gyro_rad_s"] is None or sigmas["mag_uT"] is None:
+        raise ValueError("이 실측 묶음의 필터 잡음(Q·R)이 아직 정해지지 않았습니다.")
     gyro = float(sigmas["gyro_rad_s"])
     mag = float(sigmas["mag_uT"])
     if not 0 <= gyro < np.inf or not 0 < mag < np.inf:

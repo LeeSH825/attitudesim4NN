@@ -6,15 +6,15 @@ from .split_dynamics import qexp, qmul, qnormalize
 from .mag_gate import combine_increments
 
 if "." in __package__:
-    from ..sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, piece_rates
+    from ..sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, piece_angles
 else:
-    from sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, piece_rates
+    from sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, piece_angles
 
 
 def rotation_increments(gyro, pieces=None):
     if pieces is None:
         return qexp(gyro * LEGACY_DT).reshape(len(gyro), -1, LEGACY_GYRO_HZ, 4)
-    return qexp(piece_rates(gyro, pieces) * pieces["dt"].unsqueeze(-1))
+    return qexp(piece_angles(gyro, pieces))
 
 
 def compose(increments, mask, *, normalize=True):
