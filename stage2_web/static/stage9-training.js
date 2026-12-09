@@ -97,6 +97,48 @@ window.Stage9Training = (() => {
     ["bias_std_rad_s", "초기 바이어스 표준편차", "rad/s", [""]],
     ["qb_rad2_s3", "바이어스 랜덤워크 Qb (PSD)", "rad²/s³", [""]],
   ];
+  const gyroScaleKey = "gyro_cnn_scale_deg_s", attitudeScaleKey = "attitude_scale_deg";
+  const legacyGyroScale = [1, 2, 5], legacyAttitudeScale = 2;
+  function scaleFields() {
+    const fields = (key, labels) => labels.map(label =>
+      `<label class="field"><span>${label}</span><input type="number" step="any" required data-scale="${key}"></label>`).join("");
+    return `<fieldset class="fw-model-group wide" data-scales><legend>모델의 출력 크기와 자세 단위</legend>
+      <div class="field-grid">${fields(gyroScaleKey, ["X", "Y", "Z"].map(axis => "자이로 CNN 출력 크기 " + axis + " (°/s)"))}</div>
+      <small data-cnn-unused hidden>자이로 CNN 출력 크기 · 이 모델에는 쓰이지 않음</small>
+      <p class="hint" data-scale-hint hidden>GRACE-FO 추천: 세 축 2e-4 °/s (TRAIN |자이로 − SCA1B| 99 % 값의 최대값)</p>
+      ${fields(attitudeScaleKey, ["이득망 자세 단위 D (°)"])}
+      <small data-gain-unused hidden>이득망 자세 단위 D · 이 모델에는 쓰이지 않음</small>
+      <p class="hint" data-scale-hint hidden>GRACE-FO 추천: 0.2° (공칭 시작 오차 95 % 0.13–0.18°, 최대 0.27°)</p>
+      <p class="hint" role="status" data-scale-error></p></fieldset>`;
+  }
+  function configureScales(box, data, keep = false) {
+    const grace = Boolean(data?.gracefo || data?.gracefo_measured);
+    if (!keep) {
+      const defaults = [...legacyGyroScale, legacyAttitudeScale];
+      Array.from(box.querySelectorAll("input")).forEach((input, i) => { input.value = grace ? "" : defaults[i]; });
+    }
+    box.dataset.grace = String(grace);
+    for (const hint of box.querySelectorAll("[data-scale-hint]")) hint.hidden = !grace;
+  }
+  function scaleForm(box, usesCNN, usesGain) {
+    box.querySelector("[data-cnn-unused]").hidden = usesCNN;
+    box.querySelector("[data-gain-unused]").hidden = usesGain;
+    const numbers = Array.from(box.querySelectorAll("input"), input => input.valueAsNumber);
+    const error = numbers.every(n => Number.isFinite(n) && n > 0) ? "" :
+      "자이로 CNN 출력 크기 세 축과 이득망 자세 단위 D에 양수를 모두 입력하세요.";
+    box.querySelector("[data-scale-error]").textContent = error;
+    const grace = box.dataset.grace === "true", options = {};
+    if (grace || legacyGyroScale.some((n, i) => n !== numbers[i])) options[gyroScaleKey] = numbers.slice(0, 3);
+    if (grace || legacyAttitudeScale !== numbers[3]) options[attitudeScaleKey] = numbers[3];
+    return {error, options};
+  }
+  function scaleLabel(record = {}, usesCNN = true, usesGain = true) {
+    const options = record.options || record;
+    const label = (key, used) => [key in options ? "" : "기존 값", used ? "" : "이 모델에는 쓰이지 않음"].filter(Boolean).join(" · ");
+    return [`자이로 CNN 출력 크기 ${(options[gyroScaleKey] || legacyGyroScale).join(" / ")} °/s`,
+      label(gyroScaleKey, usesCNN && options.gyro_nn !== "affine"),
+      `자세 단위 D ${options[attitudeScaleKey] ?? legacyAttitudeScale}°`, label(attitudeScaleKey, usesGain)].filter(Boolean).join(" · ");
+  }
   function initialStateFields() {
     return `<fieldset class="fw-model-group wide" data-initial-fields hidden disabled><legend>0초의 초기 상태</legend>
       ${initialFields.map(([key, label, unit, axes]) => `<div class="field-grid">${axes.map(axis =>
@@ -121,7 +163,7 @@ window.Stage9Training = (() => {
     if (!active) return "";
     box.querySelector("[data-state-usage]").hidden = !unused;
     box.querySelector("[data-reference-start]").hidden = !modes.includes("reference_first");
-    for (const hint of box.querySelectorAll("[data-gracefo-hint]")) hint.hidden = !data.gracefo_measured;
+    for (const hint of box.querySelectorAll("[data-gracefo-hint]")) hint.hidden = !(data.gracefo || data.gracefo_measured);
     const values = initialStateValues(box);
     const degrees = n => Number.isFinite(n) ? (n * (180 / Math.PI)).toLocaleString("ko-KR", {maximumSignificantDigits:6}) : "—";
     box.querySelector("[data-bias-degrees]").textContent = `초기 바이어스 ${values.bias_rad_s.map(degrees).join(" / ")} °/s · 표준편차 ${degrees(values.bias_std_rad_s)} °/s`;
@@ -233,8 +275,10 @@ window.Stage9Training = (() => {
       const joint = row.method ? ["c6", "c7"].includes(row.method) : settings.mode === "joint";
       const actual = {start:row.start ?? (frozen || recordedStart(settings.start) ? settings.start : "raw60"),
         initial_state:row.initial_state ?? settings.initial_state, gyro_nn:row.gyro_nn ?? settings.gyro_nn};
+      const scales = scaleLabel({...settings, ...row}, row.method !== "c3" && settings.mode !== "raw",
+        row.method !== "c2" && settings.mode !== "sensor");
       return [method, joint && disturbanceLabel(settings), label, frozen && gateLabel(settings),
-        sensorStartLabel(actual, row.method !== "c3" && settings.mode !== "raw")].filter(Boolean).join(" · ");
+        sensorStartLabel(actual, row.method !== "c3" && settings.mode !== "raw"), scales].filter(Boolean).join(" · ");
     });
   }
   const filterCounts = (methods, variants = [{}]) => Object.fromEntries(methods.filter(m => m !== "c2")
@@ -257,9 +301,10 @@ window.Stage9Training = (() => {
     }).catch(() => {}); // 예전 서버에서는 기본 세 항목과 저장된 options를 표시한다.
     return defaultsRequest;
   }
-  function optionLabel(record = {}, defaults = false, sensor = true) {
+  function optionLabel(record = {}, defaults = false, sensor = true, includeScales = true) {
     const options = record.options || record;
     const parts = [sensorStartLabel(record, sensor)];
+    if (includeScales) parts.push(scaleLabel(record, sensor, record.kind !== "sensor" && record.mode !== "sensor"));
     if (sensor) {
       const value = options.mag_nn ?? optionDefaults.mag_nn;
       if (defaults || value !== optionDefaults.mag_nn) parts.push(calibration.mag_nn.choices[value] || value);
@@ -274,7 +319,7 @@ window.Stage9Training = (() => {
     const gate = gateLabel(options);
     if (gate || defaults) parts.push(gate || "자력계 배율 없음");
     for (const key of new Set([...Object.keys(optionDefaults), ...Object.keys(record.options || {})])) {
-      if (["start", "seed", "mag_gate", "mag_gate_training"].includes(key) || Object.hasOwn(calibration, key) || Object.hasOwn(featureDefaults, key) ||
+      if ([gyroScaleKey, attitudeScaleKey, "start", "seed", "mag_gate", "mag_gate_training"].includes(key) || Object.hasOwn(calibration, key) || Object.hasOwn(featureDefaults, key) ||
           (!sensor && !Object.hasOwn(options, key))) continue;
       const value = Object.hasOwn(options, key) ? options[key] : optionDefaults[key];
       if (defaults || JSON.stringify(value) !== JSON.stringify(optionDefaults[key])) {
@@ -284,7 +329,7 @@ window.Stage9Training = (() => {
     }
     return parts.join(" · ");
   }
-  function methodLabel(run, withOptions = true) {
+  function methodLabel(run, withOptions = true, includeScales = true) {
     const mode = run.joint ? "연계 학습" : run.sensor_nn ? "센서 고정" : "원시 센서";
     const options = run.options || run;
     let name = run.kind === "sensor" ? "MEKF 센서 사전학습" : "Split " + mode;
@@ -293,7 +338,7 @@ window.Stage9Training = (() => {
       else if (!withOptions) name += " · " + featureSettings.injection.choices.gain_sigmoid[0];
     }
     if (!withOptions) return [name, gateLabel(options), diagnostic(options) && "진단용"].filter(Boolean).join(" · ");
-    return [name, optionLabel(run, false, run.kind === "sensor" || run.sensor_nn)].filter(Boolean).join(" · ");
+    return [name, optionLabel(run, false, run.kind === "sensor" || run.sensor_nn, includeScales)].filter(Boolean).join(" · ");
   }
   function evaluationText(record, node) {
     const evaluation = record.evaluation;
@@ -333,13 +378,14 @@ window.Stage9Training = (() => {
           ${select("profile", "학습 프로파일")}
         </div>
         <button type="button" class="button secondary" data-action="follow">현재 평가 데이터 사용</button>
-        <p class="hint" data-role="source"></p>
+        <p class="hint" data-role="source"></p><div data-role="gracefo-info"></div>
         <div class="field-grid">
           ${select("mode","학습 방식",'<option value="joint">연계 학습 · 센서와 이득망</option><option value="frozen">센서 고정 · 이득망 학습</option><option value="raw">원시 센서 · 이득망 학습</option><option value="sensor">센서 사전학습만</option>')}
           ${field("start", "초기화 방식", `<select name="start" required aria-describedby="${host.id}-start-note ${host.id}-start-error">
             <option value="">초기화 방식을 선택하세요.</option>${Object.entries(startChoices).map(([value, label]) =>
               `<option value="${value}">${label}</option>`).join("")}</select><small id="${host.id}-start-note">${startNote}</small>`)}
-          ${initialStateFields()}
+          ${initialStateFields()}${scaleFields()}
+          <label class="field"><span>시간 간격 입력</span><input type="checkbox" name="gyro_dt_input"></label>
           ${select("features","센서 특징 전달",'<option value="on">FiLM 켬</option><option value="off">FiLM 끔</option>')}
           ${select("pretrained","사전학습 센서")}
           ${gateFields()}
@@ -448,6 +494,11 @@ window.Stage9Training = (() => {
         if (saved) input(key).value = saved.options?.[key] ?? "legacy";
         input(key).disabled = !sensor || reuse;
       }
+      const usesCNN = sensor && input("gyro_nn").value !== "affine";
+      const dt = input("gyro_dt_input");
+      dt.disabled = !usesCNN || reuse;
+      if (!usesCNN || reuse) dt.checked = Boolean(usesCNN && saved?.options?.gyro_dt_input);
+      const scales = scaleForm(q("[data-scales]"), usesCNN, gain);
       const gate = gateState(form, mode === "frozen", film && variant.injection === "gain_sigmoid", info, input("profile").value);
       role("disturbance-hint").hidden = mode !== "joint";
       role("feature-settings").disabled = !film;
@@ -480,7 +531,7 @@ window.Stage9Training = (() => {
       const seedOK = validSeed(input("seed").valueAsNumber);
       role("seed-note").hidden = seedOK;
       submit.disabled = sending || !info || Boolean(info.unavailable_reason) || !info.profiles.includes(input("profile").value) ||
-        !input("start").value || invalidStart || Boolean(stateError) || Boolean(invalid) || !seedOK || Boolean(featureError) || Boolean(gate.error) ||
+        !input("start").value || invalidStart || Boolean(stateError || scales.error) || Boolean(invalid) || !seedOK || Boolean(featureError) || Boolean(gate.error) ||
         (reuse && input("pretrained").value === "unavailable");
     }
     function unavailable(control, label) {
@@ -502,6 +553,7 @@ window.Stage9Training = (() => {
       const keep = info && info.kind + ":" + info.id === input("source").value;
       const profile = keep ? input("profile").value : "", previousWeights = keep ? input("pretrained").value : "";
       const digest = info?.pretrained?.find(r => r.id === previousWeights)?.checkpoint_sha256;
+      role("gracefo-info").replaceChildren();
       info = null; input("profile").replaceChildren(); reusable(); state();
       const src = sources.find(s => s.kind + ":" + s.id === input("source").value);
       if (!src) { role("source").textContent = "학습할 데이터셋이나 저장된 묶음을 선택하세요."; return; }
@@ -510,6 +562,8 @@ window.Stage9Training = (() => {
         const row = src.asset_id ? src : await api("/api/stage9/source?" + new URLSearchParams({kind:src.kind, id:src.id}));
         if (seq !== generation || stopped) return;
         info = row;
+        configureScales(q("[data-scales]"), row, keep);
+        role("gracefo-info").innerHTML = window.GracefoData?.markup(row.gracefo) || "";
         input("profile").replaceChildren(...row.profiles.map(p => new Option(p,p)));
         if (profile && row.profiles.includes(profile)) input("profile").value = profile;
         else if (profile) unavailable(input("profile"), "이전 프로파일이 없습니다 · 다시 선택");
@@ -684,6 +738,9 @@ window.Stage9Training = (() => {
       const selected = info.pretrained.find(r => r.id === v("pretrained"));
       const payload = {source_kind:info.kind, source_id:info.id, profile:v("profile"), mode:v("mode"), start:v("start"), name:v("name"),
         features:!input("features").disabled && v("features") === "on", batch:n("batch"), threads:n("threads"), cache_mib:n("cache_mib")};
+      Object.assign(payload, scaleForm(q("[data-scales]"), payload.mode !== "raw" && v("gyro_nn") !== "affine",
+        payload.mode !== "sensor").options);
+      if (input("gyro_dt_input").checked) payload.gyro_dt_input = "normalized";
       if (payload.features) Object.assign(payload, selectedVariant());
       if (recordedStart(payload.start)) payload.initial_state = initialStateValues(q("[data-initial-fields]"));
       if (v("mag_gate") !== "none") Object.assign(payload, {mag_gate:v("mag_gate"), mag_gate_training:v("mag_gate_training")});
@@ -725,7 +782,7 @@ window.Stage9Training = (() => {
     state();
   }
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
-    recordedLabels, recordedStart, startsAtZero, initialStateFields, initialStateValues, updateInitialFields,
+    scaleFields, configureScales, scaleForm, scaleLabel, recordedLabels, recordedStart, startsAtZero, initialStateFields, initialStateValues, updateInitialFields,
     missingStartReason, missingStartNote, stateDescription,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
     trainingRowLabels, startChoices, startLabel, startWarning, sensorStartLabel, startNote, uncappedNote, evaluationText, errorText,

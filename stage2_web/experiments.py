@@ -56,14 +56,15 @@ _GYRO_FIELDS = ("gyro_time_s", "rate_est_rad_s", "bias_time_s", "bias_est_rad_s"
 _MAG_FIELDS = ("mag_used_uT", "correction_time_s", "mag_correction_uT")
 
 
-def _implementation_hash():
+def _implementation_hash(*, previous_grid=False):
     from .experiment_identity import evaluation_digest
     files = [Path(__file__), Path(__file__).with_name("filter_analysis.py"),
              Path(__file__).with_name("experiment_metrics.py"), Path(__file__).with_name("filter_options.py"),
              Path(__file__).with_name("stage9_checkpoints.py"), Path(__file__).with_name("experiment_worker.py"),
              PROJECT / "srcs/attitude/quaternion.py", PROJECT / "srcs/datasets/windows.py",
              Path(__file__).with_name("experiment_rule.py"), PROJECT / "srcs/training/rule_gate.py",
-             PROJECT / "srcs/training/gain.py", PROJECT / "srcs/training/sensors.py", PROJECT / "srcs/training/data.py"]
+             PROJECT / "srcs/training/gain.py", PROJECT / "srcs/training/sensors.py", PROJECT / "srcs/training/data.py",
+             PROJECT / "srcs/training/options.py"]
     for directory in ("filters", "sensors"):
         files.extend(sorted((PROJECT / "srcs" / directory).glob("*.py")))
     versions = {}
@@ -72,7 +73,12 @@ def _implementation_hash():
             versions[package] = version(package)
         except PackageNotFoundError:
             versions[package] = None
-    return fingerprint([versions, {p.relative_to(PROJECT).as_posix(): evaluation_digest(p, sha256_file(p)) for p in files}])
+    sources = {}
+    for path in files:
+        digest = evaluation_digest(path, sha256_file(path), previous_grid=previous_grid)
+        if digest is not None:
+            sources[path.relative_to(PROJECT).as_posix()] = digest
+    return fingerprint([versions, sources])
 
 
 @lru_cache(maxsize=256)
@@ -168,6 +174,7 @@ class ExperimentManager:
         self.worker = None
         self.active_id = None
         self.implementation = _implementation_hash()
+        self.grid_implementation = _implementation_hash(previous_grid=True)
         self.rule_plans = RuleGatePlans(store)
 
     def start(self, *, only=None):
@@ -240,6 +247,9 @@ class ExperimentManager:
         gyro, mag = profile_pairs.pop()
         common_start = max(c.tracking_start_s for c in configs[members[0]["window_s"]])
         warnings = {}
+        previous_grid = all(not ({"gyro_cnn_scale_deg_s", "attitude_scale_deg"}
+                                 & (c["config"].keys() | c.get("stage9", {}).get("options", {}).keys()))
+                            for c in conditions)
         available_by_condition = dict.fromkeys((c["id"] for c in conditions), 0)
         recorded_starts = {c["config"]["initial"] for c in conditions if "initial_state" in c["config"]}
         for member in members:
@@ -247,17 +257,22 @@ class ExperimentManager:
             allowed_starts = None
             try:
                 with open_dataset(self.store, member["id"]) as (root, manifest, _):
+                    if manifest.get("schema") == "bee-profile-data-v2" or "gyro_nominal_hz" in manifest:
+                        previous_grid = False
                     if recorded_starts:
                         allowed_starts = recorded_start_metadata([manifest]).get("recorded_starts", ())
                     verify_member(collection, member["id"], manifest, root, split=split)
                     _, manifest = prepare_window(root, manifest, gyro, member["windows"][0]["id"], mag_profile=mag)
                     for condition, cfg in zip(conditions, configs[member["window_s"]]):
+                        if manifest.get("schema") == "bee-profile-data-v2":
+                            cfg = parse_filter_config(condition["config"], member["window_s"], manifest=manifest)
                         reason = filter_settings(manifest, config=cfg)["unavailable_reason"]
                         if reason:
                             warnings[reason] = warnings.get(reason, 0) + count
                         else:
                             available_by_condition[condition["id"]] += count
             except (OSError, ValueError, KeyError) as exc:
+                previous_grid = False
                 reason = str(exc) or "확정한 원본 데이터셋을 열 수 없습니다."
                 warnings[reason] = warnings.get(reason, 0) + count * len(conditions)
             if allowed_starts is not None:
@@ -267,7 +282,8 @@ class ExperimentManager:
         return {
             "name": name.strip() or f"{collection['name']} · {split}", "collection_id": collection["id"],
             "collection_name": collection["name"], "collection_version": collection["version"],
-            "collection_sha256": fingerprint(collection), "implementation_sha256": self.implementation,
+            "collection_sha256": fingerprint(collection),
+            "implementation_sha256": self.grid_implementation if previous_grid else self.implementation,
             "group_overlaps": collection.get("group_overlaps"), "split_rule": collection.get("split_rule"),
             "ci_unavailable_reason": ci_group_reason(collection, split),
             "split": split, "conditions": conditions, "reference_id": payload["reference_id"],
@@ -361,9 +377,14 @@ class ExperimentManager:
         self.changed.set()
         return result
 
-    def rows(self, identifier):
+    def rows(self, identifier, *, dataset=None, condition=None, windows=None):
         with self.lock:
             self.get(identifier)
+            if windows is not None:
+                return [json.loads(row[0]) for row in self.db.execute("""
+                    SELECT row_json FROM results WHERE experiment=? AND dataset=? AND condition=?
+                      AND window IN (SELECT value FROM json_each(?)) ORDER BY window
+                    """, (identifier, dataset, condition, _json(sorted(windows))))]
             return [json.loads(row[0]) for row in self.db.execute(
                 "SELECT row_json FROM results WHERE experiment=? ORDER BY dataset,window,condition", (identifier,))]
 
@@ -481,8 +502,15 @@ class ExperimentManager:
     def _run(self, spec):
         identifier = spec["id"]
         collection = get_collection(self.store, spec["collection_id"])
-        if fingerprint(collection) != spec["collection_sha256"] or self.implementation != spec["implementation_sha256"]:
+        if (fingerprint(collection) != spec["collection_sha256"]
+                or spec["implementation_sha256"] not in (self.implementation, self.grid_implementation)):
             raise CollectionConflictError("실험 등록 후 데이터셋 버전 또는 필터 구현이 변경되었습니다. 새 실험으로 평가하세요.")
+        if spec["implementation_sha256"] != self.implementation:
+            for member in collection["members"]:
+                if member["split"] == spec["split"] and member["windows"]:
+                    with open_dataset(self.store, member["id"]) as (_, manifest, _):
+                        if manifest.get("schema") == "bee-profile-data-v2" or "gyro_nominal_hz" in manifest:
+                            raise CollectionConflictError("관측 시각을 쓰는 필터 구현이 바뀌었습니다. 새 실험으로 평가하세요.")
         with self.lock:
             finished = set(map(tuple, self.db.execute(
                 "SELECT dataset,window,condition FROM results WHERE experiment=?", (identifier,))))
@@ -502,7 +530,7 @@ class ExperimentManager:
         stop = Event()
 
         def run_lane():
-            evaluator = EvaluationProcess(spec["implementation_sha256"])
+            evaluator = EvaluationProcess(self.implementation)
             dataset = None
             try:
                 with ExitStack() as lease:
@@ -592,7 +620,7 @@ class ExperimentManager:
                 source["gyro_sigma_rad_s"] = inputs["profile_sigmas"][config.gyro.profile]["gyro_rad_s"]
             if config.mag_sigma_uT is None:
                 source["mag_sigma_uT"] = inputs["profile_sigmas"][config.mag.profile]["mag_uT"]
-        key = fingerprint([self.implementation, source, inputs["gyro_rate_hz"], inputs["mag_rate_hz"],
+        key = fingerprint([spec["implementation_sha256"], source, inputs["gyro_rate_hz"], inputs["mag_rate_hz"],
                            config.document(), weights, row["common_start_s"]])
         with self.lock:
             previous = self.db.execute("SELECT metrics FROM evaluations WHERE cache_key=?", (key,)).fetchone()

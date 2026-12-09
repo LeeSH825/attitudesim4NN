@@ -47,6 +47,19 @@ def curve_values(times, values, *, sensor, start, end, at=None):
     return times.tolist(), np.where(np.isfinite(values), values, None).tolist()
 
 
+def gyro_update_means(values, timing, times):
+    """갱신 사이에 도착한 창 안의 자이로 표본을 평균한다."""
+    positions = np.searchsorted(timing.mag, times)
+    if np.any(positions >= len(timing.mag)) or not np.array_equal(timing.mag[positions], times):
+        raise ValueError("진단 시각과 저장된 자력계 관측 시각이 다릅니다.")
+    if timing.legacy:
+        grouped = values.reshape(-1, int(timing.nominal_hz), *values.shape[1:])
+        return grouped[positions].mean(axis=1)
+    return np.asarray([values[a:b].mean(axis=0) if a < b else np.full(values.shape[1:], np.nan)
+                       for a, b in zip(np.maximum(timing.counts[positions], timing.history_count),
+                                       timing.counts[positions + 1])])
+
+
 def comparison_curves(store, experiment, dataset_id, window, params):
     view = params.get("view")
     axis = int(params.get("axis", 0))
@@ -68,12 +81,20 @@ def comparison_curves(store, experiment, dataset_id, window, params):
     def add(key, label, times, values, *, truth=False, wrap=False):
         if not len(times):
             return
-        t, v = curve_values(times, values, sensor=sensor, start=start, end=end, at=at)
         native = np.asarray(times)
+        step = float(native[1] - native[0]) if len(native) > 1 else None
+        irregular = step is not None and not np.allclose(
+            native, native[0] + np.arange(len(native)) * step, rtol=0, atol=1e-8)
+        cursor = at
+        if at is not None and params.get("snap_line") == key and native[0] <= at <= native[-1]:
+            right = int(native.searchsorted(at))
+            left = max(0, right - 1)
+            cursor = native[left if at - native[left] < native[right] - at else right]
+        t, v = curve_values(times, values, sensor=sensor, start=start, end=end, at=cursor)
         count = native.searchsorted(end, side="right") - native.searchsorted(start)
         lines.append(dict(key=key, label=label, times=t, values=v, truth=truth, wrap=wrap,
                           reduced=bool(count > MAX_POINTS), first_s=float(native[0]), last_s=float(native[-1]),
-                          step_s=float(native[1]-native[0]) if len(native) > 1 else None))
+                          step_s=step, **({"irregular": True} if irregular else {})))
 
     if condition_id is None:
         if view == "rpy":
@@ -129,12 +150,11 @@ def comparison_curves(store, experiment, dataset_id, window, params):
                 result = experiment_internals(manager, experiment["id"], dataset_id, window, condition_id, hidden=False)
                 delta = result["series"].get("gyro_correction_deg_s")
                 if delta:
-                    with _window_sensor_data(store, experiment, dataset_id, window, "gyro") as data:
-                        _, _, _, times, raw, _, _ = data
-                        hz = round(1 / times[0])
+                    with _window_sensor_data(store, experiment, dataset_id, window, "gyro", with_timing=True) as data:
+                        _, _, _, _, raw, _, _, timing = data
                         seconds = np.asarray(result["time_s"])
-                        raw_mean = np.rad2deg(raw[:, axis].reshape(-1, hz).mean(axis=1))
-                        values = raw_mean[seconds.astype(int) - 1] - np.asarray(delta)[:, axis]
+                        raw_mean = np.rad2deg(gyro_update_means(raw[:, axis], timing, seconds))
+                        values = raw_mean - np.asarray(delta)[:, axis]
                         add("calibrated", label + " · 보정 자이로 (1초 평균)", seconds, values)
     return {"lines": lines}
 

@@ -50,10 +50,12 @@ class ComparisonCurves(unittest.TestCase):
         store.experiments.gyro_trace.return_value = dict(gyro_time_s=native,
             rate_est_rad_s=np.deg2rad(np.ones((4, 3))), bias_time_s=np.empty(0), bias_est_rad_s=np.empty((0, 3)))
         spec = {"id":"exp", "conditions":[{"id":"nn", "label":"Split", "config":{}, "stage9":{"sensor_nn":True}}]}
+        from srcs.sensors.timing import window_timing
+        timing = window_timing({"gyro_t_s": native, "mag_t_s": native[1::2]}, 2)
         diagnostics = {"time_s":[1., 2.], "series":{"gyro_correction_deg_s":[[.5,0,0], [1.25,0,0]]}}
         with patch("stage2_web.filter_internals.experiment_internals", return_value=diagnostics), patch(
                 "stage2_web.comparison_curves._window_sensor_data",
-                return_value=nullcontext((None, None, None, native, raw, raw, None))):
+                return_value=nullcontext((None, None, None, native, raw, raw, None, timing))):
             result = comparison_curves(store, spec, "dataset", 0, {"view":"rate", "condition_id":"nn"})
             estimate, corrected = result["lines"]
             np.testing.assert_allclose(estimate["values"], [1., 1., 1., 1.])

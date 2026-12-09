@@ -7,9 +7,9 @@ from torch import nn
 from torch.nn import functional as F
 
 if "." in __package__:
-    from ..training.options import validate_gyro_dt_input
+    from ..training.options import LEGACY_GYRO_CNN_SCALE_DEG_S, validate_gyro_dt_input
 else:
-    from training.options import validate_gyro_dt_input
+    from training.options import LEGACY_GYRO_CNN_SCALE_DEG_S, validate_gyro_dt_input
 
 
 _KERNEL_SIZE = 7
@@ -199,6 +199,12 @@ class _GyroCNN(nn.Module):
         return corrected, features
 
 
+def _gyro_output_scale(norm):
+    values = norm.get("gyro_cnn_scale_deg_s", LEGACY_GYRO_CNN_SCALE_DEG_S)
+    # 기존 모델처럼 float32에서 도를 라디안으로 환산한 뒤 float64로 보관한다.
+    return torch.tensor(values, dtype=torch.float32, device="cpu") * math.pi / 180
+
+
 class GyroNet(_GyroCNN):
     """(배치, 표본, 3) 각속도에서 보정 각속도와 같은 시점의 240개 특징을 구한다."""
 
@@ -213,8 +219,7 @@ class GyroNet(_GyroCNN):
         if self._use_residual_cap:
             self.register_buffer("residual_cap", torch.tensor(float(norm["gyro_cap_rad_s"]), dtype=torch.float64, device="cpu"))
         self.register_buffer("gyro_Rot", torch.zeros(3, 3, **factory))
-        # 원본의 축별 스케일은 float32에서 rad/s로 환산한 뒤 float64로 보관한다.
-        self.register_buffer("gyro_std", torch.tensor([1, 2, 5], **factory) * math.pi / 180)
+        self.register_buffer("gyro_std", _gyro_output_scale(norm))
         self.double()
         self.eval()
 
@@ -262,7 +267,7 @@ class AffineGyroCNN(_GyroCNN):
         for name, key in (("S_inv", "gyro_S_inv"), ("bias", "gyro_b"),
                           ("u_scale", "gyro_u_scale"), ("residual_cap", "gyro_u_cap")):
             self.register_buffer(name, torch.tensor(norm[key], dtype=torch.float64, device="cpu"))
-        self.register_buffer("gyro_std", torch.tensor([1, 2, 5], dtype=torch.float32, device="cpu") * math.pi / 180)
+        self.register_buffer("gyro_std", _gyro_output_scale(norm))
         self.double()
         self.eval()
 

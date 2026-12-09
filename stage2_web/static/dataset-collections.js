@@ -19,6 +19,8 @@ window.DatasetCollections = (() => {
   let revision = 0;
   let previewing = false;
   let saving = false;
+  let replayRequest = null;
+  let submittingReplay = false;
 
   function mount() {
     const host = get("dataset-collections");
@@ -31,6 +33,21 @@ window.DatasetCollections = (() => {
       <section id="dc-batches" class="card dc-card">
         <div class="section-bar"><h2>일괄 생성 데이터</h2></div>
         <div id="dc-batch-list"></div>
+      </section>
+      <section id="dc-replay-card" class="card dc-card" hidden>
+        <div class="section-bar"><h2>같은 구간 합성</h2></div>
+        <label class="field"><span>원본 실측 묶음</span><select id="dc-replay-source"></select></label>
+        <button type="button" id="dc-replay-open" class="button secondary" disabled>같은 구간 합성 만들기</button>
+        <form id="dc-replay-form" hidden>
+          <label class="field"><span>센서 프로파일</span><select id="dc-replay-profile" required></select></label>
+          <label class="field"><span>난수 시드</span><input id="dc-replay-seed" type="number" min="0" step="1" required></label>
+          <label class="field"><span>실현 수</span><input id="dc-replay-count" type="number" min="1" step="1" required></label>
+          <p class="hint">명세 제안: 창마다 1개</p>
+          <label id="dc-replay-off-field" hidden><input type="checkbox" id="dc-replay-off"> 온도·태양전지·히터 항 끔(기준 온도로 고정)</label>
+          <p class="hint" id="dc-replay-no-terms" hidden>해당 항 없음</p>
+          <button type="submit" id="dc-replay-submit" class="run" disabled>합성 생성 등록</button>
+        </form>
+        <p id="dc-replay-status" role="status"></p>
       </section>
       <fieldset id="dc-builder" class="dc-builder" aria-label="데이터셋 분할 설정">
         <section class="card dc-card">
@@ -70,6 +87,17 @@ window.DatasetCollections = (() => {
       </section>`;
 
     el("refresh").addEventListener("click", () => open());
+    el("replay-source").addEventListener("change", resetReplay);
+    el("replay-open").addEventListener("click", () => {
+      el("replay-form").hidden = false;
+      el("replay-profile").focus();
+    });
+    el("replay-form").addEventListener("input", (event) => {
+      replayRequest = null;
+      if (event.target === el("replay-profile")) el("replay-off").checked = false;
+      syncReplay();
+    });
+    el("replay-form").addEventListener("submit", submitReplay);
     el("sources").addEventListener("change", (event) => {
       const box = event.target;
       if (box.matches("input[data-group]")) {
@@ -161,8 +189,56 @@ window.DatasetCollections = (() => {
       <span><strong>${esc(source.label || source.id)}${Disturbances.badge(source.disturbance_windows)}</strong>
         <small>${esc(metadata.join(" · "))}</small>
         ${profiles.length ? `<small>${esc(profiles.join(" · "))}</small>` : ""}
+        ${source.gracefo ? GracefoData.markup(source.gracefo) : ""}
       </span><span class="dc-windows">시간창 ${fmt(source.window_count)}개
         ${source.window_s != null ? `<small>창당 ${esc(durationText(source.window_s))}</small>` : ""}</span></label>`;
+  }
+
+  function resetReplay() {
+    const source = sources.find(s => s.id === el("replay-source").value);
+    el("replay-form").reset();
+    el("replay-form").hidden = true;
+    el("replay-open").disabled = !source;
+    el("replay-profile").innerHTML = '<option value="">프로파일 선택</option>' + (source?.replay_profiles || [])
+      .map(p => `<option value="${esc(p.name)}">${esc(p.label)}</option>`).join("");
+    replayRequest = null;
+    syncReplay();
+  }
+
+  function syncReplay() {
+    const source = sources.find(s => s.id === el("replay-source").value);
+    const profile = source?.replay_profiles?.find(p => p.name === el("replay-profile").value);
+    const off = profile?.requires_temperature_off;
+    el("replay-off-field").hidden = !off;
+    el("replay-no-terms").hidden = !profile || off;
+    let reason = "";
+    if (!profile) reason = "센서 프로파일을 선택하세요.";
+    else if (!el("replay-seed").validity.valid || !Number.isSafeInteger(el("replay-seed").valueAsNumber)
+        || !el("replay-count").validity.valid || !Number.isSafeInteger(el("replay-count").valueAsNumber))
+      reason = "시드는 0 이상의 정수, 실현 수는 1 이상의 정수로 입력하세요.";
+    else if (off && !el("replay-off").checked) reason = "이 프로파일은 온도·태양전지·히터 항 끔을 선택하세요.";
+    el("replay-submit").disabled = submittingReplay || !!reason;
+    el("replay-status").textContent = el("replay-form").hidden ? "" : reason;
+  }
+
+  async function submitReplay(event) {
+    event.preventDefault();
+    if (el("replay-submit").disabled) return;
+    replayRequest ||= crypto.randomUUID().replaceAll("-", "");
+    const payload = {request_id: replayRequest, source_id: el("replay-source").value, profile: el("replay-profile").value,
+      seed: el("replay-seed").valueAsNumber, realizations: el("replay-count").valueAsNumber,
+      no_temperature_terms: !el("replay-off-field").hidden && el("replay-off").checked};
+    submittingReplay = true;
+    syncReplay();
+    try {
+      const record = await post("/api/batches/gracefo-replay", payload);
+      window.location.hash = BatchRecords.managementLink(record.id);
+    } catch (error) {
+      el("replay-status").textContent = error.message;
+    } finally {
+      submittingReplay = false;
+      el("replay-submit").disabled = false;
+    }
   }
 
   function renderSources() {
@@ -372,6 +448,7 @@ window.DatasetCollections = (() => {
     ++detailRequest;
     invalidate();
     sources = [];
+    el("replay-card").hidden = true;
     el("source-tools").hidden = true;
     el("sources").textContent = "원본 실행을 불러오는 중…";
     el("versions-field").hidden = true;
@@ -405,6 +482,11 @@ window.DatasetCollections = (() => {
     groups.clear();
     if (sourceResult.status === "fulfilled") {
       sources = sourceResult.value.sources;
+      const measured = sources.filter(s => s.replay_profiles?.length);
+      el("replay-source").innerHTML = '<option value="">실측 묶음 선택</option>' + measured.map(s =>
+        `<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("");
+      el("replay-card").hidden = !measured.length;
+      resetReplay();
       for (const source of sources) {
         if (!source.batch_id) continue;
         if (!groups.has(source.batch_id)) groups.set(source.batch_id, []);

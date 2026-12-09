@@ -49,6 +49,9 @@ def group_form(page, origin):
     expect(page.locator("#ft-start-note")).to_contain_text("공칭 자세가 없어")
     box = page.locator("#ft-form [data-initial-fields]")
     expect(box.locator("[data-gracefo-hint]").first).to_be_hidden()
+    scales = page.locator("#ft-form [data-scales]")
+    assert scales.locator("input").evaluate_all("a => a.map(f => f.valueAsNumber)") == [1, 2, 5, 2]
+    expect(scales.locator("[data-scale-hint]").first).to_be_hidden()
     page.locator("#ft-source").select_option("dataset:" + PENDING)
     expect(nominal).to_be_enabled()
     nominal.check()
@@ -66,12 +69,19 @@ def group_form(page, origin):
     expect(box.locator("[data-state-usage]")).to_contain_text("이 모델에는 쓰이지 않음")
     expect(box.locator("[data-reference-start]")).to_contain_text("참고 행")
     fill_state(box)
+    expect(submit).to_be_disabled()
+    expect(scales.locator("[data-scale-hint]").first).to_be_visible()
+    expect(scales.locator("[data-scale-hint]").last).to_contain_text("0.2°")
+    assert scales.locator("input").evaluate_all("a => a.every(f => f.value === '')")
+    for index, value in enumerate([.0002, .0003, .0004, .2]):
+        scales.locator("input").nth(index).fill(str(value))
     expect(submit).to_be_enabled()
     with page.expect_response(lambda r: urlsplit(r.url).path == "/api/stage9/groups/expand") as got:
         submit.click()
     response = got.value
     assert response.ok, response.text()
     payload = response.request.post_data_json
+    assert payload["gyro_cnn_scale_deg_s"] == [.0002, .0003, .0004] and payload["attitude_scale_deg"] == .2
     assert payload["start"] == "reference_first" and payload["initial_state"] == STATE
     dialog = page.get_by_role("dialog", name="학습 요청 확인")
     expect(dialog).to_contain_text("Qb")
@@ -80,6 +90,40 @@ def group_form(page, origin):
         dialog.get_by_role("button", name="학습 시작").click()
     assert posted.value.ok, posted.value.text()
     assert posted.value.request.post_data_json["initial_state"] == STATE
+
+
+def single_training_form(page, origin):
+    from playwright.sync_api import expect
+
+    page.goto(f"{origin}/#filter/{V1}")
+    page.locator("#fw-tab-training").click()
+    form = page.locator("#fw-training form")
+    source = form.locator('[name="source"]')
+    source.select_option("dataset:" + V1)
+    scales = form.locator("[data-scales]")
+    expect(scales.locator("input").first).to_have_value("1")
+    source.select_option("dataset:" + V2)
+    expect(scales.locator("[data-scale-hint]").first).to_be_visible()
+    expect(scales.locator("input").first).to_have_value("")
+    form.locator('[name="mode"]').select_option("sensor")
+    form.locator('[name="start"]').select_option("raw60")
+    submit = form.locator('[type="submit"]')
+    expect(submit).to_be_disabled()
+    expect(scales.locator("[data-gain-unused]")).to_be_visible()
+    for index, value in enumerate([.0002, .0003, .0004, .2]):
+        scales.locator("input").nth(index).fill(str(value))
+    form.locator('[name="gyro_dt_input"]').check()
+    expect(submit).to_be_enabled()
+    submit.click()
+    dialog = page.get_by_role("dialog", name="학습 요청 확인")
+    with page.expect_response(lambda r: urlsplit(r.url).path == "/api/stage9/jobs"
+                              and r.request.method == "POST") as got:
+        dialog.get_by_role("button", name="학습 시작").click()
+    response = got.value
+    assert response.ok, response.text()
+    payload = response.request.post_data_json
+    assert payload["gyro_cnn_scale_deg_s"] == [.0002, .0003, .0004] and payload["attitude_scale_deg"] == .2
+    assert payload["gyro_dt_input"] == "normalized"
 
 
 def workbench_form(page, origin):
@@ -125,7 +169,7 @@ def drive(port):
 
     origin = f"http://localhost:{port}"
     with sync_playwright() as driver, driver.chromium.launch() as browser:
-        for test in (group_form, workbench_form):
+        for test in (group_form, single_training_form, workbench_form):
             page = browser.new_page(locale="ko-KR")
             page.set_default_timeout(12000)
             errors = []

@@ -117,6 +117,21 @@ def describe_recorded_condition(condition, uses_covariance):
     return condition
 
 
+def condition_scale_description(condition):
+    from srcs.training.options import scale_description
+
+    config = condition.get("config", {})
+    run = condition.get("stage9", {})
+    options = {**run.get("options", {}), **config}
+    if run:
+        cnn = (run.get("kind") == "sensor" or run.get("sensor_nn")) and options.get("gyro_nn") != "affine"
+        gain = run.get("kind") == "split"
+    else:
+        cnn = config.get("gyro_model", "none") != "none" or config.get("method") == "sensor_nn_mekf"
+        gain = config.get("baseline") == "split_kalmannet"
+    return scale_description(options, uses_cnn=bool(cnn), uses_gain=gain)
+
+
 def matrix_response(options, *, training_group=None, rule_plans=None):
     """선택한 센서 입력에서 비교할 학습 체크포인트와 초기화 조합을 덧붙인다."""
     conditions = build_matrix(options)
@@ -130,12 +145,14 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
         return {"conditions": conditions}
     reasons = {}
     pending = False
+    comparison_sigmas = {} if options.get("source_sigmas") == "true" else {
+        "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
     for run in runs:
         start_digest = run.get("start_gate_sha256")
         run = {key: value for key, value in run.items() if key != "start_gate_sha256"}
         config = {"stage9_run": run["id"], "stage9_sha256": run["checkpoint_sha256"],
                   "gyro_profile": options["gyro_profile"], "mag_profile": options["mag_profile"],
-                  "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
+                  **comparison_sigmas}
         trained = run.get("options", {})
         start = trained.get("start", "raw60")
         for initial in ("direct", "raw60", "calibrated60"):
@@ -180,7 +197,8 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
             **({"rule_gate_pending": True} if pending else {}),
             **({"rule_gate_reasons": reasons} if reasons else {}),
             "stage9_warnings": warnings,
-            "comparison_sigmas": {"gyro_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_uT": DEFAULT_MAG_SIGMA_UT}}
+            "comparison_sigmas": {"gyro_rad_s": DEFAULT_GYRO_SIGMA_RAD_S,
+                                  "mag_uT": DEFAULT_MAG_SIGMA_UT} if comparison_sigmas else None}
 
 
 def _rms(errors):
@@ -206,7 +224,15 @@ def evaluate_window(window_dir, manifest, config, common_start_s, *, prepared=No
               for k, x in series.items())
     if not all(np.isfinite(x).all() for x in values):
         raise ValueError("창의 자세 추정 또는 오차에 유한하지 않은 값이 있습니다.")
-    if manifest.get("schema") != "bee-profile-data-v2" and not np.allclose(times, np.arange(1, len(times) + 1), rtol=0, atol=1e-8):
+    if manifest.get("schema") == "bee-profile-data-v2":
+        if prepared is not None:
+            reference_times = prepared.inputs(window_dir, config)["mag_t_s"]
+        else:
+            with np.load(window_dir / "field_reference.npz", allow_pickle=False) as field:
+                reference_times = field["time_s"]
+        if not np.array_equal(times, reference_times):
+            raise ValueError("기준장과 자세 추정의 자력계 관측 시각이 일치하지 않습니다.")
+    elif not np.allclose(times, np.arange(1, len(times) + 1), rtol=0, atol=1e-8):
         raise ValueError("참값과 자세 추정의 1 Hz 시간축이 일치하지 않습니다.")
     # 시작 규칙의 길이는 창 안의 자력계 표본 수다.
     seconds = np.arange(1, len(times) + 1)

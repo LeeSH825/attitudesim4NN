@@ -17,7 +17,7 @@ from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import (
-    RECORDED_STARTS, START_LABELS, FEATURE_FIELDS, FIELDS, GYRO_MODES, GyroTimeInputNeedsCNN, MAG_DISTURBANCE_LOSSES, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
+    RECORDED_STARTS, SCALE_FIELDS, START_LABELS, scale_values, FEATURE_FIELDS, FIELDS, GYRO_MODES, GyroTimeInputNeedsCNN, MAG_DISTURBANCE_LOSSES, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
     nondefault_options, option_fields, resolve_options, validate_feature_options, validate_start_control,
 )
 
@@ -159,6 +159,7 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
     if "filter_variants" in payload:
         raise ValueError("단일 학습의 필터 옵션은 요청에 직접 지정하세요.")
     options = _web_options(option_fields(payload, keep_start=True), features=features, mode=mode)
+    scale_values(options, required=bool(source.get("gracefo") or source.get("gracefo_measured")))
     require_recorded_start(options.get("start"), source.get("recorded_starts", ()))
     gate = web_mag_gate(payload, frozen=mode == "frozen", sigmoid=options.get("injection") == "gain_sigmoid")
     if gate.get("mag_gate_training") in ("frozen", "finetune") or options.get("start") == "trusted60":
@@ -196,6 +197,9 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
             requested = resolve_options(options)
             if any(requested.get(k) != sensor_options.get(k) for k in ("gyro_nn", "mag_nn", "gyro_dt_input")):
                 raise ValueError("사전학습 센서와 요청의 자이로·자력계 보정 옵션이 다릅니다.")
+            if (requested.get("gyro_nn") != "affine" and
+                    scale_values(requested)["gyro_cnn_scale_deg_s"] != scale_values(sensor_options)["gyro_cnn_scale_deg_s"]):
+                raise ValueError("사전학습 센서와 요청의 자이로 CNN 출력 크기가 다릅니다.")
             if metadata.get("gyro_nominal_hz", 10) != source.get("gyro_nominal_hz", 10):
                 raise ValueError("사전학습 센서와 선택한 자료의 공칭 자이로 주파수가 다릅니다.")
             if source["kind"] == "dataset":
@@ -223,13 +227,14 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
 
 
 def _recorded_source(source):
-    return {k: v for k, v in source.items() if k not in ("recorded_starts", "gracefo_measured")}
+    return {k: v for k, v in source.items() if k not in ("recorded_starts", "gracefo_measured", "gracefo")}
 
 
 def _job(params, source, key=None):
     key = key or uuid4().hex
     return dict(id=key, name=params["name"], run_id=f"web_stage9/{key}", status="queued", request=params,
-                source=_recorded_source(source), created_at=datetime.now(timezone.utc).isoformat())
+                source=_recorded_source(source), created_at=datetime.now(timezone.utc).isoformat(),
+                **({"gracefo": source["gracefo"]} if source.get("gracefo") else {}))
 
 
 def _group_methods(payload):
@@ -245,7 +250,7 @@ def _group_methods(payload):
 
 
 def _option_lists(payload):
-    return {key for key in SENSOR_FIELDS if isinstance(payload.get(key), list)}
+    return {key for key in SENSOR_FIELDS if key not in SCALE_FIELDS and isinstance(payload.get(key), list)}
 
 
 def _group_gate(payload, methods, variants):
@@ -400,7 +405,7 @@ def _group_plan(payload, source):
         shared_sensor = tag == "c2" and any(m != "c3" for m in methods)
         if tag not in methods and not shared_sensor:
             continue
-        applied = {k: v for k, v in options.items() if mode != "raw" or k == "seed"}
+        applied = {k: v for k, v in options.items() if mode != "raw" or k in ("seed", *SCALE_FIELDS)}
         if mode != "joint":
             applied.pop("mag_disturbance_loss", None)
         if options.get("start") in RECORDED_STARTS:

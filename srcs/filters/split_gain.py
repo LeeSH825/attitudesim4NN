@@ -104,7 +104,8 @@ class SplitGainNet(nn.Module):
         self.double()
         double_cpu = {"dtype": torch.float64, "device": "cpu"}
         self.register_buffer("mag_scale", torch.tensor(float(mag_scale_uT), **double_cpu))
-        self.register_buffer("D", torch.full((3,), ATTITUDE_SCALE_RAD, **double_cpu))
+        attitude_scale = math.radians(options["attitude_scale_deg"]) if "attitude_scale_deg" in options else ATTITUDE_SCALE_RAD
+        self.register_buffer("D", torch.full((3,), attitude_scale, **double_cpu))
         self.register_buffer("gmean", torch.zeros(ng, **double_cpu))
         self.register_buffer("gscale", torch.ones(ng, **double_cpu))
         self.register_buffer("mmean", torch.zeros(nm, **double_cpu))
@@ -245,6 +246,8 @@ def build_gain(norm, context=False, *, initial_gain_scale=None, seed=11, options
                           "새 이득망의 초기값은 initial_gain_scale로 지정할 수 있습니다.", stacklevel=2)
             initial_gain_scale = 1.0
     options = {"gyro_nn": norm.get("gyro_nn", "legacy"), **(options or {})}
+    if "attitude_scale_deg" in norm:
+        options.setdefault("attitude_scale_deg", norm["attitude_scale_deg"])
     return SplitKalmanNet(norm["fieldscale"], context=context, initial_gain_scale=initial_gain_scale,
                           seed=seed, options=options, mag_gate=mag_gate, mag_gate_training=mag_gate_training)
 

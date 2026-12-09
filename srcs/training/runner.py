@@ -17,8 +17,8 @@ from .artifacts import (code_sha256, load_checkpoint, log_record, restore_log,
                         save_checkpoint, start_run, write_json)
 from .data import acquisition_for_start, fit_norm, make_batch, start_offset, with_dt_input
 from .gain import SEGMENT_SECONDS, mag_gate_scales, make_optimizers, train_round, training_schedule, trusted_round, validate
-from .options import (RECORDED_STARTS, WEB_RECORDED, GyroTimeInputNeedsCNN, checkpoint_features, checkpoint_options, config_options,
-                      initial_state_record, nondefault_options,
+from .options import (RECORDED_STARTS, SCALE_FIELDS, WEB_RECORDED, GyroTimeInputNeedsCNN, checkpoint_features, checkpoint_options, config_options,
+                      initial_state_record, nondefault_options, recorded_scales, scale_usage, scale_values,
                       resolve_mag_gate, validate_checkpoint_timing, validate_feature_options, validate_mag_gate)
 from .sensors import ATTITUDE_LOSS_SCALE, loss_scales, pretrain_sensor, refit_context
 
@@ -61,7 +61,7 @@ def _runtime(ds):
                                  ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")})
 
 
-def _config(ds, threads, batch, options, *, features, record_web_options, sensor_only=False):
+def _config(ds, threads, batch, options, *, features, record_web_options, sensor_only=False, sensor_nn=True):
     if type(batch) is not int or batch < 1:
         raise ValueError("배치는 양의 정수여야 합니다.")
     if not len(ds.ids("TRAIN")) or not len(ds.validation_ids):
@@ -79,6 +79,9 @@ def _config(ds, threads, batch, options, *, features, record_web_options, sensor
                 or len(ds.validation_ids) % batch == 1):
             raise ValueError("batch_roll에는 모든 학습·검증 묶음마다 두 개 이상의 창이 필요합니다.")
     config.update(nondefault_options(options, features=features, keep=WEB_RECORDED if record_web_options else ()))
+    if recorded_scales(options, required=getattr(ds, "requires_filter_scales", False)):
+        config["scale_usage"] = scale_usage(uses_cnn=sensor_nn and options["gyro_nn"] != "affine",
+                                            uses_gain=not sensor_only, fields=options)
     if options["start"] in RECORDED_STARTS:
         ds.check_start_attitudes(options["start"])
         config.update(initial_state_record(options["start"], options["initial_state"], uses_covariance=sensor_only))
@@ -138,7 +141,8 @@ def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=12
     config.update(_pretrain_config(ds, "inline", pretrain_updates, batch, threads))
     out = start_run(out_dir, config)
     ds = with_dt_input(ds, options.get("gyro_dt_input"))
-    norm = fit_norm(ds, gyro_nn=options["gyro_nn"], gyro_dt_input=options.get("gyro_dt_input"))
+    norm = fit_norm(ds, gyro_nn=options["gyro_nn"], gyro_dt_input=options.get("gyro_dt_input"),
+                    filter_scales=options)
     _prepare_sensor(ds, norm, out, config, on_pretrain_record)
     return out / "pretrain_selected.pt"
 
@@ -178,7 +182,7 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     if pretrained_sha256 is not None and pretrained is None:
         raise ValueError("SHA-256을 확인할 사전학습 가중치가 필요합니다.")
     _setup(threads, seed=options["seed"])
-    config = _config(ds, threads, batch, options, features=features, record_web_options=record_web_options)
+    config = _config(ds, threads, batch, options, features=features, record_web_options=record_web_options, sensor_nn=sensor_nn)
     ds = with_dt_input(ds, options.get("gyro_dt_input"))
     if mag_gate_file is not None:
         gate_module, gate_source = read_mag_gate(mag_gate_file, gate["mag_gate"], mag_gate_sha256)
@@ -232,7 +236,14 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         if pretrain_updates is not None and pretrain_updates != config["pretrain_updates"]:
             warnings.warn(f"저장된 센서를 사용합니다. 사전학습은 체크포인트의 {config['pretrain_updates']}회이며 "
                           f"요청한 {pretrain_updates}회로 다시 실행하지 않습니다.", stacklevel=2)
-        norm = saved["norm"]
+        scales = scale_values(config)
+        previous = scale_values(saved["norm"])
+        if options["gyro_nn"] != "affine" and previous["gyro_cnn_scale_deg_s"] != scales["gyro_cnn_scale_deg_s"]:
+            raise ValueError("사전학습 센서와 요청의 자이로 CNN 출력 크기가 다릅니다.")
+        norm = {key: value for key, value in saved["norm"].items() if key not in SCALE_FIELDS}
+        norm.update(recorded_scales(options))
+        if previous["attitude_scale_deg"] != scales["attitude_scale_deg"]:
+            norm["alpha"] = fit_norm(ds, filter_scales=options)["alpha"]
         sensor = build_sensor(norm)
         sensor.load_state_dict(saved["sensor"])
         out = start_run(out_dir, config)
@@ -245,7 +256,8 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
             if pretrain_updates:
                 warnings.warn("원시 센서 입력을 사용하므로 요청한 사전학습 횟수는 적용되지 않습니다.", stacklevel=2)
         out = start_run(out_dir, config)
-        norm = fit_norm(ds, gyro_nn=options["gyro_nn"], gyro_dt_input=options.get("gyro_dt_input"))
+        norm = fit_norm(ds, gyro_nn=options["gyro_nn"], gyro_dt_input=options.get("gyro_dt_input"),
+                        filter_scales=options)
         sensor = _prepare_sensor(ds, norm, out, config, on_pretrain_record) if sensor_nn else None
     shared = (trusted and gate is not None and gate["mag_gate"] == "log_linear"
               and gate["mag_gate_training"] in ("frozen", "finetune"))

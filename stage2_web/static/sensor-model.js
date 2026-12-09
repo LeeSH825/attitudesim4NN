@@ -202,6 +202,19 @@ function channelProfileNames(channels) {
   return [...new Set(sensorChannelChoices(channels).map(([, choice]) => choice?.profile))];
 }
 
+function gracefoProfileTables(profiles) {
+  function matrix(title, columns, values) {
+    return `<table><caption>${title}</caption><thead><tr><th>출력축</th>${columns.map(c =>
+      `<th scope="col">${c}</th>`).join("")}</tr></thead><tbody>` + values.map((row, i) =>
+      `<tr><th scope="row">${"xyz"[i]}</th>${row.map(v => `<td>${esc(String(v))}</td>`).join("")}</tr>`).join("") + "</tbody></table>";
+  }
+  return Object.entries(profiles || {}).map(([name, {mag}]) =>
+    `<details class="run-settings gracefo-profile"><summary>${esc(name)}</summary>` +
+    matrix("자력계 전체 응답 행렬 (무차원)", ["x", "y", "z"], mag.matrix_A) +
+    matrix("기록된 토커 전류 계수 (µT/mA)", ["1A", "2A", "3A", "1B", "2B", "3B"], mag.torquer_C_uT_per_mA) +
+    "</details>").join("");
+}
+
 function sensorModelEditor(model) {
   if (!model) return hint("센서 모델 계수를 편집하려면 웹 서버를 다시 시작하고 새로고침하세요.");
   const native = model.schema === "bee1012-sensor-model-v1";

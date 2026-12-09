@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from checks import compare_options_eval as evaluation
+from checks.stage0_runtime import BASE_COPIES
 from checks.compare_options_fixture import PROFILE, make_dataset
 from checks.compare_options_report import _condition, make_report
 from checks.test_split_context_training import _activate_model
@@ -228,10 +229,10 @@ class StartTrajectoryTest(unittest.TestCase):
 
     @torch.no_grad()
     def test_mag_check_raw60_bitwise_against_9ac2fff(self):
-        base = TMP / "base-9ac2fff"
+        base = BASE_COPIES / "base-9ac2fff"
         if not (base / "srcs/training/sensors.py").is_file():
             self.skipTest("9ac2fff 기준 사본이 필요합니다.")
-        with patch.object(sys, "path", [str(TMP), *sys.path]), patch.object(sys, "dont_write_bytecode", True):
+        with patch.object(sys, "path", [str(base.parent), *sys.path]), patch.object(sys, "dont_write_bytecode", True):
             reference = import_module(f"{base.name}.srcs.training.sensors")
         norm = fit_norm(self.ds)
         for normalization in ("legacy", "spread"):

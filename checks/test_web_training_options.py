@@ -17,6 +17,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from checks.stage0_runtime import BASE_COPIES
 from srcs.training.options import config_options, option_fields
 from stage2_web.cluster.errors import ClusterError
 from stage2_web.cluster.jobs import validate_spec
@@ -26,9 +27,9 @@ from stage2_web.stage9_jobs import TrainingJobs, _group_plan, _settings, expand_
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = ROOT / ".tmp" / "base-6f1b968"
-FEATURE_BASE = ROOT / ".tmp" / "base-0373150"
-INJECTION_BASE = ROOT / ".tmp" / "base-ee8906c"
+BASE = BASE_COPIES / "base-6f1b968"
+FEATURE_BASE = BASE_COPIES / "base-0373150"
+INJECTION_BASE = BASE_COPIES / "base-ee8906c"
 SOURCE = dict(kind="dataset", id="sample", label="자료", profiles=["profile"], window_s=80,
               train_windows=8, validation_windows=2, manifest_sha256="a" * 64, split_sha256="b" * 64)
 GROUP = dict(name="조건", source_kind="dataset", source_id="sample", profile="profile",
@@ -190,9 +191,9 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
     def test_injection_defaults_against_feature_base(self):
         self._assert_default_requests_match(INJECTION_BASE, {"injection": "film"})
 
-    @unittest.skipUnless((ROOT / ".tmp/base-1208bac/stage2_web/stage9_jobs.py").is_file(), "기준 사본이 필요합니다.")
+    @unittest.skipUnless((BASE_COPIES / "base-1208bac/stage2_web/stage9_jobs.py").is_file(), "기준 사본이 필요합니다.")
     def test_gate_omission_and_none_match_base(self):
-        base = ROOT / ".tmp/base-1208bac"
+        base = BASE_COPIES / "base-1208bac"
         script = """import json,sys
 from types import SimpleNamespace
 from unittest.mock import patch

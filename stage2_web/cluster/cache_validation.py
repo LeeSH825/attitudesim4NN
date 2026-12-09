@@ -306,11 +306,12 @@ def collection_document(root, expected_id=None):
 
 def evaluation_source(config):
     data, source = config.get("dataset"), config.get("training_source")
-    from srcs.training.options import RECORDED_STARTS
+    from srcs.training.options import RECORDED_STARTS, SCALE_FIELDS
 
     expected = dict(fingerprint=source.get("fingerprint") if isinstance(source, dict) else None,
                     manifest_sha256=data.get("manifest_sha256") if isinstance(data, dict) else None,
                     split_sha256=data.get("split_sha256") if isinstance(data, dict) else None)
+    expected.update({key: config[key] for key in SCALE_FIELDS if key in config})
     if config.get("start") in RECORDED_STARTS:
         expected.update(start=config["start"], initial_state=config["initial_state"],
                         mode="split" if "sensor_nn" in config else "sensor")

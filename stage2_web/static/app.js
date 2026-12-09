@@ -221,7 +221,8 @@ function sensorControls(settings) {
   const manage = '<button type="button" id="manage-sensors" class="mini-button" aria-haspopup="dialog" aria-controls="sensor-list-dialog">센서 추가·제거</button>';
   return section("센서 설정", "signal",
     '<div class="sensor-cards" id="stage3-profiles"></div><p id="stage3-no-sensors" class="hint" hidden>선택한 센서가 없어 참값까지만 생성합니다.</p>' +
-    generationHint + rateHint + sensorModelEditor(catalog.stage3_sensor_model), manage) +
+    generationHint + rateHint + sensorModelEditor(catalog.stage3_sensor_model) +
+    gracefoProfileTables(catalog.gracefo_sensor_profiles), manage) +
     section("센서 데이터셋 설정", "layers",
       grid(number("stage3-window", "창 길이 (s)", settings.window_s, 1, 1) +
         number("stage3-seed", "난수 시드", settings.seed, 0, 1) +

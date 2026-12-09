@@ -8,7 +8,7 @@ import re
 from tempfile import NamedTemporaryFile
 
 from srcs.configs.paths import layout_for, storage_layout
-from srcs.training.options import WEB_RECORDED
+from srcs.training.options import SCALE_FIELDS, WEB_RECORDED
 
 from .artifacts import (SCHEMAS, ChangedDuringScan, UnsupportedPath, asset_manifest, provenance_bytes, read_provenance, validate_model_id, validate_path)
 from . import disturbance_files
@@ -155,7 +155,7 @@ def _arrays(row, disturbed=False):
 
 
 def _dataset(ctx, key):
-    from ..filter_data import recorded_sensor_profiles, recorded_start_metadata
+    from ..filter_data import gracefo_metadata, recorded_sensor_profiles, recorded_start_metadata
     from ..stage9_sources import gate_class_summary, observation_count
     from srcs.datasets.collection_split import fingerprint
 
@@ -276,6 +276,7 @@ def _dataset(ctx, key):
     item.update(summary=info, source_verification=verification, legacy_format=bool(unverified),
                 unverified_files=unverified, restrictions=read_provenance(prov)["restrictions"])
     info.update(recorded_start_metadata([doc]))
+    info.update(gracefo_metadata([doc]))
     channels = recorded_sensor_profiles(doc)
     width = doc.get("window_s")
     if "gyro_nominal_hz" in doc and (lock.get("train") or lock.get("valid")):
@@ -337,7 +338,7 @@ def _collection(ctx, key):
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
     from ..stage9_sources import _profiles, common_profile_sigmas, gate_class_summary, observation_count
-    from ..filter_data import recorded_start_metadata
+    from ..filter_data import gracefo_metadata, recorded_start_metadata
 
     _observe(layout_for(ctx.store).collections / key / "manifest.json")
     doc = get_collection(ctx.store, key)
@@ -414,6 +415,7 @@ def _collection(ctx, key):
                                validation_windows=min(VALIDATION_SELECTION_LIMIT, counts["VALID"]),
                                profiles=sorted(profiles or {}))
         item["summary"].update(recorded_start_metadata(start_manifests))
+        item["summary"].update(gracefo_metadata(start_manifests))
         if len(frequencies) == 1 and frequencies != {10}:
             item["summary"]["gyro_nominal_hz"] = next(iter(frequencies))
         item["usable_for_training"] = bool(all(counts.values()) and len(widths) == len(durations) == len(frequencies) == 1 and profiles
@@ -518,7 +520,9 @@ def _history(ctx, key, job):
                 selected_round=result.get("best_round"), input=_input(ctx, source), metrics=metrics or None,
                 error=_public_error(job.get("error")), methods=job.get("methods"))
     options = params or job.get("options", {})
-    data.update({k: options[k] for k in (*WEB_RECORDED, "initial_state") if k in options})
+    data.update({k: options[k] for k in (*WEB_RECORDED, *SCALE_FIELDS, "initial_state") if k in options})
+    if "scale_usage" in result and any(key in options for key in SCALE_FIELDS):
+        data["scale_usage"] = result["scale_usage"]
     if "mode" in params:
         data.update(sensor_nn=params["mode"] != "raw", joint=params["mode"] == "joint")
     if "train_windows" in source or "validation_windows" in source:
@@ -609,7 +613,7 @@ def _model(ctx, identifier, directory, item):
         if value is not None:
             history[key] = value
     # A legacy Stage9Run supplies some defaults for inference. Publish only configuration evidence.
-    for key in ("features", "sensor_nn", "joint", *WEB_RECORDED, "initial_state"):
+    for key in ("features", "sensor_nn", "joint", *WEB_RECORDED, *SCALE_FIELDS, "scale_usage", "initial_state"):
         if key in cfg:
             history[key] = cfg[key]
     source = record.get("training_source") or {}
@@ -675,6 +679,8 @@ def _training_job(ctx, job):
     if status == "done":
         directory = ctx.training.output / key
         _model(ctx, f"web_stage9/{key}", directory, item)
+        if job.get("gracefo") and item.get("summary"):
+            item["summary"]["gracefo"] = job["gracefo"]
         curve = _item("training_curve", key, item["display_name"], status)
         path = ctx.exports / "training_curve" / key / "curve.json"
         data = curve_bytes(directory, item["history"], _exists)

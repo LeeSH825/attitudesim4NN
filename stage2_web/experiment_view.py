@@ -9,6 +9,7 @@ import numpy as np
 
 from srcs.attitude.quaternion import qnormalize
 from srcs.datasets.windows import profile_filename
+from srcs.sensors.timing import stored_window_timing, window_timing
 from srcs.training.options import FIELDS, MAG_GATE_FIELDS, options_for_record, resolve_options
 from .attitude_preview import attitude_rpy_deg
 from .collections import get_collection, verified_input_file, verify_member
@@ -62,7 +63,14 @@ def window_truth(store, experiment, dataset_id, window_id, *, full=False):
             truth = saved["q_true_wxyz"]
         if len(truth) != row["end_s"] - row["start_s"] + 1:
             raise ValueError("저장된 참 자세의 길이가 선택한 시간창과 다릅니다.")
-        return {**attitude_curves({"time_s": np.arange(len(truth)), "q_true_wxyz": truth}, full=full),
+        times = np.arange(len(truth))
+        if manifest.get("schema") == "bee-profile-data-v2":
+            field_path = verified_input_file(path.with_name("field_reference.npz"), row["field_sha256"])
+            with np.load(field_path, allow_pickle=False) as field:
+                times = np.r_[0., field["time_s"]]
+            if not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
+                raise ValueError("기준 자세의 자력계 관측 시각을 확인하세요.")
+        return {**attitude_curves({"time_s": times, "q_true_wxyz": truth}, full=full),
                 "dataset_id": dataset_id, "window_id": window_id, "scenario_id": member["scenario_id"],
                 "truth_sha256": row["truth_sha256"], "epoch_utc": member["epoch_utc"], "start_s": row["start_s"]}
 
@@ -105,7 +113,7 @@ def mag_estimate_curves(series):
 
 
 @contextmanager
-def _window_sensor_data(store, experiment, dataset_id, window_id, kind):
+def _window_sensor_data(store, experiment, dataset_id, window_id, kind, *, with_timing=False):
     collection = get_collection(store, experiment["collection_id"])
     profile = experiment[kind + "_profile"]
     raw_key, true_key = (("gyro_raw_rad_s", "gyro_true_rad_s") if kind == "gyro" else
@@ -115,35 +123,50 @@ def _window_sensor_data(store, experiment, dataset_id, window_id, kind):
         row = next(r for r in manifest["records"] if r["id"] == window_id)
         folder = root / "windows" / f"{window_id:04d}"
         path = verified_input_file(folder / profile_filename(profile), row["profiles"][profile]["sha256"])
+        width = row["end_s"] - row["start_s"]
+        timing = None
         with np.load(path, allow_pickle=False) as sensor:
             raw = sensor[raw_key]
-            times = sensor[kind + "_t_s"] - row["start_s"]
+            if manifest.get("schema") == "bee-profile-data-v2":
+                field_path = verified_input_file(folder / "field_reference.npz", row["field_sha256"])
+                clocks = {k: sensor[k] for k in ("gyro_start_s", "gyro_t_s", "gyro_arrival_s", "mag_t_s")}
+                with np.load(field_path, allow_pickle=False) as field:
+                    timing = stored_window_timing(clocks, field["time_s"], row["start_s"], width, manifest["gyro_nominal_hz"])
+                native_times = times = timing.end if kind == "gyro" else timing.mag
+            else:
+                times = sensor[kind + "_t_s"] - row["start_s"]
         path = verified_input_file(folder / "truth.npz", row["truth_sha256"])
         with np.load(path, allow_pickle=False) as saved:
             truth = saved[true_key]
             attitude = saved["q_true_wxyz"]
-        width = row["end_s"] - row["start_s"]
-        hz, remainder = divmod(len(times), width)
-        native_times = np.arange(1, len(times) + 1) / hz if hz else np.empty(0)
-        if (not hz or remainder or (kind == "mag" and hz != 1)
-                or raw.shape != (len(times), 3) or truth.shape != raw.shape
-                or not np.allclose(times, native_times, atol=1e-8, rtol=0)
+        if timing is None:
+            hz, remainder = divmod(len(times), width)
+            native_times = np.arange(1, len(times) + 1) / hz if hz else np.empty(0)
+            if (not hz or remainder or (kind == "mag" and hz != 1)
+                    or not np.allclose(times, native_times, atol=1e-8, rtol=0)):
+                raise ValueError("저장한 센서 측정값과 참값의 표본 또는 시각이 일치하지 않습니다.")
+            if with_timing and kind == "gyro":
+                timing = window_timing({"gyro_t_s": native_times, "mag_t_s": np.arange(1, width + 1)}, hz, width)
+        if (raw.shape != (len(times), 3) or truth.shape != raw.shape
                 or not np.isfinite(raw).all() or not np.isfinite(truth).all()):
             raise ValueError("저장한 센서 측정값과 참값의 표본 또는 시각이 일치하지 않습니다.")
-        if attitude.shape != (width + 1, 4):
+        if timing is not None and attitude.shape != (len(timing.mag) + 1, 4):
+            raise ValueError("각 자력계 관측 시각과 창 시작에 기준 자세가 필요합니다.")
+        if timing is None and attitude.shape != (width + 1, 4):
             raise ValueError("시간창의 정수 초마다 참 자세가 필요합니다.")
-        yield root, manifest, profile, native_times, raw, truth, attitude
+        result = (root, manifest, profile, native_times, raw, truth, attitude)
+        yield (*result, timing) if with_timing else result
 
 
 def window_gyro_reference(store, experiment, dataset_id, window_id):
     from .sensor_reference import gyro_bias_truth
 
-    with _window_sensor_data(store, experiment, dataset_id, window_id, "gyro") as data:
-        root, manifest, profile, native_times, raw, truth, attitude = data
+    with _window_sensor_data(store, experiment, dataset_id, window_id, "gyro", with_timing=True) as data:
+        root, manifest, profile, native_times, raw, truth, attitude, timing = data
         bias = gyro_bias_truth(root, manifest, profile, window_id, raw=raw, truth=truth)
         if bias is not None and (bias.shape != raw.shape or not np.isfinite(bias).all()):
             raise ValueError("자이로 바이어스 참값의 표본 수 또는 값이 올바르지 않습니다.")
-        body, rpy = _gyro_curves("gyro_time_s", native_times, np.arange(len(attitude)), attitude,
+        body, rpy = _gyro_curves("gyro_time_s", native_times, np.r_[0., timing.mag], attitude,
                                  gyro_raw_rad_s=raw, gyro_true_rad_s=truth, bias_true_rad_s=bias)
         return {**body, "rpy": rpy}
 
@@ -156,7 +179,7 @@ def window_mag_reference(store, experiment, dataset_id, window_id):
         bias = mag_bias_truth(root, manifest, profile, window_id, raw=raw, truth=truth)
         if bias is not None and (bias.shape != raw.shape or not np.isfinite(bias).all()):
             raise ValueError("자력계 바이어스 참값의 표본 수 또는 값이 올바르지 않습니다.")
-        body, inertial = magnetic_frames(np.arange(len(attitude)), attitude, "mag_time_s", times,
+        body, inertial = magnetic_frames(np.r_[0., times], attitude, "mag_time_s", times,
                                          mag_raw_uT=raw, mag_true_uT=truth, bias_true_uT=bias)
         return {**body, "inertial": inertial}
 

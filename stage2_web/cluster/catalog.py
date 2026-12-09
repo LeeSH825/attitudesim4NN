@@ -8,7 +8,7 @@ import re
 from urllib.parse import parse_qsl
 from uuid import UUID
 
-from srcs.training.options import FIELDS, RECORDED_STARTS, WEB_RECORDED, validate_initial_state
+from srcs.training.options import FIELDS, RECORDED_STARTS, SCALE_FIELDS, WEB_RECORDED, validate_initial_state
 
 from .artifacts import SCHEMAS
 from .errors import ClusterError
@@ -161,12 +161,18 @@ def _numbers(value):
 
 
 def _history(record, kind, local_id):
-    _keys(record, (), HISTORY_KEYS)
+    allowed = HISTORY_KEYS.union(SCALE_FIELDS, {"scale_usage"}) if kind == "training" else HISTORY_KEYS
+    _keys(record, (), allowed)
     _require(kind in ("training", "generation") and record.get("local_run_id", local_id) == local_id)
     for key in ("features", "sensor_nn", "joint", "stage3_published", "include_in_zip"):
         if record.get(key) is not None:
             _require(type(record[key]) is bool)
-    for key in WEB_RECORDED:
+    if "scale_usage" in record:
+        usage = record["scale_usage"]
+        present = set(SCALE_FIELDS).intersection(record)
+        _require(present and isinstance(usage, dict) and set(usage) == present
+                 and all(v in ("사용", "이 모델에는 쓰이지 않음") for v in usage.values()))
+    for key in (*WEB_RECORDED, *SCALE_FIELDS):
         if key in record:
             _require(kind == "training" and FIELDS[key][1](record[key]))
     if "initial_state" in record or record.get("start") in RECORDED_STARTS:
@@ -272,7 +278,10 @@ def _item(value):
     if value.get("summary") is not None:
         summary = value["summary"]
         if kind == "training":
-            _keys(summary, (), ("profile", "sha256", "input_asset_id"))
+            _keys(summary, (), ("profile", "sha256", "input_asset_id", "gracefo"))
+            if "gracefo" in summary:
+                _require(isinstance(summary["gracefo"], dict))
+                _public(summary["gracefo"])
             for key in ("sha256", "input_asset_id"):
                 if summary.get(key) is not None:
                     _hash(summary[key])
@@ -297,10 +306,13 @@ def _item(value):
                 _require(summary[key] is None or type(summary[key]) in (int, float) and summary[key] >= 0)
         else:
             _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
-                                "recorded_starts", "gracefo_measured", "window_s", "gyro_nominal_hz", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles", "mag_gate_no_clean_profiles"))
+                                "recorded_starts", "gracefo_measured", "gracefo", "window_s", "gyro_nominal_hz", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles", "mag_gate_no_clean_profiles"))
             for key in ("train_windows", "validation_windows"):
                 if key in summary:
                     _integer(summary[key])
+            if "gracefo" in summary:
+                _require(isinstance(summary["gracefo"], dict))
+                _public(summary["gracefo"])
             if "recorded_starts" in summary or "gracefo_measured" in summary:
                 _require(summary.get("recorded_starts") == list(RECORDED_STARTS) and type(summary.get("gracefo_measured")) is bool)
             if "gyro_nominal_hz" in summary:

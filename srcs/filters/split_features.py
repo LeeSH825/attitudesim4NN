@@ -7,7 +7,12 @@ import torch
 from .split_dynamics import body, qconj, qlog, qmul, skew
 
 
-ATTITUDE_SCALE_RAD = math.radians(2.0)
+if "." in __package__:
+    from ..training.options import LEGACY_ATTITUDE_SCALE_DEG
+else:
+    from training.options import LEGACY_ATTITUDE_SCALE_DEG
+
+ATTITUDE_SCALE_RAD = math.radians(LEGACY_ATTITUDE_SCALE_DEG)
 
 
 def split_features(

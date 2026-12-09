@@ -52,6 +52,8 @@ def _job_id(record, index, attempt=None):
 
 
 def _member_name(record, index):
+    if record["plan"].get("gracefo_replay"):
+        return f"{record['name']} · 실현 {index + 1}"
     scenario, replica = divmod(index, record["plan"]["replicas"])
     return f"{record['name']} · {scenario + 1:03d}-{replica + 1:02d}"
 
@@ -204,7 +206,7 @@ class BatchManager:
                    "name": _member_name(record, index), "status": status,
                    "error": state.get("error", _MISSING if key and not state else None),
                    "interrupted": state.get("interrupted", False),
-                   "sensor_seed": record["plan"]["sensor_seed"] + index}
+                   "sensor_seed": record["plan"]["sensor_seed"] + (0 if record["plan"].get("gracefo_replay") else index)}
 
     def _view(self, record, *, detail, page=0):
         summary = {k: record[k] for k in ("id", "name", "status", "error", "created_at", "collection_id")}
@@ -363,7 +365,11 @@ class BatchManager:
     def _cancel_queued_member(self, record):
         # A member still waiting in the run queue would otherwise start after the cancel.
         if record["active"] is not None:
-            self.store.cancel_queued(_job_id(record, record["active"]))
+            key = _job_id(record, record["active"])
+            if not self.store.cancel_queued(key) and record["plan"].get("gracefo_replay"):
+                with self.store.read_record(key) as member:
+                    if member["status"] == "running":
+                        (self.store.jobs / key / "cancel-replay").touch()
 
     def _repeat_request(self, batch_id, request_digest):
         existing = self.records.get(batch_id)
@@ -439,13 +445,13 @@ class BatchManager:
             raise ValueError("예상 결과 크기가 저장소의 남은 공간보다 큽니다. 실행 수 또는 길이를 줄여 주세요.")
         return directory, saved["plan"]
 
-    def create(self, payload, *, cluster=None, **catalog_paths):
+    def create(self, payload, *, cluster=None, replay=False, **catalog_paths):
         if not isinstance(payload, dict):
             raise ValueError("일괄 생성 설정이 필요합니다.")
         batch_id = payload.get("request_id", uuid4().hex)
         if not _identifier(batch_id):
             raise ValueError("요청 ID는 32자리 소문자 16진수여야 합니다.")
-        request_digest = _request_digest(payload)
+        request_digest = _request_digest({**payload, "kind": "gracefo_replay"}) if replay else _request_digest(payload)
         with self.lock:
             existing = self._repeat_request(batch_id, request_digest)
         if existing:
@@ -453,7 +459,7 @@ class BatchManager:
         self.folder.mkdir(exist_ok=True)
         with TemporaryDirectory(prefix=".planning-", dir=self.folder) as temp:
             directory = Path(temp) / batch_id
-            staged = self._staged(payload, request_digest, catalog_paths)
+            staged = None if replay else self._staged(payload, request_digest, catalog_paths)
             if staged:
                 try:
                     _rename(staged[0], directory)
@@ -465,7 +471,11 @@ class BatchManager:
                     plan = staged[1]
             if not staged:
                 directory.mkdir()
-                plan = build_batch_plan(self.store, payload, directory=directory, **catalog_paths)
+                if replay:
+                    from .gracefo_jobs import replay_plan
+                    plan = replay_plan(self.store, payload)
+                else:
+                    plan = build_batch_plan(self.store, payload, directory=directory, **catalog_paths)
             if not plan["name"]:
                 raise ValueError("저장할 데이터셋 묶음의 이름을 입력하세요.")
             if not plan["can_create"]:
@@ -541,14 +551,19 @@ class BatchManager:
         if shutil.disk_usage(self.folder).free < plan["estimated_bytes"] // plan["total_runs"]:
             raise ValueError("다음 실행을 저장할 공간이 부족합니다. 공간을 확보한 뒤 다시 시도하세요.")
         directory = self.folder / record["id"]
-        scenario, _ = divmod(index, plan["replicas"])
-        cfg = read_json(directory / f"scenario-{scenario}.json")
-        request = read_json(directory / "template.json")
-        if plan["upload_id"] and sha256_file(self.store.upload_path(plan["upload_id"])) != plan["external_sha256"]:
-            raise CollectionConflictError("등록한 외부 궤적 파일이 변경되었습니다.")
-        seed = plan["sensor_seed"] + index
-        request.update(epoch_utc_iso=cfg["epoch_utc_iso"])
-        cfg["stage3"]["seed"] = request["stage3"]["seed"] = seed
+        if plan.get("gracefo_replay"):
+            cfg = {**plan["configuration"], "gracefo_replay_source": plan["source_id"]}
+            request = {k: plan[k] for k in ("gracefo_replay", "source_id", "profile", "source_manifest_sha256", "no_temperature_terms")}
+            request.update(seed=plan["sensor_seed"], realization=index + 1)
+        else:
+            scenario, _ = divmod(index, plan["replicas"])
+            cfg = read_json(directory / f"scenario-{scenario}.json")
+            request = read_json(directory / "template.json")
+            if plan["upload_id"] and sha256_file(self.store.upload_path(plan["upload_id"])) != plan["external_sha256"]:
+                raise CollectionConflictError("등록한 외부 궤적 파일이 변경되었습니다.")
+            seed = plan["sensor_seed"] + index
+            request.update(epoch_utc_iso=cfg["epoch_utc_iso"])
+            cfg["stage3"]["seed"] = request["stage3"]["seed"] = seed
         name = _member_name(record, index)
         request["name"] = name
         self.store.submit(name, request, cfg, job_id=_job_id(record, index), batch_id=record["id"])
@@ -609,6 +624,9 @@ class BatchManager:
                 self._save({**record, "failed": failed})
                 rows = next(self._rows(record, [failed[0]]))
                 raise ValueError(f"{rows['name']} · {rows['error'] or _MISSING}")
+            if record["plan"].get("gracefo_replay"):
+                self._save({**record, "status": "done"})
+                return
             record = {**record, "publishing": True}
             self._save(record)
         plan = record["plan"]

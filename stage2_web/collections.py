@@ -162,6 +162,12 @@ def _sources(store):
         try:
             with open_dataset(store, candidate["id"]) as opened:
                 member = _read_member(*opened)
+                if opened[1].get("schema") == "bee-profile-data-v2":
+                    from .filter_data import gracefo_metadata
+                    member.update(gracefo_metadata([opened[1]]))
+                    if opened[1].get("data_kind") == "실측":
+                        from .gracefo_jobs import replay_profiles
+                        member["replay_profiles"] = replay_profiles(opened[1]["satellite"])
                 if opened[1].get("disturbances"):
                     member["disturbance_windows"] = opened[1]["disturbances"]["windows"]
         except (OSError, KeyError, ValueError):
@@ -189,9 +195,12 @@ def _preview(store, payload, stack, disturbance_counts=None):
         raise ValueError("같은 데이터셋이 두 번 포함되어 있습니다.")
     ratios, seed, overlaps = split_options(payload)
     members = []
+    fixed = set()
     for key in sorted(dataset_ids):
         opened = stack.enter_context(open_dataset(store, key))
         members.append(_read_member(*opened))
+        if opened[1].get("schema") == "bee-profile-data-v2":
+            fixed.add(key)
         if disturbance_counts is not None and opened[1].get("disturbances"):
             disturbance_counts[key] = opened[1]["disturbances"]["windows"]
     # The grouping algorithm uses IDs to order equal UTC intervals and warning pairs.
@@ -216,12 +225,20 @@ def _preview(store, payload, stack, disturbance_counts=None):
         member.pop("_origins")
         member.pop("_orbit_keys")
         member["split"] = assignments[member["id"]]
+        if member["id"] in fixed:
+            member["windows"] = [w for w in member["windows"] if _split_role(w["source_split"]) == member["split"]]
+            member["window_count"] = len(member["windows"])
         tally = counts[member["split"]]
         tally["datasets"] += 1
         tally["windows"] += member["window_count"]
     if not can_save:
         warnings.append("비율이 0보다 큰 각 분할에 물리 시나리오 그룹이 하나 이상 필요합니다. "
                         "독립 시나리오를 추가하거나 비율을 조정하세요.")
+    elif any(not m["window_count"] for m in members):
+        can_save = False
+        warnings.append("배정된 분할에 해당하는 원본 창이 없습니다. 분할 비율을 확인하세요.")
+    if fixed:
+        warnings.insert(0, "GRACE-FO 묶음은 배정된 분할과 원래 분할이 같은 창만 포함합니다.")
     result = {
         "ratios": ratios, "seed": seed, "group_overlaps": overlaps, "counts": counts, "groups": groups,
         "assignments": assignments, "members": members, "can_save": can_save, "warnings": warnings,
@@ -274,6 +291,8 @@ _LISTED_LOCK = Lock()
 
 def collection_display(store, version, counts=None):
     """Add live display fields to a response without changing the saved split or its digest."""
+    from .filter_data import gracefo_metadata
+
     members = []
     by_split = {}
     for entry in version["members"]:
@@ -281,6 +300,7 @@ def collection_display(store, version, counts=None):
             try:
                 with open_dataset(store, entry["id"]) as (_, manifest, _):
                     count = (manifest.get("disturbances") or {}).get("windows")
+                    entry = {**entry, **gracefo_metadata([manifest])}
             except (OSError, KeyError, ValueError):
                 count = None
         else:
@@ -291,7 +311,7 @@ def collection_display(store, version, counts=None):
             by_split[split] = by_split.get(split, 0) + count
         members.append(entry)
     if not by_split:
-        return version
+        return {**version, "members": members}
     return dict(version, members=members, disturbance_windows=sum(by_split.values()),
                 disturbance_windows_by_split=by_split)
 
@@ -373,6 +393,10 @@ def get_collection(store, collection_id):
         return version
 
 
+def _split_role(source_split):
+    return "VALID" if source_split == "VAL" else source_split
+
+
 def verify_member(collection, dataset_id, manifest, root, window_id=None, split=None):
     member = next((item for item in collection["members"] if item["id"] == dataset_id), None)
     if member is None or (split is not None and member["split"] != split):
@@ -384,6 +408,14 @@ def verify_member(collection, dataset_id, manifest, root, window_id=None, split=
     current_protocol = sha256_file(protocol) if protocol.is_file() else None
     if current_protocol != member.get("protocol_sha256", manifest.get("protocol_sha256")):
         raise CollectionConflictError("센서 생성 프로토콜이 묶음 확정 후 바뀌었습니다.")
+    if manifest.get("schema") == "bee-profile-data-v2":
+        rows = {row["id"]: row for row in manifest["records"]}
+        for selected in member["windows"]:
+            row = rows.get(selected["id"])
+            if row is None or _split_role(row["split"]) != member["split"]:
+                if row is not None:
+                    require_analysis_window(manifest, row)
+                raise CollectionConflictError("GRACE-FO 창의 고정 분할을 다른 묶음에서 바꿀 수 없습니다.")
     if window_id is not None:
         if type(window_id) is not int or not any(row["id"] == window_id for row in member["windows"]):
             raise ValueError("이 창은 선택한 묶음 버전에 포함되지 않습니다.")

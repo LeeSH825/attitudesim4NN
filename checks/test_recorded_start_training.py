@@ -78,7 +78,8 @@ class RecordedStartTraining(unittest.TestCase):
         for mode in RECORDED_STARTS:
             with self.subTest(mode=mode):
                 output = self.root / mode
-                options = dict(start=mode, initial_state=INITIAL, feature_sources=["mag_check"])
+                options = dict(start=mode, initial_state=INITIAL, feature_sources=["mag_check"],
+                               gyro_cnn_scale_deg_s=[.0002] * 3, attitude_scale_deg=.2)
                 trained = train(self.ds, output, sensor_nn=True, features=True, rounds=1, pretrain_updates=0,
                                 batch=1, threads=1, validate_every=1, options=options)
                 config = json.loads((output / "config.json").read_bytes())
@@ -103,7 +104,8 @@ class RecordedStartTraining(unittest.TestCase):
     def test_sensor_only_and_raw_mekf_valid(self):
         options = dict(start="reference_first", initial_state=INITIAL)
         output = self.root / "sensor"
-        path = pretrain(self.ds, output, batch=1, pretrain_updates=0, threads=1, options=options)
+        path = pretrain(self.ds, output, batch=1, pretrain_updates=0, threads=1,
+                        options=dict(options, gyro_cnn_scale_deg_s=[.0002] * 3, attitude_scale_deg=.2))
         saved = torch.load(path, weights_only=True)
         self.assertEqual(saved["config"]["pretrain_initial_state_usage"], "센서 보정 손실에는 쓰이지 않음")
         for sensor in (None, load_sensor(path)):
@@ -137,7 +139,8 @@ class RecordedStartTraining(unittest.TestCase):
         out = self.root / "명령줄"
         source = dict(start="nominal", initial_state=INITIAL)
         with patch("sys.argv", ["training", "train", str(self.dataset), str(out), "--profile", PROFILE, "--start",
-                                "nominal", "--initial-state", json.dumps(INITIAL), "--rounds", "1", "--batch", "1"]):
+                                "nominal", "--initial-state", json.dumps(INITIAL), "--gyro-cnn-scale-deg-s", ".0002", ".0002",
+                                ".0002", "--attitude-scale-deg", ".2", "--rounds", "1", "--batch", "1"]):
             training_cli()
         self.assertEqual(json.loads((out / "config.json").read_bytes())["initial_state"], INITIAL)
         reference = _reference(json.dumps(dict(features=False, **source)))
@@ -147,7 +150,7 @@ class RecordedStartTraining(unittest.TestCase):
         self.assertNotEqual(first, _condition(dict(source, initial_state=dict(INITIAL, qb_rad2_s3=2.00000001e-9)), False))
         self.assertNotEqual(first, _condition(dict(source, start="reference_first"), False))
         joint = train(self.ds, self.root / "연계", sensor_nn=True, joint=True, pretrain_updates=0,
-                      rounds=1, warmup=0, batch=1, threads=1, options=source)
+                      rounds=1, warmup=0, batch=1, threads=1, options=dict(source, gyro_cnn_scale_deg_s=[.0002] * 3, attitude_scale_deg=.2))
         self.assertEqual(joint["best_round"], 1)
 
     def test_v1_refused_before_writing_run(self):

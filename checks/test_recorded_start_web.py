@@ -23,7 +23,7 @@ STATE = dict(attitude_std_deg=[1., 2., 3.], bias_rad_s=[.001, -.002, .003],
              bias_std_rad_s=.004, qb_rad2_s3=4.e-8)
 SOURCE = dict(kind="dataset", id="fixture", label="시험용 자료", profiles=[PROFILE], window_s=70,
               train_windows=1, validation_windows=1)
-GROUP = dict(methods=["c2", "c3", "c4", "c5", "c6", "c7"], profile=PROFILE, batch=1, threads=1,
+GROUP = dict(gyro_cnn_scale_deg_s=[.0002] * 3, attitude_scale_deg=.2, methods=["c2", "c3", "c4", "c5", "c6", "c7"], profile=PROFILE, batch=1, threads=1,
              cache_mib=0, pretrain_updates=1, passes=1, rounds=2, warmup=1, validate_every=1)
 
 
@@ -53,7 +53,7 @@ class RecordedStartWeb(unittest.TestCase):
 
     def test_single_and_remote_require_the_four_values(self):
         source = dict(SOURCE, recorded_starts=list(RECORDED_STARTS))
-        base = dict(mode="raw", features=False, profile=PROFILE, start="reference_first", initial_state=STATE,
+        base = dict(gyro_cnn_scale_deg_s=[.0002] * 3, attitude_scale_deg=.2, mode="raw", features=False, profile=PROFILE, start="reference_first", initial_state=STATE,
                     name="참고", batch=1, threads=1, cache_mib=0, passes=1, rounds=1, validate_every=1)
         local = _settings(base, source)
         training = {k:v for k,v in local.items() if k not in ("name", "source_kind", "source_id")}
@@ -72,6 +72,75 @@ class RecordedStartWeb(unittest.TestCase):
                     wire(dict(training, initial_state=partial))
         with self.assertRaises(ValueError):
             _settings({**base, "start":"direct"}, source)
+
+    def test_sparse_units_in_remote_result_and_history(self):
+        from stage2_web.cluster import catalog
+        from stage2_web.model_evaluation import matches_recorded_start
+
+        digest = "a" * 64
+        base = dict(method=None, status="done", selected_step=None, selected_round=1, best_rms_deg=1.,
+                    rounds=1, checkpoint_sha256=digest, result_asset_id=digest, error=None)
+        result = dict(node_id="11111111-1111-4111-8111-111111111111", local_id="fixture",
+                      assets=dict(source=digest))
+        both = dict(gyro_cnn_scale_deg_s=[1., 2., 5.], attitude_scale_deg=2.)
+        for scales in ({}, {"attitude_scale_deg": 2.}, {"gyro_cnn_scale_deg_s": [1., 2., 5.]}, both):
+            with self.subTest(scales=scales):
+                history = {**scales}
+                if scales:
+                    history["scale_usage"] = dict.fromkeys(scales, "사용")
+                catalog._history(history, "training", "fixture")
+                training_spec.validate_result("train_single", dict(result, run={**base, **history}), "succeeded",
+                                              training={"mode": "frozen", **scales})
+                self.assertTrue(matches_recorded_start({"options": scales}, scales))
+                if scales:
+                    with self.assertRaises(ClusterError):
+                        training_spec.validate_result("train_single", dict(result, run={**base, **scales}),
+                                                      "succeeded", training={"mode": "frozen", **scales})
+                different = both if scales != both else {}
+                self.assertFalse(matches_recorded_start({"options": different}, scales))
+                with self.assertRaises(ClusterError):
+                    training_spec.validate_result("train_single", dict(result, run={**base, **different}), "succeeded",
+                                                  training={"mode": "frozen", **scales})
+        with self.assertRaises(ClusterError):
+            catalog._history({"scale_usage": dict.fromkeys(both, "사용")}, "training", "fixture")
+
+    def test_compare_evaluator_and_report_with_explicit_scale(self):
+        from argparse import Namespace
+        import torch
+
+        from checks.compare_options_eval import _evaluate
+        from checks.compare_options_fixture import PROFILE as sensor_name, make_dataset
+        from checks.compare_options_report import _reference, make_report
+        from srcs.datasets.metadata import write_json
+        from srcs.sensors.calibration import build_sensor
+        from srcs.training.data import TrainingData, fit_norm
+
+        torch.set_num_threads(1)
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = make_dataset(root / "dataset", duration=80)
+            ds = TrainingData(dataset, sensor_name)
+            identity = dict(profile=sensor_name, manifest_sha256=ds.manifest_sha256, split_sha256=ds.split_sha256)
+            args = Namespace(runtime=root / "runtime", dataset=dataset, collection=None,
+                             out=root / "evaluation", max_windows=1)
+            both = dict(gyro_cnn_scale_deg_s=[.0002] * 3, attitude_scale_deg=.2)
+            self.assertEqual(_reference("gyro_cnn_scale_deg_s=[0.0002,0.0002,0.0002],attitude_scale_deg=0.2"), both)
+            for index, scales in enumerate(({}, {"attitude_scale_deg": .2}, both)):
+                run = root / f"run-{index}"
+                run.mkdir()
+                norm = fit_norm(ds, filter_scales=scales)
+                options = dict(start="direct", **scales)
+                write_json(run / "config.json", dict(dataset=identity, **options))
+                sensor = build_sensor(norm)
+                torch.save(dict(norm=norm, options=options, sensor=sensor.state_dict()), run / "pretrain_selected.pt")
+                result = _evaluate(args, run)
+                self.assertEqual({k: v for k, v in result["options"].items() if k in both}, scales)
+            report = make_report(args.out, {"start": "direct", "attitude_scale_deg": .2})
+            self.assertFalse(report["omitted"])
+            group, = report["groups"]
+            self.assertEqual(len(group["conditions"]), 3)
+            self.assertEqual(group["conditions"][group["reference"]]["attitude_scale_deg"], .2)
+            self.assertNotIn("gyro_cnn_scale_deg_s", group["conditions"][group["reference"]])
 
     def test_remote_result_checks_start_and_explicit_state(self):
         digest = "a" * 64

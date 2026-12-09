@@ -14,7 +14,7 @@ import warnings
 import numpy as np
 import torch
 
-from .options import GYRO_MODES, RECORDED_STARTS, validate_gyro_dt_input
+from .options import GYRO_MODES, LEGACY_ATTITUDE_SCALE_DEG, RECORDED_STARTS, recorded_scales, validate_gyro_dt_input
 
 if "." in __package__:
     from ..datasets.mag_disturbance import mag_disturbance_size
@@ -70,6 +70,9 @@ class TrainingData:
         self.manifest_sha256 = sha256(manifest_bytes).hexdigest()
         manifest = json.loads(manifest_bytes)
         self._measured_v2 = manifest.get("schema") == "bee-profile-data-v2"
+        self.requires_filter_scales = (manifest.get("gracefo") is True or
+                                       self._measured_v2 and manifest.get("satellite") in ("GF1", "GF2")
+                                       and manifest.get("data_kind") in ("실측", "합성"))
         lock_bytes = (self.path / "split_lock.json").read_bytes()
         self.split_sha256 = sha256(lock_bytes).hexdigest()
         if "split_sha256" not in manifest:
@@ -529,7 +532,7 @@ class _GyroAffineFit:
                 "gyro_affine_block_s": self.block_s}
 
 
-def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None):
+def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None, filter_scales=None):
     """TRAIN 전체의 모집단 모멘트와 정규방정식을 창 단위로 누적한다."""
     if gyro_nn not in GYRO_MODES:
         raise ValueError(f"알 수 없는 자이로 보정 방식: {gyro_nn}")
@@ -578,7 +581,9 @@ def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None):
     fieldscale = float(np.median(fields))
     if fieldscale <= 0:
         raise ValueError("TRAIN 기준 자기장 크기의 중앙값은 양수여야 합니다.")
-    alpha = 0.5 / ((np.deg2rad(2)**2 * fields.max()**2 + ds.sigmas["mag_uT"]**2) / fieldscale**2)
+    scales = recorded_scales(filter_scales or {})
+    attitude_scale = scales.get("attitude_scale_deg", LEGACY_ATTITUDE_SCALE_DEG)
+    alpha = 0.5 / ((np.deg2rad(attitude_scale)**2 * fields.max()**2 + ds.sigmas["mag_uT"]**2) / fieldscale**2)
     norm = {
         "gmean": mean[0].tolist(), "gstd": std[0].tolist(),
         "mmean": mean[1].tolist(), "mstd": std[1].tolist(),
@@ -589,6 +594,7 @@ def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None):
         "samples": {"gyro": int(counts[0]), "mag": int(counts[1])},
         "ols_condition": float(np.linalg.cond(xx)),
     }
+    norm.update(scales)
     if affine_fit is not None:
         norm.update(affine_fit.result(gyro_nn))
     elif gyro_nn == "legacy_uncapped":

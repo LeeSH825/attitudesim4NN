@@ -50,6 +50,10 @@ def main():
         sub.add_argument("--pretrain-updates", type=int, help="이 실행에서 센서를 사전학습할 횟수 (기본 300)")
         sub.add_argument("--seed", type=int, default=FIELDS["seed"][0], help="학습 난수 시드 (기본 %(default)s)")
         sub.add_argument("--gyro-nn", choices=GYRO_MODES, default=FIELDS["gyro_nn"][0], help="자이로 보정 방식")
+        sub.add_argument("--gyro-cnn-scale-deg-s", type=float, nargs=3, default=argparse.SUPPRESS,
+                         help="자이로 CNN 출력 크기 세 축 (°/s)")
+        sub.add_argument("--attitude-scale-deg", type=float, default=argparse.SUPPRESS,
+                         help="이득망 자세 단위 D (°)")
         sub.add_argument("--gyro-dt-input", metavar="방식", default=argparse.SUPPRESS,
                          help="자이로 보정 CNN의 시간 간격 입력")
         sub.add_argument("--mag-nn", choices=MAG_MODES, default=FIELDS["mag_nn"][0], help="자력계 손실 방식")
@@ -78,7 +82,7 @@ def main():
             sub.add_argument("--warmup", type=int, help="연계 학습의 이득 전용 round 수 (기본 100)")
             sub.add_argument("--validate-every", type=int, default=200, help="VAL 계산 간격 (기본 %(default)s round)")
     args = parser.parse_args()
-    if any(hasattr(args, name) for name in ("gyro_dt_input", "initial_state", "start")):
+    if any(hasattr(args, name) for name in ("gyro_dt_input", "initial_state", "start", "gyro_cnn_scale_deg_s", "attitude_scale_deg")):
         try:
             resolve_options(option_fields(vars(args)))
         except ValueError as exc:

@@ -108,7 +108,7 @@ class GracefoImport(unittest.TestCase):
         result = run_mekf_window(run_input, ds.sigmas, initial=INITIAL)
         self.assertEqual(result["qhat_wxyz"].shape, (70, 4))
         run = train(ds, self.root / "시험용_학습", sensor_nn=True, pretrain_updates=0, rounds=1,
-                    batch=1, threads=1, warmup=0, validate_every=1, options={"start": "direct"})
+                    batch=1, threads=1, warmup=0, validate_every=1, options=dict(start="direct", gyro_cnn_scale_deg_s=[.0002] * 3, attitude_scale_deg=.2))
         self.assertEqual(run["rounds"], 1)
 
     def test_invalid_torquer_currents_are_rejected_on_import_and_read(self):

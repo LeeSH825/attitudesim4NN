@@ -495,6 +495,8 @@ class RunStore:
         }
         if batch_id is not None:
             record["batch_id"] = batch_id
+            if cfg.get("gracefo_replay_source"):
+                record["gracefo_replay_source"] = cfg["gracefo_replay_source"]
         if cluster is not None:
             record["cluster"] = dict(cluster)
         with self._lock:
@@ -666,7 +668,8 @@ class RunStore:
             if job_id in self._withheld or self._records.get(job_id, {}).get("status") != "queued":
                 return None
             log = resources.enter_context((self.jobs / job_id / "worker.log").open("wb"))
-            record = dict(self._records[job_id], status="running", stage="environment")
+            stage = "sensors" if "gracefo_replay_source" in self._records[job_id] else "environment"
+            record = dict(self._records[job_id], status="running", stage=stage)
             write_json(self.jobs / job_id / "job.json", record)
             self._records[job_id] = record
         inventory_changed(self, "generation", job_id)
@@ -698,6 +701,12 @@ class RunStore:
                         log = self._begin(job_id, resources)
                         if log is None:
                             continue
+                        source_id = self._records[job_id].get("gracefo_replay_source")
+                        if source_id:
+                            try:
+                                resources.enter_context(self.read_record(source_id))
+                            except KeyError:
+                                raise ValueError("등록된 원본 실측 묶음을 찾을 수 없습니다.") from None
                         self._process = subprocess.Popen(
                             [sys.executable, "-B", "-m", "stage2_web.runs", str(directory)],
                             cwd=PROJECT, env=self.layout.worker_env(), stdout=log, stderr=subprocess.STDOUT,
@@ -758,7 +767,11 @@ def _worker(directory):
         except PermissionError:
             pass  # Status polls kept the previous file open for the whole backoff. The next report replaces it.
 
-    summary = run_job(directory, cfg, external_states, report)
+    if cfg.get("gracefo_replay_source"):
+        from .gracefo_jobs import run_replay
+        summary = run_replay(directory, request, report)
+    else:
+        summary = run_job(directory, cfg, external_states, report)
     write_json(directory / "summary.json", summary)
 
 

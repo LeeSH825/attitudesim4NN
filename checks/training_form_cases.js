@@ -256,6 +256,10 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   assert.equal(await input("gyro_nn").inputValue(), "legacy");
   assert.equal(await input("gyro_nn").locator('[value="legacy_uncapped"]').textContent(), "잔차 CNN (상한 없음)");
   await input("start").selectOption("raw60");
+  const scaleInputs = form.locator("[data-scales] input");
+  for (const [index, value] of ["1.00", "2.0", "5.0", "2.00"].entries()) {
+    await scaleInputs.nth(index).fill(value);
+  }
   await sendSingle(async dialog => assert.match(await dialog.innerText(), /원시 60초 초기화 \(기존 방식\).*잔차 CNN \(기존\)/));
   const failureText = /DLL 초기화 실패.*OSError · 학습 프로세스 종료 코드 1 · 작업 기록 파일 · worker\.log/;
   assert.match(await page.locator('#fw-training [data-role="progress"]').innerText(), failureText);
@@ -271,8 +275,11 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await input("gyro_nn").selectOption("affine_cnn");
   await input("mag_nn").selectOption("direction");
   await input("seed").fill("12");
+  await scaleInputs.nth(2).fill("3");
   await sendSingle();
-  assert.deepEqual(singles[1], {...defaults, gyro_nn:"affine_cnn", mag_nn:"direction", seed:12});
+  assert.deepEqual(singles[1], {...defaults, gyro_nn:"affine_cnn", mag_nn:"direction", seed:12,
+    gyro_cnn_scale_deg_s:[1, 2, 3]});
+  await scaleInputs.nth(2).fill("5");
   await input("pretrained").selectOption("saved");
   assert.equal(await input("gyro_nn").inputValue(), "affine");
   assert(await input("gyro_nn").isDisabled() && await input("mag_nn").isDisabled());
@@ -346,7 +353,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     const run = {kind:"gain", sensor_nn:true, features:true, options};
     return [Stage9Training.methodLabel(run, false), Stage9Training.methodLabel(run)];
   }, magGate);
-  assert.deepEqual(gateLabels, ["Split 센서 고정 · 이득 배율 0–1(sigmoid)", "Split 센서 고정 · 원시 60초 초기화 (기존 방식) · 자이로 보정 NN 잔차 CNN (기존) · 특징 자력계 검사 · 전달 이득 0–1"]);
+  assert.deepEqual(gateLabels, ["Split 센서 고정 · 이득 배율 0–1(sigmoid)", "Split 센서 고정 · 원시 60초 초기화 (기존 방식) · 자이로 보정 NN 잔차 CNN (기존) · 자이로 CNN 출력 크기 1 / 2 / 5 °/s · 기존 값 · 자세 단위 D 2° · 기존 값 · 특징 자력계 검사 · 전달 이득 0–1"]);
   assert.match(await page.locator('#fw-training [name="job"] option:checked').innerText(), /특징 자력계 검사.*전달 이득 0–1/);
   await input("features").selectOption("off");
   for (const mode of ["joint", "raw"]) {
@@ -630,8 +637,13 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   const variants = [{}, {feature_control:"batch_roll"}, {feature_sources:["window"]},
     {feature_sources:["window"], feature_control:"batch_roll"}, {feature_sources:["oracle_vector"]},
     {feature_sources:["oracle_vector"], feature_control:"batch_roll"}];
+  const groupScales = page.locator("#ft-form [data-scales] input");
+  await groupScales.first().fill("1.00");
+  await groupScales.last().fill("0.25");
   await submitLocal(start, "/api/stage9/groups");
   const local = postedGroups.at(-1);
+  assert.equal(local.attitude_scale_deg, .25);
+  assert(!("gyro_cnn_scale_deg_s" in local));
   assert.deepEqual(local.filter_variants, variants);
   assert.deepEqual(local.methods, ["c4", "c5"]);
   assert.deepEqual(local.seed, [11,12,13]);
@@ -763,8 +775,9 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   await openPeerJob();
   const childNames = await detail.locator("tbody tr td:first-child").allTextContents();
   const legacyOptions = " · 원시 60초 초기화 (기존 방식) · 자이로 보정 NN 잔차 CNN (기존)";
-  assert.deepEqual(childNames, ["C2 · 센서 NN + MEKF" + legacyOptions,
-    ...variantLabels.map(label => "C5 · 센서 고정 + Split FiLM · " + label + legacyOptions)]);
+  const legacyScales = " · 자이로 CNN 출력 크기 1 / 2 / 5 °/s · 기존 값 · 자세 단위 D 2° · 기존 값";
+  assert.deepEqual(childNames, ["C2 · 센서 NN + MEKF" + legacyOptions + legacyScales + " · 이 모델에는 쓰이지 않음",
+    ...variantLabels.map(label => "C5 · 센서 고정 + Split FiLM · " + label + legacyOptions + legacyScales)]);
   await page.evaluate(() => ClusterJobs.leave());
   assert.deepEqual(errors, []);
 }
@@ -835,7 +848,7 @@ async function workbenchStarts(page) {
         config:{baseline:"split_kalmannet", gyro:{profile:"p"}, mag:{profile:"p"}}};
     };
   });
-  for (const file of ["stage9-training.js", "filter-workbench.js"]) {
+  for (const file of ["stage9-training.js", "gracefo-data.js", "filter-workbench.js"]) {
     await page.addScriptTag({path:path.join(__dirname, "../stage2_web/static", file)});
   }
   await page.evaluate(() => {
@@ -941,7 +954,9 @@ async function experimentStarts(page) {
       throw new Error(url);
     };
   });
-  await page.addScriptTag({path:path.join(__dirname, "../stage2_web/static/filter-experiments.js")});
+  for (const file of ["gracefo-pairs.js", "filter-experiments.js"]) {
+    await page.addScriptTag({path:path.join(__dirname, "../stage2_web/static", file)});
+  }
   await page.evaluate(() => FilterExperiments.open("collection", "data"));
   const enabled = id => page.locator(`[data-model][value="${id}"]`);
   const choice = id => page.locator(`[data-condition][value="${id}"]`);

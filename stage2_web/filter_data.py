@@ -162,6 +162,24 @@ def recorded_start_metadata(manifests):
     return {"recorded_starts": list(RECORDED_STARTS), "gracefo_measured": gracefo}
 
 
+def gracefo_metadata(manifests):
+    """화면에 필요한 묶음 기록만 전달한다. 창의 센서 파일은 열지 않는다."""
+    members = []
+    for m in manifests:
+        if (m.get("schema") != "bee-profile-data-v2" or m.get("satellite") not in ("GF1", "GF2")
+                or m.get("data_kind") not in ("실측", "합성")):
+            continue
+        info = {key: m[key] for key in ("name", "satellite", "data_kind", "gyro_nominal_hz", "gyro_history_s",
+                "gyro_arrival", "profile_sigmas", "source_manifest_sha256", "seed", "realization",
+                "temperature_terms_status") if key in m}
+        info.update(reference=m.get("reference", {}).get("label"), field_model=m.get("field_model", {}).get("name"))
+        if info not in members:
+            members.append(info)
+    if not members:
+        return {}
+    return {"gracefo": members[0] if len(members) == 1 else {"members": members}}
+
+
 def require_recorded_start(start, allowed):
     from srcs.training.options import NOMINAL_UNAVAILABLE, REFERENCE_UNAVAILABLE
 
@@ -177,7 +195,7 @@ def dataset_details(info, manifest, root=None):
     for row in manifest["records"]:
         label = f"{row['id']:04d} · {row['start_s']:,}–{row['end_s']:,}초 · {row['split']}"
         windows.append({key: row[key] for key in ("id", "start_s", "end_s", "split")} | {"label": label})
-    return {**info, **recorded_start_metadata([manifest]), "window_s": manifest["window_s"], "duration_s": manifest["duration_s"],
+    return {**info, **recorded_start_metadata([manifest]), **gracefo_metadata([manifest]), "window_s": manifest["window_s"], "duration_s": manifest["duration_s"],
             "environment": _dataset_environment(info, Path(root) if root is not None else None),
             "profiles": list(manifest["profile_sigmas"]), "sensor_profiles": channels,
             "mekf_input_reason": _mekf_input_reason(channels),
@@ -246,7 +264,9 @@ def prepare_window(root, manifest, profile, window_id=None, *, mag_profile=None)
     saved_file(folder / "field_reference.npz")
     protocol_file = saved_file(root / "protocol.json")
     protocol = read_json(protocol_file) if protocol_file.is_file() else {}
-    if "gyro_rate_hz" in protocol and "mag_rate_hz" in protocol:
+    if manifest.get("schema") == "bee-profile-data-v2":
+        gyro_hz, mag_hz = manifest["gyro_nominal_hz"], protocol.get("mag_rate_hz", 1)
+    elif "gyro_rate_hz" in protocol and "mag_rate_hz" in protocol:
         gyro_hz, mag_hz = protocol["gyro_rate_hz"], protocol["mag_rate_hz"]
     else:
         # 예전 생성본에는 표본율 기록이 없다. 해당 창의 실제 표본 수와 길이를 사용한다.

@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 
-from srcs.training.options import RECORDED_STARTS, initial_state_record, option_fields, resolve_options
+from srcs.training.options import RECORDED_STARTS, SCALE_FIELDS, scale_values, initial_state_record, option_fields, resolve_options
 
 from ..training_readiness import node_readiness
 from . import db, jobs
@@ -93,6 +93,9 @@ def _check_model(run, source, data, profile, training):
     if (run.gyro_nominal_hz != data.gyro_nominal_hz or any(selected.get(key) != requested.get(key)
             for key in ("gyro_nn", "mag_nn", "gyro_dt_input"))):
         raise ClusterError("pretrained_mismatch")
+    if (requested.get("gyro_nn") != "affine" and
+            scale_values(selected)["gyro_cnn_scale_deg_s"] != scale_values(requested)["gyro_cnn_scale_deg_s"]):
+        raise ClusterError("pretrained_mismatch")
     if recorded.get("asset_id") is not None:
         matches = source["asset_id"] == recorded["asset_id"]
     else:
@@ -156,7 +159,8 @@ def prepare(runtime, attempt):
             source, root, roots = leases.enter_context(training_source(
                 runtime.store, pinned["kind"], payload["source_id"], stage=Path(stage)))
             if (any(source.get(k) != pinned[k] for k in ("fingerprint", "manifest_sha256", "split_sha256"))
-                    or source.get("gyro_nominal_hz", 10) != pinned.get("gyro_nominal_hz", 10)):
+                    or source.get("gyro_nominal_hz", 10) != pinned.get("gyro_nominal_hz", 10)
+                    or bool(source.get("gracefo") or source.get("gracefo_measured")) != pinned.get("gracefo", False)):
                 raise ClusterError("source_mismatch")
             if group:
                 _group_plan(payload, source)
@@ -272,10 +276,12 @@ def publish(runtime, attempt):
                                           split_rms_deg=evaluation.get("split_rms_deg"), mekf_rms_deg=evaluation.get("mekf_rms_deg"))
             if "fallback_windows" in evaluation:
                 runs[-1]["evaluation"]["fallback_windows"] = evaluation["fallback_windows"]
-        for key in ("gyro_dt_input", "gyro_nominal_hz", "initial_state", "initial_state_usage", "attitude_source"):
+        for key in ("gyro_cnn_scale_deg_s", "attitude_scale_deg", "scale_usage", "gyro_dt_input", "gyro_nominal_hz", "initial_state", "initial_state_usage", "attitude_source"):
             if key in outcome:
                 runs[-1][key] = outcome[key]
         request = child["request"]
+        if standalone:
+            runs[-1].update({k: request[k] for k in (*SCALE_FIELDS, "scale_usage") if k in request})
         if "start" in request:
             runs[-1].update(start=request["start"], gyro_nn=request.get("gyro_nn", "legacy"))
         if request.get("start") in RECORDED_STARTS:

@@ -117,7 +117,58 @@ def _sources_valid(value):
             and value == canonical_feature_sources(value))
 
 
+LEGACY_GYRO_CNN_SCALE_DEG_S = (1., 2., 5.)
+LEGACY_ATTITUDE_SCALE_DEG = 2.
+SCALE_FIELDS = ("gyro_cnn_scale_deg_s", "attitude_scale_deg")
+
+
+def _positive_number(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _gyro_scale(value):
+    return isinstance(value, (list, tuple)) and len(value) == 3 and all(_positive_number(v) for v in value)
+
+
+def scale_values(record, *, required=False):
+    if required and any(key not in record for key in SCALE_FIELDS):
+        raise ValueError("GRACE-FO 자료에는 자이로 CNN 출력 크기 세 축과 이득망 자세 단위 D를 모두 입력하세요.")
+    gyro = record.get("gyro_cnn_scale_deg_s", LEGACY_GYRO_CNN_SCALE_DEG_S)
+    attitude = record.get("attitude_scale_deg", LEGACY_ATTITUDE_SCALE_DEG)
+    if not _gyro_scale(gyro):
+        raise ValueError("자이로 CNN 출력 크기는 세 축 각각 유한한 양수여야 합니다.")
+    if not _positive_number(attitude):
+        raise ValueError("이득망 자세 단위 D는 유한한 양수여야 합니다.")
+    return dict(gyro_cnn_scale_deg_s=list(gyro), attitude_scale_deg=attitude)
+
+
+def recorded_scales(record, *, required=False):
+    """요청에서 지정한 단위만 설정·정규화·체크포인트에 남긴다."""
+    return {key: value for key, value in scale_values(record, required=required).items() if key in record}
+
+
+def scale_usage(*, uses_cnn, uses_gain, fields=SCALE_FIELDS):
+    return {key: "사용" if used else "이 모델에는 쓰이지 않음"
+            for key, used in zip(SCALE_FIELDS, (uses_cnn, uses_gain)) if key in fields}
+
+
+def scale_description(record, *, uses_cnn, uses_gain):
+    values = scale_values(record)
+    usage = scale_usage(uses_cnn=uses_cnn, uses_gain=uses_gain)
+    gyro = " / ".join(f"{v:g}" for v in values["gyro_cnn_scale_deg_s"])
+    labels = (f"자이로 CNN 출력 크기 {gyro} °/s", f"자세 단위 D {values['attitude_scale_deg']:g}°")
+    parts = []
+    for key, label in zip(SCALE_FIELDS, labels):
+        notes = [] if key in record else ["기존 값"]
+        if usage[key] != "사용":
+            notes.append(usage[key])
+        parts.append(label + (f" ({', '.join(notes)})" if notes else ""))
+    return " · ".join(parts)
+
+
 FIELDS = {
+    "gyro_cnn_scale_deg_s": (None, _gyro_scale),
+    "attitude_scale_deg": (None, _positive_number),
     "seed": (11, _seed),
     "gyro_nn": ("legacy", _choice(*GYRO_MODES)),
     "gyro_dt_input": (None, _choice("normalized")),
@@ -229,6 +280,10 @@ def resolve_options(options=None, *, features=None):
     # 기법을 받지 않는 기존 보정 옵션 호출은 기존 요청 필드를 유지한다.
     include_features = features is not None or any(k in options for k in FEATURE_FIELDS)
     for name, (_, valid) in FIELDS.items():
+        if name in SCALE_FIELDS:
+            if name in options:
+                result[name] = scale_values(options)[name]
+            continue
         if name == "initial_state":
             start = options.get("start")
             if name in options and start not in RECORDED_STARTS:
@@ -390,6 +445,8 @@ def checkpoint_options(checkpoint, path=None, *, config=None):
     norm_mode = checkpoint.get("norm", {}).get("gyro_nn", FIELDS["gyro_nn"][0])
     if options["gyro_nn"] != norm_mode:
         raise ValueError(f"체크포인트의 gyro_nn={options['gyro_nn']}과 norm의 gyro_nn={norm_mode}이 다릅니다.")
+    if scale_values(options) != scale_values(checkpoint.get("norm", {})):
+        raise ValueError("모델과 정규화 기록의 자이로 CNN 출력 크기 또는 자세 단위 D가 다릅니다.")
     _checkpoint_timing(checkpoint, config)
     for label, cfg in (("저장 당시 설정", checkpoint.get("config")), ("config.json", config)):
         if cfg is not None:

@@ -10,6 +10,10 @@ window.ExperimentReport = (() => {
   const groupValue = x => String(x ?? "미기록");
   let revision = 0, record, report, scenarioNames, scope, condition, page, paired, matched, filteredRows;
   const pageSize = 30;
+  function conditionLabel(condition) {
+    const {label, scale_description: description} = condition;
+    return description && !label.endsWith(description) ? label + " · " + description : label;
+  }
   function leave() {
     revision++;
     window.ExperimentCharts?.leave();
@@ -77,7 +81,7 @@ window.ExperimentReport = (() => {
           <th>Δ (°)</th><th>60초 오차 (°)</th><th>최종 오차 (°)</th><th>공통 표본</th><th>평가 상태</th><th>시계열</th></tr></thead><tbody id="er-windows"></tbody></table></div>
           <div class="exp-pages"><button type="button" class="button secondary" id="er-prev">이전</button><span id="er-page"></span><button type="button" class="button secondary" id="er-next">다음</button></div></section>
         <div id="er-chart-host"></div>`;
-      el("reference").replaceChildren(...r.conditions.map(c => option(c.label,c.id)));
+      el("reference").replaceChildren(...r.conditions.map(c => option(conditionLabel(c),c.id)));
       el("reference").value = reference;
       el("reference").onchange = () => open(r,el("reference").value);
       const intervalNote = report.ci_unavailable_reason ||
@@ -90,14 +94,14 @@ window.ExperimentReport = (() => {
         const initial = config?.config?.initial ?? (config?.stage9 ? "raw60" : null);
         const warning = window.Stage9Training.startWarning(config?.stage9, initial);
         const fallback = item.fallback_windows == null ? "" : ` · 모든 초로 시작한 창 ${fmt(item.fallback_windows)}개`;
-        return `<tr><th scope="row"><button class="exp-link" data-condition="${esc(item.condition_id)}">${esc(config?.label ?? item.label)}</button>${fallback}${window.FilterExperiments.ruleHint(config?.config?.rule_gate)}</th>
+        return `<tr><th scope="row"><button class="exp-link" data-condition="${esc(item.condition_id)}">${esc(config ? conditionLabel(config) : item.label)}</button>${fallback}${window.FilterExperiments.ruleHint(config?.config?.rule_gate)}</th>
           <td>${initial ? esc(window.Stage9Training.startLabel(initial)) : "—"}${config?.config?.initial_state ? `<p class="hint">${esc(window.Stage9Training.stateDescription(config.config.initial_state))}</p>` : ""}${warning ? `<p class="hint">${esc(warning)}</p>` : ""}</td>
           <td>${fmt(item.rmse_deg)}</td>${trained.length ? `<td>${fmt(item.window_rmse_deg)}</td>` : ""}<td>${signed(item.delta_deg)}</td><td>${interval}</td>
           <td>${Number.isFinite(item.improved_fraction) ? fmt(100 * item.improved_fraction) + "%" : "—"} / ${fmt(item.scenario_count)}개</td>
           <td>${fmt(item.error_at_60_deg)}</td><td>${fmt(item.p95_deg)}</td><td>${fmt(item.final_deg)}</td>
           <td>${fmt(item.successful)} / ${fmt(item.attempted)}</td><td>${item.attempted ? fmt(100 * item.failed / item.attempted) + "%" : "—"}</td><td>${fmt(item.no_tracking)}</td></tr>`;
       }).join("");
-      el("condition").replaceChildren(...r.conditions.map(c => option(c.label,c.id)));
+      el("condition").replaceChildren(...r.conditions.map(c => option(conditionLabel(c),c.id)));
       el("condition").value = condition;
       el("stratum").replaceChildren(...Object.entries(fields).map(([key,label]) => option(label,key)));
       el("stratum").onchange = () => { scope = null; renderStrata(); updateWindows(); };
@@ -140,7 +144,7 @@ window.ExperimentReport = (() => {
     const cells = new Map(items.map(i => [JSON.stringify([i.condition_id,groupValue(i.value)]),i]));
     el("strata").innerHTML = `<table class="dc-counts exp-table"><caption>기준 대비 Δ (°) · 공통 창 수</caption><thead><tr><th>기법</th>
       ${values.map(v => `<th>${esc(v)}</th>`).join("")}</tr></thead><tbody>${record.conditions.map(c =>
-      `<tr><th scope="row">${esc(c.label)}</th>${values.map(value => {
+      `<tr><th scope="row">${esc(conditionLabel(c))}</th>${values.map(value => {
         const i = cells.get(JSON.stringify([c.id,value]));
         return i ? `<td><button class="exp-link" data-condition="${esc(c.id)}" data-value="${esc(value)}">${signed(i.delta_deg)}° · ${fmt(i.windows)}창</button></td>` : "<td>—</td>";
       }).join("")}</tr>`).join("")}</tbody></table>`;

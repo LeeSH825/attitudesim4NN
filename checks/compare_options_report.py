@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +11,7 @@ import numpy as np
 from checks.compare_options_segments import SEGMENTS, current_bounds, partner_ids, roll_lanes, segment_bounds, selection_digest
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
-from srcs.training.options import (FEATURE_FIELDS, RECORDED_STARTS, START_LABELS, initial_state_record,
+from srcs.training.options import (FEATURE_FIELDS, RECORDED_STARTS, START_LABELS, initial_state_record, recorded_scales,
                                    recorded_start_description, resolve_options, validate_feature_options)
 
 
@@ -32,6 +33,11 @@ def _condition(options, features):
     for key in ("gyro_nn", "mag_nn"):
         if features is None or opts[key] != "legacy":
             fields.append(f"{key}={opts[key]}")
+    if "gyro_cnn_scale_deg_s" in opts:
+        axes = " / ".join(str(float(value)) for value in opts["gyro_cnn_scale_deg_s"])
+        fields.append(f"자이로 CNN 출력 크기 {axes} °/s")
+    if "attitude_scale_deg" in opts:
+        fields.append(f"자세 단위 D {float(opts['attitude_scale_deg'])}°")
     if opts["start"] in RECORDED_STARTS:
         fields.append(recorded_start_description(opts["start"], opts["initial_state"], uses_covariance=features is None))
     elif opts["start"] != "raw60":
@@ -67,7 +73,7 @@ def _reference(value):
                                  features=fields.get("features", True))
         return fields
     fields = {}
-    for item in value.split(",") if value else ():
+    for item in re.split(r",(?=\s*\w+\s*=)", value) if value else ():
         key, field = (v.strip() for v in item.split("=", 1))
         if key == "seed" or key in fields:
             raise ValueError("기준 조건에는 시드를 제외한 서로 다른 옵션을 지정하세요.")
@@ -75,6 +81,11 @@ def _reference(value):
             if field.lower() not in ("true", "false"):
                 raise ValueError("기준 조건의 features는 true 또는 false여야 합니다.")
             fields[key] = field.lower() == "true"
+        elif key in ("gyro_cnn_scale_deg_s", "attitude_scale_deg"):
+            try:
+                fields[key] = json.loads(field)
+            except json.JSONDecodeError as exc:
+                raise ValueError("기준 조건의 자이로 CNN 출력 크기는 세 수의 배열, 자세 단위 D는 수로 입력하세요.") from exc
         elif key == "feature_sources":
             fields[key] = field.split("+") if field else []
         else:
@@ -240,7 +251,7 @@ def _profile_table(group, baseline, method, reference):
         series[condition][options["seed"]] = run["values"]
         start = options.get("start", "raw60")
         conditions[condition] = dict(start=start, start_label=START_LABELS[start],
-                                     gyro_nn=options.get("gyro_nn", "legacy"),
+                                     gyro_nn=options.get("gyro_nn", "legacy"), **recorded_scales(options),
                                      **initial_state_record(start, options.get("initial_state"),
                                                             uses_covariance=method in ("sensor", "baseline")))
     reference_name = _reference_name(reference, method, series)

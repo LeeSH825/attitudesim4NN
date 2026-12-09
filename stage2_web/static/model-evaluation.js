@@ -38,7 +38,9 @@ window.ModelEvaluation = (() => {
   const nodeName = id => nodeNames.get(id) || id || "이 PC";
   function forJob(job, label) {
     if (job.status !== "done" || !job.run_id || job.kind === "evaluate_model") return null;
-    return {label:label || job.name, run:job.run_id, threads:job.request?.threads, state:job.evaluation?.state};
+    const request = job.request || {};
+    return {label:label || job.name, run:job.run_id, threads:job.request?.threads, state:job.evaluation?.state,
+      settings:{...request, ...job.result}, source:job.source, gracefo:job.gracefo};
   }
   const pending = model => ["queued","running"].includes(model.state);
   function actions(container, models, {bulk = false, refresh} = {}) {
@@ -82,12 +84,32 @@ window.ModelEvaluation = (() => {
       }
       if (!dialog.isConnected) return;
       let complete = 0;
+      const sourceInfo = new Map();
       for (const model of models) {
         const modelAsset = model.asset || [...catalog.values()].find(a => a.kind === "training_result" &&
           a.aliases.some(b => b.origin_node_id === self && (b.local_id === model.run || "web_stage9/" + b.local_id === model.run)))?.asset_id;
         const alreadyDone = model.state === "complete" || (modelAsset && [...catalog.values()].some(a =>
           a.kind === "evaluation_result" && a.dependencies?.training_result === modelAsset));
         if (alreadyDone && (bulk || !repeat)) { complete++; continue; }
+        const saved = model.settings || model.summary?.options || {};
+        assignments.append(element("p", window.Stage9Training.scaleLabel(saved,
+          saved.mode !== "raw" && saved.gyro_nn !== "affine", saved.mode !== "sensor")));
+        let info = model.gracefo;
+        if (!info && model.source?.id && model.source?.kind && model.source.gyro_nominal_hz !== undefined) {
+          const query = new URLSearchParams({kind:model.source.kind, id:model.source.id, include_pretrained:"false"});
+          if (!sourceInfo.has(query.toString())) {
+            try {
+              const source = await api("/api/stage9/source?" + query);
+              sourceInfo.set(query.toString(), source.fingerprint === model.source.fingerprint && source.gracefo);
+            } catch { sourceInfo.set(query.toString(), null); }
+          }
+          info = sourceInfo.get(query.toString());
+        }
+        if (info) {
+          const panel = element("div");
+          panel.innerHTML = GracefoData.markup(info);
+          assignments.append(panel);
+        }
         const label = element("label", model.label), target = element("select");
         label.className = "field"; label.append(target); assignments.append(label);
         if (model.run) target.append(new Option("이 PC", ""));

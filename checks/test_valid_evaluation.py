@@ -15,7 +15,7 @@ from checks.compare_options_eval import _evaluate
 from checks.compare_options_fixture import PROFILE, make_dataset, make_runtime
 from checks.compare_options_source import comparison_layout, evaluation_source
 from checks.remote_eval_equivalence import PROJECT, _child, compare, run_equivalence
-from checks.stage0_runtime import LANE_ROOT, safe_state
+from checks.stage0_runtime import BASE_COPIES, LANE_ROOT, safe_state
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.training.data import TrainingData
@@ -25,7 +25,7 @@ from stage2_web.stage9_sources import training_source
 from stage2_web.valid_evaluation import _identity, selection_digest
 
 
-BASE = PROJECT / ".tmp" / "base-584ecf2"
+BASE = BASE_COPIES / "base-584ecf2"
 
 
 def test_directory(prefix):

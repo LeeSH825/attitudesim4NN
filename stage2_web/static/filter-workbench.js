@@ -10,6 +10,8 @@ window.FilterWorkbench = (() => {
   let stopBatch = false;
   let busy = false;
   let detail = null;
+  let legacyNoise = null;
+  let selectedNoiseDataset = null;
   let settings = null;
   let charts = {};
   let chartTimes = null;
@@ -80,7 +82,7 @@ window.FilterWorkbench = (() => {
               <label class="field wide"><span>데이터셋</span><select id="fw-dataset"></select></label>
               <label class="field wide"><span>시간창</span><select id="fw-window"></select></label>
             </div>
-            <dl class="fw-settings-list fw-environment" id="fw-environment"></dl>
+            <dl class="fw-settings-list fw-environment" id="fw-environment"></dl><div id="fw-gracefo"></div>
             <p class="hint fw-source-hint">궤도나 자기장 모델을 바꾸려면 <a href="#workspace/orbit">데이터 생성 → 궤도·환경</a>에서 설정하고 센서 데이터셋을 새로 생성하세요.</p>
           </section>
           <section class="fw-panel" id="fw-panel-sensors" role="tabpanel" aria-labelledby="fw-tab-sensors" hidden>
@@ -142,7 +144,7 @@ window.FilterWorkbench = (() => {
             <fieldset class="fw-model-group fw-filter-group" id="fw-noise" aria-describedby="fw-noise-note"><legend>필터가 가정하는 잡음</legend>
               <div class="field-grid">${sensors.map(({key, label, unit}) => `<label class="field"><span>${label} 표준편차 σ (${unit})</span>
                 <input type="number" id="fw-${key}-sigma" min="0" step="any" required></label>`).join("")}</div>
-              <p class="hint" id="fw-noise-note">기본값은 모든 데이터셋에 공통인 비교용 가정입니다. 센서 프로파일을 바꿔도 이 값은 유지됩니다.</p>
+              <div id="fw-noise-reference"></div><p class="hint" id="fw-noise-note">기본값은 모든 데이터셋에 공통인 비교용 가정입니다. 센서 프로파일을 바꿔도 이 값은 유지됩니다.</p>
             </fieldset>
           </section>
           <section class="fw-panel" id="fw-panel-training" role="tabpanel" aria-labelledby="fw-tab-training" hidden>
@@ -425,6 +427,8 @@ window.FilterWorkbench = (() => {
     el("window").replaceChildren();
     for (const { key } of sensors) el(key + "-profile").replaceChildren();
     el("environment").replaceChildren();
+    el("gracefo").replaceChildren();
+    el("noise-reference").replaceChildren();
     el("settings").innerHTML = '<p class="hint">데이터셋을 선택하면 적용할 설정이 표시됩니다.</p>';
     clearResult();
     renderComparisons();
@@ -640,6 +644,19 @@ window.FilterWorkbench = (() => {
       const data = await api("/api/filter/datasets/" + encodeURIComponent(id) + scopeQuery);
       if (ticket !== request) return;
       detail = data;
+      el("gracefo").innerHTML = GracefoData.markup(data.gracefo);
+      el("noise-reference").innerHTML = data.gracefo ? GracefoData.noiseHint(data.gracefo.satellite) +
+        "<p>실행별 σ를 비워 두면 묶음에 기록한 필터 잡음을 사용합니다.</p>" : "";
+      el("noise-note").hidden = Boolean(data.gracefo);
+      if (data.gracefo && selectedNoiseDataset !== id) {
+        if (!legacyNoise) legacyNoise = sensors.map(({key}) => el(key + "-sigma").value);
+        for (const {key} of sensors) el(key + "-sigma").value = "";
+      } else if (!data.gracefo && legacyNoise) {
+        sensors.forEach(({key}, i) => { el(key + "-sigma").value = legacyNoise[i]; });
+        legacyNoise = null;
+      }
+      selectedNoiseDataset = id;
+      for (const {key} of sensors) el(key + "-sigma").required = !data.gracefo;
       const windows = document.createDocumentFragment();
       for (const w of data.windows) windows.append(new Option(w.label, w.id));
       el("window").replaceChildren(windows);
@@ -700,7 +717,7 @@ window.FilterWorkbench = (() => {
     for (const { key, sigma } of sensors) {
       selection[key + "_model"] = el(key + "-model").value;
       selection[key + "_weights_set"] = el(key + "-weights").value;
-      if (!isSplit()) selection[sigma] = el(key + "-sigma").valueAsNumber;
+      if (!isSplit() && (!detail.gracefo || el(key + "-sigma").value !== "")) selection[sigma] = el(key + "-sigma").valueAsNumber;
     }
     return selection;
   }
@@ -731,6 +748,7 @@ window.FilterWorkbench = (() => {
         ["학습 초기화", window.Stage9Training.startLabel(run.options?.start ?? "raw60")],
         ["평가 자이로 프로파일", s.config.gyro.profile], ["평가 자력계 프로파일", s.config.mag.profile],
         ["센서 보정", run.sensor_nn ? `자이로 ${correction} · 자력계 아핀 + MLP` : "원시 측정값"]);
+      pairs.push(["학습 단위", starts.scaleLabel(run.options || {}, run.sensor_nn && gyro !== "affine", run.kind === "split")]);
       if (run.window_s != null) pairs.push(["학습 창 길이", number(run.window_s) + " s"]);
       if (run.pretrain_updates != null && run.sensor_nn) pairs.push(["센서 사전학습", number(run.pretrain_updates) + "회"]);
       if (run.selected_step != null) pairs.push(["사전학습 선택 step", number(run.selected_step)]);
@@ -771,7 +789,7 @@ window.FilterWorkbench = (() => {
   function updateSummary() {
     const s = settings;
     const timing = [["자이로 / 자력계 주파수", number(s.gyro_rate_hz) + " / " + number(s.mag_rate_hz) + " Hz"],
-      ["추적 시작 시각", s.initial === "trusted60" && s.trusted_count == null ? "창별 60~300초" : number(s.tracking_start_s) + " s"]];
+      ["추적 시작 시각", s.initial === "trusted60" && s.trusted_count == null ? "창별 60~300초" : number(s.tracking_start_time_s ?? s.tracking_start_s) + " s"]];
     const mekfSettings = [
       ["자이로 잡음 Q", number(s.Q) + " rad²/s"],
       ["자기장 측정 분산 R", number(s.R) + " µT²"],
@@ -813,7 +831,7 @@ window.FilterWorkbench = (() => {
     if (!isSplit()) {
       for (const {key} of sensors) {
         const input = el(key + "-sigma");
-        mark(input, Number.isFinite(input.valueAsNumber) && input.valueAsNumber > 0
+        mark(input, (detail?.gracefo && input.value === "") || Number.isFinite(input.valueAsNumber) && input.valueAsNumber > 0
           ? "" : "두 센서의 잡음 표준편차에 0보다 큰 수를 입력하세요.");
       }
     } else if (el("gain-mode").value === "initial") {
@@ -890,7 +908,7 @@ window.FilterWorkbench = (() => {
       const s = await api("/api/filter/settings?" + params);
       if (ticket !== request) return;
       settings = s;
-      if (!run && !isSplit()) for (const {sigma} of sensors) sessionStorage.setItem("fw." + sigma, String(s[sigma]));
+      if (!run && !isSplit() && !detail.gracefo) for (const {sigma} of sensors) sessionStorage.setItem("fw." + sigma, String(s[sigma]));
       updateSummary();
       finish();
     } catch (error) {
@@ -1031,7 +1049,7 @@ window.FilterWorkbench = (() => {
     if (windowOption) {
       windowOption.dataset.baseLabel ??= windowOption.text;
       if (trusted) windowOption.dataset.startKey = JSON.stringify([payload.stage9_sha256, payload.gyro_profile, payload.mag_profile]);
-      windowOption.text = windowOption.dataset.baseLabel + (trusted ? ` · 시작 ${s.tracking_start_s}초${s.fallback_all ? " · 모든 초로 시작한 창" : ""}` : "");
+      windowOption.text = windowOption.dataset.baseLabel + (trusted ? ` · 시작 ${s.tracking_start_time_s ?? s.tracking_start_s}초${s.fallback_all ? " · 모든 초로 시작한 창" : ""}` : "");
     }
     const model = s.stage9_run ? window.Stage9Training.methodLabel(s.stage9_run) : baselineText();
     el("selection").textContent = [selectedText("dataset"), selectedText("window"), model].join(" · ");
@@ -1061,7 +1079,7 @@ window.FilterWorkbench = (() => {
     el("final").innerHTML = rows(finalState);
 
     const attitude = { key: "angle", label: "자세 오차", color: "--plot-green" };
-    const split = s.tracking_start_s;
+    const split = s.tracking_start_time_s ?? s.tracking_start_s;
     const trackCount = v.tracking_time_s.length;
     const raw = s.initial === "raw60";
     const acquisition = !starts.startsAtZero(s.initial);

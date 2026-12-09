@@ -104,7 +104,7 @@ def _write_window(source, output, row, measured_profile, name, profile, seed, re
     return write_receipt(output, metadata, [name])
 
 
-def synthesize_gracefo(source, destination, *, profile, seed, realization, no_temperature_terms):
+def synthesize_gracefo(source, destination, *, profile, seed, realization, no_temperature_terms, progress=None):
     """선택한 실현의 전체 창을 임시 폴더에 만든 뒤 완성된 v2 묶음을 발행한다."""
     if any(type(n) is not int or n < 0 for n in (seed, realization)):
         raise ValueError("시드와 실현 번호에는 0 이상의 정수를 입력하세요.")
@@ -131,8 +131,12 @@ def synthesize_gracefo(source, destination, *, profile, seed, realization, no_te
     with TemporaryDirectory(prefix=".gracefo-", dir=dest.parent) as temporary:
         root = Path(temporary) / "dataset"
         (root / "windows").mkdir(parents=True)
-        records = [_write_window(source, root, row, measured_profile, profile, sensor, seed, realization,
-                                 no_temperature_terms) for row in rows]
+        records = []
+        for row in rows:
+            records.append(_write_window(source, root, row, measured_profile, profile, sensor, seed, realization,
+                                         no_temperature_terms))
+            if progress is not None:
+                progress(len(records), len(rows))
         (root / "split_lock.json").write_bytes(locked)
         write_json(root / "protocol.json", protocol)
         generator_sha, generator_files = sensor_source_hashes(Path(__file__).resolve().parents[1] / "sensors")

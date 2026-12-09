@@ -93,15 +93,17 @@ window.FilterTrainingGroups = (() => {
         <label class="field"><span>학습 데이터 · 고정 분할</span><select id="ft-source" required></select></label>
         <label class="field"><span>센서 프로파일</span><select id="ft-profile" required></select></label>
         <label class="field"><span>학습 이름</span><input id="ft-name" maxlength="100" placeholder="선택 입력"></label></div>
-      <p id="ft-source-note" class="hint" role="status"></p>
+      <p id="ft-source-note" class="hint" role="status"></p><div id="ft-gracefo-info"></div>
       <div class="exp-fields"><fieldset id="ft-start-options" class="ft-calibration" aria-describedby="ft-start-note">
         <legend>초기화 방식</legend>${Object.entries(startChoices).map(([value, label]) => `<label class="exp-choice">
           <input type="checkbox" name="start" value="${value}"><span>${label}</span></label>`).join("")}
         <p class="hint" id="ft-start-note">${startNote}</p></fieldset>${window.Stage9Training.initialStateFields()}${calibrationFields}
+        ${window.Stage9Training.scaleFields()}
+        <label class="field"><span>시간 간격 입력</span><input type="checkbox" id="ft-gyro-dt"></label>
         <label class="field"><span>난수 시드</span><input id="ft-seed" value="${defaultSeed}" required
           aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
       <p class="hint" id="ft-uncapped-note" hidden>${uncappedNote}</p>
-      <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에는 시드만 적용됩니다.</p>
+      <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에서도 이득망 자세 단위 D를 사용합니다.</p>
       <p class="hint">${disturbanceHint} 묶음에서는 연계 기법(C6, C7)에만 적용합니다.</p>
       <div class="exp-fields">${window.Stage9Training.gateFields()}</div>
       <p class="hint">자력계 배율은 보정 NN을 고정하는 C4, C5에만 적용합니다.</p>
@@ -217,7 +219,13 @@ window.FilterTrainingGroups = (() => {
         error = "선택한 초기화 방식을 쓰려면 센서 고정 Split(C4, C5)을 선택하세요. 다른 기법만 실행하려면 원시 60초 초기화 (기존 방식)나 자료에 저장한 시작 자세를 선택하세요.";
       else if (!count) error = "자이로와 자력계 보정 NN을 하나 이상 선택하세요.";
       else if (count > 64) error = "한 번에 만들 수 있는 묶음은 최대 64개입니다.";
-      const options = {};
+      const usesCNN = sensor && selected.gyro_nn.some(mode => mode !== "affine");
+      const dt = el("gyro-dt");
+      dt.disabled = !usesCNN || selected.gyro_nn.includes("affine");
+      if (dt.disabled) dt.checked = false;
+      const scales = startForm.scaleForm(el("form").querySelector("[data-scales]"), usesCNN, chosen.some(key => key !== "c2"));
+      const options = {...scales.options};
+      if (dt.checked) options.gyro_dt_input = "normalized";
       if (selected.start.some(startForm.recordedStart)) options.initial_state = startForm.initialStateValues(stateFields);
       for (const [key, values] of Object.entries(selected)) {
         if (values.length > 1) options[key] = values;
@@ -235,7 +243,7 @@ window.FilterTrainingGroups = (() => {
       el("diagnostic-note").hidden = !filters.variants.some(diagnostic);
       const lossCount = selected.mag_disturbance_loss.length > 1 ? ` × 교란 초 처리 ${selected.mag_disturbance_loss.length}` : "";
       const label = `묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length} × 초기화 ${selected.start.length}${lossCount}`;
-      return {count, error:info?.unavailable_reason || error || stateError || filters.error || gate.error, options, label:label + " · " + filters.label};
+      return {count, error:info?.unavailable_reason || error || stateError || scales.error || filters.error || gate.error, options, label:label + " · " + filters.label};
     }
     function update() {
       const chosen = choices(), combos = combination(chosen);
@@ -269,7 +277,7 @@ window.FilterTrainingGroups = (() => {
     }
     async function loadSource() {
       const ticket = ++sourceRequest;
-      info = null;
+      info = null; el("gracefo-info").replaceChildren();
       const source = sources.find(item => sourceKey(item) === el("source").value);
       sourceLinks(source?.asset_id ? null : source);
       el("profile").replaceChildren();
@@ -282,6 +290,8 @@ window.FilterTrainingGroups = (() => {
         const row = source.asset_id ? source : await api("/api/stage9/source?" + params);
         if (v !== visit || ticket !== sourceRequest) return;
         info = row;
+        window.Stage9Training.configureScales(el("form").querySelector("[data-scales]"), row);
+        el("gracefo-info").innerHTML = window.GracefoData?.markup(row.gracefo) || "";
         el("profile").replaceChildren(...row.profiles.map(p => new Option(p, p)));
         if (row.profiles.includes("MTI2_COMMON_SPEC")) el("profile").value = "MTI2_COMMON_SPEC";
         el("source-note").textContent = row.unavailable_reason || `${row.window_s}초 창 · TRAIN ${row.train_windows.toLocaleString()}개 · 선택 VALID ${row.validation_windows.toLocaleString()}개`;
@@ -422,7 +432,7 @@ window.FilterTrainingGroups = (() => {
           const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";
           const label = window.Stage9Training.filmMethod(job.method)
             ? method + " · " + window.Stage9Training.variantLabel(job.request) : method;
-          const condition = [label, window.Stage9Training.sensorStartLabel(job.request, job.method !== "c3"), window.Stage9Training.disturbanceLabel(job.request), window.Stage9Training.gateLabel(job.request)].filter(Boolean).join(" · ");
+          const condition = [label, window.Stage9Training.scaleLabel(job.request, job.method !== "c3", job.method !== "c2"), window.Stage9Training.sensorStartLabel(job.request, job.method !== "c3"), window.Stage9Training.disturbanceLabel(job.request), window.Stage9Training.gateLabel(job.request)].filter(Boolean).join(" · ");
           if (job.run_id) curveJobs.push({run_id:job.run_id, status:job.status,
             label:[label, window.Stage9Training.disturbanceLabel(job.request), window.Stage9Training.gateLabel(job.request)].filter(Boolean).join(" · ")});
           return `<tr><th scope="row">${esc(condition)}</th><td>${esc(state)}</td>

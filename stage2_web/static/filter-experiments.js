@@ -12,6 +12,7 @@ window.FilterExperiments = (() => {
   const ruleLabel = "규칙 배율 (크기·변화 검사)";
   let visit = 0, scopeRequest = 0, matrixRequest = 0, previewRequest = 0;
   let timer, snapshot, matrix = [], current, busy = false, lastCreate, savedSelection, trainingGroup;
+  let scaleDescriptions = {};
   function notice(message, error = false) {
     el("notice").textContent = message;
     el("notice").classList.toggle("error", error);
@@ -38,7 +39,9 @@ window.FilterExperiments = (() => {
       <section class="card dc-card exp-section"><div class="exp-saved">
         ${field("saved", "저장된 실험")}${button("refresh", "새로고침")}
         ${isRun ? '<button type="button" id="exp-delete" class="delete-trigger" disabled>실험 삭제</button>' : ""}</div></section>
+      <div id="exp-gracefo-pairs" class="card dc-card exp-section"></div>
       <div id="exp-content"></div>`;
+    window.GracefoPairs.mount(el("gracefo-pairs"));
     el("saved").onchange = () => {
       const id = el("saved").value;
       location.hash = id ? "#experiments/run/" + encodeURIComponent(id) : "#experiments";
@@ -365,10 +368,12 @@ window.FilterExperiments = (() => {
     try {
       const params = new URLSearchParams({gyro_profile:el("gyro").value, mag_profile:el("mag").value,
         weights_set:el("weights").value, include_stage9:"true", include_rule_gate:"false"});
+      if (members().some(m => m.gracefo)) params.set("source_sigmas", "true");
       if (trainingGroup) params.set("group_id", trainingGroup.id);
       const data = await api(root + "/matrix?" + params);
       if (ticket !== matrixRequest) return;
-      matrix = data.conditions.map(c => c.stage9 && !c.initial_state ? {...c, label:window.Stage9Training.methodLabel(c.stage9)} : c);
+      scaleDescriptions = data.scale_descriptions || {};
+      matrix = data.conditions.map(c => c.stage9 && !c.initial_state ? {...c, label:window.Stage9Training.methodLabel(c.stage9, true, false)} : c);
       const workers = el("workers");
       const previous = Number(workers.value);
       const limits = data.worker_limits;
@@ -392,7 +397,8 @@ window.FilterExperiments = (() => {
       const hasStage9 = trained.size > 0;
       el("presets").querySelector('[data-preset="stage9"]').disabled = !hasStage9;
       const noise = data.comparison_sigmas;
-      const commonNoise = noise ? ` 공통 필터 잡음은 Gyro ${noise.gyro_rad_s} rad/s, Mag ${noise.mag_uT} µT입니다. 초기화 방식과 관계없이 모든 조건에 같은 잡음을 씁니다.` : "";
+      const commonNoise = noise ? ` 공통 필터 잡음은 Gyro ${noise.gyro_rad_s} rad/s, Mag ${noise.mag_uT} µT입니다. 초기화 방식과 관계없이 모든 조건에 같은 잡음을 씁니다.`
+        : params.has("source_sigmas") ? " 학습 체크포인트는 각 입력 묶음의 프로파일에 기록된 필터 잡음을 씁니다." : "";
       const gyro = el("gyro").value, mag = el("mag").value;
       const crossProfiles = [...new Set(Array.from(trained.values(), items => items[0].stage9.profile))].filter(p => p !== gyro || p !== mag);
       const transfer = crossProfiles.length ? ` ${crossProfiles.join(", ")}에서 학습한 가중치도 같은 평가 입력에 적용합니다.` : "";
@@ -440,12 +446,13 @@ window.FilterExperiments = (() => {
     try {
       const data = await api(root + "/matrix?" + params);
       if (ticket !== matrixRequest) return;
+      Object.assign(scaleDescriptions, data.scale_descriptions || {});
       const models = new Map(Array.from(el("matrix").querySelectorAll("[data-model]"), input => [input.value, input]));
       const restoreSelection = selectionRevision === previewRequest;
       for (const condition of data.conditions.filter(c => c.config.rule_gate)) {
         const toggle = models.get(condition.stage9.id);
         if (toggle?.dataset.digest !== condition.stage9.checkpoint_sha256) continue;
-        const item = condition.initial_state ? condition : {...condition, label:window.Stage9Training.methodLabel(condition.stage9)};
+        const item = condition.initial_state ? condition : {...condition, label:window.Stage9Training.methodLabel(condition.stage9, true, false)};
         matrix.push(item);
         const start = window.Stage9Training.startLabel(item.config.initial);
         const label = `${item.label} · ${ruleLabel} · 평가 ${start}`;
@@ -477,7 +484,8 @@ window.FilterExperiments = (() => {
     const checked = previous?.digest === digest ? previous.checked : defaultChecked;
     const warning = window.Stage9Training.startWarning(item.stage9, item.config.initial);
     return `<div><label class="exp-choice"><input type="checkbox" data-condition value="${esc(item.id)}" data-digest="${esc(digest)}"
-      aria-describedby="exp-initial-note" ${checked ? "checked" : ""}><span>${esc(item.initial_state ? item.label : label)}</span></label>${ruleHint(rule)}
+      aria-describedby="exp-initial-note" ${checked ? "checked" : ""}><span>${esc(item.initial_state ? item.label : label)}</span></label>
+      ${scaleDescriptions[item.id] ? `<p class="hint">${esc(scaleDescriptions[item.id])}</p>` : ""}${ruleHint(rule)}
       ${warning ? `<p class="alert" role="status" hidden>${esc(warning)}</p>` : ""}</div>`;
   }
   function conditions() {
@@ -486,7 +494,7 @@ window.FilterExperiments = (() => {
   }
   function namedConditions(items) {
     const perStart = new Map();
-    const names = items.map(c => c.stage9 ? window.Stage9Training.methodLabel(c.stage9) +
+    const names = items.map(c => c.stage9 ? window.Stage9Training.methodLabel(c.stage9, true, false) +
       (c.config.rule_gate ? " · " + ruleLabel : "") : c.label);
     items.forEach((c, i) => {
       if (!c.stage9) return;

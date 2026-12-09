@@ -10,7 +10,7 @@ from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.filters.mekf import sensor_variances
 from .collections import CollectionConflictError, list_collections, read_collection, verify_member
-from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, recorded_start_metadata, saved_file
+from .filter_data import gracefo_metadata, list_datasets, open_dataset, recorded_sensor_profiles, recorded_start_metadata, saved_file
 from .runs import read_json
 
 
@@ -56,11 +56,12 @@ def observation_count(root, manifest, ids, *, member_split=None):
     rows = {r["id"]: r for r in manifest["records"]}
     if manifest.get("schema") == "bee-profile-data-v2":
         ids = tuple(ids)
-        expected = "VAL" if member_split == "VALID" else member_split
+        expected = member_split
         for i in ids:
             if rows[i]["split"] == "TEST":
                 raise PermissionError("학습 중 실측 TEST 창을 읽을 수 없습니다.")
-            if expected is not None and rows[i]["split"] != expected:
+            role = "VALID" if rows[i]["split"] == "VAL" else rows[i]["split"]
+            if expected is not None and role != expected:
                 raise ValueError("실측 창의 고정 분할을 다른 묶음에서 바꿀 수 없습니다.")
     counts = set()
     for i in ids:
@@ -223,6 +224,9 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                 chosen = [splits["valid"][i] for i in np.linspace(0, len(splits["valid"]) - 1, valid, dtype=int)]
                 write_json(root / "split_lock.json", dict(splits, window_s=duration, validation_selection_ids=chosen,
                                                            collection_id=collection["id"], preview_token=collection["preview_token"]))
+                recorded = gracefo_metadata(start_manifests)
+                if recorded:
+                    timing_fields["gracefo"] = True
                 write_json(root / "manifest.json", dict(window_s=duration, profile_sigmas=profiles, records=records, **timing_fields,
                            split_sha256=sha256_file(root / "split_lock.json"),
                            source_manifests={m["id"]: m["manifest_sha256"] for m in members}))
@@ -237,12 +241,13 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
         summary = dict(kind=kind, id=key, label=label, window_s=width, train_windows=train, validation_windows=valid,
                        profiles=sorted(profiles), fingerprint=fingerprint(identity))
         summary.update(recorded_start_metadata(start_manifests))
+        summary.update(gracefo_metadata(start_manifests))
         if describe and any(m.get("schema") == "bee-profile-data-v2" and
                             any(v["gyro_rad_s"] is None or v["mag_uT"] is None for v in m["profile_sigmas"].values())
                             for m in start_manifests):
             summary["unavailable_reason"] = "이 실측 묶음의 필터 잡음(Q·R)이 아직 정해지지 않았습니다."
         if timing_fields.get("gyro_nominal_hz", 10) != 10:
-            summary.update(timing_fields)
+            summary["gyro_nominal_hz"] = timing_fields["gyro_nominal_hz"]
         if gate_profile in profiles:
             _gate_class_check(gate_windows, gate_profile, width)
         if gate_metadata:

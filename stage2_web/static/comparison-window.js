@@ -198,7 +198,7 @@
         if (!active()) return {results, errors};
         try {
           const data = await request("comparison-curves", m ? {...params, condition_id:m.condition_id} : params);
-          for (const s of data.lines) results.push({...s, label:withSeed(s.label,m),
+          for (const s of data.lines) results.push({...s, condition:m?.condition_id, label:withSeed(s.label,m),
             color:m ? "--cv-color-" + m.index : s.truth ? "--ink" : "--muted"});
         } catch (error) { errors.push((m ? names.get(m.condition_id)+" · " : "") + error.message); }
       }
@@ -348,13 +348,27 @@
       state.zoom = range = [a,b]; setRange(null); refresh();
     };
     for (const b of panel.querySelectorAll("[data-cv-range]")) b.onclick = () => { state.zoom = null; state.period = b.dataset.cvRange; preset(); refresh(); };
-    for (const k of ["main","gain"]) el(k).onclick = e => {
+    for (const k of ["main","gain"]) el(k).onclick = async e => {
       const b = k === "main" ? bounds : gainBounds;
       if (!b) return;
       const x = e.clientX - e.currentTarget.getBoundingClientRect().left - e.currentTarget.clientLeft;
       const time = b.minT + (x-b.left)/(b.right-b.left)*(b.maxT-b.minT);
       const grid = k === "main" && lines.filter(s => s.step_s > 0 && time >= s.first_s && time <= s.last_s)
         .sort((a,b) => a.step_s - b.step_s)[0];
+      if (grid?.irregular) {
+        const rev = revision, ticket = ++cursorRevision;
+        try {
+          const data = await request("comparison-curves", {view:state.view, axis:state.axis, at_s:time,
+            snap_line:grid.key, ...(grid.condition ? {condition_id:grid.condition} : {})});
+          if (rev === revision && ticket === cursorRevision) setCursor(data.lines.find(s => s.key === grid.key)?.times[0]);
+        } catch (error) { if (rev === revision) el("status").textContent = error.message; }
+        return;
+      }
+      if (k === "gain" && gainLines.some(s => s.times.some(t => !Number.isInteger(t)))) {
+        const times = gainLines.flatMap(s => s.times);
+        setCursor(times.reduce((a,b) => Math.abs(time-a) <= Math.abs(time-b) ? a : b));
+        return;
+      }
       const snapped = grid ? grid.first_s + grid.step_s * Math.round((time-grid.first_s) / grid.step_s) : Math.round(time);
       setCursor(Number(snapped.toFixed(8)));
     };

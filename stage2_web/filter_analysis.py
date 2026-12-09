@@ -40,7 +40,31 @@ def _weights_reason(path, label):
     return ""
 
 
+@lru_cache(maxsize=12)
+def _recorded_weight_hz(path, signature):
+    import torch
+    from srcs.training.options import _checkpoint_timing
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    return _checkpoint_timing(checkpoint)[0]
+
+
+def _timing_reason(manifest, path, label):
+    reason = _weights_reason(path, label)
+    if reason:
+        return reason
+    try:
+        hz = _recorded_weight_hz(path, _weight_signature(path))
+    except ValueError as exc:
+        return str(exc)
+    except (ImportError, OSError, EOFError, UnpicklingError, LookupError, AttributeError, RuntimeError, TypeError):
+        return f"{label} 가중치의 공칭 자이로 주파수를 읽을 수 없습니다."
+    expected = manifest["gyro_nominal_hz"]
+    return "" if hz == expected else f"이 모델은 {hz:g} Hz 자이로로 학습되어 {expected:g} Hz 자료에 쓸 수 없습니다."
+
+
 def _sensor_nn_reason(manifest, path):
+    if manifest.get("schema") == "bee-profile-data-v2":
+        return _timing_reason(manifest, path, "센서 보정")
     if manifest["gyro_rate_hz"] != 10 or manifest["mag_rate_hz"] != 1:
         return "센서 보정 NN에는 10 Hz 자이로와 1 Hz 자력계 데이터가 필요합니다."
     return _weights_reason(path, "센서 보정")
@@ -71,7 +95,8 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
         if mag_sigma is None:
             mag_sigma = manifest["profile_sigmas"][config.mag.profile]["mag_uT"]
     gyro_variance, mag_variance = sensor_variances({"gyro_rad_s": gyro_sigma, "mag_uT": mag_sigma})
-    gyro_hz, mag_hz = manifest["gyro_rate_hz"], manifest["mag_rate_hz"]
+    gyro_hz = manifest["gyro_nominal_hz"] if measured else manifest["gyro_rate_hz"]
+    mag_hz = manifest.get("mag_rate_hz", 1) if measured else manifest["mag_rate_hz"]
     if not np.isfinite(gyro_hz) or gyro_hz <= 0:
         raise ValueError("이 창에는 양의 자이로 주파수와 1 Hz 자력계가 필요합니다.")
     nn_reasons = []
@@ -92,7 +117,7 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
         reason = "자세 필터에는 1 Hz 자력계 데이터가 필요합니다."
     split_checkpoint = None
     if not mekf:
-        if not reason and run is None and (not measured or config.split_gain == "checkpoint") and gyro_hz != 10:
+        if not reason and run is None and not measured and gyro_hz != 10:
             reason = "Split KalmanNet에는 10 Hz 자이로 데이터가 필요합니다."
         if run is not None:
             split_checkpoint = f"{run.id}/{run.filename}"
@@ -100,7 +125,7 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
             profile_filename(config.split_profile)
             path = _checkpoint_path(config.split_profile, config.split_weights_set, config.split_model)
             split_checkpoint = "/".join(path.parts[-3:])
-            reason = reason or _weights_reason(path, "Split 이득")
+            reason = reason or (_timing_reason(manifest, path, "Split 이득") if measured else _weights_reason(path, "Split 이득"))
     if legacy and not config.calibrated and reason:
         raise ValueError(reason)
     if run is None and not config.calibrated:
@@ -381,7 +406,7 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
     else:
         data = prepared.inputs(window_dir, config)
     times = data["mag_t_s"]
-    timing = window_timing(data)
+    timing = window_timing(data, settings["gyro_rate_hz"], manifest["window_s"])
     if len(times) != manifest["window_s"] or (timing.legacy and len(timing.end) != len(times) * settings["gyro_rate_hz"]):
         raise ValueError("창에 저장된 표본 수가 데이터셋에 기록된 길이 또는 주파수와 다릅니다.")
     try:
@@ -401,6 +426,9 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
         initial = run["initial"]
         settings.update(tracking_start_s=initial["T"], trusted_count=initial["trusted_count"],
                         fallback_all=initial["fallback_all"])
+    if not timing.legacy:
+        count = settings["tracking_start_s"]
+        settings["tracking_start_time_s"] = float(times[count - 1]) if count else 0.
     if config.initial == "calibrated60":
         # 추적기는 61초부터 보정한다. 앞부분에는 같은 자세 초기화에 사용한 측정값을 표시한다.
         initial = run["initial"]

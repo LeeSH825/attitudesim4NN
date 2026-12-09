@@ -15,6 +15,7 @@ from time import monotonic, sleep
 
 
 PROJECT = Path(__file__).resolve().parents[1]
+BASE_COPIES = Path(os.environ.get("ORBIT_STUDIO_TEST_BASES") or PROJECT / ".tmp")
 LANE_ROOT = PROJECT / ".tmp" / "stage7-lane"
 
 

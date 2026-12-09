@@ -353,7 +353,8 @@ class Handler(BaseHTTPRequestHandler):
                                  ("/api/cluster/cache/settings", "캐시 정리"), ("/api/cluster/cache/remove", "캐시 정리"),
                                  ("/api/cluster/import", "자료 가져오기"), ("/api/cluster/import/remove", "자료 가져오기"),
                                  ("/api/jobs", "생성 작업"), ("/api/uploads", "궤적 업로드"),
-                                 ("/api/batches", "일괄 생성"), ("/api/stage9/jobs", "학습 작업"),
+                                 ("/api/batches", "일괄 생성"), ("/api/batches/gracefo-replay", "같은 구간 합성 생성"),
+                                 ("/api/stage9/jobs", "학습 작업"),
                                  ("/api/stage9/groups", "학습 그룹"), ("/api/experiments", "필터 분석"),
                                  ("/api/collections", "데이터셋 묶음")):
                 if path == prefix or path.startswith(prefix + "/") and path.endswith(("/resume", "/retry")):
@@ -462,6 +463,8 @@ class Handler(BaseHTTPRequestHandler):
             catalogs = {"catalog_path": self.catalog_path, "ground_station_catalog_path": self.ground_station_catalog_path}
             if path == "/api/batches/preview":
                 return self._json(200, preview_batch(self.store, self._json_object(), **catalogs))
+            if path == "/api/batches/gracefo-replay":
+                return self._json(202, self.store.batches.create(self._json_object(), replay=True))
             if path == "/api/batches":
                 return self._json(202, create_batch(self.store, self._json_object(), **catalogs))
             actions = {"pause": pause_batch, "resume": resume_batch, "retry": retry_batch, "cancel": cancel_batch}
@@ -509,7 +512,14 @@ class Handler(BaseHTTPRequestHandler):
         if read and path == "/api/experiments/matrix":
             group = self.store.training.get_group(params["group_id"]) if "group_id" in params else None
             matrix = matrix_response(params, training_group=group, rule_plans=manager.rule_plans)
-            return self._json(200, {**matrix, "worker_limits": worker_limits()})
+            from .experiment_metrics import condition_scale_description
+            descriptions = {c["id"]: condition_scale_description(c) for c in matrix["conditions"]}
+            return self._json(200, {**matrix, "scale_descriptions": descriptions, "worker_limits": worker_limits()})
+        if read and path in ("/api/experiments/gracefo-pairs", "/api/experiments/gracefo-pairs.csv"):
+            from .gracefo_pairs import compare_pairs, pair_choices, write_pairs_csv
+            if path.endswith(".csv"):
+                return self._csv("gracefo-valid-pairs.csv", write_pairs_csv, compare_pairs(self.store, params))
+            return self._json(200, compare_pairs(self.store, params) if params else pair_choices(self.store))
         if self.command == "POST" and path == "/api/experiments/preview":
             return self._json(200, manager.preview(self._json_object()))
         if len(parts) not in (3, 4) or not IDENTIFIER.fullmatch(parts[2]):
@@ -528,7 +538,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(405, "이 실험 요청 방식을 사용할 수 없습니다.")
         experiment = manager.get(experiment_id)
         if action is None:
-            return self._json(200, experiment)
+            from .experiment_metrics import condition_scale_description
+            conditions = [{**item, "scale_description": condition_scale_description(item)}
+                          for item in experiment["conditions"]]
+            return self._json(200, {**experiment, "conditions": conditions})
         if action in ("comparison", "comparison-summary", "comparison-summary.csv"):
             from .experiment_comparison import comparison_metadata, comparison_summary, write_summary_csv
             if action == "comparison":
@@ -613,7 +626,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, run_curve(self.store, identifier, max_points=int(points)))
         if read and path == "/api/stage9/options":
             defaults = {key: None if key == "start" else FIELDS[key][0]
-                        for key in WEB_FIELDS if key not in ("gyro_dt_input", "initial_state")}
+                        for key in WEB_FIELDS if key not in ("gyro_dt_input", "initial_state", "gyro_cnn_scale_deg_s", "attitude_scale_deg")}
             return self._json(200, {"defaults": defaults})
         if read and path == "/api/stage9":
             from .training_curves import imported_curve_runs

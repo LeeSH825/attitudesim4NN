@@ -104,12 +104,8 @@ def collect(folder, manifest, config, hidden):
     if config.gyro.model != "none":
         timing = analysis.window_timing(data)
         delta = data["gyro_raw_rad_s"] - run["gyro_used_rad_s"]
-        if timing.legacy:
-            correction = delta.reshape(-1, int(timing.nominal_hz), 3)[positions].mean(axis=1)
-        else:
-            correction = [delta[a:b].mean(axis=0) if a < b else np.full(3, np.nan)
-                          for a, b in zip(np.maximum(timing.counts[positions], timing.history_count),
-                                          timing.counts[positions + 1])]
+        from .comparison_curves import gyro_update_means
+        correction = gyro_update_means(delta, timing, times)
         arrays["gyro_correction_deg_s"] = np.rad2deg(correction)
     if config.mag.model != "none":
         arrays["mag_correction_uT"] = (data["mag_raw_uT"] - run["mag_used_uT"])[positions]

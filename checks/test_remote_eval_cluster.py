@@ -8,10 +8,9 @@ import sys
 import tempfile
 import unittest
 
-from checks.stage0_runtime import safe_state
+from checks.stage0_runtime import BASE_COPIES, safe_state
 
 
-PROJECT = Path(__file__).resolve().parents[1]
 OLD_HEARTBEAT = """
 import json
 import os
@@ -68,7 +67,7 @@ class HeartbeatCompatibility(unittest.TestCase):
         from threading import Timer
         from checks.test_stage4_ledger import JobLedgerCases
 
-        base = PROJECT / ".tmp" / ("base-" + revision)
+        base = BASE_COPIES / ("base-" + revision)
         if not (base / "stage2_web/cluster/agent.py").is_file():
             self.skipTest(f"{revision} 기준 사본이 없습니다.")
         safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))

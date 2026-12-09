@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from srcs.configs.paths import layout_for
 from srcs.datasets.metadata import sha256_file
-from srcs.training.options import RECORDED_STARTS, initial_state_record, validate_initial_state
+from srcs.training.options import RECORDED_STARTS, SCALE_FIELDS, recorded_scales, scale_usage, initial_state_record, validate_initial_state
 from .jobs import _publish_output
 from .runs import IDENTIFIER, inventory_changed, write_json
 from .stage9_checkpoints import inspect_checkpoint
@@ -64,6 +64,8 @@ def pinned_model(manager, job):
     if identity != (request["manifest_sha256"], request["split_sha256"], request["fingerprint"]):
         raise ValueError("평가를 기다리는 동안 모델의 입력 지문이 변경되었습니다.")
     options = getattr(selected, "options", {})
+    if recorded_scales(request) != recorded_scales(options):
+        raise ValueError("평가 요청의 자이로 CNN 출력 크기 또는 자세 단위 D가 모델과 다릅니다.")
     start = options.get("start")
     if start in RECORDED_STARTS or request.get("start") in RECORDED_STARTS:
         if start != request.get("start") or options.get("initial_state") != request.get("initial_state"):
@@ -74,6 +76,11 @@ def pinned_model(manager, job):
 def matches_recorded_start(doc, request):
     options = doc.get("options", {})
     if not isinstance(options, dict):
+        return False
+    try:
+        if recorded_scales(request) != recorded_scales(options):
+            return False
+    except ValueError:
         return False
     start = request.get("start")
     if start not in RECORDED_STARTS:
@@ -295,6 +302,10 @@ def _submit(manager, run_id, *, threads, force=False, source_kind=None, source_i
                    profile=run.profile, model_asset=model_asset, checkpoint_sha256=run.checkpoint_sha256,
                    fingerprint=recorded.get("fingerprint"), manifest_sha256=run.manifest_sha256, split_sha256=run.split_sha256)
     options = getattr(run, "options", {})
+    request.update({key: options[key] for key in SCALE_FIELDS if key in options})
+    if any(key in options for key in SCALE_FIELDS):
+        request["scale_usage"] = scale_usage(uses_cnn=(run.kind == "sensor" or run.sensor_nn) and options.get("gyro_nn") != "affine",
+                                             uses_gain=run.kind != "sensor", fields=options)
     if options.get("start") in RECORDED_STARTS:
         request.update(start=options["start"], **initial_state_record(options["start"], options["initial_state"],
                                                                       uses_covariance=run.kind == "sensor"))

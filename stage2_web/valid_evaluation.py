@@ -30,7 +30,7 @@ from srcs.training.artifacts import code_sha256
 from srcs.training.data import TrainingData, acquisition_for_start, make_batch, with_dt_input
 from srcs.training.gain import lane_attitudes
 from srcs.training.options import (DIAGNOSTIC_SOURCES, RECORDED_STARTS, checkpoint_options, diagnostic_reason,
-                                   initial_state_record, options_for_record, validate_checkpoint_timing)
+                                   SCALE_FIELDS, initial_state_record, scale_description, options_for_record, validate_checkpoint_timing)
 from srcs.training.sensors import sensor_outputs
 
 
@@ -479,5 +479,8 @@ def evaluate_job(job):
                                     torch=str(torch.__version__), threads=threads,
                                     mekf_processes=processes if sensor is not None else 0, seconds=monotonic() - started),
                   **stats)
+    if any(k in recorded_options for k in SCALE_FIELDS):
+        result["scale_description"] = scale_description(recorded_options,
+            uses_cnn=sensor is not None and options.get("gyro_nn") != "affine", uses_gain=gain is not None)
     write_json(marker, result)
     return result

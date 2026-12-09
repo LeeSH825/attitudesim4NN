@@ -38,7 +38,7 @@ from srcs.scenario import scenario_config
 from srcs.scenario.tle import _element_epoch, _tle_pairs
 from srcs.scenario.tle_catalog import load_tle_histories
 from srcs.sensors.profiles import (
-    SENSOR_MODEL_SCHEMA, load_sensor_config, profile_enabled, resolve_sensor_profile, validate_profiles,
+    GRACEFO_SENSOR_MODEL_PATH, SENSOR_MODEL_SCHEMA, load_sensor_config, profile_enabled, resolve_sensor_profile, validate_profiles,
 )
 
 
@@ -202,6 +202,7 @@ def options(*, catalog_path=SPACECRAFT_CATALOG_PATH, ground_station_catalog_path
         profiles = _available_profiles(model)
         types = _sensor_types(model, profiles)
         selection = _default_sensor_selection(types)
+        choices["gracefo_sensor_profiles"] = _parsed(load_sensor_config, GRACEFO_SENSOR_MODEL_PATH)["profiles"]
         choices["stage3_sensor_model"] = _selected_sensor_model(model, profiles)
     except ValueError as exc:
         # 선택 기능인 센서 설정에 오류가 있어도 기존 참값 생성 작업은 생성할 수 있다.

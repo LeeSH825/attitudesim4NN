@@ -3,7 +3,7 @@ import math
 import re
 from urllib.parse import urlencode
 
-from srcs.training.options import (FIELDS, MAG_GATE_FIELDS, RECORDED_STARTS, WEB_RECORDED, GyroTimeInputError,
+from srcs.training.options import (FIELDS, SCALE_FIELDS, recorded_scales, scale_usage, scale_values, MAG_GATE_FIELDS, RECORDED_STARTS, WEB_RECORDED, GyroTimeInputError,
                                    TrustedStartRollError, nondefault_options, validate_feature_options, validate_initial_state)
 from ..mag_gate_options import web_mag_gate
 
@@ -34,7 +34,9 @@ def validate(kind, inputs, params):
     _require(isinstance(params["name"], str) and len(params["name"]) <= 100)
     src = params["source"]
     _fields(src, ("kind", "origin_node_id", "origin_local_id", "fingerprint", "manifest_sha256", "split_sha256"),
-            ("gyro_nominal_hz",))
+            ("gyro_nominal_hz", "gracefo"))
+    if "gracefo" in src:
+        _require(src["gracefo"] is True)
     if "gyro_nominal_hz" in src:
         hz = src["gyro_nominal_hz"]
         _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0 and hz != 10)
@@ -70,6 +72,7 @@ def validate(kind, inputs, params):
         _require(cfg["evaluate_valid"] is True)
     options = {key: cfg[key] for key in FIELDS if key in cfg}
     try:
+        scale_values(options, required=src.get("gracefo") is True)
         if single:
             validate_mode_options(options, mode=mode, features=cfg["features"])
             variants = [options]
@@ -174,7 +177,7 @@ def validate_result(kind, result, state, *, evaluate_valid=False, training=None,
         keys = ("method", "status", "selected_step", "selected_round", "best_rms_deg", "rounds",
                 "checkpoint_sha256", "result_asset_id", "error")
         _fields(record, (*keys, "local_id", "dependency_only", "depends_on") if group else keys,
-                (*WEB_RECORDED, "initial_state", "initial_state_usage", "attitude_source", "gyro_nominal_hz", *(("evaluation",) if evaluate_valid else ())))
+                (*WEB_RECORDED, *SCALE_FIELDS, "scale_usage", "initial_state", "initial_state_usage", "attitude_source", "gyro_nominal_hz", *(("evaluation",) if evaluate_valid else ())))
         hz = record.get("gyro_nominal_hz", 10)
         _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)
         if kind == "evaluate_model":
@@ -192,7 +195,23 @@ def validate_result(kind, result, state, *, evaluate_valid=False, training=None,
             _require(evaluation["windows"] is None or _uint(evaluation["windows"]))
             for key in ("split_rms_deg", "mekf_rms_deg"):
                 _require(evaluation[key] is None or type(evaluation[key]) in (int, float) and evaluation[key] >= 0)
+        present = set(SCALE_FIELDS).intersection(record)
+        for key in present:
+            _require(FIELDS[key][1](record[key]))
+        if present and record["status"] == "done":
+            _require("scale_usage" in record)
+        if "scale_usage" in record:
+            usage = record["scale_usage"]
+            _require(present and isinstance(usage, dict) and set(usage) == present
+                     and all(v in ("사용", "이 모델에는 쓰이지 않음") for v in usage.values()))
+            if training is not None:
+                method = record["method"] or training.get("mode")
+                _require(usage == scale_usage(
+                    uses_cnn=method not in ("raw", "c3") and training.get("gyro_nn") != "affine",
+                    uses_gain=method not in ("sensor", "c2"), fields=record))
         if training is not None and record["status"] == "done":
+            if recorded_scales(record) != recorded_scales(training):
+                raise ClusterError("training_mismatch", changed_keys=list(SCALE_FIELDS))
             if hz != gyro_nominal_hz:
                 raise ClusterError("training_mismatch", changed_keys=["gyro_nominal_hz"])
             expected = None if record["method"] == "c3" else training.get("gyro_dt_input")
@@ -288,6 +307,8 @@ def snapshot(runtime, body):
     frozen = dict(name=params.get("name", ""), source=dict(kind=source["kind"], origin_node_id=alias["origin_node_id"],
                   origin_local_id=alias["local_id"], fingerprint=source["fingerprint"],
                   manifest_sha256=source.get("manifest_sha256"), split_sha256=source.get("split_sha256")))
+    if source.get("gracefo") or source.get("gracefo_measured"):
+        frozen["source"]["gracefo"] = True
     if source.get("gyro_nominal_hz", 10) != 10:
         frozen["source"]["gyro_nominal_hz"] = source["gyro_nominal_hz"]
     if single:

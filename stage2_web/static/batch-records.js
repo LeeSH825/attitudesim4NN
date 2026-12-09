@@ -33,7 +33,7 @@ window.BatchRecords = (function batchRecords(){
   function jobs(record, highlight) {
     const {index, size, pages} = record.page;
     return `<div class="batch-job-list"><ul>${record.jobs.map((j, i) => {
-      const text = `${j.scenario_index}번 시나리오 · 센서 잡음 생성 ${j.replica_index}회차`;
+      const text = record.plan?.gracefo_replay ? `실현 ${j.replica_index}` : `${j.scenario_index}번 시나리오 · 센서 잡음 생성 ${j.replica_index}회차`;
       const selected = highlight === index * size + i;
       const link = j.id && ["queued", "running", "done", "failed"].includes(j.status)
         ? `<a href="#history/${encodeURIComponent(j.id)}" ${selected && state.selected === j.id ? 'aria-current="page"' : ""}>${esc(text)}</a>` : esc(text);
@@ -62,9 +62,12 @@ window.BatchRecords = (function batchRecords(){
         <a class="button secondary" href="/api/collections/${collectionId}/training-index.csv" download>학습 인덱스 CSV</a>
         <a class="button secondary" href="#filter/collection/${collectionId}">필터 RMSE 평가</a>
         <a class="button secondary" href="#experiments/collection/${collectionId}">실험 비교</a>` : ""}
-      ${onSplit ? '<button class="button secondary" type="button" data-split>이 묶음으로 새 분할 만들기</button>' : ""}${remove}</div>
+      ${onSplit && !plan?.gracefo_replay ? '<button class="button secondary" type="button" data-split>이 묶음으로 새 분할 만들기</button>' : ""}${remove}</div>
       ${plan ? `<details data-section="plan" class="dc-groups" ${view.plan ? "open" : ""}><summary>저장한 생성 계획</summary>
-        <dl class="batch-base-list">${[
+        <dl class="batch-base-list">${(plan.gracefo_replay ? [
+          ["원본 실측 묶음", plan.source_id], ["프로파일", plan.profile], ["난수 시드", plan.sensor_seed],
+          ["실현 수", plan.replicas], ["분할 방식", "실측 묶음의 고정 분할"]
+        ] : [
           ["생성 범위", `${utc(plan.first_utc)} ~ ${utc(plan.end_utc)}`],
           ["실행 구성", `${fmt(plan.count)}개 시나리오 × 센서 잡음 생성 ${fmt(plan.replicas)}회`],
           ["길이·간격", `실행 ${fmt(plan.duration_s)}초 · 시작 간격 ${fmt(plan.spacing_s)}초 · 창 ${fmt(plan.window_s)}초`],
@@ -73,7 +76,7 @@ window.BatchRecords = (function batchRecords(){
           ...(plan.station_visibility ? [["지상국 지향 조건", visibilityLabel(plan.station_visibility)]] : []),
           ["분할 비율", splits.map(s => `${s} ${fmt(plan.ratios[s])}%`).join(" · ")],
           ...(plan.attitude_repeat?.period_s ? [["첫 반복 주기", `${fmt(plan.attitude_repeat.period_s)}초`]] : [])
-        ].map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl></details>` : ""}
+        ]).map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl></details>` : ""}
       ${c.total ? `<details data-section="jobs" class="dc-groups" ${view.jobs ? "open" : ""}><summary>실행별 진행 상태 (${fmt(c.total)}개)</summary>${members}</details>` : ""}`)
       + '<p class="history-notice error" role="status"></p>';
     if (host.batchMarkup !== markup || !host.firstElementChild) {
@@ -91,7 +94,8 @@ window.BatchRecords = (function batchRecords(){
       if (button.hasAttribute("data-remove")) return deletion(record, options);
       const action = button.dataset.batchAction;
       if (!action || actionBusy.has(record.id)) return;
-      if (action === "cancel" && !confirm("남은 실행을 더 등록하지 않고 이 묶음을 중단할까요? 이미 생성 중인 실행은 끝까지 진행되고, 중단한 묶음은 다시 이어갈 수 없습니다.")) return;
+      if (action === "cancel" && !confirm(plan?.gracefo_replay ? "진행 중인 실현과 남은 합성 생성을 중단할까요? 완료된 실현은 보관합니다."
+        : "남은 실행을 더 등록하지 않고 이 묶음을 중단할까요? 이미 생성 중인 실행은 끝까지 진행되고, 중단한 묶음은 다시 이어갈 수 없습니다.")) return;
       actionBusy.add(record.id);
       host.querySelectorAll("[data-batch-action]").forEach(b => { b.disabled = true; });
       try {

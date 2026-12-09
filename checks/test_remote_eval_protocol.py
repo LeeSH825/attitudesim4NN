@@ -8,6 +8,7 @@ import sys
 import unittest
 
 from checks import test_stage4_ledger as ledger
+from checks.stage0_runtime import BASE_COPIES
 from checks.test_calibration_remote import FIXTURES
 from stage2_web.cluster import jobs, training_spec
 from stage2_web.cluster.errors import ClusterError
@@ -85,7 +86,7 @@ class EvaluationProtocol(unittest.TestCase):
         self.assertEqual(case.post("claims", claim, case.target)["attempts"][0]["job_id"], jid)
 
     def test_old_relay(self):
-        base = FIXTURES.parents[2] / ".tmp/base-ca685e6"
+        base = BASE_COPIES / "base-ca685e6"
         if not (base / "stage2_web/cluster/jobs.py").is_file():
             self.skipTest("ca685e6 기준 사본이 필요합니다.")
         script = """

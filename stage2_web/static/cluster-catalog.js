@@ -114,7 +114,8 @@
     }
     if (v.supportsEvaluation && value.kind === "training_result") {
       const alias = value.aliases.find(a => a.kind === "training");
-      if (alias) window.ModelEvaluation.actions(row, [{asset:value.asset_id, origin:alias.origin_node_id, label:alias.display_name}]);
+      if (alias) window.ModelEvaluation.actions(row, [{asset:value.asset_id, origin:alias.origin_node_id, label:alias.display_name,
+        summary:alias.summary, settings:alias.summary, gracefo:alias.summary?.gracefo}]);
     }
     for (const r of value.replicas) row.append(el("p", [nodeName(v, r.node_id), states[r.node_state], states[r.availability],
       "검증 " + date(r.verified_at), "마지막 성공 " + date(r.last_success_at), "마지막 관측 " + date(r.last_seen), r.error].filter(Boolean).join(" · ")));
