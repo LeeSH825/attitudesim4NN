@@ -501,7 +501,7 @@ def claim(conn, node, body, now, interval):
             "stale": [e["attempt_id"] for e in notices if e["state"] in ("stale", "unknown_attempt")]}
 
 
-def _event_payload(event, kind="generate", *, evaluate_valid=False):
+def _event_payload(event, kind="generate", *, evaluate_valid=False, training=None, gyro_nominal_hz=10):
     _fields(event, ("seq", "state"), ("phase", "stage", "progress", "reason", "summary", "result"))
     _require(_uint(event["seq"]) and event["seq"] > 0 and event["state"] in ("accepted", *ACTIVE, *TERMINAL))
     if event.get("phase") is not None:
@@ -529,7 +529,8 @@ def _event_payload(event, kind="generate", *, evaluate_valid=False):
             from .training_spec import validate_result
             if evaluate_valid:
                 _require(len(canonical_bytes(result)) <= 65536)
-            validate_result(kind, result, event["state"], evaluate_valid=evaluate_valid)
+            validate_result(kind, result, event["state"], evaluate_valid=evaluate_valid, training=training,
+                            gyro_nominal_hz=gyro_nominal_hz)
         else:
             _fields(result, ("node_id", "local_id"), ("assets", "assets_reason"))
         _require(grants.node_id(result["node_id"]) and _id(result["local_id"]))
@@ -565,8 +566,12 @@ def record_events(conn, node, aid, body, now, interval):
         raise ClusterError("unknown_attempt", 404)
     check_session(conn, node, body["session_id"], now, interval)
     job = _job(conn, attempt["job_id"])
-    evaluate_valid = _evaluation_requested(json.loads(job["spec"]))
-    packets = [_event_payload(e, job["kind"], evaluate_valid=evaluate_valid) for e in batch]
+    spec = json.loads(job["spec"])
+    evaluate_valid = _evaluation_requested(spec)
+    training = spec["params"].get("training")
+    gyro_nominal_hz = spec["params"].get("source", {}).get("gyro_nominal_hz", 10) if training is not None else 10
+    packets = [_event_payload(e, job["kind"], evaluate_valid=evaluate_valid, training=training,
+                              gyro_nominal_hz=gyro_nominal_hz) for e in batch]
     if job["status"] == "unreconciled":
         raise ClusterError("unreconciled", 409)
     if (job["current_attempt"] != attempt["number"] or fence != attempt["fence"]

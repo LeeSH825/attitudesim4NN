@@ -60,9 +60,15 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
     result.update(name=request["name"], selected_step=config["selected_step"], pretrain_updates=config["pretrain_updates"])
     if "start" in request:
         result.update(start=config["start"], gyro_nn=config["gyro_nn"])
+    for key in ("gyro_dt_input", "gyro_nominal_hz"):
+        if key in config:
+            result[key] = config[key]
     if job.get("record_checkpoint_sha256"):
         from srcs.datasets.metadata import sha256_file
         selected = "pretrain_selected.pt" if request["mode"] == "sensor" else "best.pt"
+        from srcs.training.artifacts import load_checkpoint
+        from srcs.training.options import validate_checkpoint_timing
+        validate_checkpoint_timing(load_checkpoint(dest / selected), ds.gyro_nominal_hz, request.get("gyro_dt_input"))
         result["checkpoint_sha256"] = sha256_file(dest / selected)
     write_json(Path(job["result_path"]) if "result_path" in job else dest / "web_result.json", result)
 

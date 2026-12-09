@@ -15,10 +15,10 @@ import torch
 
 from .artifacts import (code_sha256, load_checkpoint, log_record, restore_log,
                         save_checkpoint, start_run, write_json)
-from .data import acquisition_for_start, fit_norm, make_batch, start_offset
+from .data import acquisition_for_start, fit_norm, make_batch, start_offset, with_dt_input
 from .gain import SEGMENT_SECONDS, mag_gate_scales, make_optimizers, train_round, training_schedule, trusted_round, validate
-from .options import (WEB_RECORDED, checkpoint_features, checkpoint_options, config_options, nondefault_options,
-                      resolve_mag_gate, validate_feature_options, validate_mag_gate)
+from .options import (WEB_RECORDED, GyroTimeInputNeedsCNN, checkpoint_features, checkpoint_options, config_options, nondefault_options,
+                      resolve_mag_gate, validate_checkpoint_timing, validate_feature_options, validate_mag_gate)
 from .sensors import ATTITUDE_LOSS_SCALE, loss_scales, pretrain_sensor, refit_context
 
 if "." in __package__:
@@ -27,12 +27,14 @@ if "." in __package__:
     from ..filters.split_filter import restore_split_state
     from ..filters.split_gain import build_gain
     from ..sensors.calibration import build_sensor
+    from ..sensors.timing import LEGACY_GYRO_HZ
 else:
     from filters.acquisition import RAW60_SECONDS
     from filters.mag_gate import MagGate, gate_from_metadata, read_mag_gate
     from filters.split_filter import restore_split_state
     from filters.split_gain import build_gain
     from sensors.calibration import build_sensor
+    from sensors.timing import LEGACY_GYRO_HZ
 
 
 DEFAULT_PRETRAIN_UPDATES = 300
@@ -76,6 +78,8 @@ def _config(ds, threads, batch, options, *, features, record_web_options):
                 or len(ds.validation_ids) % batch == 1):
             raise ValueError("batch_roll에는 모든 학습·검증 묶음마다 두 개 이상의 창이 필요합니다.")
     config.update(nondefault_options(options, features=features, keep=WEB_RECORDED if record_web_options else ()))
+    if getattr(ds, "gyro_nominal_hz", LEGACY_GYRO_HZ) != LEGACY_GYRO_HZ:
+        config["gyro_nominal_hz"] = ds.gyro_nominal_hz
     if "mag_check" in options["feature_sources"]:
         config["mag_check_normalization_attitude"] = f"{options['start']}_initial_filter_qprior"
     return config
@@ -127,7 +131,9 @@ def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=12
     config = _config(ds, threads, batch, options, features=False, record_web_options=record_web_options)
     config.update(_pretrain_config(ds, "inline", pretrain_updates, batch, threads))
     out = start_run(out_dir, config)
-    _prepare_sensor(ds, fit_norm(ds, gyro_nn=options["gyro_nn"]), out, config, on_pretrain_record)
+    ds = with_dt_input(ds, options.get("gyro_dt_input"))
+    norm = fit_norm(ds, gyro_nn=options["gyro_nn"], gyro_dt_input=options.get("gyro_dt_input"))
+    _prepare_sensor(ds, norm, out, config, on_pretrain_record)
     return out / "pretrain_selected.pt"
 
 
@@ -155,6 +161,8 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         if gate_options["mag_gate"] != "none":
             gate = gate_options
     changed = nondefault_options(options, features=features)
+    if not sensor_nn and "gyro_dt_input" in changed:
+        raise GyroTimeInputNeedsCNN()
     if options["start"] != "raw60" and (not sensor_nn or joint):
         raise ValueError("필터 시작 방식을 변경하려면 센서를 고정하세요 (sensor_nn=True, joint=False).")
     if not sensor_nn and ("gyro_nn" in changed or "mag_nn" in changed):
@@ -165,6 +173,7 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         raise ValueError("SHA-256을 확인할 사전학습 가중치가 필요합니다.")
     _setup(threads, seed=options["seed"])
     config = _config(ds, threads, batch, options, features=features, record_web_options=record_web_options)
+    ds = with_dt_input(ds, options.get("gyro_dt_input"))
     if mag_gate_file is not None:
         gate_module, gate_source = read_mag_gate(mag_gate_file, gate["mag_gate"], mag_gate_sha256)
     if pretrain_updates is not None and (type(pretrain_updates) is not int or pretrain_updates < 0):
@@ -199,6 +208,8 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
             raise ValueError("선택 후 사전학습 가중치가 변경되었습니다. 체크포인트를 다시 선택하세요.")
         saved = load_checkpoint(BytesIO(contents))
         sensor_options = checkpoint_options(saved, path=pretrained)
+        validate_checkpoint_timing(saved, getattr(ds, "gyro_nominal_hz", LEGACY_GYRO_HZ),
+                                   options.get("gyro_dt_input"))
         for key in ("gyro_nn", "mag_nn"):
             if sensor_options[key] != options[key]:
                 raise ValueError(f"요청한 {key}={options[key]}과 사전학습 체크포인트의 값 {sensor_options[key]}이 다릅니다.")
@@ -228,7 +239,7 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
             if pretrain_updates:
                 warnings.warn("원시 센서 입력을 사용하므로 요청한 사전학습 횟수는 적용되지 않습니다.", stacklevel=2)
         out = start_run(out_dir, config)
-        norm = fit_norm(ds, gyro_nn=options["gyro_nn"])
+        norm = fit_norm(ds, gyro_nn=options["gyro_nn"], gyro_dt_input=options.get("gyro_dt_input"))
         sensor = _prepare_sensor(ds, norm, out, config, on_pretrain_record) if sensor_nn else None
     shared = (trusted and gate is not None and gate["mag_gate"] == "log_linear"
               and gate["mag_gate_training"] in ("frozen", "finetune"))
@@ -291,6 +302,9 @@ def resume_training(ds, out_dir):
         saved = load_checkpoint(checkpoint_path)
         config = saved["config"]
         options = checkpoint_options(saved, path=checkpoint_path)
+        validate_checkpoint_timing(saved, getattr(ds, "gyro_nominal_hz", LEGACY_GYRO_HZ),
+                                   options.get("gyro_dt_input"))
+        ds = with_dt_input(ds, options.get("gyro_dt_input"))
         if config["dataset"] != _dataset_key(ds):
             raise ValueError("체크포인트와 현재 데이터셋·프로파일이 다릅니다.")
         config_path = out / "config.json"
@@ -353,7 +367,7 @@ def _record_resume(ds, out, saved):
 
 def _start_record(ids, acquisition):
     windows = [acquisition(i) for i in ids]
-    return dict(tracking_start_s=[w["T"] for w in windows],
+    return dict(tracking_start_s=[w.get("tracking_start_s", w["T"]) for w in windows],
                 fallback_all_count=sum(bool(w["fallback_all"]) for w in windows))
 
 
@@ -408,7 +422,7 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
                 starts = _start_record(ids, acquisition)
             else:
                 inputs, labels = make_batch(ds, ids, off, SEGMENT_SECONDS, include_qinit=state is None,
-                                            acquisition=acquisition)
+                                            acquisition=acquisition, start_mode=start)
                 mask = None
                 if exclude_mag and index >= config["warmup"]:
                     if lane_mask is None:

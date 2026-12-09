@@ -17,7 +17,7 @@ from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import (
-    FEATURE_FIELDS, FIELDS, GYRO_MODES, MAG_DISTURBANCE_LOSSES, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
+    FEATURE_FIELDS, FIELDS, GYRO_MODES, GyroTimeInputNeedsCNN, MAG_DISTURBANCE_LOSSES, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
     nondefault_options, option_fields, resolve_options, validate_feature_options, validate_start_control,
 )
 
@@ -64,6 +64,8 @@ def _validate_training_options(options, *, features, frozen, joint, raw_only):
         raise ValueError("믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.")
     if not frozen and values["start"] != "raw60":
         raise ValueError("초기화 방식은 센서 고정 Split(C4, C5)에서만 변경할 수 있습니다.")
+    if raw_only and "gyro_dt_input" in values:
+        raise GyroTimeInputNeedsCNN()
     if raw_only and any(values[k] != FIELDS[k][0] for k in ("gyro_nn", "mag_nn")):
         raise ValueError("원시 센서 기법에는 자이로·자력계 보정 옵션을 적용할 수 없습니다.")
 
@@ -187,14 +189,17 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
             run = get_stage9_run(pretrained, expected)
             if run.kind != "sensor" or run.profile != profile:
                 raise ValueError("같은 프로파일의 사전학습 센서를 선택하세요.")
-            sensor_options = resolve_options(run.public().get("options"))
+            metadata = run.public()
+            sensor_options = resolve_options(metadata.get("options"))
             requested = resolve_options(options)
-            if any(requested[k] != sensor_options[k] for k in ("gyro_nn", "mag_nn")):
+            if any(requested.get(k) != sensor_options.get(k) for k in ("gyro_nn", "mag_nn", "gyro_dt_input")):
                 raise ValueError("사전학습 센서와 요청의 자이로·자력계 보정 옵션이 다릅니다.")
+            if metadata.get("gyro_nominal_hz", 10) != source.get("gyro_nominal_hz", 10):
+                raise ValueError("사전학습 센서와 선택한 자료의 공칭 자이로 주파수가 다릅니다.")
             if source["kind"] == "dataset":
                 matched = (source["manifest_sha256"], source["split_sha256"]) == (run.manifest_sha256, run.split_sha256)
             else:
-                matched = (run.public().get("training_source") or {}).get("fingerprint") == source["fingerprint"]
+                matched = (metadata.get("training_source") or {}).get("fingerprint") == source["fingerprint"]
             if not matched:
                 raise ValueError("같은 데이터와 고정 분할에서 사전학습한 센서를 선택하세요.")
         params.update(pretrained=pretrained, pretrained_sha256=expected)
@@ -318,6 +323,8 @@ def expand_group_payload(payload):
         options = resolve_options(dict(zip(choices, selection)))
         validate_group_options(options, methods)
         fields_text = [f"{label} {options[k]}" for k, label in labels.items()]
+        if "gyro_dt_input" in options:
+            fields_text.append("시간 간격 입력")
         suffix = " · " + " · ".join(fields_text)
         title = (name[:max(0, 100 - len(suffix))] + suffix)[:100]
         sparse = nondefault_options(options, keep=WEB_RECORDED if "start" in fields else ())
@@ -387,6 +394,8 @@ def _group_plan(payload, source):
             applied.update(gate)
         for variant in variants if method["features"] else [{}]:
             suffix = f" · {label}"
+            if "gyro_dt_input" in applied:
+                suffix += " · 시간 간격 입력"
             if applied.get("mag_disturbance_loss") == "exclude":
                 suffix += " · 자력계 교란 초 제외"
             if variant:

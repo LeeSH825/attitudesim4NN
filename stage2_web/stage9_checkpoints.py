@@ -54,12 +54,15 @@ class Stage9Run:
     verified_folder: InitVar[Path | None] = None
     options: dict = field(default_factory=dict)
     start_gate_sha256: str | None = None
+    gyro_nominal_hz: float = 10
 
     def __post_init__(self, verified_folder):
         object.__setattr__(self, "_folder", verified_folder)
 
     def public(self):
         record = asdict(self)
+        if self.gyro_nominal_hz == 10:
+            del record["gyro_nominal_hz"]
         if not self.options:
             del record["options"]
         if self.start_gate_sha256 is None:
@@ -204,6 +207,8 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         sensor_nn, features, joint = True, False, False
         selected, best_round = saved["selected_step"], None
         label = "MEKF · 센서 사전학습"
+    if "gyro_dt_input" in options:
+        label += " · 시간 간격 입력"
     profile = cfg["dataset"]["profile"]
     profile_filename(profile)
     result = _read_json(folder / "web_result.json", marker_sig) if marker_sig else None
@@ -217,6 +222,7 @@ def _inspect(folder, identifier, filename, config_sig, model_sig, marker_sig, re
         split_sha256=cfg["dataset"]["split_sha256"], training_source=cfg.get("training_source"),
         verified_folder=None if folder == runs_root() / identifier else folder,
         options=nondefault_options(options, features=features, keep=cfg.keys() & WEB_RECORDED) | gate_options,
+        gyro_nominal_hz=cfg.get("gyro_nominal_hz", 10),
         start_gate_sha256=cfg["start_gate_sha256"] if kind == "split" and "start_gate" in saved else None,
     )
 
@@ -308,6 +314,8 @@ def _models(path, digest, kind, features, sensor_nn, allow_diagnostic=False):
                 gain = build_gain(saved["norm"], context=features, initial_gain_scale=saved["norm"]["alpha"],
                                   seed=options["seed"], options=options)
                 gain.load_state_dict(saved["gain"], strict=True)
+                gain.gyro_nominal_hz = saved["norm"].get("gyro_nominal_hz", 10)
+                gain.gyro_dt_input = saved["norm"].get("gyro_dt_input")
             gain.eval().requires_grad_(False)
             if "start_gate" in saved:
                 gain.start_gate = saved["start_gate"]
@@ -315,6 +323,7 @@ def _models(path, digest, kind, features, sensor_nn, allow_diagnostic=False):
             # 만들어 둔 모듈의 초기 가중치는 저장된 버퍼·파라미터로 전부 교체한다.
             sensor = build_sensor(saved["norm"])
             sensor.load_state_dict(saved["sensor"], strict=True)
+            sensor.gyro_nominal_hz = saved["norm"].get("gyro_nominal_hz", 10)
             sensor.eval().requires_grad_(False)
     except (KeyError, ValueError, RuntimeError, TypeError) as exc:
         raise ValueError(f"학습 실행 {path.parent.name}의 모델을 복원할 수 없습니다.") from exc

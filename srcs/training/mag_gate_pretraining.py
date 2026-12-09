@@ -17,12 +17,12 @@ from .sensors import sensor_outputs
 
 if "." in __package__:
     from ..datasets.mag_disturbance import validate_gate_classes
-    from ..filters.mag_gate import MagGate, combine_increments, mag_gate_step, save_mag_gate
-    from ..filters.split_dynamics import qexp
+    from ..filters.mag_gate import MagGate, mag_gate_step, save_mag_gate
+    from ..filters.gyro_rotation import gyro_turn
 else:
     from datasets.mag_disturbance import validate_gate_classes
-    from filters.mag_gate import MagGate, combine_increments, mag_gate_step, save_mag_gate
-    from filters.split_dynamics import qexp
+    from filters.mag_gate import MagGate, mag_gate_step, save_mag_gate
+    from filters.gyro_rotation import gyro_turn
 
 
 FIRST = 60
@@ -53,7 +53,7 @@ def disturbance_sizes(ds):
 
 
 @torch.no_grad()
-def sensor_stream(sensor, ds, ids):
+def sensor_stream(sensor, ds, ids, *, start_mode="raw60"):
     """60번 표본부터 보정 자기장, 기준장, 초별 자이로 회전을 30초씩 구한다."""
     sensor.eval()
     mag = torch.zeros(len(ids), ds.window_s, 3, dtype=torch.float64)
@@ -61,13 +61,12 @@ def sensor_stream(sensor, ds, ids):
     turn = torch.zeros(len(ids), ds.window_s, 4, dtype=torch.float64)
     for start in range(FIRST, ds.window_s, 30):
         seconds = min(30, ds.window_s - start)
-        inputs, _ = make_batch(ds, ids, start, seconds, include_qinit=False)
+        inputs, _ = make_batch(ds, ids, start, seconds, include_qinit=False, start_mode=start_mode)
         outputs = sensor_outputs(sensor, inputs, return_hidden=False)
-        inc = qexp(outputs.gyro * 0.1).reshape(len(ids), seconds, 10, 4)
         window = slice(start, start + seconds)
         mag[:, window] = outputs.mag
         field[:, window] = inputs["BI"]
-        turn[:, window] = combine_increments(inc)
+        turn[:, window] = gyro_turn(outputs.gyro, inputs.get("pieces"))
     return mag, field, turn
 
 
@@ -157,8 +156,8 @@ def fit_mag_gate(train, selection, *, form, seed, scales, on_cycle=None):
 def pretrain_gate(sensor, ds, out, sizes, *, form, seed, start, batch,
                   filename=PRETRAINED_GATE, log_name=PRETRAIN_LOG):
     scales = mag_gate_scales(sensor, ds, start=start, batch=batch)
-    train = (*sensor_stream(sensor, ds, ds.ids("TRAIN")), sizes[0])
-    selection = (*sensor_stream(sensor, ds, ds.validation_ids), sizes[1])
+    train = (*sensor_stream(sensor, ds, ds.ids("TRAIN"), start_mode=start), sizes[0])
+    selection = (*sensor_stream(sensor, ds, ds.validation_ids, start_mode=start), sizes[1])
     with (out / log_name).open("wb") as log:
         gate, source, _ = fit_mag_gate(train, selection, form=form, seed=seed, scales=scales,
                                        on_cycle=lambda row: log_record(log, row))

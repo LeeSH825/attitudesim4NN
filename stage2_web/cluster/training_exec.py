@@ -60,21 +60,27 @@ def _validate_data(source, root, roots, profile):
         expected = sha256_file(root / "manifest.json"), sha256_file(root / "split_lock.json")
     if (data.manifest_sha256, data.split_sha256) != expected:
         raise ClusterError("source_mismatch")
+    if data.gyro_nominal_hz != source.get("gyro_nominal_hz", 10):
+        raise ClusterError("source_mismatch")
     train = data.ids("TRAIN")
     if not train or not data.validation_ids:
         raise ValueError("학습에는 TRAIN 창과 선택된 VALID 창이 각각 하나 이상 필요합니다.")
-    legacy = False
     for directory in roots.values() if roots else [root]:
-        path = saved_file(Path(directory) / "protocol.json")
-        protocol = read_json(path) if path.is_file() else {}
-        for field, expected in (("gyro_rate_hz", 10), ("mag_rate_hz", 1)):
-            rate = protocol.get(field)
-            if rate is None:
-                legacy = True
-            elif type(rate) not in (int, float) or rate != expected:
-                raise ValueError("학습 입력에는 자이로 10 Hz, 자력계 1 Hz 격자가 필요합니다.")
-    if legacy:
-        data.window(train[0])
+        directory = Path(directory)
+        path = saved_file(directory / "protocol.json")
+        if not path.is_file():
+            continue
+        protocol = read_json(path)
+        manifest = read_json(saved_file(directory / "manifest.json"))
+        # 공칭값을 기록한 창의 자이로 시각은 manifest와 실제 시각 배열에서 확인한다.
+        rates = {"mag_rate_hz": 1}
+        if "gyro_nominal_hz" not in manifest:
+            rates["gyro_rate_hz"] = 10
+        for name, hz in rates.items():
+            value = protocol.get(name)
+            if value is not None and (type(value) not in (int, float) or value != hz):
+                raise ValueError("센서 프로토콜의 측정 주파수가 자료의 공칭 주파수와 다릅니다.")
+    data.window(train[0])
     return data
 
 
@@ -84,7 +90,8 @@ def _check_model(run, source, data, profile, training):
         raise ClusterError("pretrained_mismatch")
     selected = resolve_options(run.options)
     requested = resolve_options(option_fields(training))
-    if any(selected[key] != requested[key] for key in ("gyro_nn", "mag_nn")):
+    if (run.gyro_nominal_hz != data.gyro_nominal_hz or any(selected.get(key) != requested.get(key)
+            for key in ("gyro_nn", "mag_nn", "gyro_dt_input"))):
         raise ClusterError("pretrained_mismatch")
     if recorded.get("asset_id") is not None:
         matches = source["asset_id"] == recorded["asset_id"]
@@ -148,7 +155,8 @@ def prepare(runtime, attempt):
         try:
             source, root, roots = leases.enter_context(training_source(
                 runtime.store, pinned["kind"], payload["source_id"], stage=Path(stage)))
-            if any(source.get(k) != pinned[k] for k in ("fingerprint", "manifest_sha256", "split_sha256")):
+            if (any(source.get(k) != pinned[k] for k in ("fingerprint", "manifest_sha256", "split_sha256"))
+                    or source.get("gyro_nominal_hz", 10) != pinned.get("gyro_nominal_hz", 10)):
                 raise ClusterError("source_mismatch")
             if group:
                 _group_plan(payload, source)
@@ -264,6 +272,9 @@ def publish(runtime, attempt):
                                           split_rms_deg=evaluation.get("split_rms_deg"), mekf_rms_deg=evaluation.get("mekf_rms_deg"))
             if "fallback_windows" in evaluation:
                 runs[-1]["evaluation"]["fallback_windows"] = evaluation["fallback_windows"]
+        for key in ("gyro_dt_input", "gyro_nominal_hz"):
+            if key in outcome:
+                runs[-1][key] = outcome[key]
         if "start" in child["request"]:
             runs[-1].update(start=child["request"]["start"], gyro_nn=child["request"].get("gyro_nn", "legacy"))
     if not pending:

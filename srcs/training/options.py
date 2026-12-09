@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 import json
+import math
 from pathlib import Path
 
 
@@ -51,6 +52,7 @@ def _sources_valid(value):
 FIELDS = {
     "seed": (11, _seed),
     "gyro_nn": ("legacy", _choice(*GYRO_MODES)),
+    "gyro_dt_input": (None, _choice("normalized")),
     "mag_nn": ("legacy", _choice(*MAG_MODES)),
     "start": ("raw60", _choice(*START_MODES)),
     "mag_disturbance_loss": ("include", _choice(*MAG_DISTURBANCE_LOSSES)),
@@ -62,7 +64,27 @@ FIELDS = {
 
 FEATURE_FIELDS = ("feature_sources", "feature_control", "feature_norm", "injection")
 WEB_FIELDS = tuple(FIELDS)
-WEB_RECORDED = ("start", "gyro_nn")
+WEB_RECORDED = ("start", "gyro_nn", "gyro_dt_input")
+
+
+class GyroTimeInputError(ValueError):
+    reason = "gyro_time_input"
+    message = "시간 간격 입력 값이 올바르지 않습니다"
+
+    def __init__(self):
+        super().__init__(self.message)
+
+
+class GyroTimeInputNeedsCNN(GyroTimeInputError):
+    reason = "gyro_time_input_requires_cnn"
+    message = "시간 간격 입력은 보정 CNN이 있는 자이로 방식에서만 고를 수 있습니다"
+
+
+def validate_gyro_dt_input(value, *, has_cnn):
+    if not FIELDS["gyro_dt_input"][1](value):
+        raise GyroTimeInputError()
+    if not has_cnn:
+        raise GyroTimeInputNeedsCNN()
 
 
 def resolve_mag_gate(options=None):
@@ -138,6 +160,10 @@ def resolve_options(options=None, *, features=None):
     # 기법을 받지 않는 기존 보정 옵션 호출은 기존 요청 필드를 유지한다.
     include_features = features is not None or any(k in options for k in FEATURE_FIELDS)
     for name, (_, valid) in FIELDS.items():
+        if name == "gyro_dt_input":
+            if name not in options:
+                continue
+            validate_gyro_dt_input(options[name], has_cnn=options.get("gyro_nn") != "affine")
         if name in FEATURE_FIELDS and not include_features:
             continue
         # 센서 옵션만 조회하는 기존 호출의 필드와 조합 이름을 보존한다.
@@ -232,6 +258,42 @@ def checkpoint_features(checkpoint, path=None, *, config=None):
     return bool(enabled)
 
 
+_UNSPECIFIED = object()
+
+
+def _checkpoint_timing(checkpoint, config=None):
+    norm = checkpoint.get("norm") or {}
+    frequency = norm.get("gyro_nominal_hz", 10)
+    if type(frequency) not in (float, int) or not math.isfinite(frequency) or frequency <= 0:
+        raise ValueError("모델의 공칭 자이로 주파수는 유한한 양수여야 합니다.")
+    dt_input = checkpoint.get("options", {}).get("gyro_dt_input")
+    if dt_input != norm.get("gyro_dt_input"):
+        raise ValueError("모델과 정규화 기록의 시간 간격 입력 설정이 다릅니다.")
+    for cfg in (config, checkpoint.get("config")):
+        if cfg is not None and (frequency != cfg.get("gyro_nominal_hz", 10)
+                                or dt_input != cfg.get("gyro_dt_input")):
+            raise ValueError("학습 설정과 모델의 자이로 주파수 또는 시간 간격 입력 설정이 다릅니다.")
+    sensor = checkpoint.get("sensor") or {}
+    weight = sensor.get("gyro.cnn.1.weight")
+    if weight is not None and weight.shape[1] != (4 if dt_input else 3):
+        raise ValueError("모델의 자이로 CNN 입력 수와 시간 간격 입력 설정이 다릅니다.")
+    if dt_input is not None:
+        mean, std = norm.get("gyro_dt_mean_s"), norm.get("gyro_dt_std_s")
+        if (dt_input != "normalized" or not isinstance(mean, (float, int))
+                or not isinstance(std, (float, int)) or not math.isfinite(mean)
+                or not math.isfinite(std) or mean <= 0 or std < 0):
+            raise ValueError("모델에 자이로 시간 간격의 평균과 표준편차가 필요합니다.")
+    return frequency, dt_input
+
+
+def validate_checkpoint_timing(checkpoint, gyro_nominal_hz, gyro_dt_input=_UNSPECIFIED):
+    frequency, dt_input = _checkpoint_timing(checkpoint)
+    if frequency != gyro_nominal_hz:
+        raise ValueError(f"이 모델은 {frequency:g} Hz 자이로로 학습되어 {gyro_nominal_hz:g} Hz 자료에 쓸 수 없습니다.")
+    if gyro_dt_input is not _UNSPECIFIED and dt_input != gyro_dt_input:
+        raise ValueError("모델과 요청의 시간 간격 입력 설정이 다릅니다.")
+
+
 def checkpoint_options(checkpoint, path=None, *, config=None):
     """체크포인트와 정규화, 저장 당시 설정에 기록된 옵션을 대조한다."""
     recorded_options = checkpoint.get("options", {})
@@ -251,12 +313,13 @@ def checkpoint_options(checkpoint, path=None, *, config=None):
     norm_mode = checkpoint.get("norm", {}).get("gyro_nn", FIELDS["gyro_nn"][0])
     if options["gyro_nn"] != norm_mode:
         raise ValueError(f"체크포인트의 gyro_nn={options['gyro_nn']}과 norm의 gyro_nn={norm_mode}이 다릅니다.")
+    _checkpoint_timing(checkpoint, config)
     for label, cfg in (("저장 당시 설정", checkpoint.get("config")), ("config.json", config)):
         if cfg is not None:
             if not features and any(k in cfg for k in FEATURE_FIELDS):
                 raise ValueError(f"{label}에서 특징을 껐지만 특징 옵션이 기록되어 있습니다.")
             recorded = resolve_options(option_fields(cfg), features=features)
-            differences = [key for key in FIELDS if options[key] != recorded[key]]
+            differences = [key for key in FIELDS if options.get(key) != recorded.get(key)]
             if differences:
                 raise ValueError(f"{label}과 체크포인트의 학습 옵션이 다릅니다: {', '.join(differences)}")
     return options

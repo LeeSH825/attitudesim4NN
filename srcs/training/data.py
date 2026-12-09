@@ -1,5 +1,6 @@
-"""학습용 고정 분할, 10 Hz/1 Hz 학습 묶음과 TRAIN 전용 정규화."""
+"""학습용 고정 분할, 측정 시각에 맞춘 학습 묶음과 TRAIN 전용 정규화."""
 
+from copy import copy
 from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
@@ -12,22 +13,22 @@ import warnings
 import numpy as np
 import torch
 
-from .options import GYRO_MODES
+from .options import GYRO_MODES, validate_gyro_dt_input
 
 if "." in __package__:
     from ..datasets.mag_disturbance import mag_disturbance_size
     from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
     from ..filters.mekf import sensor_variances
-    from ..filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, corrected_arrays
-    from ..sensors.common import on_grid
+    from ..filters.sensor_nn_mekf import corrected_arrays
     from ..sensors.gyro_nn import GYRO_HISTORY_SAMPLES
+    from ..sensors.timing import LEGACY_GYRO_HZ, pack_pieces, stored_window_timing, window_timing
 else:
     from datasets.mag_disturbance import mag_disturbance_size
     from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
     from filters.mekf import sensor_variances
-    from filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, corrected_arrays
-    from sensors.common import on_grid
+    from filters.sensor_nn_mekf import corrected_arrays
     from sensors.gyro_nn import GYRO_HISTORY_SAMPLES
+    from sensors.timing import LEGACY_GYRO_HZ, pack_pieces, stored_window_timing, window_timing
 
 
 DEFAULT_CACHE_MIB = 1024
@@ -40,7 +41,9 @@ def _verified_arrays(root, relative, digest, names):
     if sha256(payload).hexdigest() != digest:
         raise ValueError(f"창 파일 SHA-256 불일치: {path}")
     with np.load(BytesIO(payload), allow_pickle=False) as archive:
-        return {name: np.asarray(archive[name], dtype=np.float64) for name in names}
+        optional = ("gyro_start_s", "gyro_arrival_s") if "gyro_t_s" in names else ()
+        keys = (*names, *(key for key in optional if key in archive))
+        return {name: np.asarray(archive[name], dtype=np.float64) for name in keys}
 
 
 class TrainingData:
@@ -52,6 +55,7 @@ class TrainingData:
             raise ValueError("창 캐시 예산은 0 이상의 정수 MiB여야 합니다.")
         self.path = Path(path)
         self._member_roots = member_roots
+        self._member_rates = {}
         self.profile = profile
         manifest_bytes = (self.path / "manifest.json").read_bytes()
         self.manifest_sha256 = sha256(manifest_bytes).hexdigest()
@@ -66,10 +70,15 @@ class TrainingData:
         lock = json.loads(lock_bytes)
         if lock.get("window_policy") == "scenario_group":
             raise ValueError("학습에는 TRAIN과 VAL 창이 배정된 고정 분할이 필요합니다.")
-        self.window_s = int(manifest["window_s"])
-        if self.window_s <= 0 or self.window_s != lock["window_s"]:
+        self.duration_s = int(manifest["window_s"])
+        if self.duration_s <= 0 or self.duration_s != lock["window_s"]:
             raise ValueError("manifest와 split_lock.json에 같은 양의 창 길이가 필요합니다.")
         self.sigmas = manifest["profile_sigmas"][profile]
+        self._declared_gyro_hz = manifest.get("gyro_nominal_hz")
+        self.gyro_nominal_hz = manifest.get("gyro_nominal_hz", LEGACY_GYRO_HZ)
+        if (type(self.gyro_nominal_hz) not in (int, float)
+                or not np.isfinite(self.gyro_nominal_hz) or self.gyro_nominal_hz <= 0):
+            raise ValueError("자료에 양의 유한한 공칭 자이로 주파수가 필요합니다.")
         sensor_variances(self.sigmas)
         self._records = {row["id"]: row for row in manifest["records"]}
         self._splits = {}
@@ -81,15 +90,23 @@ class TrainingData:
         self.validation_ids = list(lock["validation_selection_ids"])
         if any(self._splits.get(i) != "VAL" for i in self.validation_ids):
             raise ValueError("선택한 검증 창은 모두 VAL 분할에 있어야 합니다.")
-        self._mag_t = np.arange(1, self.window_s + 1, dtype=np.float64)
-        self._gyro_t = np.arange(1, SENSOR_NN_GYRO_HZ * self.window_s + 1) / SENSOR_NN_GYRO_HZ
-        # _read_window가 보관하는 float64 원소: 10 Hz 3축 두 채널, 1 Hz 3축 세 채널,
-        # 그리고 시작 자세를 포함하는 1 Hz 쿼터니언. 시각 배열은 창 캐시에 남지 않는다.
-        window_elements = (SENSOR_NN_GYRO_HZ * 6 + 9) * self.window_s + 4 * (self.window_s + 1)
+        self._mag_t = np.arange(1, self.duration_s + 1, dtype=np.float64)
+        self._gyro_t = np.arange(1, LEGACY_GYRO_HZ * self.duration_s + 1) / LEGACY_GYRO_HZ
+        self.window_s = self.duration_s
+        if self._declared_gyro_hz is not None and (lock["train"] or lock["valid"]):
+            first = (lock["train"] or lock["valid"])[0]
+            first_row, first_root = self._window_source(first)
+            profile_file = first_row["profiles"][self.profile]
+            times = _verified_arrays(first_root, profile_file["path"], profile_file["sha256"], ("mag_t_s",))
+            self.window_s = len(times["mag_t_s"])
+        window_elements = (self.gyro_nominal_hz * 6 + 9) * self.window_s + 4 * (self.window_s + 1)
+        if self.gyro_nominal_hz != LEGACY_GYRO_HZ:
+            # 시각과 조각을 보관하는 창은 공칭 표본 수로 캐시 크기를 추정한다.
+            window_elements += (self.gyro_nominal_hz * 12 + 3) * self.window_s
         window_bytes = np.dtype(np.float64).itemsize * window_elements
         self.cache_mib = int(cache_mib)
         self.cache_windows = min(len(lock["train"]) + len(lock["valid"]),
-                                 (self.cache_mib * 1024**2) // window_bytes)
+                                 int((self.cache_mib * 1024**2) // window_bytes))
         self._cached_window = lru_cache(maxsize=self.cache_windows)(self._read_window)
         self._acquisitions = {}
 
@@ -121,19 +138,25 @@ class TrainingData:
         if include_truth:
             truth = _verified_arrays(root, row["truth"], row["truth_sha256"],
                                      ("q_true_wxyz", "mag_true_B_uT", "gyro_true_rad_s"))
-        left = row["start_s"]
-        if (not on_grid(raw["gyro_t_s"], left + self._gyro_t)
-                or not on_grid(raw["mag_t_s"], left + self._mag_t)
-                or not on_grid(field["time_s"], raw["mag_t_s"])):
-            raise ValueError(f"창 {window_id}의 표본 시각은 10 Hz 자이로·1 Hz 자기장 격자여야 합니다.")
+        hz = self._declared_gyro_hz
+        if self._member_roots and hz is not None:
+            if root not in self._member_rates:
+                self._member_rates[root] = json.loads((root / "manifest.json").read_bytes()).get("gyro_nominal_hz")
+            hz = self._member_rates[root]
+        timing = stored_window_timing(raw, field["time_s"], row["start_s"], self.duration_s, hz)
+        if len(timing.mag) != self.window_s:
+            raise ValueError("같은 학습 일정에 쓰는 모든 창의 자력계 표본 수가 같아야 합니다.")
         arrays = {**truth, "gyro_raw_rad_s": raw["gyro_raw_rad_s"],
                   "mag_raw_uT": raw["mag_raw_uT"], "B_I_uT": field["B_I_uT"]}
-        g, m = len(self._gyro_t), self.window_s
+        g, m = len(timing.end), self.window_s
         shapes = {"gyro_raw_rad_s": (g, 3), "gyro_true_rad_s": (g, 3), "q_true_wxyz": (m + 1, 4),
                   "mag_raw_uT": (m, 3), "B_I_uT": (m, 3), "mag_true_B_uT": (m, 3)}
         for key, shape in shapes.items():
             if key in arrays and (arrays[key].shape != shape or not np.isfinite(arrays[key]).all()):
                 raise ValueError(f"창 {window_id}의 {key}에는 {shape} 모양의 유한한 배열이 필요합니다.")
+        if not timing.legacy:
+            arrays.update(gyro_t_s=timing.end, mag_t_s=timing.mag, gyro_start_s=timing.start,
+                          gyro_arrival_s=timing.arrival, gyro_nominal_hz=timing.nominal_hz, _timing=timing)
         return arrays
 
     def window(self, window_id):
@@ -167,9 +190,12 @@ class TrainingData:
         """현재 프로파일의 원시 센서로 계산한 q_prefix, q60, P60, bias60을 반환한다."""
         if window_id not in self._acquisitions:
             data = self.window(window_id) if measurements is None else measurements
+            timing = data.get("_timing")
+            times = (dict(gyro_t_s=self._gyro_t, mag_t_s=self._mag_t) if timing is None
+                     else dict(gyro_t_s=timing.end, mag_t_s=timing.mag, timing=timing))
             self._acquisitions[window_id] = initialize_raw60(
                 data["gyro_raw_rad_s"], data["mag_raw_uT"], data["B_I_uT"], self.sigmas,
-                gyro_t_s=self._gyro_t, mag_t_s=self._mag_t,
+                **times,
             )
         return self._acquisitions[window_id]
 
@@ -184,12 +210,13 @@ def start_offset(start):
 
 def calibrated_acquisition(window, sigmas, sensor):
     """보정한 0~60초 관측만으로 초기 자세와 공분산을 구한다."""
-    samples = RAW60_SECONDS * SENSOR_NN_GYRO_HZ
+    timing = window_timing(window)
+    samples = timing.counts[RAW60_SECONDS]
     gyro, mag = corrected_arrays(sensor, window["gyro_raw_rad_s"][:samples],
-                                 window["mag_raw_uT"][:RAW60_SECONDS], start_s=0)
+                                 window["mag_raw_uT"][:RAW60_SECONDS], start_s=0, timing=timing)
     return initialize_raw60(gyro, mag, window["B_I_uT"][:RAW60_SECONDS], sigmas,
-                            gyro_t_s=np.arange(1, samples + 1) / SENSOR_NN_GYRO_HZ,
-                            mag_t_s=np.arange(1, RAW60_SECONDS + 1))
+                            gyro_t_s=timing.end[:samples], mag_t_s=timing.mag[:RAW60_SECONDS],
+                            timing=timing)
 
 
 def acquisition_for_start(ds, start, sensor=None, *, start_gate=None):
@@ -223,34 +250,99 @@ def acquisition_for_start(ds, start, sensor=None, *, start_gate=None):
     return calibrated
 
 
-def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=True, acquisition=None):
+def _pad_gyro(rows):
+    width = max(map(len, rows))
+    padded = np.zeros((len(rows), width, *rows[0].shape[1:]), dtype=rows[0].dtype)
+    for lane, row in enumerate(rows):
+        padded[lane, :len(row)] = row
+    return torch.from_numpy(padded)
+
+
+def with_dt_input(ds, mode):
+    """같은 자료를 공유하는 실행마다 필요한 CNN 입력만 묶음에 추가한다."""
+    if getattr(ds, "gyro_dt_input", None) == mode:
+        return ds
+    ds = copy(ds)
+    ds.gyro_dt_input = mode
+    return ds
+
+
+def _gyro_batch(windows, offsets, length_s, *, sensor_only, dt_input, raw_prefix=False):
+    timings = [window_timing(w) if "gyro_t_s" in w else None for w in windows]
+    if all(t is None or t.legacy for t in timings):
+        starts = [LEGACY_GYRO_HZ * off for off in offsets]
+        ends = [s + LEGACY_GYRO_HZ * length_s for s in starts]
+        history = [max(0, s - GYRO_HISTORY_SAMPLES) for s in starts]
+        active = [s - h for s, h in zip(starts, history)]
+    else:
+        active = []
+    if active and len(set(active)) == 1:
+        inputs = {"g": torch.from_numpy(np.stack([w["gyro_raw_rad_s"][a:b]
+                  for w, a, b in zip(windows, history, ends)])), "active_start": active[0]}
+        if dt_input:
+            inputs["gyro_dt"] = torch.from_numpy(np.stack([np.diff(np.arange(a, b + 1) / LEGACY_GYRO_HZ)
+                                                            for a, b in zip(history, ends)]))
+        labels = {} if sensor_only else {"gyro": torch.from_numpy(np.stack(
+            [w["gyro_true_rad_s"][a:b] for w, a, b in zip(windows, starts, ends)]))}
+        return inputs, labels
+
+    timings = [t if t is not None else window_timing(w) for t, w in zip(timings, windows)]
+    return _padded_gyro_batch(windows, timings, offsets, length_s, sensor_only=sensor_only, raw_prefix=raw_prefix)
+
+
+def _padded_gyro_batch(windows, timings, offsets, length_s, *, sensor_only, raw_prefix):
+    """조각별 순번과 행별 길이로 자이로 입력·참값을 같은 폭에 정렬한다."""
+    ends = [int(t.counts[off + length_s]) for off, t in zip(offsets, timings)]
+    arrived = [int(t.counts[off]) for off, t in zip(offsets, timings)]
+    # 경계에 걸친 구간의 유지와 나머지 보정에는 직전 표본의 보정값도 필요하다.
+    starts = [count if timing.legacy else max(0, count - 1) for timing, count in zip(timings, arrived)]
+    history = [max(0, start - GYRO_HISTORY_SAMPLES) for start in starts]
+    cuts = [slice(a, b) for a, b in zip(history, ends)]
+    lengths = [cut.stop - cut.start for cut in cuts]
+    g = _pad_gyro([w["gyro_raw_rad_s"][cut] for w, cut in zip(windows, cuts)])
+    prefix_holds = None
+    if raw_prefix:
+        prefix_holds = [t.prefix_hold(RAW60_SECONDS, w["gyro_raw_rad_s"]) if off >= RAW60_SECONDS else None
+                        for w, t, off in zip(windows, timings, offsets)]
+    packed = pack_pieces(timings, offsets, length_s, gyro_starts=starts, prefix_holds=prefix_holds)
+    pieces = {key: torch.from_numpy(value) for key, value in packed.items()}
+    active_mask = _pad_gyro([np.arange(start, stop) >= count for start, stop, count in zip(starts, ends, arrived)])
+    inputs = dict(g=g, g_lengths=lengths, active_start=[s - h for s, h in zip(starts, history)],
+                  gyro_mask=torch.arange(g.shape[1])[None, :] < torch.tensor(lengths)[:, None],
+                  gyro_dt=_pad_gyro([(t.end[cut] - t.start[cut]) for t, cut in zip(timings, cuts)]),
+                  pieces=pieces, active_mask=active_mask)
+    labels = dict(pieces=pieces, active_mask=active_mask)
+    if not sensor_only:
+        labels["gyro"] = _pad_gyro([w["gyro_true_rad_s"][a:b] for w, a, b in zip(windows, starts, ends)])
+    return inputs, labels
+
+
+def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=True, acquisition=None, start_mode=None):
     """센서 전용 묶음과, 앞 구간의 상태를 이어 쓰는 필터 묶음은 초기 자세를 생략할 수 있다."""
-    if (any(isinstance(v, bool) or not isinstance(v, Integral) for v in (off_s, length_s))
-            or off_s < 0 or length_s < 1 or off_s + length_s > ds.window_s):
-        raise ValueError("시작 초와 길이는 창 범위 안의 정수이며 길이는 양수여야 합니다.")
     ids = list(ids)
     if not ids:
         raise ValueError("학습 묶음에 창이 하나 이상 필요합니다.")
-    end = off_s + length_s
-    start_g, end_g = SENSOR_NN_GYRO_HZ * off_s, SENSOR_NN_GYRO_HZ * end
-    history_g = max(0, start_g - GYRO_HISTORY_SAMPLES)
+    offsets = list(off_s) if isinstance(off_s, (list, tuple, np.ndarray)) else [off_s] * len(ids)
+    if (len(offsets) != len(ids) or any(isinstance(v, bool) or not isinstance(v, Integral)
+                                        for v in (length_s, *offsets)) or length_s < 1
+            or any(off < 0 or off + length_s > ds.window_s for off in offsets)):
+        raise ValueError("시작 표본과 길이는 창 범위 안의 정수이며 길이는 양수여야 합니다.")
     windows = [ds.window(i) for i in ids]
 
-    def stack(key, start, stop):
-        return torch.from_numpy(np.stack([window[key][start:stop] for window in windows]))
+    def stack(key, extra=0):
+        return torch.from_numpy(np.stack([w[key][off:off + length_s + extra] for w, off in zip(windows, offsets)]))
 
-    inputs = {"g": stack("gyro_raw_rad_s", history_g, end_g),
-              "m": stack("mag_raw_uT", off_s, end), "active_start": start_g - history_g}
-    labels = {"q": stack("q_true_wxyz", off_s, end + 1), "mag": stack("mag_true_B_uT", off_s, end)}
+    raw_prefix = start_mode == "raw60" or (start_mode is None and include_qinit and not sensor_only and acquisition is None)
+    gyro_inputs, gyro_labels = _gyro_batch(windows, offsets, length_s, sensor_only=sensor_only,
+                                           dt_input=getattr(ds, "gyro_dt_input", None), raw_prefix=raw_prefix)
+    inputs = {"g": gyro_inputs.pop("g"), "m": stack("mag_raw_uT"), **gyro_inputs}
+    labels = {"q": stack("q_true_wxyz", 1), "mag": stack("mag_true_B_uT"), **gyro_labels}
     if not sensor_only:
-        inputs["BI"] = stack("B_I_uT", off_s, end)
-        labels["gyro"] = stack("gyro_true_rad_s", start_g, end_g)
+        inputs["BI"] = stack("B_I_uT")
         if include_qinit:
-            if off_s >= RAW60_SECONDS:
-                acquire = ds.acquisition if acquisition is None else acquisition
-                initial = [acquire(i)["q60"] for i in ids]
-            else:
-                initial = [DEFAULT_INITIAL_Q_WXYZ] * len(ids)
+            acquire = ds.acquisition if acquisition is None and max(offsets) >= RAW60_SECONDS else acquisition
+            initial = [acquire(i)["q60"] if off >= RAW60_SECONDS else DEFAULT_INITIAL_Q_WXYZ
+                       for i, off in zip(ids, offsets)]
             inputs["qinit"] = torch.from_numpy(np.stack(initial))
     return inputs, labels
 
@@ -270,12 +362,17 @@ class _GyroAffineFit:
         self.raw_blocks = []
         self.true_blocks = []
 
-    def add(self, gyro, truth):
+    def add(self, gyro, truth, timing=None):
         design = np.zeros((3, 3))
         response = np.zeros((3, 3))
-        block_samples = min(self.block_s * SENSOR_NN_GYRO_HZ, len(gyro))
-        for start in range(0, len(gyro) - block_samples + 1, block_samples):
-            block = slice(start, start + block_samples)
+        legacy = timing is None or timing.legacy
+        if legacy:
+            block_samples = min(self.block_s * LEGACY_GYRO_HZ, len(gyro))
+            blocks = [slice(a, a + block_samples) for a in range(0, len(gyro) - block_samples + 1, block_samples)]
+        else:
+            blocks = self._blocks(timing.end, self.block_s) or [slice(0, len(gyro))]
+        for block in blocks:
+            start = block.start
             # 첫 표본을 먼저 빼면 일정한 구간의 중심화 결과가 정확히 0이다.
             x = truth[block] - truth[start]
             y = gyro[block] - gyro[start]
@@ -288,10 +385,26 @@ class _GyroAffineFit:
         self.raw_sums.append(gyro.sum(axis=0))
         self.true_sums.append(truth.sum(axis=0))
         self.counts.append(len(gyro))
-        self.raw_subset.append(gyro[::10].copy())
-        n = len(gyro) // 600 * 600
-        self.raw_blocks.append(gyro[:n].reshape(-1, 600, 3).mean(axis=1))
-        self.true_blocks.append(truth[:n].reshape(-1, 600, 3).mean(axis=1))
+        if legacy:
+            self.raw_subset.append(gyro[::LEGACY_GYRO_HZ].copy())
+            width = RAW60_SECONDS * LEGACY_GYRO_HZ
+            n = len(gyro) // width * width
+            self.raw_blocks.append(gyro[:n].reshape(-1, width, 3).mean(axis=1))
+            self.true_blocks.append(truth[:n].reshape(-1, width, 3).mean(axis=1))
+        else:
+            seconds = np.arange(np.ceil(timing.end[-1]))
+            sample = np.searchsorted(timing.end, seconds, side="right")
+            present = (sample < len(gyro)) & (timing.end[sample.clip(max=len(gyro) - 1)] <= seconds + 1)
+            self.raw_subset.append(gyro[sample[present]])
+            blocks = self._blocks(timing.end, RAW60_SECONDS)
+            self.raw_blocks.append(np.asarray([gyro[b].mean(axis=0) for b in blocks]).reshape(-1, 3))
+            self.true_blocks.append(np.asarray([truth[b].mean(axis=0) for b in blocks]).reshape(-1, 3))
+
+    @staticmethod
+    def _blocks(end, width_s):
+        boundaries = np.arange(int(end[-1] // width_s) + 1) * width_s
+        indices = np.searchsorted(end, boundaries, side="right")
+        return [slice(a, b) for a, b in zip(indices[:-1], indices[1:]) if a < b]
 
     def result(self, gyro_nn):
         G = len(self.design)
@@ -338,10 +451,12 @@ class _GyroAffineFit:
                 "gyro_affine_block_s": self.block_s}
 
 
-def fit_norm(ds, *, gyro_nn="legacy"):
+def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None):
     """TRAIN 전체의 모집단 모멘트와 정규방정식을 창 단위로 누적한다."""
     if gyro_nn not in GYRO_MODES:
         raise ValueError(f"알 수 없는 자이로 보정 방식: {gyro_nn}")
+    if gyro_dt_input is not None:
+        validate_gyro_dt_input(gyro_dt_input, has_cnn=gyro_nn != "affine")
     affine_fit = _GyroAffineFit() if gyro_nn in ("affine", "affine_cnn") else None
     train_ids = ds.ids("TRAIN")
     if not train_ids:
@@ -352,11 +467,20 @@ def fit_norm(ds, *, gyro_nn="legacy"):
     xx = np.zeros((4, 4))
     xy = np.zeros((4, 3))
     field_norms = []
+    dt_count, dt_mean, dt_m2 = 0, 0., 0.
     for window_id in train_ids:
         window = ds.window(window_id)
         gyro, mag = window["gyro_raw_rad_s"], window["mag_raw_uT"]
+        timing = window_timing(window) if gyro_dt_input or (affine_fit is not None and "gyro_t_s" in window) else None
         if affine_fit is not None:
-            affine_fit.add(gyro, window["gyro_true_rad_s"])
+            affine_fit.add(gyro, window["gyro_true_rad_s"], timing)
+        if gyro_dt_input:
+            dt = timing.end - timing.start
+            mean_dt = dt.mean()
+            count = dt_count + len(dt)
+            dt_m2 += np.square(dt - mean_dt).sum() + (mean_dt - dt_mean)**2 * dt_count * len(dt) / count
+            dt_mean += (mean_dt - dt_mean) * len(dt) / count
+            dt_count = count
         for i, samples in enumerate((gyro, mag)):
             counts[i] += len(samples)
             sums[i] += samples.sum(axis=0)
@@ -377,6 +501,7 @@ def fit_norm(ds, *, gyro_nn="legacy"):
         "gmean": mean[0].tolist(), "gstd": std[0].tolist(),
         "mmean": mean[1].tolist(), "mstd": std[1].tolist(),
         "affine_C": weights[:3].T.tolist(), "affine_d": weights[3].tolist(),
+        # manifest의 표본당 σ는 이 자료의 공칭 자이로 주파수에 대응한다.
         "fieldscale": fieldscale, "alpha": float(alpha), "gyro_cap_rad_s": 3 * ds.sigmas["gyro_rad_s"],
         "bias": [0., 0., 0.], "offset": [0., 0., 0.], "role": "TRAIN",
         "samples": {"gyro": int(counts[0]), "mag": int(counts[1])},
@@ -386,4 +511,9 @@ def fit_norm(ds, *, gyro_nn="legacy"):
         norm.update(affine_fit.result(gyro_nn))
     elif gyro_nn == "legacy_uncapped":
         norm["gyro_nn"] = gyro_nn
+    if getattr(ds, "gyro_nominal_hz", LEGACY_GYRO_HZ) != LEGACY_GYRO_HZ:
+        norm["gyro_nominal_hz"] = ds.gyro_nominal_hz
+    if gyro_dt_input:
+        norm.update(gyro_dt_input=gyro_dt_input, gyro_dt_mean_s=float(dt_mean),
+                    gyro_dt_std_s=float(np.sqrt(dt_m2 / dt_count)))
     return norm

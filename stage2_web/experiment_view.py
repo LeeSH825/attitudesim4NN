@@ -225,7 +225,7 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
     columns = dict.fromkeys([*identity, *fields])
     for row in rows:
         columns.update(dict.fromkeys(flat(row)))
-    columns.update(dict.fromkeys(f"stage9_{key}" for key in FIELDS if key != "mag_disturbance_loss"))
+    columns.update(dict.fromkeys(f"stage9_{key}" for key in FIELDS if key not in ("mag_disturbance_loss", "gyro_dt_input")))
     if has_rule:
         columns["label"] = None
         columns.update(dict.fromkeys(f"rule_{key}" for key in RULE_CSV_KEYS))

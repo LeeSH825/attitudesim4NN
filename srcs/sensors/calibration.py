@@ -50,9 +50,13 @@ class JointSensors(nn.Module):
         affine = mag @ self.affine_C.T + self.affine_d
         return affine, residual, log_variance, hidden
 
-    def outputs(self, g, m, *, active_start=0, return_hidden=True, details=False):
+    def outputs(self, g, m, *, active_start=0, return_hidden=True, details=False, gyro_dt=None, lengths=None):
         """두 센서를 한 번씩 계산해 필터와 손실이 공유할 출력을 만든다."""
-        gyro_result = self.gyro(g, active_start=active_start, return_hidden=return_hidden, details=details)
+        time_args = {"gyro_dt": gyro_dt} if getattr(self.gyro, "gyro_dt_input", None) else {}
+        if lengths is not None:
+            time_args["lengths"] = lengths
+        gyro_result = self.gyro(g, active_start=active_start, return_hidden=return_hidden, details=details,
+                                **time_args)
         gyro, hg = gyro_result[:2]
         affine, mu, log_variance, hm = self.mag_distribution(m, return_hidden=return_hidden)
         return SensorOutputs(gyro, hg, affine + mu, hm, affine, mu, log_variance, *gyro_result[2:])
@@ -64,7 +68,8 @@ class JointSensors(nn.Module):
 
     def forward(self, packet):
         """g (B, Ng, 3), m (B, Nm, 3)에서 보정 gyro, 특징 240개, 보정 Mag, 특징 192개를 낸다."""
-        gyro, gyro_hidden = self.gyro(packet["g"])
+        dt_input = {"gyro_dt": packet.get("gyro_dt")} if getattr(self.gyro, "gyro_dt_input", None) else {}
+        gyro, gyro_hidden = self.gyro(packet["g"], **dt_input)
         mag, mag_hidden = self.correct_mag(packet["m"])
         return gyro, gyro_hidden, mag, mag_hidden
 
@@ -85,5 +90,6 @@ def load_sensor(path):
     if checkpoint.get("sensor") is None:
         raise ValueError("이 체크포인트에는 센서 보정 가중치가 없습니다.")
     sensor = build_sensor(checkpoint["norm"])
+    sensor.gyro_nominal_hz = checkpoint["norm"].get("gyro_nominal_hz", 10)
     sensor.load_state_dict(checkpoint["sensor"], strict=True)
     return sensor.eval().requires_grad_(False)

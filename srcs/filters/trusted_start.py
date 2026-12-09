@@ -3,15 +3,13 @@
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .acquisition import InsufficientGeometryError, transport_magnetometer, wahba
+from .acquisition import InsufficientGeometryError, acquisition_timing, transport_pieces, wahba
 from .mekf import sensor_variances
 
 if "." in __package__:
     from ..attitude.quaternion import qmul, qnormalize, rotmat, skew
-    from ..configs.stage3 import GYRO_HZ
 else:
     from attitude.quaternion import qmul, qnormalize, rotmat, skew
-    from configs.stage3 import GYRO_HZ
 
 
 STOP_TIMES = range(60, 301, 10)
@@ -23,7 +21,8 @@ def _weight(u, x1, x3):
         return 1 / (1 + np.exp(-logit))
 
 
-def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, mag_t_s=None):
+def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, mag_t_s=None,
+                         gyro_nominal_hz=None, timing=None):
     """0초부터 차례로 검사하고 멈춘 T초의 상태를 구한다. T 다음 관측은 읽지 않는다."""
     gyro_variance, mag_variance = sensor_variances(sigmas)
     u = np.asarray(start_gate["u"], dtype=np.float64)
@@ -32,9 +31,8 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
     if (u.shape != (3,) or not np.isfinite(u).all() or not np.isfinite([s1, s3, alpha, gamma, max_age]).all()
             or min(s1, s3, max_age) <= 0 or not 0 <= alpha <= 1 or gamma < 0):
         raise ValueError("시작용 배율에는 유한한 꼴 1 계수와 올바른 척도 및 추적 상수가 필요합니다.")
-    if gyro_t_s is not None and (not len(gyro_t_s) or not 0 < gyro_t_s[0] <= 1):
-        raise ValueError("첫 자이로 구간은 0초에서 시작해 1초 이내에 끝나야 합니다.")
-    rate = GYRO_HZ if gyro_t_s is None else round(1 / float(gyro_t_s[0]))
+    if timing is None:
+        timing = acquisition_timing(gyro, mag, gyro_t_s, mag_t_s, gyro_nominal_hz)
     rel = np.array([1., 0., 0., 0.])
     m0 = np.empty((STOP_TIMES[-1], 3))
     fields = np.empty_like(m0)
@@ -42,19 +40,9 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
     age = 0.
     first = 0
     for stop in STOP_TIMES:
-        if min(len(mag), len(B_I), len(gyro) // rate) < stop:
-            raise ValueError(f"믿을 초 60개 시작에서 다음 확인 시각인 {stop}초까지 관측이 필요합니다.")
-        if mag_t_s is not None and not np.array_equal(mag_t_s[first:stop], np.arange(first + 1, stop + 1)):
-            raise ValueError("믿을 초 60개 시작에는 매초 한 개의 자력계 측정이 필요합니다.")
-        left, right = first * rate, stop * rate
-        edges = np.arange(left, right + 1) / rate
-        if gyro_t_s is not None:
-            actual = np.asarray(gyro_t_s[left:right], dtype=np.float64)
-            if actual.shape != (right - left,) or not np.allclose(actual, edges[1:], atol=1e-12, rtol=0):
-                raise ValueError("믿을 초 60개 시작에는 일정한 주파수의 자이로 표본이 필요합니다.")
-            edges[1:] = actual
-            if first:
-                edges[0] = gyro_t_s[left - 1]
+        if min(len(timing.mag), len(mag), len(B_I)) < stop:
+            raise ValueError(f"믿을 초 60개 시작에서 다음 확인 시점인 자력계 관측 {stop}개가 필요합니다.")
+        left, right = timing.counts[first], timing.counts[stop]
         rates = np.asarray(gyro[left:right], dtype=np.float64)
         measured = np.asarray(mag[first:stop], dtype=np.float64)
         reference = np.asarray(B_I[first:stop], dtype=np.float64)
@@ -66,8 +54,7 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
                 or not np.isfinite(fields[first:stop]).all()):
             raise ValueError("믿을 초 60개 시작에는 유한한 관측이 필요합니다.")
         for j in range(first, stop):
-            i = (j - first) * rate
-            rel, m0[j] = transport_magnetometer(rel, rates[i:i + rate], edges[i:i + rate + 1], measured[j - first])
+            rel, m0[j] = transport_pieces(rel, gyro, timing.groups[j], measured[j - first])
         sizes = np.abs(np.linalg.norm(m0[first:stop], axis=1) - np.linalg.norm(fields[first:stop], axis=1))
         for j in range(first, stop):
             x1 = (sizes[j - first] / s1) ** 2
@@ -101,7 +88,7 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
         try:
             matrix = wahba(fields[keep].T @ m0[keep])
         except InsufficientGeometryError as exc:
-            raise RuntimeError("acquisition geometry insufficient") from exc
+            raise RuntimeError("서로 다른 자기장 방향이 부족해 초기 자세를 결정할 수 없습니다.") from exc
     q0 = Rotation.from_matrix(matrix).as_quat(scalar_first=True)
     q_T = qnormalize(qmul(q0, rel))
     info = np.zeros((3, 3))
@@ -112,7 +99,10 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
     identity = np.eye(3)
     cov = np.linalg.solve(rotation.T @ info @ rotation + identity / np.deg2rad(60.)**2, identity)
     P_T = np.zeros((6, 6))
-    P_T[:3, :3] = 0.5 * (cov + cov.T) + (gyro_variance / rate * stop) * identity
+    P_T[:3, :3] = 0.5 * (cov + cov.T) + (gyro_variance / timing.nominal_hz * timing.mag[stop - 1]) * identity
     P_T[3:, 3:] = gyro_variance * identity
-    return {"T": stop, "q_T": q_T, "P_T": P_T, "bias_T": np.zeros(3),
-            "trusted_count": trusted_count, "fallback_all": fallback_all, "w": weights[:stop].copy()}
+    result = {"T": stop, "q_T": q_T, "P_T": P_T, "bias_T": np.zeros(3),
+              "trusted_count": trusted_count, "fallback_all": fallback_all, "w": weights[:stop].copy()}
+    if not timing.legacy:
+        result["tracking_start_s"] = float(timing.mag[stop - 1])
+    return result

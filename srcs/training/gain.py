@@ -9,14 +9,18 @@ from .sensors import (SensorOutputs, check_loss_scales, clip_gradients, directio
                       losses_from_outputs, mean_or_zero, sensor_outputs)
 
 if "." in __package__:
-    from ..filters.mag_gate import MagGate, combine_increments, mag_gate_step
-    from ..filters.split_dynamics import qconj, qexp, qlog, qmul
-    from ..filters.split_filter import SPLIT_GYRO_HZ, restore_split_state, run_split
+    from ..filters.mag_gate import MagGate, mag_gate_step
+    from ..filters.gyro_rotation import gyro_turn
+    from ..filters.split_dynamics import qconj, qlog, qmul
+    from ..filters.split_filter import restore_split_state, run_split
+    from ..sensors.gyro_nn import active_gyro_samples
     from ..attitude.quaternion import qangle
 else:
-    from filters.mag_gate import MagGate, combine_increments, mag_gate_step
-    from filters.split_dynamics import qconj, qexp, qlog, qmul
-    from filters.split_filter import SPLIT_GYRO_HZ, restore_split_state, run_split
+    from filters.mag_gate import MagGate, mag_gate_step
+    from filters.gyro_rotation import gyro_turn
+    from filters.split_dynamics import qconj, qlog, qmul
+    from filters.split_filter import restore_split_state, run_split
+    from sensors.gyro_nn import active_gyro_samples
     from attitude.quaternion import qangle
 
 
@@ -90,10 +94,9 @@ def mag_gate_scales(sensor, ds, *, start="raw60", batch=4):
         state = None
         for off in range(first, ds.window_s, 30):
             seconds = min(30, ds.window_s - off)
-            inputs, _ = make_batch(ds, lane, off, seconds, include_qinit=False)
+            inputs, _ = make_batch(ds, lane, off, seconds, include_qinit=False, start_mode=start)
             outputs = sensor_outputs(sensor, inputs, return_hidden=False)
-            increments = qexp(outputs.gyro * (1 / SPLIT_GYRO_HZ))
-            turns = combine_increments(increments.reshape(len(lane), seconds, SPLIT_GYRO_HZ, 4))
+            turns = gyro_turn(outputs.gyro, pieces=inputs.get("pieces"))
             d1, d3 = [], []
             for j in range(seconds):
                 mag = outputs.mag[:, j]
@@ -119,10 +122,15 @@ def mag_gate_scales(sensor, ds, *, start="raw60", batch=4):
 
 
 def _advance(gain, state, inputs, outputs, labels=None, *, trace=False):
+    timing = {"pieces": inputs["pieces"]} if "pieces" in inputs else {}
     if outputs is None:
-        return gain(state, inputs["g"][:, inputs["active_start"]:], inputs["m"], inputs["BI"], trace=trace)
+        if timing:
+            gyro, _ = active_gyro_samples(inputs["g"], inputs["active_start"], inputs["g_lengths"])
+        else:
+            gyro = inputs["g"][:, inputs["active_start"]:]
+        return gain(state, gyro, inputs["m"], inputs["BI"], trace=trace, **timing)
     return gain(state, outputs.gyro, outputs.mag, inputs["BI"], outputs.hg, outputs.hm,
-                outputs=outputs, labels=labels, trace=trace)
+                outputs=outputs, labels=labels, trace=trace, **timing)
 
 
 def _attitude_loss(posterior, truth, *, keep_mag=None):
@@ -275,10 +283,8 @@ def lane_attitudes(gain, sensor, ds, lane, *, start, acquisition):
     """같은 창 묶음의 추정 자세와 참값을 1초부터 순서대로 반환한다."""
     if start == "trusted60":
         estimates, truths = [], []
-        mag_t = np.arange(1, ds.window_s + 1)
-        gyro_t = np.arange(1, ds.window_s * SPLIT_GYRO_HZ + 1) / SPLIT_GYRO_HZ
         for i in lane:
-            window = dict(ds.window(i), mag_t_s=mag_t, gyro_t_s=gyro_t)
+            window = ds.window(i)
             result = run_split(window, ds.sigmas, gain, sensor, initial=acquisition(i),
                                chunk_s=30, allow_diagnostic=True)
             estimates.append(result["qhat_wxyz"])
@@ -294,7 +300,8 @@ def lane_attitudes(gain, sensor, ds, lane, *, start, acquisition):
         state = gain.initial_state(prefix[:, -1])
         yield prefix, torch.as_tensor(truth).to(prefix)
     for off_s in range(first, ds.window_s, 30):
-        inputs, labels = make_batch(ds, lane, off_s, min(30, ds.window_s - off_s), include_qinit=state is None)
+        inputs, labels = make_batch(ds, lane, off_s, min(30, ds.window_s - off_s),
+                                    include_qinit=state is None, start_mode=start)
         if state is None:
             state = gain.initial_state(inputs["qinit"])
         outputs = _sensor_outputs(gain, sensor, inputs)

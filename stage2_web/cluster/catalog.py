@@ -46,7 +46,7 @@ CREATE TABLE inventory_pages(
 SCOPES = {"job_input", "generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model"}
 ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory", "training_curve", "evaluation"}
 HISTORY_KEYS = set("""local_run_id group_id method mode features sensor_nn joint status input split profile
-    selected_round selected_step metrics error result_asset_id created_at last_record pretrained children start gyro_nn
+    selected_round selected_step metrics error result_asset_id created_at last_record pretrained children start gyro_nn gyro_dt_input
     methods stage3_published include_in_zip curve_asset_id""".split())
 ITEM_REQUIRED = set("""kind local_id display_name status asset revision scope availability verified_at
     last_success_at error usable_for_training""".split())
@@ -291,10 +291,13 @@ def _item(value):
                 _require(summary[key] is None or type(summary[key]) in (int, float) and summary[key] >= 0)
         else:
             _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
-                                "window_s", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles", "mag_gate_no_clean_profiles"))
+                                "window_s", "gyro_nominal_hz", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles", "mag_gate_no_clean_profiles"))
             for key in ("train_windows", "validation_windows"):
                 if key in summary:
                     _integer(summary[key])
+            if "gyro_nominal_hz" in summary:
+                hz = summary["gyro_nominal_hz"]
+                _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)
             if summary.get("window_s") is not None:
                 _require(type(summary["window_s"]) in (int, float))
             if "profiles" in summary:

@@ -3,15 +3,15 @@
 import numpy as np
 import torch
 
-from .data import make_batch
+from .data import make_batch, with_dt_input
 from .gain import _sensor_outputs
 
 if "." in __package__:
-    from ..filters.mag_gate import combine_increments
-    from ..filters.split_dynamics import body, qexp
+    from ..filters.gyro_rotation import gyro_turn
+    from ..filters.split_dynamics import body
 else:
-    from filters.mag_gate import combine_increments
-    from filters.split_dynamics import body, qexp
+    from filters.gyro_rotation import gyro_turn
+    from filters.split_dynamics import body
 
 
 HOLD, GROW, MAX_CLOSED, ALPHA = 10, 0.05, 180, 0.3
@@ -67,27 +67,23 @@ def checks(mag, field, turn, thresholds=None, *, first=FIRST):
     return RuleTracker(thresholds).checks(mag, field, turn, first=first)
 
 
-def gyro_turn(gyro):
-    """한 초의 보정 자이로 10표본을 시간 순서로 합성한다."""
-    n, samples, _ = gyro.shape
-    increments = qexp(gyro * 0.1).reshape(n, samples // 10, 10, 4)
-    return combine_increments(increments)
-
-
 @torch.no_grad()
 def sensor_stream(gain, sensor, ds, ids, *, first=FIRST):
     """필터가 쓰는 보정 센서로 30초씩 자기장과 초별 회전을 구한다."""
+    if getattr(getattr(sensor, "gyro", None), "gyro_dt_input", None) == "normalized":
+        ds = with_dt_input(ds, "normalized")
     mag = torch.zeros(len(ids), ds.window_s, 3, dtype=torch.float64)
     field = torch.zeros_like(mag)
     turn = torch.zeros(len(ids), ds.window_s, 4, dtype=torch.float64)
+    mode = getattr(gain.split, "start_mode", "raw60") if first == FIRST else None
     for start in range(first, ds.window_s, 30):
         length = min(30, ds.window_s - start)
-        inputs, _ = make_batch(ds, ids, start, length, include_qinit=False)
+        inputs, _ = make_batch(ds, ids, start, length, include_qinit=False, start_mode=mode)
         outputs = _sensor_outputs(gain, sensor, inputs)
         window = slice(start, start + length)
         mag[:, window] = outputs.mag
         field[:, window] = inputs["BI"]
-        turn[:, window] = gyro_turn(outputs.gyro)
+        turn[:, window] = gyro_turn(outputs.gyro, inputs.get("pieces"))
     return mag, field, turn
 
 

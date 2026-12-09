@@ -7,10 +7,10 @@ from .mekf import propagate_attitude, sensor_variances
 
 if "." in __package__:
     from ..attitude.quaternion import qmul, qnormalize, rotmat, skew
-    from ..configs.stage3 import GYRO_HZ
+    from ..sensors.timing import LEGACY_GYRO_HZ, window_timing
 else:
     from attitude.quaternion import qmul, qnormalize, rotmat, skew
-    from configs.stage3 import GYRO_HZ
+    from sensors.timing import LEGACY_GYRO_HZ, window_timing
 
 
 # 직접 시작은 t=0에 본체 축과 관성 축이 정렬됐다고 가정한다 (w, x, y, z).
@@ -62,22 +62,23 @@ def wahba(cross):
     return left @ right_t
 
 
-def raw60_grid(gyro_t_s, mag_t_s):
-    """첫 60초의 시각을 확인하고 자이로 경계와 주파수를 구한다."""
-    if mag_t_s is not None and not np.array_equal(mag_t_s[:RAW60_SECONDS], np.arange(1, RAW60_SECONDS + 1)):
-        raise ValueError("raw60에는 1초부터 60초까지 매초 한 개의 자력계 측정이 필요합니다.")
+def acquisition_timing(gyro, mag, gyro_t_s, mag_t_s, gyro_nominal_hz):
+    if gyro_t_s is None and mag_t_s is None:
+        return window_timing({"gyro_raw_rad_s": gyro, "mag_raw_uT": mag}, gyro_nominal_hz)
     if gyro_t_s is None:
-        return np.arange(RAW60_SECONDS * GYRO_HZ + 1) / GYRO_HZ, GYRO_HZ
+        gyro_t_s = np.arange(1, len(gyro) + 1) / LEGACY_GYRO_HZ
+    if mag_t_s is None:
+        mag_t_s = np.arange(1, len(mag) + 1)
+    return window_timing({"gyro_t_s": gyro_t_s, "mag_t_s": mag_t_s}, gyro_nominal_hz)
 
-    if not len(gyro_t_s) or not 0 < gyro_t_s[0] <= 1:
-        raise ValueError("첫 자이로 구간은 0초에서 시작해 1초 이내에 끝나야 합니다.")
-    rate = round(1 / float(gyro_t_s[0]))
-    count = RAW60_SECONDS * rate
-    edges = np.r_[0., np.asarray(gyro_t_s[:count], dtype=np.float64)]
-    if (len(edges) != count + 1 or not np.array_equal(edges[::rate], np.arange(RAW60_SECONDS + 1))
-            or not np.allclose(np.diff(edges), 1 / rate)):
-        raise ValueError("raw60에는 매 정수 초에 맞는 일정 주파수의 자이로 표본이 필요합니다.")
-    return edges, rate
+
+def transport_pieces(rel, gyro, pieces, m):
+    """갱신 사이의 전체·유지·나머지 조각을 차례대로 적분한다."""
+    rel = qnormalize(rel)
+    zero_bias = np.zeros(3)
+    for piece in pieces:
+        rel, _ = propagate_attitude(rel, zero_bias, piece.rate(gyro), piece.dt)
+    return rel, rotmat(rel) @ m
 
 
 def _raw60_vectors(rows, count, name):
@@ -87,20 +88,14 @@ def _raw60_vectors(rows, count, name):
     return vectors
 
 
-def initialize_raw60(gyro, mag, B_I, sigmas, *, gyro_t_s=None, mag_t_s=None):
-    """1~60초의 자이로와 1 Hz 자기장으로 q_prefix, q60, P60, bias60을 구한다.
-
-    자이로 시각을 생략하면 세 배열이 같은 구간을 덮고 자이로가 GYRO_HZ로
-    기록됐다고 가정한다. 다른 주파수로 기록된 창은 gyro_t_s를 함께 넘긴다.
-    """
+def initialize_raw60(gyro, mag, B_I, sigmas, *, gyro_t_s=None, mag_t_s=None, gyro_nominal_hz=None, timing=None):
+    """처음 자력계 관측 60개로 시작 자세와 공분산을 구한다."""
     gyro_variance, mag_variance = sensor_variances(sigmas)
-    if gyro_t_s is None and (len(gyro) != GYRO_HZ * len(mag) or len(B_I) != len(mag)):
-        raise ValueError(
-            f"시각이 없으면 같은 구간의 {GYRO_HZ} Hz 자이로와 1 Hz 자기장이 필요합니다. "
-            "저장된 gyro_t_s를 전달하세요."
-        )
-    edges, rate = raw60_grid(gyro_t_s, mag_t_s)
-    gyro = _raw60_vectors(gyro, len(edges) - 1, "gyro")
+    if timing is None:
+        timing = acquisition_timing(gyro, mag, gyro_t_s, mag_t_s, gyro_nominal_hz)
+    if len(timing.mag) < RAW60_SECONDS:
+        raise ValueError("초기 자세를 구하려면 자력계 관측이 60개 이상 필요합니다.")
+    gyro = _raw60_vectors(gyro, timing.counts[RAW60_SECONDS], "자이로")
     mag = _raw60_vectors(mag, RAW60_SECONDS, "mag")
     fields = _raw60_vectors(B_I, RAW60_SECONDS, "B_I")
 
@@ -109,9 +104,7 @@ def initialize_raw60(gyro, mag, B_I, sigmas, *, gyro_t_s=None, mag_t_s=None):
     info = np.zeros((3, 3))
     q_prefix = np.empty((RAW60_SECONDS, 4))
     for j in range(RAW60_SECONDS):
-        start = j * rate
-        stop = start + rate
-        rel, m0 = transport_magnetometer(rel, gyro[start:stop], edges[start:stop + 1], mag[j])
+        rel, m0 = transport_pieces(rel, gyro, timing.groups[j], mag[j])
 
         field = fields[j]
         cross += np.outer(field, m0)
@@ -125,7 +118,7 @@ def initialize_raw60(gyro, mag, B_I, sigmas, *, gyro_t_s=None, mag_t_s=None):
                 q0 = Rotation.from_matrix(wahba(cross)).as_quat(scalar_first=True)
             except InsufficientGeometryError as exc:
                 if j == RAW60_SECONDS - 1:
-                    raise RuntimeError("acquisition geometry insufficient") from exc
+                    raise RuntimeError("서로 다른 자기장 방향이 부족해 초기 자세를 결정할 수 없습니다.") from exc
                 q0 = fallback
         q_prefix[j] = qnormalize(qmul(q0, rel))
 
@@ -135,6 +128,10 @@ def initialize_raw60(gyro, mag, B_I, sigmas, *, gyro_t_s=None, mag_t_s=None):
     info_body = body_to_inertial.T @ info @ body_to_inertial
     attitude_cov = np.linalg.solve(info_body + identity / np.deg2rad(60.0)**2, identity)
     P60 = np.zeros((6, 6))
-    P60[:3, :3] = 0.5 * (attitude_cov + attitude_cov.T) + (gyro_variance / rate * RAW60_SECONDS) * identity
+    P60[:3, :3] = 0.5 * (attitude_cov + attitude_cov.T) + (gyro_variance / timing.nominal_hz * timing.mag[RAW60_SECONDS - 1]) * identity
     P60[3:, 3:] = gyro_variance * identity
-    return {"q_prefix": q_prefix, "q60": q60, "P60": P60, "bias60": np.zeros(3)}
+    initial = {"q_prefix": q_prefix, "q60": q60, "P60": P60, "bias60": np.zeros(3)}
+    held = timing.prefix_hold(RAW60_SECONDS, gyro)
+    if held is not None:
+        initial["gyro_prefix_hold"] = held
+    return initial

@@ -41,7 +41,7 @@ def evaluation_window(manager, run_id, index):
         result["window_ids"], result["tracking_start_s"], result["fallback_all"], strict=True)]
     if not 0 <= index < len(windows):
         raise ValueError("VALID 평가 결과의 창을 선택하세요.")
-    first = windows[index]["start_s"]
+    first = result.get("tracking_start_index", result["tracking_start_s"])[index]
     with np.load(saved_file(directory / "attitude.npz"), allow_pickle=False) as data:
         error = data["split_err_deg"][index]
         q = data["split_q_wxyz"][index]
@@ -110,12 +110,18 @@ def _files(directory, request):
                         errors = stored[field]
                         mean = np.mean
                         if lane == "split" and doc.get("options", {}).get("start") == "trusted60":
-                            starts = doc.get("tracking_start_s")
-                            if (not isinstance(starts, list) or len(starts) != len(ids) or errors.ndim != 2
-                                    or stored["tracking_start_s"].tolist() != starts
+                            times = doc.get("tracking_start_s")
+                            indices = doc.get("tracking_start_index", times)
+                            if (not isinstance(times, list) or len(times) != len(ids)
+                                    or any(type(t) not in (int, float) or not np.isfinite(t) or t <= 0 for t in times)
+                                    or stored["tracking_start_s"].tolist() != times
+                                    or not isinstance(indices, list) or len(indices) != len(ids)
+                                    or ("tracking_start_index" in doc
+                                        and stored["tracking_start_index"].tolist() != indices)
+                                    or errors.ndim != 2 or len(errors) != len(indices)
                                     or any(type(t) is not int or not 60 <= t <= 300 or t % 10 or t >= len(e)
                                            or not np.isnan(e[:t]).all() or not np.isfinite(e[t:]).all()
-                                           for t, e in zip(starts, errors))):
+                                           for t, e in zip(indices, errors))):
                                 raise ValueError("창별 시작 시각과 자세 추적 구간이 다릅니다.")
                             flags = doc.get("fallback_all")
                             if (not isinstance(flags, list) or len(flags) != len(ids)

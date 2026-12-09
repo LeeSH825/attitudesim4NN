@@ -54,6 +54,7 @@ class SplitGainNet(nn.Module):
         options = validate_feature_options(options, features=context)
         self.feature_sources = tuple(options["feature_sources"])
         self.feature_norm = options["feature_norm"]
+        self.start_mode = options["start"]
         self.feature_control = options["feature_control"]
         self.injection = options["injection"]
         self.gyro_nn = options["gyro_nn"]
@@ -271,6 +272,8 @@ def load_gain(path, *, allow_diagnostic=False, allow_mag_gate=False):
         gate_args = {"mag_gate": gate, "mag_gate_training": info["training"]}
     model = build_gain(checkpoint["norm"], context=context, options=options, initial_gain_scale=1.0,
                        seed=options["seed"], **gate_args)
+    model.gyro_nominal_hz = checkpoint["norm"].get("gyro_nominal_hz", 10)
+    model.gyro_dt_input = checkpoint["norm"].get("gyro_dt_input")
     model.load_state_dict(state, strict=True)
     if options["start"] == "trusted60":
         if "start_gate" not in checkpoint:

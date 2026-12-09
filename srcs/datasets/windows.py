@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from contextlib import ExitStack
+import json
 from math import isfinite
 from numbers import Real
 from pathlib import Path
@@ -11,9 +12,11 @@ import numpy as np
 if "." in __package__:
     from ..configs.stage3 import GYRO_HZ, MAG_HZ
     from ..sensors.common import on_grid, truth_arrays
+    from ..sensors.timing import recorded_integer_hz, stored_window_timing
 else:
     from configs.stage3 import GYRO_HZ, MAG_HZ
     from sensors.common import on_grid, truth_arrays
+    from sensors.timing import recorded_integer_hz, stored_window_timing
 
 
 def _second(value):
@@ -145,45 +148,50 @@ def profile_filename(name):
 
 
 def to_run_input(window_dir, profile, *, mag_profile=None):
-    """저장된 창 한 개를 필터 run의 다섯 입력 배열로 읽는다.
-
-    측정값과 관성계 자기장은 저장값을 사용한다. v1 창은 정수 초마다 자력계 표본이
-    하나 있으므로, 저장된 자이로 표본 수와 창 길이로 당시의 자이로 Hz를 구한다.
-    시각은 각 센서의 첫 표본 간격부터 시작하는 창 기준 초로 돌려준다.
-    mag_profile을 지정하면 해당 프로파일 파일에서 자력계 측정과 시각을 읽는다.
-    """
+    """저장한 관측값과 기준장을 필터에 쓸 창 기준 시각으로 읽는다."""
     root = Path(window_dir)
     with ExitStack() as files:
         gyro_file = files.enter_context(np.load(root / profile_filename(profile), allow_pickle=False))
         mag_file = gyro_file
         if mag_profile is not None and mag_profile != profile:
             mag_file = files.enter_context(np.load(root / profile_filename(mag_profile), allow_pickle=False))
-        mag_t = mag_file["mag_t_s"]
-        if mag_t.ndim != 1 or not mag_t.size or not np.isfinite(mag_t[0]):
-            raise ValueError("mag_t_s는 표본이 하나 이상인 1 Hz 시각 배열이어야 합니다.")
-        width = len(mag_t)
-        left = _second(round(float(mag_t[0])) - 1)
-        right = left + width
-        gyro_t = gyro_file["gyro_t_s"]
-        if gyro_t.ndim != 1:
-            raise ValueError("gyro_t_s는 1차원 시각 배열이어야 합니다.")
-        saved_gyro_hz, remainder = divmod(gyro_t.size, width)
-        if saved_gyro_hz == 0 or remainder:
-            raise ValueError("저장된 자이로 표본 수를 창 길이로 나누면 양의 정수 Hz가 되어야 합니다.")
-        gyro_ticks = np.arange(left * saved_gyro_hz + 1, right * saved_gyro_hz + 1, dtype=np.int64)
-        if (not on_grid(mag_t, np.arange(left + 1, right + 1))
-                or not on_grid(gyro_t, gyro_ticks / saved_gyro_hz)):
-            raise ValueError("저장된 자이로와 자력계 시각이 같은 창의 표본 격자와 일치해야 합니다.")
-        gyro = _rows(gyro_file["gyro_raw_rad_s"], (gyro_t.size, 3), "gyro_raw_rad_s")
-        mag = _rows(mag_file["mag_raw_uT"], (width, 3), "mag_raw_uT")
+        raw = {key: gyro_file[key] for key in ("gyro_t_s", "gyro_start_s", "gyro_arrival_s") if key in gyro_file}
+        raw["mag_t_s"] = mag_t = mag_file["mag_t_s"]
+        if raw["gyro_t_s"].ndim != 1:
+            raise ValueError("자이로 끝 시각은 1차원 배열이어야 합니다.")
+        if mag_t.ndim != 1 or not len(mag_t) or not np.isfinite(mag_t[0]):
+            raise ValueError("자력계 시각은 유한한 표본이 하나 이상인 1차원 배열이어야 합니다.")
+        gyro = _rows(gyro_file["gyro_raw_rad_s"], (len(raw["gyro_t_s"]), 3), "gyro_raw_rad_s")
+        mag = _rows(mag_file["mag_raw_uT"], (len(mag_t), 3), "mag_raw_uT")
+    # v1은 창 폴더만 내보내도 첫 자력계 시각과 두 센서의 표본 수로 복원할 수 있다.
+    left, width = round(float(mag_t[0])) - 1, len(mag_t)
+    grid_hz = recorded_integer_hz(raw["gyro_t_s"], mag_t, left)
+    if grid_hz is not None:
+        left = _second(left)
+        nominal_hz = grid_hz
+    else:
+        manifest = {}
+        if root.parent.name == "windows":
+            manifest_path = root.parent.parent / "manifest.json"
+            if manifest_path.is_file():
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        nominal_hz = manifest.get("gyro_nominal_hz")
+        left, width = 0, manifest.get("window_s", width)
+        receipt_path = root / "receipt.json"
+        if receipt_path.is_file():
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            left, width = receipt["start_s"], receipt["end_s"] - receipt["start_s"]
     with np.load(root / "field_reference.npz", allow_pickle=False) as field:
-        if not on_grid(field["time_s"], mag_t):
-            raise ValueError("참조 자기장과 자력계 표본의 시각이 일치해야 합니다.")
-        field_I = _rows(field["B_I_uT"], (width, 3), "B_I_uT")
-    return {
-        "gyro_t_s": np.arange(1, gyro_t.size + 1, dtype=np.int64) / saved_gyro_hz,
-        "gyro_raw_rad_s": gyro,
-        "mag_t_s": np.arange(1, width + 1, dtype=np.float64),
-        "mag_raw_uT": mag,
-        "B_I_uT": field_I,
+        timing = stored_window_timing(raw, field["time_s"], left, width, nominal_hz)
+        field_I = _rows(field["B_I_uT"], (len(mag_t), 3), "B_I_uT")
+    result = {
+        "gyro_t_s": timing.end.copy(), "gyro_raw_rad_s": gyro,
+        "mag_t_s": timing.mag.copy(), "mag_raw_uT": mag, "B_I_uT": field_I,
     }
+    if not timing.legacy:
+        result["gyro_nominal_hz"] = timing.nominal_hz
+        if grid_hz is None or "gyro_start_s" in raw:
+            result["gyro_start_s"] = timing.start.copy()
+        if grid_hz is None or "gyro_arrival_s" in raw:
+            result["gyro_arrival_s"] = timing.arrival.copy()
+    return result

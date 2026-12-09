@@ -8,18 +8,22 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .data import acquisition_for_start, calibrated_acquisition, make_batch, start_offset
+from .data import _gyro_batch, acquisition_for_start, calibrated_acquisition, make_batch, start_offset
 from .options import DIAGNOSTIC_SOURCES
 
 if "." in __package__:
-    from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS
-    from ..filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, sensor_chunk
+    from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
+    from ..filters.sensor_nn_mekf import sensor_chunk
+    from ..filters.gyro_rotation import compose, rotation_increments
+    from ..sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, window_timing
     from ..filters.split_context import context_blocks
     from ..filters.split_dynamics import qconj, qexp, qlog, qmul
     from ..sensors.calibration import SensorOutputs
 else:
-    from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS
-    from filters.sensor_nn_mekf import SENSOR_NN_GYRO_HZ, sensor_chunk
+    from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
+    from filters.sensor_nn_mekf import sensor_chunk
+    from filters.gyro_rotation import compose, rotation_increments
+    from sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, window_timing
     from filters.split_context import context_blocks
     from filters.split_dynamics import qconj, qexp, qlog, qmul
     from sensors.calibration import SensorOutputs
@@ -30,8 +34,11 @@ ATTITUDE_LOSS_SCALE = math.radians(1.0) ** 2
 
 def sensor_outputs(sensor, inputs, *, return_hidden=True, details=False):
     """필터와 보조 손실이 같은 센서 순전파의 결과를 사용하도록 한다."""
+    dt_arg = {"gyro_dt": inputs["gyro_dt"]} if "gyro_dt" in inputs else {}
+    if "g_lengths" in inputs:
+        dt_arg["lengths"] = inputs["g_lengths"]
     return sensor.outputs(inputs["g"], inputs["m"], active_start=inputs["active_start"],
-                          return_hidden=return_hidden, details=details)
+                          return_hidden=return_hidden, details=details, **dt_arg)
 
 
 def _increment_loss(truth, predicted):
@@ -50,12 +57,17 @@ def losses_from_outputs(outputs, labels, *, keep_mag=None):
     batch, seconds = outputs.mag.shape[:2]
     if seconds < 1 or q.shape != (batch, seconds + 1, 4):
         raise ValueError("참값 자세는 활성 구간의 시작과 끝을 포함해야 합니다.")
-    if outputs.gyro.shape != (batch, 10 * seconds, 3) or labels["mag"].shape != outputs.mag.shape:
+    pieces = labels.get("pieces")
+    if ((pieces is None and outputs.gyro.shape != (batch, LEGACY_GYRO_HZ * seconds, 3))
+            or labels["mag"].shape != outputs.mag.shape):
         raise ValueError("1초당 자이로 표본 10개와 자력계 표본 1개가 필요합니다.")
-    samples = qexp(0.1 * outputs.gyro.reshape(batch, seconds, 10, 3))
-    increments = samples[:, :, 0]
-    for sample in samples[:, :, 1:].unbind(dim=2):
-        increments = qmul(increments, sample)
+    if pieces is None:
+        samples = qexp(LEGACY_DT * outputs.gyro.reshape(batch, seconds, LEGACY_GYRO_HZ, 3))
+        increments = samples[:, :, 0]
+        for sample in samples[:, :, 1:].unbind(dim=2):
+            increments = qmul(increments, sample)
+    else:
+        increments = compose(rotation_increments(outputs.gyro, pieces), pieces["mask"], normalize=False)
     lg = _increment_loss(qmul(qconj(q[:, :-1]), q[:, 1:]), increments)
     even_seconds = 2 * (seconds // 2)
     if even_seconds:
@@ -223,7 +235,14 @@ def _context_offsets(window_s, normalization, first=60):
 def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60", acquisition=None):
     """학습 시작 자세에서 이어 전파한 각 측정 갱신 직전의 자세를 모은다."""
     first = start_offset(start)
+    raw_prefix = start == "raw60"
     windows = [ds.measurements(i) for i in ids]
+    timings = [window_timing(w) for w in windows]
+    legacy = all(t.legacy for t in timings)
+
+    def stack(key, end):
+        return torch.from_numpy(np.stack([window[key][:end] for window in windows]))
+
     if start == "trusted60":
         records = [acquisition(i) for i in ids]
         first = records[0]["T"]
@@ -233,25 +252,42 @@ def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60", acquisitio
     elif start == "raw60":
         q0 = [ds.acquisition(i, measurements=w)["q60"] for i, w in zip(ids, windows)]
     elif start == "calibrated60":
-        q0 = [calibrated_acquisition(w, ds.sigmas, sensor)["q60"] for w in windows]
+        if legacy:
+            q0 = [calibrated_acquisition(w, ds.sigmas, sensor)["q60"] for w in windows]
+        else:
+            inputs, _ = _gyro_batch(windows, [0] * len(windows), RAW60_SECONDS, sensor_only=True,
+                                    dt_input=getattr(ds, "gyro_dt_input", None))
+            inputs["m"] = stack("mag_raw_uT", RAW60_SECONDS)
+            calibrated = sensor_outputs(sensor, inputs, return_hidden=False)
+            gyro = calibrated.gyro.detach().cpu().numpy()
+            mag = calibrated.mag.detach().cpu().numpy()
+            q0 = [initialize_raw60(gyro[i, :t.counts[RAW60_SECONDS]], mag[i], w["B_I_uT"], ds.sigmas,
+                                   timing=t)["q60"] for i, (t, w) in enumerate(zip(timings, windows))]
     else:
         q0 = [DEFAULT_INITIAL_Q_WXYZ] * len(ids)
     state = gain.initial_state(np.stack(q0))
 
-    def stack(key, end):
-        return torch.from_numpy(np.stack([window[key][:end] for window in windows]))
-
-    gyro = stack("gyro_raw_rad_s", end_s * SENSOR_NN_GYRO_HZ)
+    gyro = stack("gyro_raw_rad_s", timings[0].counts[end_s]) if legacy else None
     mag, field = stack("mag_raw_uT", end_s), stack("B_I_uT", end_s)
     sources = gain.split.feature_sources
     parts = []
     for start in range(first, end_s, 30):
         stop = min(start + 30, end_s)
-        outputs = sensor_chunk(sensor, gyro, mag, start, stop, return_hidden="hidden" in sources, details=True)
+        if legacy:
+            outputs = sensor_chunk(sensor, gyro, mag, start, stop, return_hidden="hidden" in sources,
+                                   details=True, timing=timings[0])
+            pieces = None
+        else:
+            # 보정기는 각 창의 유효한 자이로만 받고 특징 교환은 원래 창 묶음에서 수행한다.
+            inputs, _ = _gyro_batch(windows, [start] * len(windows), stop - start, sensor_only=True,
+                                    dt_input=getattr(ds, "gyro_dt_input", None), raw_prefix=raw_prefix)
+            inputs["m"] = mag[:, start:stop]
+            outputs = sensor_outputs(sensor, inputs, return_hidden="hidden" in sources, details=True)
+            pieces = inputs["pieces"]
         # 초기 주입 가중치는 0이므로 진단용 특징의 잔차도 참값 없이 0으로 둘 수 있다.
         labels = {"gyro": outputs.gyro, "mag": outputs.mag} if DIAGNOSTIC_SOURCES.intersection(sources) else None
         state, _, records = gain(state, outputs.gyro, outputs.mag, field[:, start:stop], outputs.hg, outputs.hm,
-                                 outputs=outputs, labels=labels, trace=True)
+                                 outputs=outputs, labels=labels, trace=True, pieces=pieces)
         parts.append(torch.stack([row["qprior"] for row in records], dim=1))
     return torch.cat(parts, dim=1)
 
@@ -261,7 +297,8 @@ def _normalization_samples(sources, outputs, inputs, labels, *, attitudes=None):
     if "hidden" in sources:
         for side, hidden in enumerate((outputs.hg, outputs.hm)):
             if hidden is not None:
-                yield (side, "hidden"), hidden.flatten(0, 1)
+                active = hidden[inputs["active_mask"]] if side == 0 and "active_mask" in inputs else hidden.flatten(0, 1)
+                yield (side, "hidden"), active
     selected = tuple(name for name in sources if name != "hidden")
     if not selected:
         return
@@ -271,7 +308,7 @@ def _normalization_samples(sources, outputs, inputs, labels, *, attitudes=None):
     window = None
     for t in range(outputs.mag.shape[1]):
         gyro, mag, window = context_blocks(selected, outputs, inputs["BI"][:, t], attitudes[:, t],
-                                           t, labels=labels, window=window, statistics=True)
+                                           t, labels=labels, window=window, statistics=True, pieces=inputs.get("pieces"))
         rows[0].append(gyro)
         rows[1].append(mag)
     for side, seconds in enumerate(rows):
@@ -302,7 +339,7 @@ def refit_context(gain, sensor, ds, *, mag_nn="legacy", start="raw60"):
         offsets = {i: _context_offsets(ds.window_s, net.feature_norm, first_s[i]) for i in chosen}
     if "mag_check" not in sources:
         sensor.eval()
-        return _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn)
+        return _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, start_mode=start)
 
     modes = [(module, module.training) for model in (gain, sensor) for module in model.modules()]
     try:
@@ -327,17 +364,21 @@ def refit_context(gain, sensor, ds, *, mag_nn="legacy", start="raw60"):
             module.training = training
     # 기존 경로처럼 통계를 구한 뒤 센서 모델은 eval 상태로 둔다.
     sensor.eval()
-    return _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors, first_s)
+    return _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors, first_s, start_mode=start)
 
 
-def _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors=None, first_s=RAW60_SECONDS):
+def _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors=None, first_s=RAW60_SECONDS,
+                 *, start_mode="raw60"):
     other_sources = tuple(s for s in sources if s != "mag_check") if priors is not None else sources
     moments = {}
     for i in range(0, len(chosen), 4):
         ids = chosen[i:i + 4]
         variable = isinstance(offsets, dict)
         for k, off in enumerate(offsets[ids[0]] if variable else offsets):
-            if variable:
+            if variable and any(not window_timing(ds.window(j)).legacy for j in ids):
+                inputs, labels = make_batch(ds, ids, [offsets[j][k] for j in ids], 10,
+                                            sensor_only=not net.needs_details, include_qinit=False)
+            elif variable:
                 samples = [make_batch(ds, [j], offsets[j][k], 10, sensor_only=not net.needs_details,
                                       include_qinit=False) for j in ids]
                 # 각 창의 추적 시작은 60초 이후여서 모두 같은 길이의 자이로 이력을 가진다.
@@ -346,7 +387,7 @@ def _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors=None,
                 labels = {key: torch.cat([y[key] for _, y in samples]) for key in samples[0][1]}
             else:
                 inputs, labels = make_batch(ds, ids, off, 10, sensor_only=not net.needs_details,
-                                            include_qinit=False)
+                                            include_qinit=False, start_mode=start_mode)
             outputs = sensor_outputs(sensor, inputs, return_hidden="hidden" in sources, details=net.needs_details)
             if i == 0 and k == 0:
                 scales = _scales(*_loss_terms(outputs, labels, mag_nn))

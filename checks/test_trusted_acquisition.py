@@ -85,7 +85,7 @@ def independent(gyro, mag, field):
 
 def acquire(data):
     t = np.arange(1, len(data[1]) + 1)
-    return initialize_trusted60(*data, SIGMAS, GATE, gyro_t_s=t, mag_t_s=t)
+    return initialize_trusted60(*data, SIGMAS, GATE, gyro_t_s=t, mag_t_s=t, gyro_nominal_hz=1)
 
 
 class TrustedAcquisitionTest(unittest.TestCase):
@@ -126,7 +126,7 @@ class TrustedAcquisitionTest(unittest.TestCase):
         self.compare_reference((gyro, mag, field), 70, True)
         field[:] = [20., 0., 0.]
         mag[:] = field
-        with self.assertRaisesRegex(RuntimeError, "acquisition geometry insufficient"):
+        with self.assertRaisesRegex(RuntimeError, "서로 다른 자기장 방향이 부족해 초기 자세를 결정할 수 없습니다."):
             acquire((gyro, mag, field))
 
     def test_later_measurements_have_no_effect(self):

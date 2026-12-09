@@ -156,7 +156,7 @@ def _arrays(row, disturbed=False):
 
 def _dataset(ctx, key):
     from ..filter_data import recorded_sensor_profiles
-    from ..stage9_sources import gate_class_summary
+    from ..stage9_sources import gate_class_summary, observation_count
     from srcs.datasets.collection_split import fingerprint
 
     root, name, source = _dataset_location(ctx, key)
@@ -277,6 +277,10 @@ def _dataset(ctx, key):
                 unverified_files=unverified, restrictions=read_provenance(prov)["restrictions"])
     channels = recorded_sensor_profiles(doc)
     width = doc.get("window_s")
+    if "gyro_nominal_hz" in doc and (lock.get("train") or lock.get("valid")):
+        width = observation_count(root, doc, [*lock.get("train", []), *lock.get("valid", [])])
+    if doc.get("gyro_nominal_hz", 10) != 10:
+        info["gyro_nominal_hz"] = doc["gyro_nominal_hz"]
     from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
     profiles = sorted(set(channels.get("gyro", ())) & set(channels.get("mag", ())) & set(doc.get("profile_sigmas", ())))
     info.update(window_s=width, train_windows=len(lock.get("train", [])),
@@ -325,13 +329,14 @@ def _collection(ctx, key):
     from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
-    from ..stage9_sources import _profiles, gate_class_summary
+    from ..stage9_sources import _profiles, gate_class_summary, observation_count
 
     _observe(layout_for(ctx.store).collections / key / "manifest.json")
     doc = get_collection(ctx.store, key)
     item = _item("collection", key, doc["name"], "READY")
     deps, details, results = {}, [], []
     profiles, widths, counts = None, set(), {"TRAIN": 0, "VALID": 0}
+    durations, frequencies = set(), set()
     gate_windows = {"TRAIN": [], "VALID": []}
     nvalid = sum(len(m["windows"]) for m in doc["members"] if m.get("split") == "VALID")
     selected = set(np.linspace(0, nvalid - 1, min(nvalid, VALIDATION_SELECTION_LIMIT), dtype=int))
@@ -364,10 +369,12 @@ def _collection(ctx, key):
         if member.get("split") in counts and local_id in deps:
             first = counts[member["split"]]
             counts[member["split"]] += len(member["windows"])
-            widths.add(member["window_s"])
+            durations.add(member["window_s"])
             try:
                 dataset_root = _dataset_location(ctx, local_id)[0]
                 raw = _json(dataset_root / "manifest.json")
+                frequencies.add(raw.get("gyro_nominal_hz", 10))
+                widths.add(observation_count(dataset_root, raw, (ref["id"] for ref in member["windows"])))
                 current_profiles = _profiles(raw)
                 rows = {r["id"]: r for r in raw["records"]}
                 ids = (ref["id"] for i, ref in enumerate(member["windows"], first)
@@ -394,7 +401,9 @@ def _collection(ctx, key):
                                train_windows=counts["TRAIN"],
                                validation_windows=min(VALIDATION_SELECTION_LIMIT, counts["VALID"]),
                                profiles=sorted(profiles or {}))
-        item["usable_for_training"] = bool(all(counts.values()) and len(widths) == 1 and profiles
+        if len(frequencies) == 1 and frequencies != {10}:
+            item["summary"]["gyro_nominal_hz"] = next(iter(frequencies))
+        item["usable_for_training"] = bool(all(counts.values()) and len(widths) == len(durations) == len(frequencies) == 1 and profiles
                                            and all(w >= 70 and (w - 60) % 10 == 0 for w in widths))
         if item["usable_for_training"]:
             item["summary"].update(gate_class_summary(gate_windows.values(), profiles, item["summary"]["window_s"]))

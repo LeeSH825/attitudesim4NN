@@ -18,7 +18,7 @@ def code_sha256():
     paths = [*root.joinpath("training").glob("*.py"), *root.joinpath("filters").glob("*.py")]
     paths += [root / name for name in (
         "datasets/mag_disturbance.py",
-        "sensors/gyro_nn.py", "sensors/mag_nn.py", "sensors/calibration.py",
+        "sensors/timing.py", "sensors/gyro_nn.py", "sensors/mag_nn.py", "sensors/calibration.py",
         "attitude/quaternion.py", "configs/stage3.py", "configs/truth.py",
     )]
     digest = sha256()

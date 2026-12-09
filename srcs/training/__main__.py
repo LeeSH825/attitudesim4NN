@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 import sys
 
-from .options import (FEATURE_CONTROLS, FEATURE_NORMS, FEATURE_SOURCES, FIELDS, GYRO_MODES, INJECTIONS,
-                      MAG_DISTURBANCE_LOSSES, MAG_MODES, START_MODES, canonical_feature_sources, option_fields)
+from .options import (FEATURE_CONTROLS, FEATURE_NORMS, FEATURE_SOURCES, FIELDS, GYRO_MODES, INJECTIONS, GyroTimeInputNeedsCNN,
+                      MAG_DISTURBANCE_LOSSES, MAG_MODES, START_MODES, canonical_feature_sources, option_fields, resolve_options)
 
 
 def _parse_sources(text):
@@ -42,6 +42,8 @@ def main():
         sub.add_argument("--pretrain-updates", type=int, help="이 실행에서 센서를 사전학습할 횟수 (기본 300)")
         sub.add_argument("--seed", type=int, default=FIELDS["seed"][0], help="학습 난수 시드 (기본 %(default)s)")
         sub.add_argument("--gyro-nn", choices=GYRO_MODES, default=FIELDS["gyro_nn"][0], help="자이로 보정 방식")
+        sub.add_argument("--gyro-dt-input", metavar="방식", default=argparse.SUPPRESS,
+                         help="자이로 보정 CNN의 시간 간격 입력")
         sub.add_argument("--mag-nn", choices=MAG_MODES, default=FIELDS["mag_nn"][0], help="자력계 손실 방식")
         sub.add_argument("--mag-disturbance-loss", choices=MAG_DISTURBANCE_LOSSES, default=argparse.SUPPRESS,
                          help="연계 학습의 보정 NN 손실에서 자력계 교란 초를 포함하거나 제외")
@@ -65,6 +67,13 @@ def main():
             sub.add_argument("--warmup", type=int, help="연계 학습의 이득 전용 round 수 (기본 100)")
             sub.add_argument("--validate-every", type=int, default=200, help="VAL 계산 간격 (기본 %(default)s round)")
     args = parser.parse_args()
+    if hasattr(args, "gyro_dt_input"):
+        try:
+            resolve_options(option_fields(vars(args)))
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.command == "train" and not args.sensor_nn:
+            parser.error(GyroTimeInputNeedsCNN.message)
     if args.command == "resume":
         config = json.loads((args.out / "config.json").read_bytes())
         threads, profile = config["threads"], config["dataset"]["profile"]

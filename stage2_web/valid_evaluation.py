@@ -20,15 +20,16 @@ from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.datasets.split import as_utc
 from srcs.filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS
-from srcs.filters.sensor_nn_mekf import run_sensor_nn_mekf
+from srcs.filters.sensor_nn_mekf import corrected_arrays, run_sensor_nn_mekf
 from srcs.filters.split_filter import run_split
 from srcs.filters.split_gain import load_gain
 from srcs.filters.tracking import run_mekf_window
 from srcs.sensors.calibration import load_sensor
+from srcs.sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, window_timing
 from srcs.training.artifacts import code_sha256
-from srcs.training.data import TrainingData, acquisition_for_start, make_batch
+from srcs.training.data import TrainingData, acquisition_for_start, make_batch, with_dt_input
 from srcs.training.gain import lane_attitudes
-from srcs.training.options import DIAGNOSTIC_SOURCES, checkpoint_options, diagnostic_reason, options_for_record
+from srcs.training.options import DIAGNOSTIC_SOURCES, checkpoint_options, diagnostic_reason, options_for_record, validate_checkpoint_timing
 from srcs.training.sensors import sensor_outputs
 
 
@@ -64,9 +65,8 @@ def selection_digest(ids, rows, source):
 
 
 def _web_data(window):
-    width = len(window["mag_raw_uT"])
-    return dict(window, gyro_t_s=np.arange(1, width * 10 + 1) / 10,
-                mag_t_s=np.arange(1, width + 1, dtype=np.float64))
+    timing = window_timing(window)
+    return dict(window, gyro_t_s=timing.end, mag_t_s=timing.mag)
 
 
 def _agreement(predicted, expected):
@@ -76,11 +76,20 @@ def _agreement(predicted, expected):
     return float(angles.max())
 
 
-def _increment_errors(gyro, truth):
-    steps = qexp(0.1 * gyro).reshape(-1, 10, 4)
-    seconds = steps[:, 0].copy()
-    for index in range(1, 10):
-        seconds = qmul(seconds, steps[:, index])
+def _increment_errors(gyro, truth, timing, prefix_hold=None):
+    if timing.legacy:
+        steps = qexp(LEGACY_DT * gyro).reshape(-1, LEGACY_GYRO_HZ, 4)
+        seconds = steps[:, 0].copy()
+        for index in range(1, LEGACY_GYRO_HZ):
+            seconds = qmul(seconds, steps[:, index])
+    else:
+        seconds = np.empty((len(timing.mag), 4))
+        for k, pieces in enumerate(timing.groups):
+            rotations = qexp(np.stack([p.dt * p.rate(gyro, prefix_hold) for p in pieces]))
+            rotation = rotations[0]
+            for step in rotations[1:]:
+                rotation = qmul(rotation, step)
+            seconds[k] = rotation
     # 시간 순서를 유지하는 누적곱으로 모든 초의 시작·끝 자세를 구한다.
     stride = 1
     while stride < len(seconds):
@@ -100,11 +109,21 @@ def _increment_errors(gyro, truth):
     return result
 
 
-def sensor_metrics(window, gyro, mag, norm):
+def sensor_metrics(window, gyro, mag, norm, *, prefix_hold=None):
     raw = window["gyro_raw_rad_s"]
     omega = window["gyro_true_rad_s"]
     field = window["mag_true_B_uT"]
     mode = norm.get("gyro_nn", "legacy") if norm is not None else "raw"
+    timing = window_timing(dict(window, mag_raw_uT=mag))
+
+    def mean_by_observation(values, axes):
+        if timing.legacy:
+            return values.reshape(-1, LEGACY_GYRO_HZ, 3).mean(axis=axes)
+        axis = None if isinstance(axes, tuple) else 0
+        empty = np.nan if axis is None else np.full(3, np.nan)
+        return np.asarray([values[a:b].mean(axis=axis) if b > a else empty
+                           for a, b in zip(timing.counts[:-1], timing.counts[1:])])
+
     cap_fraction = np.full(len(mag), np.nan)
     if mode in ("legacy", "affine_cnn"):
         if mode == "legacy":
@@ -112,11 +131,11 @@ def sensor_metrics(window, gyro, mag, norm):
         else:
             base = (raw - norm["gyro_b"]) @ np.asarray(norm["gyro_S_inv"]).T
             cap = np.asarray(norm["gyro_u_cap"])
-        cap_fraction = (abs(gyro - base) >= 0.95 * cap).reshape(-1, 10, 3).mean(axis=(1, 2))
+        cap_fraction = mean_by_observation(abs(gyro - base) >= 0.95 * cap, (1, 2))
     angle = np.arctan2(np.linalg.norm(np.cross(mag, field), axis=-1), np.sum(mag * field, axis=-1))
-    return dict(_increment_errors(gyro, window["q_true_wxyz"]),
-                gyro_error_deg_s=np.rad2deg((gyro - omega).reshape(-1, 10, 3).mean(axis=1)),
-                gyro_truth_deg_s=np.rad2deg(omega.reshape(-1, 10, 3).mean(axis=1)),
+    return dict(_increment_errors(gyro, window["q_true_wxyz"], timing, prefix_hold),
+                gyro_error_deg_s=np.rad2deg(mean_by_observation(gyro - omega, 1)),
+                gyro_truth_deg_s=np.rad2deg(mean_by_observation(omega, 1)),
                 cap_fraction=cap_fraction, mag_angle_deg=np.rad2deg(angle),
                 mag_size_uT=np.linalg.norm(mag, axis=-1) - np.linalg.norm(field, axis=-1))
 
@@ -142,6 +161,10 @@ def _direct_mekf_state():
 
 
 def _correct_lane(ds, ids, sensor):
+    windows = [ds.window(i) for i in ids]
+    if any(not window_timing(w).legacy for w in windows):
+        return tuple(zip(*(corrected_arrays(sensor, w["gyro_raw_rad_s"], w["mag_raw_uT"],
+                                            start_s=0, timing=window_timing(w)) for w in windows)))
     gyro, mag = [], []
     for start in range(0, ds.window_s, 30):
         inputs, _ = make_batch(ds, ids, start, min(30, ds.window_s - start), sensor_only=True)
@@ -166,7 +189,8 @@ def _mekf(task, ds, norm):
     if selected:
         truth = data["q_true_wxyz"][1:]
         attitude["mekf_err_deg"] = np.rad2deg(qangle(result, truth))
-        metrics = sensor_metrics(data, g, m, norm)
+        held = initial.get("gyro_prefix_hold") if isinstance(initial, dict) else None
+        metrics = sensor_metrics(data, g, m, norm, prefix_hold=held)
         if center is not None:
             attitude["train_mean_err_deg"] = np.rad2deg(qangle(center, truth))
     return i, attitude, metrics, diff
@@ -303,9 +327,14 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     details = {}
     if trusted:
         starts = [acquisition(i) for i in ids]
-        details = dict(tracking_start_s=[s["T"] for s in starts],
+        start_indices = [s["T"] for s in starts]
+        times = [window_timing(ds.window(i)) for i in ids]
+        details = dict(tracking_start_s=[k if t.legacy else float(t.mag[k - 1])
+                                        for t, k in zip(times, start_indices)],
                        fallback_all=[s["fallback_all"] for s in starts],
                        fallback_windows=sum(bool(s["fallback_all"]) for s in starts))
+        if any(not t.legacy for t in times):
+            details["tracking_start_index"] = start_indices
     if rolled:
         # 실행 순서와 무관하게 저장한 모든 배열은 원래 VALID 목록과 같은 순서다.
         positions = {i: k for k, i in enumerate(i for lane in lanes for i in lane)}
@@ -316,7 +345,7 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
                        agreement_skip_reason="batch_roll은 다른 창의 특징이 필요해 창 하나의 웹 추론에 해당하지 않습니다.")
     method = "split" if gain is not None else "raw_mekf" if baseline else "sensor_mekf"
     primary = np.stack(arrays["split_err_deg" if gain is not None else "mekf_err_deg"])
-    if not all(np.isfinite(v[details["tracking_start_s"][i]:] if trusted and k in ("split_err_deg", "split_q_wxyz") else v).all()
+    if not all(np.isfinite(v[start_indices[i]:] if trusted and k in ("split_err_deg", "split_q_wxyz") else v).all()
                for k, values in arrays.items() for i, v in enumerate(values)):
         raise FloatingPointError("유한하지 않은 자세 오차가 있습니다.")
     maximum = None if rolled else max(agreement.values(), default=0.)
@@ -329,7 +358,7 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
         _save_arrays(folder, "sensor.npz", dict(**identity, **metrics), compact)
     if trusted:
         window_rms = [np.sqrt(np.square(errors[first:]).mean())
-                      for errors, first in zip(primary, details["tracking_start_s"], strict=True)]
+                      for errors, first in zip(primary, start_indices, strict=True)]
         rms = float(np.mean(window_rms))
     else:
         rms = float(np.sqrt(np.square(primary).mean(axis=1)).mean())
@@ -410,6 +439,8 @@ def evaluate_job(job):
     roots = settings["member_roots"] or None
     profile = config["dataset"]["profile"]
     ds = TrainingData(root, profile, member_roots=roots, cache_mib=128)
+    validate_checkpoint_timing(saved, ds.gyro_nominal_hz, config.get("gyro_dt_input"))
+    ds = with_dt_input(ds, config.get("gyro_dt_input"))
     if (ds.manifest_sha256, ds.split_sha256) != (config["dataset"]["manifest_sha256"], config["dataset"]["split_sha256"]):
         raise EvaluationError("평가 입력과 학습한 자료의 지문이 다릅니다.")
     rows = _identity(root, settings.get("member_epochs", {}), source, config.get("training_source"))

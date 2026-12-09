@@ -1,8 +1,9 @@
 """Catalog snapshot and wire validation for versioned training inputs."""
+import math
 import re
 from urllib.parse import urlencode
 
-from srcs.training.options import (FIELDS, MAG_GATE_FIELDS, WEB_RECORDED, TrustedStartRollError,
+from srcs.training.options import (FIELDS, MAG_GATE_FIELDS, WEB_RECORDED, GyroTimeInputError, TrustedStartRollError,
                                    nondefault_options, validate_feature_options)
 from ..mag_gate_options import web_mag_gate
 
@@ -31,7 +32,11 @@ def validate(kind, inputs, params):
             ("pretrained",) if single else ())
     _require(isinstance(params["name"], str) and len(params["name"]) <= 100)
     src = params["source"]
-    _fields(src, ("kind", "origin_node_id", "origin_local_id", "fingerprint", "manifest_sha256", "split_sha256"))
+    _fields(src, ("kind", "origin_node_id", "origin_local_id", "fingerprint", "manifest_sha256", "split_sha256"),
+            ("gyro_nominal_hz",))
+    if "gyro_nominal_hz" in src:
+        hz = src["gyro_nominal_hz"]
+        _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0 and hz != 10)
     _require(src["kind"] in ("dataset", "collection") and grants.node_id(src["origin_node_id"])
              and _identifier(src["origin_local_id"]) and grants.is_digest(src["fingerprint"]))
     for key in ("manifest_sha256", "split_sha256"):
@@ -80,6 +85,8 @@ def validate(kind, inputs, params):
         keep = WEB_RECORDED if "start" in options else ()
         _require(gate == {k: cfg[k] for k in MAG_GATE_FIELDS if k in cfg})
         _require(nondefault_options(options, features=cfg["features"] if single else False, keep=keep) == options)
+    except GyroTimeInputError as exc:
+        raise ClusterError(exc.reason) from exc
     except TrustedStartRollError as exc:
         raise ClusterError("trusted_start_batch_roll") from exc
     except ValueError as exc:
@@ -144,7 +151,7 @@ def validate_progress(kind, summary, *, evaluate_valid=False):
         _validate_children(rows)
 
 
-def validate_result(kind, result, state, *, evaluate_valid=False):
+def validate_result(kind, result, state, *, evaluate_valid=False, training=None, gyro_nominal_hz=10):
     from .jobs import _fields, _id, _require, _uint
 
     evaluate_valid = evaluate_valid or kind == "evaluate_model"
@@ -166,7 +173,9 @@ def validate_result(kind, result, state, *, evaluate_valid=False):
         keys = ("method", "status", "selected_step", "selected_round", "best_rms_deg", "rounds",
                 "checkpoint_sha256", "result_asset_id", "error")
         _fields(record, (*keys, "local_id", "dependency_only", "depends_on") if group else keys,
-                (*WEB_RECORDED, "evaluation") if evaluate_valid else WEB_RECORDED)
+                (*WEB_RECORDED, "gyro_nominal_hz", *(("evaluation",) if evaluate_valid else ())))
+        hz = record.get("gyro_nominal_hz", 10)
+        _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)
         if kind == "evaluate_model":
             _require("evaluation" in record and record["result_asset_id"] == result["assets"]["model"])
         if "evaluation" in record:
@@ -182,6 +191,12 @@ def validate_result(kind, result, state, *, evaluate_valid=False):
             _require(evaluation["windows"] is None or _uint(evaluation["windows"]))
             for key in ("split_rms_deg", "mekf_rms_deg"):
                 _require(evaluation[key] is None or type(evaluation[key]) in (int, float) and evaluation[key] >= 0)
+        if training is not None and record["status"] == "done":
+            if hz != gyro_nominal_hz:
+                raise ClusterError("training_mismatch", changed_keys=["gyro_nominal_hz"])
+            expected = None if record["method"] == "c3" else training.get("gyro_dt_input")
+            if record.get("gyro_dt_input") != expected:
+                raise ClusterError("training_mismatch", changed_keys=["gyro_dt_input"])
         for key in WEB_RECORDED:
             if key in record:
                 _require(FIELDS[key][1](record[key]))
@@ -257,6 +272,8 @@ def snapshot(runtime, body):
     frozen = dict(name=params.get("name", ""), source=dict(kind=source["kind"], origin_node_id=alias["origin_node_id"],
                   origin_local_id=alias["local_id"], fingerprint=source["fingerprint"],
                   manifest_sha256=source.get("manifest_sha256"), split_sha256=source.get("split_sha256")))
+    if source.get("gyro_nominal_hz", 10) != 10:
+        frozen["source"]["gyro_nominal_hz"] = source["gyro_nominal_hz"]
     if single:
         payload = dict(params)
         model = params.get("pretrained")

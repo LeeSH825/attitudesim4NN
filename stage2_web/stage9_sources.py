@@ -25,6 +25,23 @@ def _profiles(manifest):
             if name in channels.get("gyro", ()) and name in channels.get("mag", ())}
 
 
+def observation_count(root, manifest, ids):
+    """선택한 창의 기준장 시각으로 학습·검증 일정에 쓸 자력계 표본 수를 구한다."""
+    if "gyro_nominal_hz" not in manifest:
+        return manifest["window_s"]
+    rows = {r["id"]: r for r in manifest["records"]}
+    counts = set()
+    for i in ids:
+        path = saved_file(root / rows[i]["field"])
+        if not path.is_relative_to(root):
+            raise ValueError("기준장 시각 파일은 자료 폴더 안에 있어야 합니다.")
+        with np.load(path, allow_pickle=False) as field:
+            counts.add(len(field["time_s"]))
+        if len(counts) > 1:
+            raise ValueError("같은 학습 일정에 쓰는 모든 창의 자력계 표본 수가 같아야 합니다.")
+    return counts.pop() if counts else manifest["window_s"]
+
+
 def _gate_classes(windows, profile, width):
     from srcs.datasets.mag_disturbance import mag_disturbance_size
 
@@ -73,6 +90,7 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
     """작업 중 원본 읽기 잠금을 유지한다. stage를 주면 묶음의 메타데이터만 투영한다."""
     with ExitStack() as stack:
         roots = {}
+        timing_fields = {}
         gate_windows = [[], []] if gate_metadata or gate_profile is not None else None
         if kind == "dataset":
             root, manifest, info = stack.enter_context(open_dataset(store, key))
@@ -81,7 +99,10 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             if lock.get("window_policy") == "scenario_group":
                 raise ValueError("이 데이터는 데이터셋 관리에서 TRAIN·VALID로 분할한 묶음 버전을 선택하세요.")
             train, valid = len(lock["train"]), len(lock["validation_selection_ids"])
-            width, profiles, label = manifest["window_s"], _profiles(manifest), info["label"]
+            width = observation_count(root, manifest, [*lock["train"], *lock.get("valid", lock["validation_selection_ids"])])
+            profiles, label = _profiles(manifest), info["label"]
+            if "gyro_nominal_hz" in manifest:
+                timing_fields["gyro_nominal_hz"] = manifest["gyro_nominal_hz"]
             identity = [sha256_file(root / "manifest.json"), sha256_file(lock_path)]
             if gate_windows is not None:
                 rows = {row["id"]: row for row in manifest["records"]}
@@ -113,10 +134,12 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             widths = {m["window_s"] for m in members}
             if len(widths) != 1:
                 raise ValueError("같은 창 길이의 TRAIN·VALID가 있는 묶음을 선택하세요.")
-            width = widths.pop()
+            duration = widths.pop()
+            sample_counts = set()
             train = sum(len(m["windows"]) for m in members if m["split"] == "TRAIN")
             valid = min(VALIDATION_SELECTION_LIMIT, sum(len(m["windows"]) for m in members if m["split"] == "VALID"))
             identity = [collection["id"], collection["preview_token"]]
+            frequencies = set()
             profiles = None
             records = []
             splits = {"train": [], "valid": [], "test": [], "guard": []}
@@ -125,7 +148,15 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                 member_key = "asset:" + dependencies[dataset] if dependencies is not None else dataset
                 directory, manifest, _ = stack.enter_context(open_dataset(store, member_key))
                 verify_member(collection, dataset, manifest, directory, split=member["split"])
+                frequencies.add(manifest.get("gyro_nominal_hz", 10))
+                if len(frequencies) > 1:
+                    raise ValueError("한 묶음의 TRAIN과 VALID에는 같은 공칭 자이로 주파수가 필요합니다.")
+                if "gyro_nominal_hz" in manifest:
+                    timing_fields["gyro_nominal_hz"] = manifest["gyro_nominal_hz"]
                 current = _profiles(manifest)
+                sample_counts.add(observation_count(directory, manifest, (ref["id"] for ref in member["windows"])))
+                if len(sample_counts) > 1:
+                    raise ValueError("한 묶음의 TRAIN과 VALID에는 같은 자력계 표본 수가 필요합니다.")
                 profiles = current if profiles is None else {
                     name: sigmas for name, sigmas in profiles.items() if current.get(name) == sigmas}
                 if gate_windows is not None:
@@ -146,6 +177,7 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                                         source_dataset=dataset, source_window_id=ref["id"]))
                     splits[split.lower()].append(idx)
             root = None
+            width = sample_counts.pop()
             if gate_windows is not None:
                 selection = np.linspace(0, len(gate_windows[1]) - 1, valid, dtype=int)
                 gate_windows[1] = [gate_windows[1][i] for i in selection]
@@ -153,9 +185,9 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                 root = Path(stage) / "input"
                 root.mkdir(exist_ok=True)
                 chosen = [splits["valid"][i] for i in np.linspace(0, len(splits["valid"]) - 1, valid, dtype=int)]
-                write_json(root / "split_lock.json", dict(splits, window_s=width, validation_selection_ids=chosen,
+                write_json(root / "split_lock.json", dict(splits, window_s=duration, validation_selection_ids=chosen,
                                                            collection_id=collection["id"], preview_token=collection["preview_token"]))
-                write_json(root / "manifest.json", dict(window_s=width, profile_sigmas=profiles, records=records,
+                write_json(root / "manifest.json", dict(window_s=duration, profile_sigmas=profiles, records=records, **timing_fields,
                            split_sha256=sha256_file(root / "split_lock.json"),
                            source_manifests={m["id"]: m["manifest_sha256"] for m in members}))
         else:
@@ -163,11 +195,13 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
         if not train or not valid:
             raise ValueError("학습에는 TRAIN 창과 선택된 VALID 창이 각각 하나 이상 필요합니다.")
         if width < 70 or (width - 60) % 10:
-            raise ValueError("학습에는 raw60 뒤에 10초 단위 구간이 있는 70초 이상의 창이 필요합니다.")
+            raise ValueError("학습에는 자력계 표본이 70개 이상이고 처음 60개 뒤에 10개씩 묶이는 창이 필요합니다.")
         if not profiles:
             raise ValueError("TRAIN·VALID에 공통인 자이로·자력계 프로파일과 같은 표본 잡음 설정이 필요합니다.")
         summary = dict(kind=kind, id=key, label=label, window_s=width, train_windows=train, validation_windows=valid,
                        profiles=sorted(profiles), fingerprint=fingerprint(identity))
+        if timing_fields.get("gyro_nominal_hz", 10) != 10:
+            summary.update(timing_fields)
         if gate_profile in profiles:
             _gate_class_check(gate_windows, gate_profile, width)
         if gate_metadata:

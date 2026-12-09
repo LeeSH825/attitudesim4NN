@@ -274,6 +274,7 @@ jobs:
       - run: python -B -m unittest checks.test_rule_gate checks.test_rule_filter checks.test_rule_plan checks.test_rule_gate_tool
       - run: python -B -m unittest checks.test_trusted_acquisition checks.test_trusted_training
       - run: python -B -m unittest checks.test_compare_options_eval checks.test_compare_options_smoke checks.test_injection_tools
+      - run: python -B -m unittest checks.test_sensor_timing checks.test_split_timing checks.test_irregular_training checks.test_timing_options checks.test_grid_equivalence checks.test_forced_grid
       - run: python -B -m unittest checks.test_valid_evaluation checks.test_remote_eval_assemble
       - name: Collect small diagnostic files
         if: failure()

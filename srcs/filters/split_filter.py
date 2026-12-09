@@ -11,7 +11,8 @@ from torch import nn
 
 from .acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
 from .mag_gate import MagGate, combine_increments, mag_gate_step
-from .sensor_nn_mekf import SENSOR_NN_GYRO_HZ, corrected_arrays, sensor_chunk, validate_chunk_seconds
+from .sensor_nn_mekf import corrected_arrays, sensor_chunk, validate_chunk_seconds
+from .gyro_rotation import compose, rotation_increments
 from .trusted_start import STOP_TIMES, initialize_trusted60
 from .split_context import raw_context
 from .split_dynamics import inject_correction, qexp, qmul, qnormalize
@@ -19,16 +20,16 @@ from .split_features import split_features
 from .split_gain import CONTEXT_SECONDS, SplitGainNet
 
 if "." in __package__:
-    from ..sensors.common import on_grid
+    from ..sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, pack_pieces, window_timing
     from ..sensors.gyro_nn import GYRO_HISTORY_SAMPLES
     from ..training.options import MAG_GATE_TRAININGS
 else:
-    from sensors.common import on_grid
+    from sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, pack_pieces, window_timing
     from sensors.gyro_nn import GYRO_HISTORY_SAMPLES
     from training.options import MAG_GATE_TRAININGS
 
 
-SPLIT_GYRO_HZ = SENSOR_NN_GYRO_HZ
+SPLIT_GYRO_HZ = LEGACY_GYRO_HZ
 
 
 class SplitState(NamedTuple):
@@ -211,10 +212,10 @@ class SplitKalmanNet(nn.Module):
         return next_state, record
 
     def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, trace=False, outputs=None, labels=None,
-                rule_weights=None):
+                rule_weights=None, pieces=None):
         """연속한 T초를 처리하여 마지막 상태와 매초의 사후 자세 (B, T, 4)를 반환한다.
 
-        gyro는 (B, 10T, 3) rad/s, mag와 field_inertial은 (B, T, 3) µT다.
+        gyro는 (B, N, 3) rad/s, mag와 field_inertial은 (B, T, 3) µT다.
         은닉 특징은 hg와 hm으로 받고, 추가 특징은 같은 구간의 센서 outputs에서 계산한다.
         trace=True이면 세 번째 반환값에 매초의 기록을 담는다.
         입력 텐서는 모델과 같은 dtype·device를 쓴다. 구간 사이의 기울기도 전달된다.
@@ -227,30 +228,34 @@ class SplitKalmanNet(nn.Module):
         seconds = mag.shape[1]
         if rule_weights is not None and rule_weights.shape != (batch, seconds):
             raise ValueError("규칙 배율에는 각 창의 측정 초마다 배율 한 개가 필요합니다.")
-        if gyro.shape != (batch, SPLIT_GYRO_HZ * seconds, 3):
+        if pieces is None and gyro.shape != (batch, SPLIT_GYRO_HZ * seconds, 3):
             raise ValueError("자력계 한 표본마다 자이로 표본 10개가 필요합니다.")
         if self.split.needs_details and outputs is None:
             raise ValueError("선택한 특징에는 센서 보정기의 상세 출력이 필요합니다.")
         if self.split.use_context and "hidden" in self.split.feature_sources:
-            if self.split.gyro_nn != "affine" and (hg is None or hg.shape != (batch, 10 * seconds, 240)):
-                raise ValueError("자이로 은닉 특징은 (B, 10T, 240)이어야 합니다.")
+            if self.split.gyro_nn != "affine" and (hg is None or hg.shape != (*gyro.shape[:2], 240)):
+                raise ValueError("자이로 표본마다 은닉 특징 240개가 필요합니다.")
             if hm is None or hm.shape != (batch, seconds, 192):
                 raise ValueError("자력계 은닉 특징은 (B, T, 192)이어야 합니다.")
         window = (state.ema_gyro, state.ema_mag, state.recent_y) if hasattr(state, "ema_gyro") else None
         # 표본별 회전 증분은 이전 자세에 무관하므로 한 번에 구한다.
-        increments = qexp(gyro * (1 / SPLIT_GYRO_HZ)).reshape(batch, seconds, SPLIT_GYRO_HZ, 4)
+        increments = rotation_increments(gyro, pieces)
         posteriors, records = [], []
         for j in range(seconds):
             q_prior = state.q
-            for increment in increments[:, j].unbind(dim=1):
-                q_prior = qnormalize(qmul(q_prior, increment))
+            for step, increment in enumerate(increments[:, j].unbind(dim=1)):
+                following = qnormalize(qmul(q_prior, increment))
+                q_prior = following if pieces is None else torch.where(pieces["mask"][:, j, step, None], following, q_prior)
             gyro_feature = mag_feature = None
             if self.split.use_context:
                 gyro_feature, mag_feature, window = raw_context(
                     self.split.feature_sources, outputs, field_inertial[:, j], q_prior, j,
-                    labels=labels, window=window, hg=hg, hm=hm,
+                    labels=labels, window=window, hg=hg, hm=hm, pieces=pieces,
                 )
-            gate_args = {"dq": combine_increments(increments[:, j])} if hasattr(state, "gate_c") else {}
+            gate_args = {}
+            if hasattr(state, "gate_c"):
+                gate_args["dq"] = (combine_increments(increments[:, j]) if pieces is None
+                                   else compose(increments[:, j].detach(), pieces["mask"][:, j]))
             if rule_weights is not None:
                 gate_args["rule_weight"] = rule_weights[:, j]
             result = self.update(state, q_prior, mag[:, j], field_inertial[:, j], gyro_feature, mag_feature,
@@ -289,14 +294,12 @@ def trusted_acquisition(window, sigmas, sensor, start_gate):
     """고정 보정기로 처음 300초를 보정한 뒤 해당 창의 시작 상태를 구한다."""
     if sensor is None or start_gate is None:
         raise ValueError("믿을 초 60개 시작에는 고정된 보정 NN과 시작용 배율이 필요합니다.")
-    limit = STOP_TIMES[-1]
-    gyro, mag = corrected_arrays(sensor, window["gyro_raw_rad_s"][:limit * SPLIT_GYRO_HZ],
-                                 window["mag_raw_uT"][:limit], start_s=0)
-    gyro_t = window.get("gyro_t_s")
-    if gyro_t is None:
-        gyro_t = np.arange(1, len(gyro) + 1) / SPLIT_GYRO_HZ
+    timing = window_timing(window)
+    limit = min(len(timing.mag), STOP_TIMES[-1])
+    gyro, mag = corrected_arrays(sensor, window["gyro_raw_rad_s"][:timing.counts[limit]],
+                                 window["mag_raw_uT"][:limit], start_s=0, timing=timing)
     return initialize_trusted60(gyro, mag, window["B_I_uT"][:limit], sigmas, start_gate,
-                                gyro_t_s=gyro_t, mag_t_s=window.get("mag_t_s"))
+                                timing=timing)
 
 
 @torch.no_grad()
@@ -329,7 +332,7 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     if reason and (not allow_diagnostic or gain.split.feature_control == "batch_roll"):
         raise ValueError(reason)
     if initial not in ("direct", "raw60", "trusted60"):
-        raise ValueError("initial은 'direct' 또는 'raw60'이어야 합니다.")
+        raise ValueError("직접 시작, 원시 60초, 믿을 초 60개 또는 계산된 초기 상태를 선택하세요.")
     if initial == "trusted60" and (sensor is None or q0 is not None):
         raise ValueError("믿을 초 60개 시작에는 초기 자세를 지정하지 않고 고정된 보정 NN을 사용하세요.")
     if initial == "raw60" and q0 is not None:
@@ -338,8 +341,15 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
         raise ValueError("특징을 사용해 자세를 추정하려면 센서 모델이 필요합니다.")
     if getattr(gain, "mag_gate", None) is not None and sensor is None:
         raise ValueError("자력계 배율로 자세를 추정하려면 고정된 센서 보정 모델이 필요합니다.")
-    gyro_t = np.asarray(data["gyro_t_s"], dtype=np.float64)
-    mag_t = np.asarray(data["mag_t_s"], dtype=np.float64)
+    timing = window_timing(data)
+    for model in (gain, sensor):
+        model_hz = getattr(model, "gyro_nominal_hz", timing.nominal_hz)
+        if model_hz != timing.nominal_hz:
+            raise ValueError(f"이 모델은 {model_hz:g} Hz 자이로로 학습되어 {timing.nominal_hz:g} Hz 자료에 쓸 수 없습니다.")
+    if sensor is not None and hasattr(gain, "gyro_dt_input") and hasattr(sensor, "gyro"):
+        if gain.gyro_dt_input != getattr(sensor.gyro, "gyro_dt_input", None):
+            raise ValueError("이득 모델과 센서 보정 모델의 시간 간격 입력 설정이 다릅니다.")
+    gyro_t, mag_t = timing.end, timing.mag
     gyro = np.asarray(data["gyro_raw_rad_s"], dtype=np.float64)
     mag = np.asarray(data["mag_raw_uT"], dtype=np.float64)
     field = np.asarray(data["B_I_uT"], dtype=np.float64)
@@ -348,9 +358,6 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     if initial == "raw60" and mag_t.size < RAW60_SECONDS:
         raise ValueError("raw60 초기화에는 최소 60초의 자력계 시각이 필요합니다.")
     seconds = mag_t.size
-    if (not on_grid(mag_t, np.arange(1, seconds + 1))
-            or not on_grid(gyro_t, np.arange(1, seconds * SPLIT_GYRO_HZ + 1) / SPLIT_GYRO_HZ)):
-        raise ValueError("Split에는 창 시작 기준 10 Hz 자이로와 1 Hz 자력계 시각이 필요합니다.")
     for rows, count in ((gyro, len(gyro_t)), (mag, seconds), (field, seconds)):
         if rows.shape != (count, 3) or not np.isfinite(rows).all():
             raise ValueError("각 센서 시각에 유한한 3축 표본 한 개가 필요합니다.")
@@ -367,7 +374,7 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     elif initial == "raw60":
         start_time_s = RAW60_SECONDS
         if saved_initial is None:
-            initialization = initialize_raw60(gyro, mag, field, sigmas, gyro_t_s=gyro_t, mag_t_s=mag_t)
+            initialization = initialize_raw60(gyro, mag, field, sigmas, timing=timing)
         else:
             initialization = dict(saved_initial)
             prefix = np.asarray(initialization["q_prefix"])
@@ -386,28 +393,38 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
         raise ValueError("창의 시작 자세 q0는 [w, x, y, z] 네 성분이어야 합니다.")
     initial_state = gain.initial_state(start_q.unsqueeze(0))
     state = initial_state
-    initialization.update(mode=initial, source=source, tracking_start_s=start_time_s,
+    tracking_start = mag_t[start_time_s - 1] if start_time_s and not timing.legacy else start_time_s
+    initialization.update(mode=initial, source=source, tracking_start_s=tracking_start,
                           q_wxyz=state.q[0].cpu().numpy().copy())
     raw_g, raw_m, fields = (
         torch.from_numpy(np.require(rows, requirements=["C", "W"])).unsqueeze(0)
         for rows in (gyro, mag, field)
     )
     gyro_used, mag_used = gyro.copy(), mag.copy()
+    held = initialization.get("gyro_prefix_hold")
+    if held is not None:
+        gyro_used[held[0]] = held[1]
     history = {}
     for start_s in range(start_time_s, seconds, chunk_s):
         stop_s = min(start_s + chunk_s, seconds)
-        start, stop = SPLIT_GYRO_HZ * start_s, SPLIT_GYRO_HZ * stop_s
+        arrived, stop = timing.counts[[start_s, stop_s]]
+        start = arrived if timing.legacy else max(0, arrived - 1)
+        pieces = None
+        if not timing.legacy:
+            packed = pack_pieces([timing], start_s, stop_s - start_s, [start],
+                                 prefix_holds=[initialization.get("gyro_prefix_hold")])
+            pieces = {key: torch.as_tensor(value, device=state.q.device) for key, value in packed.items()}
         outputs = labels = None
         if sensor is None:
             g, m, hg, hm = raw_g[:, start:stop], raw_m[:, start_s:stop_s], None, None
         else:
             hidden = gain.split.use_context and "hidden" in gain.split.feature_sources
             corrected = sensor_chunk(sensor, raw_g, raw_m, start_s, stop_s, return_hidden=hidden,
-                                     details=gain.split.needs_details)
+                                     details=gain.split.needs_details, timing=timing, gyro_start=start)
             if gain.split.needs_details:
                 outputs = type(corrected)(*(v.to(state.q) if v is not None else None for v in corrected))
             g, hg, m, hm = corrected[:4]
-            gyro_used[start:stop] = g[0].cpu().numpy()
+            gyro_used[arrived:stop] = g[0, arrived-start:].cpu().numpy()
             mag_used[start_s:stop_s] = m[0].cpu().numpy()
         if reason and allow_diagnostic:
             if "gyro_true_rad_s" not in data or "mag_true_B_uT" not in data:
@@ -417,20 +434,21 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
                                                 ("mag", "mag_true_B_uT", start_s, stop_s))}
         rule_args = {}
         if rule_gate is not None:
-            checked = tracker.checks(m, fields[:, start_s:stop_s], gyro_turn(g))
+            checked = tracker.checks(m, fields[:, start_s:stop_s], gyro_turn(g, pieces))
             rule_args["rule_weights"] = (~checked["closed"]).to(state.q)
         result = gain(state, g.to(state.q), m.to(state.q), fields[:, start_s:stop_s].to(state.q),
                       hg.to(state.q) if hg is not None else None, hm.to(state.q) if hm is not None else None,
-                      trace=trace, outputs=outputs, labels=labels, **rule_args)
+                      trace=trace, outputs=outputs, labels=labels, pieces=pieces, **rule_args)
         if trace:
             state, tracked, records = result
             chunk = {key: torch.stack([row[key][0] for row in records]).cpu().numpy() for key in records[0]}
             j = np.arange(stop_s - start_s)
-            chunk.update(
-                time=mag_t[start_s:stop_s], gyro_available_time=gyro_t[start + SPLIT_GYRO_HZ - 1:stop:SPLIT_GYRO_HZ],
-                preceding_segment_dt=np.full(j.size, 1 / SPLIT_GYRO_HZ), mag_index=j,
-                native_gyro_index=min(GYRO_HISTORY_SAMPLES, start) + (j + 1) * SPLIT_GYRO_HZ - 1,
-            )
+            last = timing.counts[start_s + 1:stop_s + 1] - 1
+            dt = (np.full(j.size, LEGACY_DT) if timing.legacy else
+                  np.array([timing.groups[k][-1].dt for k in range(start_s, stop_s)]))
+            chunk.update(time=mag_t[start_s:stop_s], gyro_available_time=np.where(last >= 0, timing.arrival[last], np.nan),
+                         preceding_segment_dt=dt, mag_index=j,
+                         native_gyro_index=last - max(0, start - GYRO_HISTORY_SAMPLES))
             for key, values in chunk.items():
                 history.setdefault(key, []).append(values)
         else:

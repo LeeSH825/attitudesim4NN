@@ -612,7 +612,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("곡선의 최대 표본 수를 정수로 지정하세요.")
             return self._json(200, run_curve(self.store, identifier, max_points=int(points)))
         if read and path == "/api/stage9/options":
-            return self._json(200, {"defaults": {key: None if key == "start" else FIELDS[key][0] for key in WEB_FIELDS}})
+            defaults = {key: None if key == "start" else FIELDS[key][0]
+                        for key in WEB_FIELDS if key != "gyro_dt_input"}
+            return self._json(200, {"defaults": defaults})
         if read and path == "/api/stage9":
             from .training_curves import imported_curve_runs
             return self._json(200, {"sources": training_sources(self.store), "jobs": manager.list(),
