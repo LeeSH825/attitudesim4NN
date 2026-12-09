@@ -76,19 +76,88 @@ window.Stage9Training = (() => {
     note.hidden = !note.textContent;
     return {error, options:selected && method.value ? {mag_gate:gate.value, mag_gate_training:method.value} : {}};
   }
-  const startChoices = {raw60:"원시 60초 초기화 (기존 방식)", calibrated60:"보정값 60초 초기화", direct:"0초 직접 시작", trusted60:"믿을 초 60개 시작"};
+  const recordedLabels = {nominal:"궤도로 계산한 공칭 자세에서 시작", reference_first:"기준 자세(SCA1B) 첫 값에서 시작"};
+  const recordedStart = mode => Object.hasOwn(recordedLabels, mode);
+  const startsAtZero = mode => mode === "direct" || recordedStart(mode);
+  const startChoices = {raw60:"원시 60초 초기화 (기존 방식)", calibrated60:"보정값 60초 초기화", direct:"0초 직접 시작", trusted60:"믿을 초 60개 시작", ...recordedLabels};
+  const missingAttitude = {
+    nominal:"이 자료에는 궤도로 계산한 공칭 자세가 없어 이 시작 방식을 쓸 수 없습니다.",
+    reference_first:"이 자료에는 기준 자세(SCA1B) 첫 값이 없어 이 시작 방식을 쓸 수 없습니다.",
+  };
+  const gracefoHints = {
+    attitude_std_deg:"GRACE-FO 추천: 축별 0.065 / 0.027 / 0.010° (TRAIN 공칭 자세 오차의 축별 RMS)",
+    bias_std_rad_s:"GRACE-FO 추천: 초기 바이어스 0, 표준편차 1e-4 °/s",
+    qb_rad2_s3:"GRACE-FO 추천: Qb = 0",
+    separation:"공칭 자세와 SCA1B 첫 값의 차이: 크기 중앙값 0.04°, 95 % 0.13–0.18°, 최대 0.27° (TRAIN·VAL)",
+    source:"출처: GRACE-FO 구간 조사 보고와 실측·합성 명세 §14",
+  };
+  const initialFields = [
+    ["attitude_std_deg", "몸체 축별 초기 자세 표준편차", "°", ["X", "Y", "Z"]],
+    ["bias_rad_s", "초기 바이어스", "rad/s", ["X", "Y", "Z"]],
+    ["bias_std_rad_s", "초기 바이어스 표준편차", "rad/s", [""]],
+    ["qb_rad2_s3", "바이어스 랜덤워크 Qb (PSD)", "rad²/s³", [""]],
+  ];
+  function initialStateFields() {
+    return `<fieldset class="fw-model-group wide" data-initial-fields hidden disabled><legend>0초의 초기 상태</legend>
+      ${initialFields.map(([key, label, unit, axes]) => `<div class="field-grid">${axes.map(axis =>
+        `<label class="field"><span>${label} ${axis} (${unit})</span><input type="number" step="any" required
+          ${key === "bias_rad_s" ? "" : 'min="0"'} data-initial-key="${key}"></label>`).join("")}</div>
+          ${gracefoHints[key] ? `<p class="hint" data-gracefo-hint hidden>${gracefoHints[key]}</p>` : ""}`).join("")}
+      <p class="hint" data-bias-degrees></p><p class="hint" data-state-usage hidden>초기 공분산·바이어스·랜덤워크는 이 모델에는 쓰이지 않음. MEKF에서는 입력값을 사용합니다.</p>
+      <p class="hint" data-reference-start hidden>기준 자세(SCA1B)의 첫 값을 시작 자세로 사용하는 참고 행입니다.</p>
+      <p class="hint" data-initial-error role="status"></p>
+      <div data-gracefo-hint hidden><p class="hint">${gracefoHints.separation}</p><p class="hint">${gracefoHints.source}</p></div></fieldset>`;
+  }
+  function initialStateValues(box) {
+    return Object.fromEntries(initialFields.map(([key, , , axes]) => {
+      const numbers = Array.from(box.querySelectorAll(`[data-initial-key="${key}"]`), input => input.valueAsNumber);
+      return [key, axes.length === 1 ? numbers[0] : numbers];
+    }));
+  }
+  function updateInitialFields(box, modes, data, unused) {
+    const active = Boolean(data) && modes.some(recordedStart);
+    if (!active && !box.hidden) for (const input of box.querySelectorAll("input")) input.value = "";
+    box.hidden = box.disabled = !active;
+    if (!active) return "";
+    box.querySelector("[data-state-usage]").hidden = !unused;
+    box.querySelector("[data-reference-start]").hidden = !modes.includes("reference_first");
+    for (const hint of box.querySelectorAll("[data-gracefo-hint]")) hint.hidden = !data.gracefo_measured;
+    const values = initialStateValues(box);
+    const degrees = n => Number.isFinite(n) ? (n * (180 / Math.PI)).toLocaleString("ko-KR", {maximumSignificantDigits:6}) : "—";
+    box.querySelector("[data-bias-degrees]").textContent = `초기 바이어스 ${values.bias_rad_s.map(degrees).join(" / ")} °/s · 표준편차 ${degrees(values.bias_std_rad_s)} °/s`;
+    let error = "";
+    if (Array.from(box.querySelectorAll("input")).some(input => !input.validity.valid || !Number.isFinite(input.valueAsNumber))) {
+      error = "초기 자세 표준편차·바이어스·바이어스 표준편차·Qb를 모두 입력하세요. 표준편차와 Qb는 0 이상이어야 합니다.";
+    } else if (![...values.attitude_std_deg.map(n => n * (Math.PI / 180)), values.bias_std_rad_s]
+      .every(n => Number.isFinite(n * n))) {
+      error = "초기 표준편차의 제곱은 유한해야 합니다.";
+    }
+    box.querySelector("[data-initial-error]").textContent = error;
+    return error;
+  }
+  function missingStartReason(data, mode) {
+    return data && recordedStart(mode) && !data.recorded_starts?.includes(mode) ? missingAttitude[mode] : "";
+  }
+  function missingStartNote(data) {
+    return Object.keys(recordedLabels).map(mode => missingStartReason(data, mode)).filter(Boolean).join(" ");
+  }
+  function stateDescription(state) {
+    if (!state) return "";
+    return `자세 σ ${state.attitude_std_deg.join(" / ")}° · 바이어스 ${state.bias_rad_s.join(" / ")} rad/s · 바이어스 σ ${state.bias_std_rad_s} rad/s · Qb ${state.qb_rad2_s3} rad²/s³`;
+  }
   const startLabel = (value = "raw60") => startChoices[value] || value;
   function startWarning(run, initial) {
     const trained = run?.options?.start ?? "raw60";
     return run && initial !== trained
       ? `학습과 추론의 초기화 방식이 다릅니다. 모델 학습은 ‘${startLabel(trained)}’, 현재 추론은 ‘${startLabel(initial)}’입니다.` : "";
   }
-  const startNote = "센서 고정 Split(C4, C5)에서 초기화 방식을 바꿀 수 있습니다. C2, C3, C6, C7은 원시 60초 초기화 (기존 방식)로 실행합니다.";
+  const startNote = "공칭 자세와 기준 자세 첫 값은 해당 자세를 저장한 자료에서 선택할 수 있습니다. 보정값 60초·믿을 초·0초 직접 시작은 센서 고정 Split(C4, C5)에서 선택합니다.";
   const uncappedNote = "잔차 CNN (상한 없음)은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.";
   function sensorStartLabel(record = {}, sensor = true) {
     const options = record.options || record;
     const gyro = options.gyro_nn ?? "legacy";
-    return startLabel(options.start) + " · 자이로 보정 NN " + (sensor ? calibration.gyro_nn.choices[gyro] || gyro : "미사용");
+    const state = recordedStart(options.start) ? stateDescription(options.initial_state) : "";
+    return [startLabel(options.start), state, "자이로 보정 NN " + (sensor ? calibration.gyro_nn.choices[gyro] || gyro : "미사용")].filter(Boolean).join(" · ");
   }
   const sources = {
     hidden:["보정 NN 은닉값 (기존)", "은닉"], calibrator:["보정량·불확실도", "보정량"],
@@ -162,7 +231,8 @@ window.Stage9Training = (() => {
       const label = options ? variantLabel(options) : settings.features && variantLabel(settings, false);
       const frozen = row.method ? ["c4", "c5"].includes(row.method) : settings.mode === "frozen";
       const joint = row.method ? ["c6", "c7"].includes(row.method) : settings.mode === "joint";
-      const actual = {start:row.start ?? (frozen ? settings.start : "raw60"), gyro_nn:row.gyro_nn ?? settings.gyro_nn};
+      const actual = {start:row.start ?? (frozen || recordedStart(settings.start) ? settings.start : "raw60"),
+        initial_state:row.initial_state ?? settings.initial_state, gyro_nn:row.gyro_nn ?? settings.gyro_nn};
       return [method, joint && disturbanceLabel(settings), label, frozen && gateLabel(settings),
         sensorStartLabel(actual, row.method !== "c3" && settings.mode !== "raw")].filter(Boolean).join(" · ");
     });
@@ -269,6 +339,7 @@ window.Stage9Training = (() => {
           ${field("start", "초기화 방식", `<select name="start" required aria-describedby="${host.id}-start-note ${host.id}-start-error">
             <option value="">초기화 방식을 선택하세요.</option>${Object.entries(startChoices).map(([value, label]) =>
               `<option value="${value}">${label}</option>`).join("")}</select><small id="${host.id}-start-note">${startNote}</small>`)}
+          ${initialStateFields()}
           ${select("features","센서 특징 전달",'<option value="on">FiLM 켬</option><option value="off">FiLM 끔</option>')}
           ${select("pretrained","사전학습 센서")}
           ${gateFields()}
@@ -278,7 +349,7 @@ window.Stage9Training = (() => {
           ${field("name","학습 이름",'<input name="name" maxlength="100" placeholder="선택 입력">')}
         </div>
         <p class="hint" data-role="disturbance-hint">${disturbanceHint}</p>
-        <p class="hint" id="${host.id}-start-error" data-role="start-error" role="status" hidden>선택한 학습 방식은 원시 60초 초기화 (기존 방식)로만 실행할 수 있습니다. 초기화 방식을 다시 선택하세요.</p>
+        <p class="hint" id="${host.id}-start-error" data-role="start-error" role="status" hidden>선택한 초기화에는 센서 고정 학습이 필요합니다. 초기화 방식을 다시 선택하세요.</p>
         <p class="hint" data-role="uncapped-note" hidden>${uncappedNote}</p>
         <p class="hint" data-role="seed-note" role="status" hidden>난수 시드는 ${seedRange}로 입력하세요.</p>
         <fieldset class="ft-calibration" data-role="feature-settings">
@@ -356,13 +427,15 @@ window.Stage9Training = (() => {
       input("feature_control").querySelector('[value="batch_roll"]').disabled = trusted;
       role("trusted-roll-note").hidden = !trusted || !film;
       const reason = roll ? trustedRollNote : trustedReason(mode === "frozen", info, input("profile").value);
-      document.getElementById(host.id + "-start-note").textContent = [startNote, reason].filter(Boolean).join(" ");
+      document.getElementById(host.id + "-start-note").textContent = [startNote, reason, missingStartNote(info)].filter(Boolean).join(" ");
       for (const option of input("start").options) {
-        option.disabled = option.value === "trusted60" ? Boolean(reason) : Boolean(option.value && option.value !== "raw60" && mode !== "frozen");
+        option.disabled = recordedStart(option.value) ? !info?.recorded_starts?.includes(option.value)
+          : option.value === "trusted60" ? Boolean(reason) : Boolean(option.value && option.value !== "raw60" && mode !== "frozen");
       }
       const invalidStart = input("start").selectedOptions[0]?.disabled;
+      const stateError = updateInitialFields(q("[data-initial-fields]"), [input("start").value], info, true);
       input("start").setAttribute("aria-invalid", String(Boolean(invalidStart)));
-      role("start-error").hidden = !invalidStart || (trusted && roll);
+      role("start-error").hidden = !invalidStart || (trusted && roll) || recordedStart(input("start").value);
       const reuse = both && Boolean(input("pretrained").value);
       setField("features", both); setField("pretrained", both); setField("pretrain_updates", sensor && !reuse);
       const saved = reuse && info?.pretrained?.find(run => run.id === input("pretrained").value);
@@ -398,7 +471,7 @@ window.Stage9Training = (() => {
         raw:"원시 센서 측정값으로 Split 이득망을 학습합니다.",
         sensor:"VALID 손실이 가장 낮은 센서를 저장합니다. 다른 Split 학습에서 재사용할 수 있습니다."}[mode];
       const total = info ? Math.ceil(info.train_windows / input("batch").valueAsNumber) *
-        ((info.window_s - (input("start").value === "direct" ? 0 : 60)) / 10) * input("passes").valueAsNumber : 0;
+        ((info.window_s - (startsAtZero(input("start").value) ? 0 : 60)) / 10) * input("passes").valueAsNumber : 0;
       const rounds = input("rounds").value === "" ? total : input("rounds").valueAsNumber;
       const invalid = gain && info && (rounds > total || (mode === "joint" && rounds <= input("warmup").valueAsNumber));
       role("plan").textContent = !info ? "" : !gain ? "센서 사전학습 후 종료" :
@@ -406,8 +479,8 @@ window.Stage9Training = (() => {
           `10초 구간 · 전체 ${total}라운드 중 ${rounds}라운드 실행`);
       const seedOK = validSeed(input("seed").valueAsNumber);
       role("seed-note").hidden = seedOK;
-      submit.disabled = sending || !info || !info.profiles.includes(input("profile").value) ||
-        !input("start").value || invalidStart || Boolean(invalid) || !seedOK || Boolean(featureError) || Boolean(gate.error) ||
+      submit.disabled = sending || !info || Boolean(info.unavailable_reason) || !info.profiles.includes(input("profile").value) ||
+        !input("start").value || invalidStart || Boolean(stateError) || Boolean(invalid) || !seedOK || Boolean(featureError) || Boolean(gate.error) ||
         (reuse && input("pretrained").value === "unavailable");
     }
     function unavailable(control, label) {
@@ -441,7 +514,7 @@ window.Stage9Training = (() => {
         if (profile && row.profiles.includes(profile)) input("profile").value = profile;
         else if (profile) unavailable(input("profile"), "이전 프로파일이 없습니다 · 다시 선택");
         else if (row.profiles.includes("MTI2_COMMON_SPEC")) input("profile").value = "MTI2_COMMON_SPEC";
-        role("source").textContent = `${row.window_s}초 창 · TRAIN ${row.train_windows.toLocaleString()}개 · 선택 VALID ${row.validation_windows}개`;
+        role("source").textContent = row.unavailable_reason || `${row.window_s}초 창 · TRAIN ${row.train_windows.toLocaleString()}개 · 선택 VALID ${row.validation_windows}개`;
         reusable(previousWeights, digest); state();
       } catch (e) { if (seq === generation && !stopped) role("source").textContent = e.message; }
     }
@@ -612,6 +685,7 @@ window.Stage9Training = (() => {
       const payload = {source_kind:info.kind, source_id:info.id, profile:v("profile"), mode:v("mode"), start:v("start"), name:v("name"),
         features:!input("features").disabled && v("features") === "on", batch:n("batch"), threads:n("threads"), cache_mib:n("cache_mib")};
       if (payload.features) Object.assign(payload, selectedVariant());
+      if (recordedStart(payload.start)) payload.initial_state = initialStateValues(q("[data-initial-fields]"));
       if (v("mag_gate") !== "none") Object.assign(payload, {mag_gate:v("mag_gate"), mag_gate_training:v("mag_gate_training")});
       if (n("seed") !== defaultSeed) payload.seed = n("seed");
       if (payload.mode !== "raw") for (const [key, spec] of Object.entries(calibration)) {
@@ -651,6 +725,8 @@ window.Stage9Training = (() => {
     state();
   }
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
+    recordedLabels, recordedStart, startsAtZero, initialStateFields, initialStateValues, updateInitialFields,
+    missingStartReason, missingStartNote, stateDescription,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
     trainingRowLabels, startChoices, startLabel, startWarning, sensorStartLabel, startNote, uncappedNote, evaluationText, errorText,
     checked, diagnostic, diagnosticNote, affineNote, magGateHints, calibrationDefaults, disturbanceHint, disturbanceLabel,

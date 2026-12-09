@@ -13,10 +13,12 @@ if "." in __package__:
     from ..configs.stage3 import GYRO_HZ, MAG_HZ
     from ..sensors.common import on_grid, truth_arrays
     from ..sensors.timing import recorded_integer_hz, stored_window_timing
+    from ..training.options import NOMINAL_UNAVAILABLE, RECORDED_STARTS, REFERENCE_UNAVAILABLE
 else:
     from configs.stage3 import GYRO_HZ, MAG_HZ
     from sensors.common import on_grid, truth_arrays
     from sensors.timing import recorded_integer_hz, stored_window_timing
+    from training.options import NOMINAL_UNAVAILABLE, RECORDED_STARTS, REFERENCE_UNAVAILABLE
 
 
 def _second(value):
@@ -147,9 +149,20 @@ def profile_filename(name):
     return f"{name}.npz"
 
 
-def to_run_input(window_dir, profile, *, mag_profile=None):
+def to_run_input(window_dir, profile, *, mag_profile=None, start=None):
     """저장한 관측값과 기준장을 필터에 쓸 창 기준 시각으로 읽는다."""
     root = Path(window_dir)
+    manifest = {}
+    if root.parent.name == "windows":
+        manifest_path = root.parent.parent / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if start in RECORDED_STARTS:
+        if manifest.get("schema") != "bee-profile-data-v2":
+            raise ValueError(NOMINAL_UNAVAILABLE)
+        row = next((row for row in manifest["records"] if f"{row['id']:04d}" == root.name), None)
+        if row is None or row["split"] not in ("TRAIN", "VAL"):
+            raise PermissionError("기록된 시작 자세는 TRAIN·VAL 창에서만 읽을 수 있습니다.")
     with ExitStack() as files:
         gyro_file = files.enter_context(np.load(root / profile_filename(profile), allow_pickle=False))
         mag_file = gyro_file
@@ -166,11 +179,6 @@ def to_run_input(window_dir, profile, *, mag_profile=None):
     # v1은 창 폴더만 내보내도 첫 자력계 시각과 두 센서의 표본 수로 복원할 수 있다.
     left, width = round(float(mag_t[0])) - 1, len(mag_t)
     grid_hz = recorded_integer_hz(raw["gyro_t_s"], mag_t, left)
-    manifest = {}
-    if root.parent.name == "windows":
-        manifest_path = root.parent.parent / "manifest.json"
-        if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if grid_hz is not None:
         left = _second(left)
         nominal_hz = grid_hz
@@ -188,10 +196,20 @@ def to_run_input(window_dir, profile, *, mag_profile=None):
         if "q_nominal_start_wxyz" in field:
             extra["q_nominal_start_wxyz"] = _rows(field["q_nominal_start_wxyz"], (4,), "q_nominal_start_wxyz")
             extra["r_I_m"] = _rows(field["r_I_m"], (len(mag_t), 3), "r_I_m")
+        elif start in RECORDED_STARTS:
+            raise ValueError(NOMINAL_UNAVAILABLE)
         if "mag_torquer_current_mA" in field:
             extra["mag_torquer_current_mA"] = _rows(field["mag_torquer_current_mA"], (len(mag_t), 6), "토커 전류")
         elif manifest.get("schema") == "bee-profile-data-v2":
             raise ValueError("실측 창의 기준장 파일에 토커 전류가 없습니다.")
+    if start == "reference_first":
+        with np.load(root / "truth.npz", allow_pickle=False) as truth:
+            if "q_true_wxyz" not in truth:
+                raise ValueError(REFERENCE_UNAVAILABLE)
+            series = truth["q_true_wxyz"]
+            if series.shape != (len(mag_t) + 1, 4):
+                raise ValueError("기준 자세(SCA1B)는 창 시작과 각 자력계 시각마다 하나씩 필요합니다.")
+            extra["q_reference_first_wxyz"] = _rows(series[0], (4,), "기준 자세 첫 값").copy()
     result = {
         "gyro_t_s": timing.end.copy(), "gyro_raw_rad_s": gyro,
         "mag_t_s": timing.mag.copy(), "mag_raw_uT": mag, "B_I_uT": field_I, **extra,

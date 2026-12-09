@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from srcs.configs.paths import layout_for
 from srcs.datasets.metadata import sha256_file
+from srcs.training.options import RECORDED_STARTS, initial_state_record, validate_initial_state
 from .jobs import _publish_output
 from .runs import IDENTIFIER, inventory_changed, write_json
 from .stage9_checkpoints import inspect_checkpoint
@@ -62,7 +63,31 @@ def pinned_model(manager, job):
     identity = (selected.manifest_sha256, selected.split_sha256, (selected.training_source or {}).get("fingerprint"))
     if identity != (request["manifest_sha256"], request["split_sha256"], request["fingerprint"]):
         raise ValueError("평가를 기다리는 동안 모델의 입력 지문이 변경되었습니다.")
+    options = getattr(selected, "options", {})
+    start = options.get("start")
+    if start in RECORDED_STARTS or request.get("start") in RECORDED_STARTS:
+        if start != request.get("start") or options.get("initial_state") != request.get("initial_state"):
+            raise ValueError("평가 요청의 시작 방식 또는 초기 상태가 모델과 다릅니다.")
     return selected
+
+
+def matches_recorded_start(doc, request):
+    options = doc.get("options", {})
+    if not isinstance(options, dict):
+        return False
+    start = request.get("start")
+    if start not in RECORDED_STARTS:
+        return options.get("start") not in RECORDED_STARTS and "initial_state" not in options and "initial_state" not in doc
+    if options.get("start") != start:
+        return False
+    try:
+        expected = initial_state_record(start, request.get("initial_state"),
+                                        uses_covariance=request.get("mode", doc.get("method")) == "sensor")
+        return (validate_initial_state(start, options.get("initial_state")) == expected["initial_state"]
+                and validate_initial_state(start, doc.get("initial_state")) == expected["initial_state"]
+                and all(doc.get(key) == expected[key] for key in ("initial_state_usage", "attitude_source")))
+    except ValueError:
+        return False
 
 
 def _files(directory, request):
@@ -80,6 +105,8 @@ def _files(directory, request):
     if not isinstance(doc, dict) or doc.get("state") != "complete" or any(
             doc.get(k) != request[k] for k in ("checkpoint_sha256", "manifest_sha256", "split_sha256", "fingerprint")):
         raise ValueError("평가 결과의 모델 또는 입력 지문이 다릅니다.")
+    if not matches_recorded_start(doc, request):
+        raise ValueError("평가 결과의 시작 방식 또는 초기 상태가 모델과 다릅니다.")
     if not isinstance(doc.get("evaluated_by"), dict) or not isinstance(doc.get("window_ids"), list) or not doc["window_ids"]:
         raise ValueError("평가 결과의 창 목록과 평가 위치를 확인하세요.")
     ids = doc["window_ids"]
@@ -267,6 +294,12 @@ def _submit(manager, run_id, *, threads, force=False, source_kind=None, source_i
     request = dict(threads=threads, cache_mib=128, evaluate_valid=True, force=force, mode=run.kind,
                    profile=run.profile, model_asset=model_asset, checkpoint_sha256=run.checkpoint_sha256,
                    fingerprint=recorded.get("fingerprint"), manifest_sha256=run.manifest_sha256, split_sha256=run.split_sha256)
+    options = getattr(run, "options", {})
+    if options.get("start") in RECORDED_STARTS:
+        request.update(start=options["start"], **initial_state_record(options["start"], options["initial_state"],
+                                                                      uses_covariance=run.kind == "sensor"))
+        if "gyro_nn" in options:
+            request["gyro_nn"] = options["gyro_nn"]
     output = model_folder(manager, run_id) / "evaluation"
     with manager.lock, ExitStack() as pins:
         if job_id is not None and key in manager.records:

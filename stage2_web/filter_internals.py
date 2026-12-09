@@ -1,7 +1,6 @@
 """Replay recorded filter conditions and cache verified observations under the analysis directory."""
 
 from contextlib import nullcontext
-from dataclasses import asdict
 from io import BytesIO
 import json
 from pathlib import Path
@@ -31,7 +30,7 @@ def _replay(folder, manifest, config, hidden, layout):
     env = layout.worker_env()
     env.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
     request = dict(folder=str(folder), manifest={k: v for k, v in manifest.items() if k != "records"},
-                   config=asdict(config), hidden=hidden)
+                   config=config.document(), hidden=hidden)
     worker = subprocess.run([sys.executable, "-B", "-m", "stage2_web.filter_internals_worker"],
                             cwd=Path(__file__).resolve().parent.parent, env=env,
                             input=json.dumps(request, allow_nan=False).encode(), stdout=subprocess.PIPE,

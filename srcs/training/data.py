@@ -14,13 +14,14 @@ import warnings
 import numpy as np
 import torch
 
-from .options import GYRO_MODES, validate_gyro_dt_input
+from .options import GYRO_MODES, RECORDED_STARTS, validate_gyro_dt_input
 
 if "." in __package__:
     from ..datasets.mag_disturbance import mag_disturbance_size
     from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
     from ..filters.mekf import sensor_variances
     from ..filters.sensor_nn_mekf import corrected_arrays
+    from ..filters.start_state import recorded_q0
     from ..sensors.gyro_nn import GYRO_HISTORY_SAMPLES
     from ..sensors.timing import LEGACY_GYRO_HZ, pack_pieces, stored_window_timing, window_timing
 else:
@@ -28,6 +29,7 @@ else:
     from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
     from filters.mekf import sensor_variances
     from filters.sensor_nn_mekf import corrected_arrays
+    from filters.start_state import recorded_q0
     from sensors.gyro_nn import GYRO_HISTORY_SAMPLES
     from sensors.timing import LEGACY_GYRO_HZ, pack_pieces, stored_window_timing, window_timing
 
@@ -46,6 +48,10 @@ def _verified_arrays(root, relative, digest, names):
         keys = (*names, *(key for key in optional if key in archive))
         if "mag_torquer_current_mA" in names and "mag_torquer_current_mA" not in archive.files:
             raise ValueError("실측 창의 기준장 파일에 토커 전류가 없습니다.")
+        if "q_nominal_start_wxyz" in names and "q_nominal_start_wxyz" not in archive.files:
+            raise ValueError("실측 창에 궤도로 계산한 공칭 시작 자세가 없습니다.")
+        if "q_true_wxyz" in names and "q_true_wxyz" not in archive.files:
+            raise ValueError("창에 기준 자세 배열이 없습니다.")
         return {name: np.asarray(archive[name], dtype=np.float64) for name in keys}
 
 
@@ -163,29 +169,34 @@ class TrainingData:
         root = self.path if self._member_roots is None else Path(self._member_roots[row["source_dataset"]])
         return row, root
 
-    def _read_window(self, window_id, *, include_truth=True):
+    def _read_window(self, window_id, *, include_truth=True, reference_first=False):
         row, root = self._window_source(window_id)
         profile_file = row["profiles"][self.profile]
         raw = _verified_arrays(root, profile_file["path"], profile_file["sha256"],
                                ("gyro_raw_rad_s", "mag_raw_uT", "gyro_t_s", "mag_t_s"))
         hz = self._declared_gyro_hz
-        has_torquer_current = self._measured_v2
+        measured = self._measured_v2
         if self._member_roots and hz is not None:
             if root not in self._member_metadata:
                 member = json.loads((root / "manifest.json").read_bytes())
                 self._member_metadata[root] = member.get("gyro_nominal_hz"), member.get("schema")
             hz, schema = self._member_metadata[root]
-            has_torquer_current = schema == "bee-profile-data-v2"
+            measured = schema == "bee-profile-data-v2"
         field_keys = ("B_I_uT", "time_s")
+        if measured:
+            field_keys += ("q_nominal_start_wxyz", "mag_torquer_current_mA")
         if self._measured_v2:
-            field_keys += ("q_nominal_start_wxyz", "r_I_m")
-        if has_torquer_current:
-            field_keys += ("mag_torquer_current_mA",)
+            field_keys += ("r_I_m",)
         field = _verified_arrays(root, row["field"], row["field_sha256"], field_keys)
         truth = {}
         if include_truth:
             truth = _verified_arrays(root, row["truth"], row["truth_sha256"],
                                      ("q_true_wxyz", "mag_true_B_uT", "gyro_true_rad_s"))
+        elif reference_first and measured:
+            reference = _verified_arrays(root, row["truth"], row["truth_sha256"], ("q_true_wxyz",))["q_true_wxyz"]
+            if reference.shape != (self.window_s + 1, 4):
+                raise ValueError("창의 기준 자세 배열에는 시작 자세와 각 자력계 시각의 자세가 필요합니다.")
+            truth["q_reference_first_wxyz"] = reference[0].copy()
         timing = stored_window_timing(raw, field["time_s"], row["start_s"], self.duration_s, hz)
         if len(timing.mag) != self.window_s:
             raise ValueError("같은 학습 일정에 쓰는 모든 창의 자력계 표본 수가 같아야 합니다.")
@@ -197,11 +208,11 @@ class TrainingData:
         if self._measured_v2:
             if g != row.get("gyro_samples", g) or m != self.duration_s:
                 raise ValueError("실측 창의 자이로 행 수 또는 자력계 표본 수가 묶음 기록과 다릅니다.")
-            arrays.update(q_nominal_start_wxyz=field["q_nominal_start_wxyz"], r_I_m=field["r_I_m"])
-            shapes.update(q_nominal_start_wxyz=(4,), r_I_m=(m, 3))
-        if has_torquer_current:
-            arrays["mag_torquer_current_mA"] = field["mag_torquer_current_mA"]
-            shapes["mag_torquer_current_mA"] = (m, 6)
+            arrays["r_I_m"] = field["r_I_m"]
+            shapes["r_I_m"] = (m, 3)
+        if measured:
+            arrays.update(q_nominal_start_wxyz=field["q_nominal_start_wxyz"], mag_torquer_current_mA=field["mag_torquer_current_mA"])
+            shapes.update(q_nominal_start_wxyz=(4,), q_reference_first_wxyz=(4,), mag_torquer_current_mA=(m, 6))
         for key, shape in shapes.items():
             if key in arrays and (arrays[key].shape != shape or not np.isfinite(arrays[key]).all()):
                 raise ValueError(f"창 {window_id}의 {key}에는 {shape} 모양의 유한한 배열이 필요합니다.")
@@ -215,9 +226,18 @@ class TrainingData:
         # fit은 Python int, NumPy 무작위 추출은 np.int64를 반환한다. LRU 키를 통일한다.
         return self._cached_window(index(window_id))
 
-    def measurements(self, window_id):
-        """원시 자이로·자력계와 관성계 기준장만 검증하여 읽는다."""
-        return self._read_window(index(window_id), include_truth=False)
+    def measurements(self, window_id, *, reference_first=False):
+        """관측·기준장을 읽고, 선택한 경우 시작 시각의 SCA1B 자세 하나를 제공한다."""
+        return self._read_window(index(window_id), include_truth=False, reference_first=reference_first)
+
+    def check_start_attitudes(self, start):
+        """각 원본 묶음의 허용된 창에서 요청한 시작 자세를 확인한다."""
+        ids = self.ids("TRAIN") + self.validation_ids
+        representatives = {}
+        for i in ids:
+            representatives.setdefault(self._records[i].get("source_dataset"), i)
+        for i in representatives.values():
+            recorded_q0(self.measurements(i, reference_first=start == "reference_first"), start)
 
     def mag_disturbance_mask(self, window_id):
         """현재 프로파일에서 자력계 교란 성분이 0이 아닌 초를 표시한다."""
@@ -252,7 +272,7 @@ class TrainingData:
 
 
 def start_offset(start):
-    if start == "direct":
+    if start == "direct" or start in RECORDED_STARTS:
         return 0
     if start in ("raw60", "calibrated60", "trusted60"):
         return RAW60_SECONDS
@@ -394,7 +414,9 @@ def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=Tru
     labels = {"q": stack("q_true_wxyz", 1), "mag": stack("mag_true_B_uT"), **gyro_labels}
     if not sensor_only:
         inputs["BI"] = stack("B_I_uT")
-        if include_qinit:
+        if include_qinit and start_mode in RECORDED_STARTS:
+            inputs["qinit"] = torch.from_numpy(np.stack([recorded_q0(w, start_mode) for w in windows]))
+        elif include_qinit:
             acquire = ds.acquisition if acquisition is None and max(offsets) >= RAW60_SECONDS else acquisition
             initial = [acquire(i)["q60"] if off >= RAW60_SECONDS else DEFAULT_INITIAL_Q_WXYZ
                        for i, off in zip(ids, offsets)]

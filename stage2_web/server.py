@@ -613,7 +613,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, run_curve(self.store, identifier, max_points=int(points)))
         if read and path == "/api/stage9/options":
             defaults = {key: None if key == "start" else FIELDS[key][0]
-                        for key in WEB_FIELDS if key != "gyro_dt_input"}
+                        for key in WEB_FIELDS if key not in ("gyro_dt_input", "initial_state")}
             return self._json(200, {"defaults": defaults})
         if read and path == "/api/stage9":
             from .training_curves import imported_curve_runs
@@ -628,7 +628,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("include_pretrained에는 true 또는 false를 지정하세요.")
             if set(params) != {"kind", "id"} or any(len(v) != 1 for v in params.values()):
                 raise ValueError("학습할 데이터셋 또는 묶음 버전을 선택하세요.")
-            with training_source(self.store, params["kind"][0], params["id"][0], gate_metadata=True) as (source, _, _):
+            with training_source(self.store, params["kind"][0], params["id"][0], gate_metadata=True, describe=True) as (source, _, _):
                 if include == ["false"]:
                     return self._json(200, source)
                 candidates = filter_options()["stage9_runs"]
@@ -698,6 +698,11 @@ class Handler(BaseHTTPRequestHandler):
         if detail:
             dataset_id = path.removeprefix("/api/filter/datasets/")
         elif read_only and path == "/api/filter/settings":
+            if "initial_state" in params:
+                try:
+                    params["initial_state"] = json.loads(params["initial_state"])
+                except ValueError:
+                    raise ClientError(400, "초기 상태의 네 수치 항목을 확인하세요.") from None
             if "window" in params:
                 if not params["window"].isdecimal():
                     raise ClientError(400, "저장된 창 번호를 선택하세요.")

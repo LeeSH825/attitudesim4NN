@@ -17,7 +17,8 @@ from .artifacts import (code_sha256, load_checkpoint, log_record, restore_log,
                         save_checkpoint, start_run, write_json)
 from .data import acquisition_for_start, fit_norm, make_batch, start_offset, with_dt_input
 from .gain import SEGMENT_SECONDS, mag_gate_scales, make_optimizers, train_round, training_schedule, trusted_round, validate
-from .options import (WEB_RECORDED, GyroTimeInputNeedsCNN, checkpoint_features, checkpoint_options, config_options, nondefault_options,
+from .options import (RECORDED_STARTS, WEB_RECORDED, GyroTimeInputNeedsCNN, checkpoint_features, checkpoint_options, config_options,
+                      initial_state_record, nondefault_options,
                       resolve_mag_gate, validate_checkpoint_timing, validate_feature_options, validate_mag_gate)
 from .sensors import ATTITUDE_LOSS_SCALE, loss_scales, pretrain_sensor, refit_context
 
@@ -60,13 +61,13 @@ def _runtime(ds):
                                  ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")})
 
 
-def _config(ds, threads, batch, options, *, features, record_web_options):
+def _config(ds, threads, batch, options, *, features, record_web_options, sensor_only=False):
     if type(batch) is not int or batch < 1:
         raise ValueError("배치는 양의 정수여야 합니다.")
     if not len(ds.ids("TRAIN")) or not len(ds.validation_ids):
         raise ValueError("TRAIN 창과 잠금 파일에서 선택한 VAL 창이 모두 필요합니다.")
     if ds.window_s < RAW60_SECONDS + SEGMENT_SECONDS:
-        if options["start"] == "direct":
+        if start_offset(options["start"]) == 0:
             raise ValueError("센서 손실 척도와 특징 정규화에는 70초 이상의 창이 필요합니다.")
         raise ValueError("raw60과 학습 구간을 포함해 한 창이 70초 이상이어야 합니다.")
     source = {"training_source": ds.training_source} if hasattr(ds, "training_source") else {}
@@ -78,6 +79,9 @@ def _config(ds, threads, batch, options, *, features, record_web_options):
                 or len(ds.validation_ids) % batch == 1):
             raise ValueError("batch_roll에는 모든 학습·검증 묶음마다 두 개 이상의 창이 필요합니다.")
     config.update(nondefault_options(options, features=features, keep=WEB_RECORDED if record_web_options else ()))
+    if options["start"] in RECORDED_STARTS:
+        ds.check_start_attitudes(options["start"])
+        config.update(initial_state_record(options["start"], options["initial_state"], uses_covariance=sensor_only))
     if getattr(ds, "gyro_nominal_hz", LEGACY_GYRO_HZ) != LEGACY_GYRO_HZ:
         config["gyro_nominal_hz"] = ds.gyro_nominal_hz
     if "mag_check" in options["feature_sources"]:
@@ -125,10 +129,12 @@ def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=12
              on_pretrain_record=None, options=None, record_web_options=False):
     """프로파일의 센서를 한 번 학습하고, 다른 실행에 전달할 체크포인트 경로를 반환한다."""
     options = validate_feature_options(options, features=False, joint=False)
-    if options["start"] != "raw60":
+    if options["start"] != "raw60" and options["start"] not in RECORDED_STARTS:
         raise ValueError("필터 시작 방식은 센서를 고정하는 Split 학습에서만 변경할 수 있습니다.")
     _setup(threads, seed=options["seed"])
-    config = _config(ds, threads, batch, options, features=False, record_web_options=record_web_options)
+    config = _config(ds, threads, batch, options, features=False, record_web_options=record_web_options, sensor_only=True)
+    if options["start"] in RECORDED_STARTS:
+        config["pretrain_initial_state_usage"] = "센서 보정 손실에는 쓰이지 않음"
     config.update(_pretrain_config(ds, "inline", pretrain_updates, batch, threads))
     out = start_run(out_dir, config)
     ds = with_dt_input(ds, options.get("gyro_dt_input"))
@@ -163,7 +169,7 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     changed = nondefault_options(options, features=features)
     if not sensor_nn and "gyro_dt_input" in changed:
         raise GyroTimeInputNeedsCNN()
-    if options["start"] != "raw60" and (not sensor_nn or joint):
+    if options["start"] != "raw60" and options["start"] not in RECORDED_STARTS and (not sensor_nn or joint):
         raise ValueError("필터 시작 방식을 변경하려면 센서를 고정하세요 (sensor_nn=True, joint=False).")
     if not sensor_nn and ("gyro_nn" in changed or "mag_nn" in changed):
         raise ValueError("gyro_nn 또는 mag_nn을 변경하려면 sensor_nn을 켜세요.")

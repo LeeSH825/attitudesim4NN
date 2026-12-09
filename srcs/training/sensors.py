@@ -9,7 +9,7 @@ import torch
 from torch.nn import functional as F
 
 from .data import _gyro_batch, acquisition_for_start, calibrated_acquisition, make_batch, start_offset
-from .options import DIAGNOSTIC_SOURCES
+from .options import DIAGNOSTIC_SOURCES, RECORDED_STARTS
 
 if "." in __package__:
     from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
@@ -18,6 +18,7 @@ if "." in __package__:
     from ..sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, window_timing
     from ..filters.split_context import context_blocks
     from ..filters.split_dynamics import qconj, qexp, qlog, qmul
+    from ..filters.start_state import recorded_q0
     from ..sensors.calibration import SensorOutputs
 else:
     from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
@@ -26,6 +27,7 @@ else:
     from sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, window_timing
     from filters.split_context import context_blocks
     from filters.split_dynamics import qconj, qexp, qlog, qmul
+    from filters.start_state import recorded_q0
     from sensors.calibration import SensorOutputs
 
 
@@ -238,7 +240,8 @@ def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60", acquisitio
     """학습 시작 자세에서 이어 전파한 각 측정 갱신 직전의 자세를 모은다."""
     first = start_offset(start)
     raw_prefix = start == "raw60"
-    windows = [ds.measurements(i) for i in ids]
+    windows = ([ds.measurements(i, reference_first=True) for i in ids] if start == "reference_first"
+               else [ds.measurements(i) for i in ids])
     timings = [window_timing(w) for w in windows]
     legacy = all(t.legacy for t in timings)
 
@@ -272,6 +275,8 @@ def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60", acquisitio
                     # 조각 순번은 과거 이력을 포함한 원본 파일 기준이다.
                     prefix = np.concatenate((w["gyro_raw_rad_s"][:first_row], prefix))
                 q0.append(initialize_raw60(prefix, mag[i], w["B_I_uT"], ds.sigmas, timing=t)["q60"])
+    elif start in RECORDED_STARTS:
+        q0 = [recorded_q0(w, start) for w in windows]
     else:
         q0 = [DEFAULT_INITIAL_Q_WXYZ] * len(ids)
     state = gain.initial_state(np.stack(q0))

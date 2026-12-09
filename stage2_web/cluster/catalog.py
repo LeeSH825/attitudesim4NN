@@ -8,7 +8,7 @@ import re
 from urllib.parse import parse_qsl
 from uuid import UUID
 
-from srcs.training.options import FIELDS, WEB_RECORDED
+from srcs.training.options import FIELDS, RECORDED_STARTS, WEB_RECORDED, validate_initial_state
 
 from .artifacts import SCHEMAS
 from .errors import ClusterError
@@ -46,7 +46,7 @@ CREATE TABLE inventory_pages(
 SCOPES = {"job_input", "generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model"}
 ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory", "training_curve", "evaluation"}
 HISTORY_KEYS = set("""local_run_id group_id method mode features sensor_nn joint status input split profile
-    selected_round selected_step metrics error result_asset_id created_at last_record pretrained children start gyro_nn gyro_dt_input
+    selected_round selected_step metrics error result_asset_id created_at last_record pretrained children start gyro_nn gyro_dt_input initial_state
     methods stage3_published include_in_zip curve_asset_id""".split())
 ITEM_REQUIRED = set("""kind local_id display_name status asset revision scope availability verified_at
     last_success_at error usable_for_training""".split())
@@ -169,6 +169,12 @@ def _history(record, kind, local_id):
     for key in WEB_RECORDED:
         if key in record:
             _require(kind == "training" and FIELDS[key][1](record[key]))
+    if "initial_state" in record or record.get("start") in RECORDED_STARTS:
+        try:
+            valid = validate_initial_state(record.get("start"), record.get("initial_state"))
+        except ValueError:
+            valid = None
+        _require(kind == "training" and valid is not None)
     for key in ("group_id", "method", "mode", "status", "profile", "error"):
         if record.get(key) is not None:
             _text(record[key], 16384)
@@ -291,10 +297,12 @@ def _item(value):
                 _require(summary[key] is None or type(summary[key]) in (int, float) and summary[key] >= 0)
         else:
             _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
-                                "window_s", "gyro_nominal_hz", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles", "mag_gate_no_clean_profiles"))
+                                "recorded_starts", "gracefo_measured", "window_s", "gyro_nominal_hz", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles", "mag_gate_no_clean_profiles"))
             for key in ("train_windows", "validation_windows"):
                 if key in summary:
                     _integer(summary[key])
+            if "recorded_starts" in summary or "gracefo_measured" in summary:
+                _require(summary.get("recorded_starts") == list(RECORDED_STARTS) and type(summary.get("gracefo_measured")) is bool)
             if "gyro_nominal_hz" in summary:
                 hz = summary["gyro_nominal_hz"]
                 _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)

@@ -181,7 +181,8 @@ class EvaluationAssets(unittest.TestCase):
         self.assertIsNotNone(inv.lookup_asset("training", self.key))
         self.assertIsNone(inv.lookup_asset("evaluation", self.key))
         history = inv.lookup_item("training", self.key)["history"]
-        self.assertEqual(set(history), catalog.HISTORY_KEYS - {"stage3_published", "include_in_zip", "start", "gyro_nn"})
+        self.assertEqual(set(history), catalog.HISTORY_KEYS - {
+            "stage3_published", "include_in_zip", "start", "gyro_nn", "gyro_dt_input", "initial_state"})
         without = self.case.catalog()["assets"]
         self.assertFalse(any(a["kind"] == "evaluation_result" for a in without))
         for version in (1, None, 1):
@@ -433,12 +434,18 @@ class EvaluationSize(unittest.TestCase):
                             start_s=i // len(members) * width) for i in ids]
             write_json(root / "manifest.json", {"records": records, "window_s": width})
             write_json(root / "split_lock.json", {"valid": ids, "window_s": width})
+            from srcs.sensors.timing import window_timing
             mag = np.zeros((width, 3))
             truth = np.tile([1., 0., 0., 0.], (width + 1, 1))
-            ds = SimpleNamespace(manifest_sha256=file_digest(root / "manifest.json"),
+            window = dict(mag_raw_uT=mag, q_true_wxyz=truth, gyro_t_s=np.arange(1, 10 * width + 1) / 10,
+                          mag_t_s=np.arange(1, width + 1, dtype=float))
+            timing = window_timing(window)
+            window.update(_timing=timing, gyro_nominal_hz=10, gyro_start_s=timing.start, gyro_t_s=timing.end,
+                          gyro_arrival_s=timing.arrival, mag_t_s=timing.mag)
+            ds = SimpleNamespace(manifest_sha256=file_digest(root / "manifest.json"), gyro_nominal_hz=10,
                                  split_sha256=file_digest(root / "split_lock.json"), ids=lambda split: ids,
                                  acquisition=lambda _: None,
-                                 window=lambda _: dict(mag_raw_uT=mag, q_true_wxyz=truth))
+                                 window=lambda _: window)
             fp = "3" * 64
             source = dict(kind="collection", fingerprint=fp)
             profile = "nominal"

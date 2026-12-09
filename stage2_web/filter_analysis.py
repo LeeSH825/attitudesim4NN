@@ -1,7 +1,6 @@
 """저장된 센서 창에 기준 필터를 적용하고 같은 시각의 참 자세와 비교한다."""
 
 import os
-from dataclasses import asdict
 from functools import lru_cache
 from pathlib import Path
 from pickle import UnpicklingError
@@ -15,9 +14,9 @@ from srcs.filters import InsufficientGeometryError, run_mekf_window
 from srcs.filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
 from srcs.filters.mekf import sensor_variances
 from srcs.sensors.timing import window_timing
-from srcs.training.options import diagnostic_reason
+from srcs.training.options import RECORDED_STARTS, diagnostic_reason, initial_state_record
 
-from .filter_data import validate_input_profiles
+from .filter_data import recorded_start_metadata, require_recorded_start, validate_input_profiles
 from .filter_options import FILM_CHECKPOINT, parse_filter_config
 from .runs import PROJECT
 from .stage9_checkpoints import get_stage9_run, stage9_models
@@ -60,6 +59,8 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
     config = _config_for(manifest, config, profile, initial, method, weights_set)
     start_s = config.tracking_start_s
     mekf = config.baseline == "mekf"
+    if config.initial in RECORDED_STARTS:
+        require_recorded_start(config.initial, recorded_start_metadata([manifest]).get("recorded_starts", ()))
     validate_input_profiles(manifest, config.gyro.profile, config.mag.profile)
     run = get_stage9_run(config.stage9_run, config.stage9_sha256) if config.stage9_run else None
     gyro_sigma, mag_sigma = config.gyro_sigma_rad_s, config.mag_sigma_uT
@@ -106,8 +107,10 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
         # 기존 화면은 원시 모드에서 SENSOR_NN_MEKF로 전환할 수 있는지도 조회한다.
         path = _checkpoint_path(config.gyro.profile, config.gyro.weights_set, "SENSOR_NN_MEKF")
         nn_reason = _sensor_nn_reason(manifest, path)
+    start_info = initial_state_record(config.initial, config.initial_state, uses_covariance=mekf)
     return {
-        "config": asdict(config), "available": not reason, "unavailable_reason": reason,
+        **start_info,
+        "config": config.document(), "available": not reason, "unavailable_reason": reason,
         "stage9_run": run.public() if run else None,
         "method": config.baseline if config.baseline != "mekf" else ("sensor_nn_mekf" if config.calibrated else "raw_mekf"),
         "film": config.film,
@@ -115,7 +118,7 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
         "sensor_nn_available": (not nn_reason and (run is None or run.sensor_nn)),
         "sensor_nn_reason": nn_reason,
         "initial": config.initial,
-        "initial_source": config.initial if start_s else ("user" if config.q0 is not None else "default"),
+        "initial_source": config.initial if start_s or start_info else ("user" if config.q0 is not None else "default"),
         "tracking_start_s": start_s,
         "gyro_rate_hz": gyro_hz,
         "mag_rate_hz": mag_hz,
@@ -123,15 +126,22 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
         "mag_sigma_uT": mag_sigma,
         "Q": gyro_variance / gyro_hz if mekf else None,
         "R": mag_variance if mekf else None,
-        "Qb": 0.0 if mekf else None,
-        "initial_q_wxyz": None if start_s else list(config.q0 or DEFAULT_INITIAL_Q_WXYZ),
-        "initial_bias_rad_s": [0.0, 0.0, 0.0] if mekf else None,
-        "initial_attitude_sigma_rad": 0.01 if mekf and not start_s else None,
-        "initial_bias_sigma_rad_s": (gyro_sigma if start_s else 0.001) if mekf else None,
+        "Qb": (config.initial_state["qb_rad2_s3"] if start_info else 0.0) if mekf else None,
+        "initial_q_wxyz": None if start_s or start_info else list(config.q0 or DEFAULT_INITIAL_Q_WXYZ),
+        "initial_bias_rad_s": (config.initial_state["bias_rad_s"] if start_info else [0.0, 0.0, 0.0]) if mekf else None,
+        "initial_attitude_sigma_rad": (np.deg2rad(config.initial_state["attitude_std_deg"]).tolist() if start_info else 0.01)
+                                      if mekf and not start_s else None,
+        "initial_bias_sigma_rad_s": (config.initial_state["bias_std_rad_s"] if start_info else gyro_sigma if start_s else 0.001)
+                                    if mekf else None,
         "split_checkpoint": split_checkpoint,
         "mag_scale_uT": config.mag_scale_uT,
         "initial_gain_scale": config.initial_gain_scale,
     }
+
+
+def _window_input(folder, config):
+    options = {"start": config.initial} if config.initial in RECORDED_STARTS else {}
+    return to_run_input(folder, config.gyro.profile, mag_profile=config.mag.profile, **options)
 
 
 def _rms(values):
@@ -150,11 +160,11 @@ class EvaluationWindow:
 
     def inputs(self, folder, config):
         source = (Path(folder), config.gyro.profile, config.mag.profile)
-        if self.data is None:
-            self.data = to_run_input(folder, config.gyro.profile, mag_profile=config.mag.profile)
-            self.source = source
-        elif source != self.source:
+        if self.source is not None and source != self.source:
             raise ValueError("평가 창마다 동일한 경로와 자이로·자력계 프로파일이 필요합니다.")
+        if self.data is None or (config.initial == "reference_first" and "q_reference_first_wxyz" not in self.data):
+            self.data = _window_input(folder, config)
+            self.source = source
         return self.data
 
     def raw60(self, sigmas):
@@ -306,11 +316,12 @@ def _run_mekf(data, settings, config, *, trace=True, prepared=None, gyro_diagnos
     if config.initial == "direct":
         variances = [settings["initial_attitude_sigma_rad"]**2] * 3 + [settings["initial_bias_sigma_rad_s"]**2] * 3
         state = {"q0": settings["initial_q_wxyz"], "b0": settings["initial_bias_rad_s"], "P0": np.diag(variances)}
+    options = {"initial_state": config.initial_state} if config.initial in RECORDED_STARTS else {}
     if sensor is not None:
         from srcs.filters import run_sensor_nn_mekf
         return run_sensor_nn_mekf(data, sigmas, sensor, trace=trace, initial=state,
-                                  gyro_diagnostics=gyro_diagnostics)
-    return run_mekf_window(data, sigmas, initial=state, trace=trace, gyro_diagnostics=gyro_diagnostics)
+                                  gyro_diagnostics=gyro_diagnostics, **options)
+    return run_mekf_window(data, sigmas, initial=state, trace=trace, gyro_diagnostics=gyro_diagnostics, **options)
 
 
 @lru_cache(maxsize=12)
@@ -348,6 +359,8 @@ def _run_split(data, settings, config, *, trace=True, prepared=None):
         sensor = _selected_sensor(config, prepared)
     initial = _filter_start(data, sigmas, config, sensor, prepared)
     rule = {"rule_gate": config.rule_gate} if hasattr(config, "rule_gate") else {}
+    if config.initial in RECORDED_STARTS:
+        rule["initial_state"] = config.initial_state
     run = run_split_window(data, sigmas, gain, initial=initial, q0=config.q0, sensor=sensor, trace=trace, **rule)
     settings["mag_scale_uT"] = gain.mag_scale_uT.item()
     return run
@@ -364,7 +377,7 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
     if not settings["available"]:
         raise ValueError(settings["unavailable_reason"])
     if prepared is None:
-        data = to_run_input(window_dir, config.gyro.profile, mag_profile=config.mag.profile)
+        data = _window_input(window_dir, config)
     else:
         data = prepared.inputs(window_dir, config)
     times = data["mag_t_s"]

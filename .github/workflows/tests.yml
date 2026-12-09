@@ -216,7 +216,7 @@ jobs:
           python -B -m unittest checks.test_disturbance_browser checks.test_comparison_browser
       - run: python -B -m checks.stage0_ci base-copies
         if: runner.os == 'Windows'
-      - run: python -B -m unittest checks.test_training_forms_browser
+      - run: python -B -m unittest checks.test_training_forms_browser checks.test_recorded_start_browser
         if: runner.os == 'Windows'
       - run: |
           $env:ORBIT_STUDIO_BROWSER_PYTHON = (Get-Command python).Source
@@ -276,6 +276,7 @@ jobs:
       - run: python -B -m unittest checks.test_compare_options_eval checks.test_compare_options_smoke checks.test_injection_tools
       - run: python -B -m unittest checks.test_sensor_timing checks.test_split_timing checks.test_irregular_training checks.test_timing_options checks.test_grid_equivalence checks.test_forced_grid
       - run: python -B -m unittest checks.test_arrival_timing checks.test_gyro_history checks.test_gracefo_import checks.test_gracefo_extraction
+      - run: python -B -m unittest checks.test_recorded_start_filters checks.test_recorded_start_training checks.test_recorded_start_web checks.test_recorded_start_comparison
       - run: python -B -m unittest checks.test_valid_evaluation checks.test_remote_eval_assemble
       - name: Collect small diagnostic files
         if: failure()

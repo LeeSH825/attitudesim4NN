@@ -845,7 +845,8 @@ async function workbenchStarts(page) {
   await page.locator("#fw-tab-filter").click();
   const model = page.locator("#fw-stage9-run"), initial = page.locator("#fw-initial");
   const description = page.locator("#fw-stage9-description"), warning = page.locator("#fw-start-warning");
-  assert.deepEqual(await initial.locator("option").evaluateAll(items => items.map(i => i.value)), ["direct", "raw60", "calibrated60", "trusted60"]);
+  assert.deepEqual(await initial.locator("option").evaluateAll(items => items.map(i => i.value)),
+    ["direct", "raw60", "calibrated60", "trusted60", "nominal", "reference_first"]);
   const trusted = initial.locator('option[value="trusted60"]');
   assert(await trusted.isDisabled());
   assert.notEqual(await initial.inputValue(), "trusted60");

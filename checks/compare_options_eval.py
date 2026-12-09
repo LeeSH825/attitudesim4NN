@@ -142,7 +142,7 @@ def _evaluate(args, run, layout=None):
                 return old
         write_json(marker, dict(metadata, state="running"))
         stats = _measure(ds, ids, rows, gain=gain, sensor=sensor, norm=norm, folder=folder,
-                         start=options.get("start", "raw60"))
+                         start=options.get("start", "raw60"), initial_state=options.get("initial_state"))
         files = ["attitude.npz"]
         if sensor is not None or config is None:
             files.append("sensor.npz")

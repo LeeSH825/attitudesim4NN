@@ -97,7 +97,7 @@ window.FilterTrainingGroups = (() => {
       <div class="exp-fields"><fieldset id="ft-start-options" class="ft-calibration" aria-describedby="ft-start-note">
         <legend>초기화 방식</legend>${Object.entries(startChoices).map(([value, label]) => `<label class="exp-choice">
           <input type="checkbox" name="start" value="${value}"><span>${label}</span></label>`).join("")}
-        <p class="hint" id="ft-start-note">${startNote}</p></fieldset>${calibrationFields}
+        <p class="hint" id="ft-start-note">${startNote}</p></fieldset>${window.Stage9Training.initialStateFields()}${calibrationFields}
         <label class="field"><span>난수 시드</span><input id="ft-seed" value="${defaultSeed}" required
           aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
       <p class="hint" id="ft-uncapped-note" hidden>${uncappedNote}</p>
@@ -194,10 +194,17 @@ window.FilterTrainingGroups = (() => {
       roll.disabled = trusted && !roll.checked;
       el("trusted-roll-note").hidden = !trusted;
       const reason = roll.checked ? trustedRollNote : window.Stage9Training.trustedReason(frozen, info, el("profile").value);
-      el("start-note").textContent = [startNote, reason].filter(Boolean).join(" ");
+      const startForm = window.Stage9Training;
+      el("start-note").textContent = [startNote, reason, startForm.missingStartNote(info)].filter(Boolean).join(" ");
       for (const box of el("start-options").querySelectorAll("input")) {
-        box.disabled = (box.value === "trusted60" ? Boolean(reason) : !frozen && box.value !== "raw60") && !box.checked;
+        if (startForm.recordedStart(box.value)) {
+          box.disabled = !info?.recorded_starts?.includes(box.value);
+          if (box.disabled) box.checked = false;
+        } else box.disabled = (box.value === "trusted60" ? Boolean(reason) : !frozen && box.value !== "raw60") && !box.checked;
       }
+      selected.start = checked(el("start-options"));
+      const stateFields = el("form").querySelector("[data-initial-fields]");
+      const stateError = startForm.updateInitialFields(stateFields, selected.start, info, true);
       const count = Object.values(selected).reduce((n, values) => n * values.length, 1);
       let error = "";
       if (tokens.some((token, i) => !/^\d+$/.test(token) || !validSeed(seeds[i])))
@@ -206,11 +213,12 @@ window.FilterTrainingGroups = (() => {
       else if (!selected.mag_disturbance_loss.length) error = "자력계 교란 초 처리 방식을 하나 이상 선택하세요.";
       else if (!selected.start.length) error = "초기화 방식을 하나 이상 선택하세요.";
       else if (selected.start.includes("trusted60") && reason) error = reason;
-      else if (!frozen && selected.start.some(start => start !== "raw60"))
-        error = "선택한 초기화 방식을 쓰려면 센서 고정 Split(C4, C5)을 선택하세요. 다른 기법만 실행하려면 원시 60초 초기화 (기존 방식)만 선택하세요.";
+      else if (!frozen && selected.start.some(start => start !== "raw60" && !startForm.recordedStart(start)))
+        error = "선택한 초기화 방식을 쓰려면 센서 고정 Split(C4, C5)을 선택하세요. 다른 기법만 실행하려면 원시 60초 초기화 (기존 방식)나 자료에 저장한 시작 자세를 선택하세요.";
       else if (!count) error = "자이로와 자력계 보정 NN을 하나 이상 선택하세요.";
       else if (count > 64) error = "한 번에 만들 수 있는 묶음은 최대 64개입니다.";
       const options = {};
+      if (selected.start.some(startForm.recordedStart)) options.initial_state = startForm.initialStateValues(stateFields);
       for (const [key, values] of Object.entries(selected)) {
         if (values.length > 1) options[key] = values;
         else if (key === "start" || values[0] !== (key === "seed" ? defaultSeed : calibrationDefaults[key])) options[key] = values[0];
@@ -227,7 +235,7 @@ window.FilterTrainingGroups = (() => {
       el("diagnostic-note").hidden = !filters.variants.some(diagnostic);
       const lossCount = selected.mag_disturbance_loss.length > 1 ? ` × 교란 초 처리 ${selected.mag_disturbance_loss.length}` : "";
       const label = `묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length} × 초기화 ${selected.start.length}${lossCount}`;
-      return {count, error:error || filters.error || gate.error, options, label:label + " · " + filters.label};
+      return {count, error:info?.unavailable_reason || error || stateError || filters.error || gate.error, options, label:label + " · " + filters.label};
     }
     function update() {
       const chosen = choices(), combos = combination(chosen);
@@ -237,8 +245,9 @@ window.FilterTrainingGroups = (() => {
       for (const key of ["passes","rounds","validate_every"]) setEnabled(key, gain);
       setEnabled("warmup", joint);
       const starts = checked(el("start-options"));
-      const direct = starts.includes("direct") && chosen.some(method => method === "c4" || method === "c5");
-      const aligned = starts.some(start => start !== "direct") || joint || chosen.includes("c3");
+      const direct = starts.some(window.Stage9Training.recordedStart) || (starts.includes("direct") && chosen.some(method => method === "c4" || method === "c5"));
+      const aligned = starts.some(start => !window.Stage9Training.startsAtZero(start)) ||
+        (starts.includes("direct") && (joint || chosen.includes("c3")));
       const batches = info && val("batch") > 0 ? Math.ceil(info.train_windows / val("batch")) * val("passes") : 0;
       const total = batches * ((info?.window_s || 0) - (direct && !aligned ? 0 : 60)) / 10;
       const directTotal = batches * (info?.window_s || 0) / 10;
@@ -275,7 +284,7 @@ window.FilterTrainingGroups = (() => {
         info = row;
         el("profile").replaceChildren(...row.profiles.map(p => new Option(p, p)));
         if (row.profiles.includes("MTI2_COMMON_SPEC")) el("profile").value = "MTI2_COMMON_SPEC";
-        el("source-note").textContent = `${row.window_s}초 창 · TRAIN ${row.train_windows.toLocaleString()}개 · 선택 VALID ${row.validation_windows.toLocaleString()}개`;
+        el("source-note").textContent = row.unavailable_reason || `${row.window_s}초 창 · TRAIN ${row.train_windows.toLocaleString()}개 · 선택 VALID ${row.validation_windows.toLocaleString()}개`;
         update();
       } catch (error) { if (v === visit && ticket === sourceRequest) el("source-note").textContent = error.message; }
     }

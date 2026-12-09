@@ -8,7 +8,8 @@ from pathlib import Path
 import sys
 
 from .options import (FEATURE_CONTROLS, FEATURE_NORMS, FEATURE_SOURCES, FIELDS, GYRO_MODES, INJECTIONS, GyroTimeInputNeedsCNN,
-                      MAG_DISTURBANCE_LOSSES, MAG_MODES, START_MODES, canonical_feature_sources, option_fields, resolve_options)
+                      MAG_DISTURBANCE_LOSSES, MAG_MODES, RECORDED_STARTS, START_MODES, canonical_feature_sources,
+                      option_fields, resolve_options)
 
 
 def _parse_sources(text):
@@ -16,6 +17,13 @@ def _parse_sources(text):
         return canonical_feature_sources([s.strip() for s in text.split(",")] if text.strip() else [])
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _parse_initial_state(text):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError("초기 상태에 네 항목을 담은 JSON 객체를 입력하세요.") from exc
 
 def _print_pretrain_record(updates, row):
     if "validation" in row:
@@ -47,9 +55,12 @@ def main():
         sub.add_argument("--mag-nn", choices=MAG_MODES, default=FIELDS["mag_nn"][0], help="자력계 손실 방식")
         sub.add_argument("--mag-disturbance-loss", choices=MAG_DISTURBANCE_LOSSES, default=argparse.SUPPRESS,
                          help="연계 학습의 보정 NN 손실에서 자력계 교란 초를 포함하거나 제외")
+        sub.add_argument("--start", choices=START_MODES if name == "train" else RECORDED_STARTS,
+                         default=argparse.SUPPRESS, help="필터 시작 방식")
+        sub.add_argument("--initial-state", type=_parse_initial_state, default=argparse.SUPPRESS,
+                         help="새 시작의 자세 표준편차(도), 바이어스(rad/s), 바이어스 표준편차(rad/s), "
+                              "바이어스 랜덤워크(rad²/s³)를 담은 JSON 객체")
         if name == "train":
-            sub.add_argument("--start", choices=START_MODES, default=FIELDS["start"][0],
-                             help="Split 필터 시작 방식 (기본 %(default)s)")
             sub.add_argument("--sensor-nn", action="store_true", help="센서 보정 사용")
             sub.add_argument("--features", action="store_true", help="이득망에 센서 특징 전달")
             sub.add_argument("--feature-sources", type=_parse_sources, default=argparse.SUPPRESS,
@@ -67,12 +78,12 @@ def main():
             sub.add_argument("--warmup", type=int, help="연계 학습의 이득 전용 round 수 (기본 100)")
             sub.add_argument("--validate-every", type=int, default=200, help="VAL 계산 간격 (기본 %(default)s round)")
     args = parser.parse_args()
-    if hasattr(args, "gyro_dt_input"):
+    if any(hasattr(args, name) for name in ("gyro_dt_input", "initial_state", "start")):
         try:
             resolve_options(option_fields(vars(args)))
         except ValueError as exc:
             parser.error(str(exc))
-        if args.command == "train" and not args.sensor_nn:
+        if hasattr(args, "gyro_dt_input") and args.command == "train" and not args.sensor_nn:
             parser.error(GyroTimeInputNeedsCNN.message)
     if args.command == "resume":
         config = json.loads((args.out / "config.json").read_bytes())

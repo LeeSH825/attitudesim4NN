@@ -11,9 +11,11 @@ from .tracking import run_mekf_window
 if "." in __package__:
     from ..sensors.timing import LEGACY_GYRO_HZ, window_timing
     from ..sensors.gyro_nn import GYRO_HISTORY_SAMPLES
+    from ..training.options import RECORDED_STARTS
 else:
     from sensors.timing import LEGACY_GYRO_HZ, window_timing
     from sensors.gyro_nn import GYRO_HISTORY_SAMPLES
+    from training.options import RECORDED_STARTS
 
 
 def validate_chunk_seconds(chunk_s):
@@ -86,7 +88,7 @@ def corrected_arrays(sensor, gyro, mag, chunk_s=30, *, start_s=RAW60_SECONDS, ti
     return gyro_used, mag_used
 
 
-def run_sensor_nn_mekf(data, sigmas, sensor, trace=False, *, initial="raw60", gyro_diagnostics=False):
+def run_sensor_nn_mekf(data, sigmas, sensor, trace=False, *, initial="raw60", gyro_diagnostics=False, initial_state=None):
     """초기 상태 {q0, b0, P0}로 0초부터 시작하거나 원시 관측으로 raw60을 계산한다."""
     gyro, mag = data["gyro_raw_rad_s"], data["mag_raw_uT"]
     timing = window_timing(data)
@@ -94,18 +96,18 @@ def run_sensor_nn_mekf(data, sigmas, sensor, trace=False, *, initial="raw60", gy
     if model_hz != timing.nominal_hz:
         raise ValueError(f"이 모델은 {model_hz:g} Hz 자이로로 학습되어 {timing.nominal_hz:g} Hz 자료에 쓸 수 없습니다.")
 
-    if isinstance(initial, str):
+    if isinstance(initial, str) and initial not in RECORDED_STARTS:
         if initial != "raw60":
             raise ValueError("initial에는 'raw60' 또는 직접 시작할 초기 상태를 지정하세요.")
         initial = initialize_raw60(gyro, mag, data["B_I_uT"], sigmas, timing=timing)
     correction_start = RAW60_SECONDS if "q_prefix" in initial else 0
     gyro_used, mag_used = corrected_arrays(sensor, gyro, mag, start_s=correction_start, timing=timing)
-    held = initial.get("gyro_prefix_hold")
+    held = initial.get("gyro_prefix_hold") if not isinstance(initial, str) else None
     if held is not None and not timing.extended:
         gyro_used[held[0]] = held[1]
     corrected_data = {**data, "gyro_raw_rad_s": gyro_used, "mag_raw_uT": mag_used}
     result = run_mekf_window(corrected_data, sigmas, initial=initial, trace=trace,
-                             gyro_diagnostics=gyro_diagnostics)
+                             gyro_diagnostics=gyro_diagnostics, initial_state=initial_state)
     result["gyro_used_rad_s"] = gyro_used
     result["mag_used_uT"] = mag_used
     return result

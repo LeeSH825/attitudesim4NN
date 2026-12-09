@@ -155,7 +155,7 @@ def _arrays(row, disturbed=False):
 
 
 def _dataset(ctx, key):
-    from ..filter_data import recorded_sensor_profiles
+    from ..filter_data import recorded_sensor_profiles, recorded_start_metadata
     from ..stage9_sources import gate_class_summary, observation_count
     from srcs.datasets.collection_split import fingerprint
 
@@ -275,6 +275,7 @@ def _dataset(ctx, key):
                 fingerprint=fingerprint([files["manifest.json"]["sha256"], splits]) if splits else None)
     item.update(summary=info, source_verification=verification, legacy_format=bool(unverified),
                 unverified_files=unverified, restrictions=read_provenance(prov)["restrictions"])
+    info.update(recorded_start_metadata([doc]))
     channels = recorded_sensor_profiles(doc)
     width = doc.get("window_s")
     if "gyro_nominal_hz" in doc and (lock.get("train") or lock.get("valid")):
@@ -336,6 +337,7 @@ def _collection(ctx, key):
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
     from ..stage9_sources import _profiles, gate_class_summary, observation_count
+    from ..filter_data import recorded_start_metadata
 
     _observe(layout_for(ctx.store).collections / key / "manifest.json")
     doc = get_collection(ctx.store, key)
@@ -343,6 +345,7 @@ def _collection(ctx, key):
     deps, details, results = {}, [], []
     profiles, widths, counts = None, set(), {"TRAIN": 0, "VALID": 0}
     durations, frequencies = set(), set()
+    start_manifests = []
     gate_windows = {"TRAIN": [], "VALID": []}
     noise_pending = False
     nvalid = sum(len(m["windows"]) for m in doc["members"] if m.get("split") == "VALID")
@@ -381,6 +384,7 @@ def _collection(ctx, key):
             try:
                 dataset_root = _dataset_location(ctx, local_id)[0]
                 raw = _json(dataset_root / "manifest.json")
+                start_manifests.append(raw)
                 frequencies.add(raw.get("gyro_nominal_hz", 10))
                 widths.add(observation_count(dataset_root, raw, (ref["id"] for ref in member["windows"]),
                                              member_split=member["split"]))
@@ -410,6 +414,7 @@ def _collection(ctx, key):
                                train_windows=counts["TRAIN"],
                                validation_windows=min(VALIDATION_SELECTION_LIMIT, counts["VALID"]),
                                profiles=sorted(profiles or {}))
+        item["summary"].update(recorded_start_metadata(start_manifests))
         if len(frequencies) == 1 and frequencies != {10}:
             item["summary"]["gyro_nominal_hz"] = next(iter(frequencies))
         item["usable_for_training"] = bool(all(counts.values()) and len(widths) == len(durations) == len(frequencies) == 1 and profiles
@@ -514,7 +519,7 @@ def _history(ctx, key, job):
                 selected_round=result.get("best_round"), input=_input(ctx, source), metrics=metrics or None,
                 error=_public_error(job.get("error")), methods=job.get("methods"))
     options = params or job.get("options", {})
-    data.update({k: options[k] for k in WEB_RECORDED if k in options})
+    data.update({k: options[k] for k in (*WEB_RECORDED, "initial_state") if k in options})
     if "mode" in params:
         data.update(sensor_nn=params["mode"] != "raw", joint=params["mode"] == "joint")
     if "train_windows" in source or "validation_windows" in source:
@@ -605,7 +610,7 @@ def _model(ctx, identifier, directory, item):
         if value is not None:
             history[key] = value
     # A legacy Stage9Run supplies some defaults for inference. Publish only configuration evidence.
-    for key in ("features", "sensor_nn", "joint", *WEB_RECORDED):
+    for key in ("features", "sensor_nn", "joint", *WEB_RECORDED, "initial_state"):
         if key in cfg:
             history[key] = cfg[key]
     source = record.get("training_source") or {}

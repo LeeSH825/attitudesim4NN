@@ -16,13 +16,81 @@ def _choice(*values):
 
 GYRO_MODES = ("legacy", "affine", "affine_cnn", "legacy_uncapped")
 MAG_MODES = ("legacy", "direction")
-START_MODES = ("raw60", "direct", "calibrated60", "trusted60")
+RECORDED_STARTS = ("nominal", "reference_first")
+START_MODES = ("raw60", "direct", "calibrated60", "trusted60", *RECORDED_STARTS)
 START_LABELS = {
     "raw60": "원시 60초 초기화 (기존 방식)",
     "calibrated60": "보정값 60초 초기화",
     "direct": "0초 직접 시작",
     "trusted60": "믿을 초 60개 시작",
+    "nominal": "궤도로 계산한 공칭 자세에서 시작",
+    "reference_first": "기준 자세(SCA1B) 첫 값에서 시작",
 }
+ATTITUDE_SOURCES = {
+    "nominal": "궤도로 계산한 공칭 자세",
+    "reference_first": "기준 자세(SCA1B) 첫 값을 사용한 참고 행",
+}
+NOMINAL_UNAVAILABLE = "이 자료에는 궤도로 계산한 공칭 자세가 없어 이 시작 방식을 쓸 수 없습니다."
+REFERENCE_UNAVAILABLE = "이 자료에는 기준 자세(SCA1B) 첫 값이 없어 이 시작 방식을 쓸 수 없습니다."
+INITIAL_STATE_FIELDS = ("attitude_std_deg", "bias_rad_s", "bias_std_rad_s", "qb_rad2_s3")
+
+
+def validate_initial_state(start, initial_state):
+    """선택한 시작에 필요한 네 입력을 JSON의 단위 그대로 확인한다."""
+    if start not in RECORDED_STARTS:
+        if initial_state is not None:
+            raise ValueError("초기 상태 수치는 공칭 자세 또는 기준 자세 첫 값에서 시작할 때만 입력하세요.")
+        return None
+    if not isinstance(initial_state, dict) or set(initial_state) != set(INITIAL_STATE_FIELDS):
+        raise ValueError("초기 자세 표준편차, 초기 바이어스, 바이어스 표준편차와 바이어스 랜덤워크를 모두 입력하세요.")
+
+    def number(value, label):
+        if type(value) in (int, float):
+            try:
+                if math.isfinite(value):
+                    return float(value)
+            except OverflowError:
+                pass
+        raise ValueError(f"{label}에는 유한한 수를 입력하세요.")
+
+    def vector(key, label):
+        rows = initial_state[key]
+        if not isinstance(rows, (tuple, list)) or len(rows) != 3:
+            raise ValueError(f"{label}에는 몸체 세 축의 값을 모두 입력하세요.")
+        return [number(value, label) for value in rows]
+
+    attitude = vector("attitude_std_deg", "초기 자세 표준편차")
+    bias = vector("bias_rad_s", "초기 바이어스")
+    std = number(initial_state["bias_std_rad_s"], "초기 바이어스 표준편차")
+    qb = number(initial_state["qb_rad2_s3"], "바이어스 랜덤워크")
+    if min(*attitude, std, qb) < 0:
+        raise ValueError("초기 표준편차와 바이어스 랜덤워크는 0 이상이어야 합니다.")
+    if not all(math.isfinite(x * x) for x in (*map(math.radians, attitude), std)):
+        raise ValueError("초기 표준편차의 제곱은 유한해야 합니다.")
+    return dict(attitude_std_deg=attitude, bias_rad_s=bias, bias_std_rad_s=std, qb_rad2_s3=qb)
+
+
+def initial_state_record(start, initial_state, *, uses_covariance):
+    values = validate_initial_state(start, initial_state)
+    if values is None:
+        return {}
+    usage = "MEKF 초기 바이어스·공분산과 바이어스 랜덤워크에 사용" if uses_covariance else "이 모델에는 쓰이지 않음"
+    return dict(initial_state=values, initial_state_usage=usage, attitude_source=ATTITUDE_SOURCES[start])
+
+
+def recorded_start_description(start, initial_state, *, uses_covariance):
+    record = initial_state_record(start, initial_state, uses_covariance=uses_covariance)
+    if not record:
+        return ""
+    values = record["initial_state"]
+    attitude = " / ".join(map(str, values["attitude_std_deg"]))
+    bias = " / ".join(map(str, values["bias_rad_s"]))
+    role = "주 결과" if start == "nominal" else "참고 행"
+    return (f"{role} · {START_LABELS[start]} · 자세 표준편차 {attitude}° · 바이어스 {bias} rad/s · "
+            f"바이어스 표준편차 {values['bias_std_rad_s']} rad/s · Qb {values['qb_rad2_s3']} rad²/s³ · "
+            f"{record['initial_state_usage']}")
+
+
 MAG_DISTURBANCE_LOSSES = ("include", "exclude")
 MAG_GATE_FORMS = ("none", "log_linear", "square_linear", "mlp")
 MAG_GATE_TRAININGS = ("attitude", "frozen", "finetune")
@@ -55,6 +123,7 @@ FIELDS = {
     "gyro_dt_input": (None, _choice("normalized")),
     "mag_nn": ("legacy", _choice(*MAG_MODES)),
     "start": ("raw60", _choice(*START_MODES)),
+    "initial_state": (None, lambda value: isinstance(value, dict)),
     "mag_disturbance_loss": ("include", _choice(*MAG_DISTURBANCE_LOSSES)),
     "feature_sources": (None, _sources_valid),
     "feature_control": ("none", _choice(*FEATURE_CONTROLS)),
@@ -160,6 +229,14 @@ def resolve_options(options=None, *, features=None):
     # 기법을 받지 않는 기존 보정 옵션 호출은 기존 요청 필드를 유지한다.
     include_features = features is not None or any(k in options for k in FEATURE_FIELDS)
     for name, (_, valid) in FIELDS.items():
+        if name == "initial_state":
+            start = options.get("start")
+            if name in options and start not in RECORDED_STARTS:
+                raise ValueError("초기 상태 수치는 공칭 자세 또는 기준 자세 첫 값에서 시작할 때만 입력하세요.")
+            initial_state = validate_initial_state(start, options.get(name))
+            if initial_state is not None:
+                result[name] = initial_state
+            continue
         if name == "gyro_dt_input":
             if name not in options:
                 continue

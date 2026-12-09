@@ -10,7 +10,8 @@ import numpy as np
 from checks.compare_options_segments import SEGMENTS, current_bounds, partner_ids, roll_lanes, segment_bounds, selection_digest
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
-from srcs.training.options import FEATURE_FIELDS, START_LABELS, resolve_options, validate_feature_options
+from srcs.training.options import (FEATURE_FIELDS, RECORDED_STARTS, START_LABELS, initial_state_record,
+                                   recorded_start_description, resolve_options, validate_feature_options)
 
 
 METRICS = {
@@ -31,7 +32,9 @@ def _condition(options, features):
     for key in ("gyro_nn", "mag_nn"):
         if features is None or opts[key] != "legacy":
             fields.append(f"{key}={opts[key]}")
-    if opts["start"] != "raw60":
+    if opts["start"] in RECORDED_STARTS:
+        fields.append(recorded_start_description(opts["start"], opts["initial_state"], uses_covariance=features is None))
+    elif opts["start"] != "raw60":
         fields.append("start=" + opts["start"])
     if opts.get("mag_disturbance_loss") == "exclude":
         fields.append("mag_disturbance_loss=exclude")
@@ -53,6 +56,16 @@ def _run_condition(run):
 
 
 def _reference(value):
+    if value and value.lstrip().startswith("{"):
+        try:
+            fields = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("기준 조건에 올바른 JSON 객체를 입력하세요.") from exc
+        if "seed" in fields or ("features" in fields and type(fields["features"]) is not bool):
+            raise ValueError("기준 조건에서 시드는 제외하고 특징 사용 여부는 참 또는 거짓으로 지정하세요.")
+        validate_feature_options({k: v for k, v in fields.items() if k != "features"},
+                                 features=fields.get("features", True))
+        return fields
     fields = {}
     for item in value.split(",") if value else ():
         key, field = (v.strip() for v in item.split("=", 1))
@@ -227,7 +240,9 @@ def _profile_table(group, baseline, method, reference):
         series[condition][options["seed"]] = run["values"]
         start = options.get("start", "raw60")
         conditions[condition] = dict(start=start, start_label=START_LABELS[start],
-                                     gyro_nn=options.get("gyro_nn", "legacy"))
+                                     gyro_nn=options.get("gyro_nn", "legacy"),
+                                     **initial_state_record(start, options.get("initial_state"),
+                                                            uses_covariance=method in ("sensor", "baseline")))
     reference_name = _reference_name(reference, method, series)
     ref = series.get(reference_name, {})
     methods = set(metric for run in group for metric, _ in run["values"])
@@ -386,7 +401,7 @@ def markdown(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--eval", type=Path, required=True)
-    parser.add_argument("--reference", default="")
+    parser.add_argument("--reference", default="", help="기준 조건의 옵션 목록 또는 초기 상태를 포함한 JSON 객체")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     report = make_report(args.eval, _reference(args.reference))

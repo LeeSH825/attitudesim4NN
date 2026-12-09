@@ -18,15 +18,16 @@ from .split_context import raw_context
 from .split_dynamics import inject_correction, qexp, qmul, qnormalize
 from .split_features import split_features
 from .split_gain import CONTEXT_SECONDS, SplitGainNet
+from .start_state import recorded_q0
 
 if "." in __package__:
     from ..sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, pack_pieces, window_timing
     from ..sensors.gyro_nn import GYRO_HISTORY_SAMPLES
-    from ..training.options import MAG_GATE_TRAININGS
+    from ..training.options import MAG_GATE_TRAININGS, RECORDED_STARTS, initial_state_record
 else:
     from sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, pack_pieces, window_timing
     from sensors.gyro_nn import GYRO_HISTORY_SAMPLES
-    from training.options import MAG_GATE_TRAININGS
+    from training.options import MAG_GATE_TRAININGS, RECORDED_STARTS, initial_state_record
 
 
 SPLIT_GYRO_HZ = LEGACY_GYRO_HZ
@@ -304,7 +305,7 @@ def trusted_acquisition(window, sigmas, sensor, start_gate):
 
 @torch.no_grad()
 def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initial="direct", q0=None,
-              allow_diagnostic=False, rule_gate=None):
+              allow_diagnostic=False, rule_gate=None, initial_state=None):
     """직접 시작하면 0초의 q0(wxyz)에서 전파하고 1초에 처음 갱신한다.
 
     q0를 생략하면 MEKF 워크벤치와 같은 [1, 0, 0, 0]을 쓴다. initial="raw60"은
@@ -331,8 +332,11 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
             raise ValueError("계산된 raw60 초기화에 q_prefix와 q60이 필요합니다.")
     if reason and (not allow_diagnostic or gain.split.feature_control == "batch_roll"):
         raise ValueError(reason)
-    if initial not in ("direct", "raw60", "trusted60"):
-        raise ValueError("직접 시작, 원시 60초, 믿을 초 60개 또는 계산된 초기 상태를 선택하세요.")
+    if initial not in ("direct", "raw60", "trusted60", *RECORDED_STARTS):
+        raise ValueError("선택한 시작 방식을 이 필터에서 사용할 수 없습니다.")
+    start_record = initial_state_record(initial, initial_state, uses_covariance=False)
+    if start_record and q0 is not None:
+        raise ValueError("기록된 자세로 시작할 때는 시작 자세를 따로 입력할 수 없습니다.")
     if initial == "trusted60" and (sensor is None or q0 is not None):
         raise ValueError("믿을 초 60개 시작에는 초기 자세를 지정하지 않고 고정된 보정 NN을 사용하세요.")
     if initial == "raw60" and q0 is not None:
@@ -383,6 +387,11 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
         qhat[:start_time_s] = initialization["q_prefix"]
         start_q = initialization["q60"]
         source = "raw60"
+    elif start_record:
+        start_time_s = 0
+        initialization = start_record
+        start_q = recorded_q0(data, initial)
+        source = initialization["attitude_source"]
     else:
         start_time_s = 0
         initialization = {}
@@ -464,7 +473,9 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
 
 
 def run_split_window(data, sigmas, model, *, initial="direct", q0=None, sensor=None, chunk_s=30, trace=False,
-                     rule_gate=None):
+                     rule_gate=None, initial_state=None):
     """기본은 0초 직접 시작이다. q0로 자세를 지정하거나 initial="raw60"을 선택한다."""
     kwargs = {"rule_gate": rule_gate} if rule_gate is not None else {}
+    if initial_state is not None:
+        kwargs["initial_state"] = initial_state
     return run_split(data, sigmas, model, sensor=sensor, chunk_s=chunk_s, trace=trace, initial=initial, q0=q0, **kwargs)

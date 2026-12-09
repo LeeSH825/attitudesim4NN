@@ -306,13 +306,23 @@ def collection_document(root, expected_id=None):
 
 def evaluation_source(config):
     data, source = config.get("dataset"), config.get("training_source")
-    return dict(fingerprint=source.get("fingerprint") if isinstance(source, dict) else None,
-                manifest_sha256=data.get("manifest_sha256") if isinstance(data, dict) else None,
-                split_sha256=data.get("split_sha256") if isinstance(data, dict) else None)
+    from srcs.training.options import RECORDED_STARTS
+
+    expected = dict(fingerprint=source.get("fingerprint") if isinstance(source, dict) else None,
+                    manifest_sha256=data.get("manifest_sha256") if isinstance(data, dict) else None,
+                    split_sha256=data.get("split_sha256") if isinstance(data, dict) else None)
+    if config.get("start") in RECORDED_STARTS:
+        expected.update(start=config["start"], initial_state=config["initial_state"],
+                        mode="split" if "sensor_nn" in config else "sensor")
+    return expected
 
 
 def check_evaluation_source(doc, expected):
     from .artifacts import is_digest
+    from ..model_evaluation import matches_recorded_start
+
+    if not matches_recorded_start(doc, expected):
+        raise CacheValidationError("source_mismatch")
     for key in ("fingerprint", "manifest_sha256", "split_sha256"):
         if not is_digest(doc.get(key)) or doc[key] != expected.get(key):
             raise CacheValidationError("source_mismatch")

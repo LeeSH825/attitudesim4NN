@@ -26,7 +26,8 @@ window.FilterWorkbench = (() => {
   let splitModels = [];
   const el = (name) => document.getElementById("fw-" + name);
   const components = ["w", "x", "y", "z"];
-  const modes = { direct: "직접 시작 (0초)", raw60: "첫 60초로 초기화 (raw60)", calibrated60: "보정값 60초 초기화", trusted60: "믿을 초 60개 시작" };
+  const starts = window.Stage9Training;
+  const modes = { direct: "직접 시작 (0초)", raw60: "첫 60초로 초기화 (raw60)", calibrated60: "보정값 60초 초기화", trusted60: "믿을 초 60개 시작", ...starts.recordedLabels };
   const calibrationRequired = "보정값 60초 초기화에는 자이로 또는 자력계 보정 NN이 필요합니다.";
   const stage9Run = () => stage9Runs.find((run) => run.id === el("stage9-run").value);
   const isSplit = () => stage9Run() ? stage9Run().kind === "split" : el("baseline").value === "split_kalmannet";
@@ -113,6 +114,7 @@ window.FilterWorkbench = (() => {
                 <input type="number" step="any" required id="fw-q-${key}" aria-describedby="fw-initial-note"></label>`).join("")}</div>
               <button type="button" class="button secondary fw-reset-attitude" id="fw-q-reset">기본 자세 복원</button>
             </fieldset>
+            <div id="fw-recorded-state">${starts.initialStateFields()}</div>
             <p class="hint" id="fw-initial-note"></p>
             <fieldset class="fw-model-group fw-filter-group" id="fw-feature-transfer" hidden><legend>보정 특징 전달</legend>
               <div class="field-grid">
@@ -267,6 +269,7 @@ window.FilterWorkbench = (() => {
       loadSettings();
     });
     el("baseline").addEventListener("change", loadSettings);
+    el("recorded-state").addEventListener("input", editSettings);
     el("window").addEventListener("change", loadSettings);
     el("run").addEventListener("click", runFilter);
     el("batch").addEventListener("click", runBatch);
@@ -327,6 +330,12 @@ window.FilterWorkbench = (() => {
     el("stage9-sensors").hidden = el("stage9-description").hidden = !preset;
     const trainingStart = run?.options?.start ?? "raw60";
     const initial = el("initial").value;
+    for (const mode of Object.keys(starts.recordedLabels)) {
+      el("initial").querySelector(`[value="${mode}"]`).disabled = !detail?.recorded_starts?.includes(mode);
+    }
+    const stateFields = el("recorded-state").firstElementChild;
+    starts.updateInitialFields(stateFields, [initial], detail, split);
+    if (inputDisabled) stateFields.disabled = true;
     const startWarning = el("start-warning");
     startWarning.textContent = window.Stage9Training.startWarning(run, initial);
     startWarning.hidden = !startWarning.textContent;
@@ -382,10 +391,12 @@ window.FilterWorkbench = (() => {
       raw60: "처음 60초의 원시 자이로와 자기장으로 자세를 구한 뒤 추적을 시작합니다.",
       calibrated60: "선택한 보정 NN을 처음 60초의 센서 측정값에 적용해 자세를 구한 뒤 추적을 시작합니다.",
       trusted60: "학습한 배율로 믿을 수 있는 자력계 초를 골라 자세를 구합니다. 창마다 시작 시각이 다릅니다.",
+      nominal: "창 시작 시각의 공칭 자세를 사용하고 첫 자력계 관측에서 갱신합니다.",
+      reference_first: "창 시작 시각의 SCA1B 기준 자세를 사용하고 첫 자력계 관측에서 갱신합니다.",
     };
-    el("initial-note").textContent = !detail || detail.mekf_input_reason ? "" : initialNotes[initial] +
+    el("initial-note").textContent = [!detail || detail.mekf_input_reason ? "" : initialNotes[initial] +
       (hasCalibration(run) ? "" : " " + calibrationRequired) +
-      (duration < 60 ? " 이 시간창은 60초 초기화에 필요한 시간보다 짧습니다." : "");
+      (duration < 60 ? " 이 시간창은 60초 초기화에 필요한 시간보다 짧습니다." : ""), starts.missingStartNote(detail)].filter(Boolean).join(" ");
   }
 
   function begin(message, phase = true) {
@@ -667,6 +678,7 @@ window.FilterWorkbench = (() => {
     if (attitudeEdited && selection.initial === "direct") {
       selection.q0 = components.map((key) => el("q-" + key).valueAsNumber);
     }
+    if (starts.recordedStart(selection.initial)) selection.initial_state = starts.initialStateValues(el("recorded-state").firstElementChild);
     const run = stage9Run();
     if (run) {
       return { ...selection, stage9_run: run.id, stage9_sha256: run.checkpoint_sha256 };
@@ -733,10 +745,15 @@ window.FilterWorkbench = (() => {
       }
     }
     pairs.push(["기준 필터", s.config.baseline === "split_kalmannet" ? "Split-KalmanNet" : "MEKF"], ["초기화", modes[s.initial]]);
-    const sources = { default: "기본값", user: "직접 입력", raw60: "처음 60초 관측", calibrated60: "처음 60초 보정 관측", trusted60: "믿을 초 60개 시작" };
+    const sources = { default: "기본값", user: "직접 입력", raw60: "처음 60초 관측", calibrated60: "처음 60초 보정 관측", trusted60: "믿을 초 60개 시작", ...starts.recordedLabels };
+    if (starts.recordedStart(s.initial)) {
+      pairs.push(["0초 초기 상태", starts.stateDescription(s.initial_state)]);
+      if (s.config.baseline === "split_kalmannet") pairs.push(["초기 공분산·바이어스·랜덤워크", "이 모델에는 쓰이지 않음"]);
+      if (s.initial === "reference_first") pairs.push(["참고 행", "기준 자세(SCA1B)의 첫 값 사용"]);
+    }
     pairs.push(["자세 q [w, x, y, z]", s.initial_q_wxyz
-      ? vector(s.initial_q_wxyz) + " · " + sources[s.initial_source]
-      : sources[s.initial_source]]);
+      ? vector(s.initial_q_wxyz) + " · " + (sources[s.initial_source] || modes[s.initial])
+      : sources[s.initial_source] || modes[s.initial]]);
     if (s.config.baseline === "split_kalmannet") {
       const transfer = (run?.options || run)?.injection === "gain_sigmoid"
         ? window.Stage9Training.featureSettings.injection.choices.gain_sigmoid[1] : "FiLM";
@@ -762,7 +779,7 @@ window.FilterWorkbench = (() => {
     ];
     if (!isSplit()) {
       mekfSettings.push(["초기 바이어스 [x, y, z]", vector(s.initial_bias_rad_s) + " rad/s"],
-        ["초기 자세 불확실성", s.initial_attitude_sigma_rad === null
+        ["초기 자세 불확실성", s.initial_state ? "축별 σ = " + vector(s.initial_state.attitude_std_deg) + " °" : s.initial_attitude_sigma_rad === null
           ? "60초 관측으로 공분산 계산" : "축별 σ = " + number(s.initial_attitude_sigma_rad) + " rad"],
         ["초기 바이어스 표준편차", number(s.initial_bias_sigma_rad_s) + " rad/s"]);
     }
@@ -777,6 +794,10 @@ window.FilterWorkbench = (() => {
 
   function checkNumbers() {
     let error = "";
+    if (starts.recordedStart(el("initial").value)) {
+      error = starts.missingStartReason(detail, el("initial").value) ||
+        starts.updateInitialFields(el("recorded-state").firstElementChild, [el("initial").value], detail, isSplit());
+    }
     function mark(input, message) {
       input.setAttribute("aria-invalid", String(Boolean(message)));
       input.setCustomValidity(message);
@@ -864,6 +885,7 @@ window.FilterWorkbench = (() => {
       }
     }
     const params = new URLSearchParams(selection);
+    if (selection.initial_state) params.set("initial_state", JSON.stringify(selection.initial_state));
     try {
       const s = await api("/api/filter/settings?" + params);
       if (ticket !== request) return;
@@ -1042,7 +1064,7 @@ window.FilterWorkbench = (() => {
     const split = s.tracking_start_s;
     const trackCount = v.tracking_time_s.length;
     const raw = s.initial === "raw60";
-    const acquisition = s.initial !== "direct";
+    const acquisition = !starts.startsAtZero(s.initial);
     charts = {
       error: { title: "자세 오차 (°)", unit: "°",
         note: "추정 자세와 참값 사이의 최소 회전각입니다." + (acquisition ? ` ${split}초까지는 시작 전 구간입니다.` : ""),

@@ -8,6 +8,8 @@ import numpy as np
 from srcs.datasets.collection_split import group_scenarios
 from srcs.datasets.windows import profile_filename
 from srcs.filters.acquisition import RAW60_SECONDS
+from srcs.training.options import (RECORDED_STARTS, START_LABELS, initial_state_record,
+                                   recorded_start_description)
 
 from .filter_analysis import analyze_window
 from .experiment_rule import RULE_LABEL, rule_eligible
@@ -101,6 +103,20 @@ def _group_runs(group):
     return runs
 
 
+def describe_recorded_condition(condition, uses_covariance):
+    """행 이름과 평가 기록에 실제 요청한 시작 상태를 같은 단위로 표시한다."""
+    config = condition["config"]
+    start = config.get("initial")
+    if start in RECORDED_STARTS:
+        state = config.get("initial_state")
+        condition.update(initial_state_record(start, state, uses_covariance=uses_covariance))
+        condition["config"] = {**config, "initial_state": condition["initial_state"]}
+        description = recorded_start_description(start, state, uses_covariance=uses_covariance)
+        if not condition["label"].endswith(description):
+            condition["label"] += " · " + description
+    return condition
+
+
 def matrix_response(options, *, training_group=None, rule_plans=None):
     """선택한 센서 입력에서 비교할 학습 체크포인트와 초기화 조합을 덧붙인다."""
     conditions = build_matrix(options)
@@ -120,6 +136,8 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
         config = {"stage9_run": run["id"], "stage9_sha256": run["checkpoint_sha256"],
                   "gyro_profile": options["gyro_profile"], "mag_profile": options["mag_profile"],
                   "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
+        trained = run.get("options", {})
+        start = trained.get("start", "raw60")
         for initial in ("direct", "raw60", "calibrated60"):
             if initial == "calibrated60" and not run["sensor_nn"]:
                 continue
@@ -127,6 +145,13 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
             conditions.append({"id": f"stage9-{initial}-{run['id']}",
                                "label": f"{run['label']} · 학습 {run['profile']} · {initial}",
                                "config": {"initial": initial, **config}, "stage9": run})
+        if start in RECORDED_STARTS:
+            # 같은 체크포인트와 수치로 공칭 자세의 주 결과와 SCA 첫 값의 참고 행을 짝짓는다.
+            for initial in RECORDED_STARTS:
+                condition = {"id": f"stage9-{initial}-{run['id']}", "stage9": run,
+                             "label": f"{run['label']} · 학습 {run['profile']}",
+                             "config": {**config, "initial": initial, "initial_state": trained.get("initial_state")}}
+                conditions.append(describe_recorded_condition(condition, run["kind"] != "split"))
         if start_digest and run["kind"] == "split" and run["sensor_nn"] and not run["joint"]:
             conditions.append({"id": f"stage9-trusted60-{run['id']}", "stage9": run,
                                "label": f"{run['label']} · 평가 믿을 초 60개 시작",
@@ -141,13 +166,16 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
         except ValueError as exc:
             reasons[run["id"]] = str(exc)
             continue
-        start = run.get("options", {}).get("start", "raw60")
-        start_name = {"raw60": "원시 60초 초기화 (기존 방식)", "direct": "0초 직접 시작",
-                      "calibrated60": "보정값 60초 초기화", "trusted60": "믿을 초 60개 시작"}[start]
-        conditions.append({"id": f"rule-{start}-{run['id']}", "stage9": run,
-                           "label": f"{run['label']} · {RULE_LABEL} · 평가 {start_name}",
-                           "config": {**config, "initial": start, "rule_gate": settings,
-                                      **({"start_gate_sha256": start_digest} if start == "trusted60" else {})}})
+        rule = {"id": f"rule-{start}-{run['id']}", "stage9": run,
+                "label": f"{run['label']} · {RULE_LABEL}", "config": {**config, "initial": start, "rule_gate": settings}}
+        if start in RECORDED_STARTS:
+            rule["config"]["initial_state"] = trained["initial_state"]
+            describe_recorded_condition(rule, False)
+        else:
+            rule["label"] += f" · 평가 {START_LABELS[start]}"
+        if start == "trusted60":
+            rule["config"]["start_gate_sha256"] = start_digest
+        conditions.append(rule)
     return {"conditions": conditions, "stage9_profiles": sorted({run["profile"] for run in runs}),
             **({"rule_gate_pending": True} if pending else {}),
             **({"rule_gate_reasons": reasons} if reasons else {}),

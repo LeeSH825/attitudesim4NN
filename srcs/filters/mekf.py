@@ -86,13 +86,18 @@ def update_covariance(P, H, K, R, dtheta):
     return 0.5 * (P_post + P_post.T)
 
 
-def mekf_update(q, b, P, m, B_I, R, *, trace=True):
+def mekf_update(q, b, P, m, B_I, R, *, trace=True, singular_initial_covariance=False):
     """자력계 한 표본을 반영한다. trace를 켜면 갱신 전후 상태와 이득도 반환한다."""
     h, y = predict_magnetometer(q, m, B_I)
     H, _, K, dtheta, db = magnetometer_correction(P, h, y, R)
     q_post, b_post = inject_correction(q, b, dtheta, db)
     P_post = update_covariance(P, H, K, R, dtheta)
-    np.linalg.cholesky(P_post)
+    if singular_initial_covariance:
+        # 명시적으로 분산이 0인 축은 Joseph 갱신 뒤에도 그대로 남을 수 있다.
+        if not np.isfinite(P_post).all():
+            raise ValueError("갱신한 공분산의 모든 값은 유한해야 합니다.")
+    else:
+        np.linalg.cholesky(P_post)
 
     if not trace:
         return q_post, b_post, P_post, None

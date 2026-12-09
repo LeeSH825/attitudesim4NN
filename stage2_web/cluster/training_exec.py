@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 
-from srcs.training.options import option_fields, resolve_options
+from srcs.training.options import RECORDED_STARTS, initial_state_record, option_fields, resolve_options
 
 from ..training_readiness import node_readiness
 from . import db, jobs
@@ -272,11 +272,20 @@ def publish(runtime, attempt):
                                           split_rms_deg=evaluation.get("split_rms_deg"), mekf_rms_deg=evaluation.get("mekf_rms_deg"))
             if "fallback_windows" in evaluation:
                 runs[-1]["evaluation"]["fallback_windows"] = evaluation["fallback_windows"]
-        for key in ("gyro_dt_input", "gyro_nominal_hz"):
+        for key in ("gyro_dt_input", "gyro_nominal_hz", "initial_state", "initial_state_usage", "attitude_source"):
             if key in outcome:
                 runs[-1][key] = outcome[key]
-        if "start" in child["request"]:
-            runs[-1].update(start=child["request"]["start"], gyro_nn=child["request"].get("gyro_nn", "legacy"))
+        request = child["request"]
+        if "start" in request:
+            runs[-1].update(start=request["start"], gyro_nn=request.get("gyro_nn", "legacy"))
+        if request.get("start") in RECORDED_STARTS:
+            recorded = dict(start=request["start"], **initial_state_record(
+                request["start"], request["initial_state"], uses_covariance=request["mode"] == "sensor"))
+            if not standalone and child["status"] == "done":
+                changed = [key for key, value in recorded.items() if outcome.get(key) != value]
+                if changed:
+                    raise ClusterError("training_mismatch", changed_keys=changed)
+            runs[-1].update(recorded)
     if not pending:
         placeholders = ",".join("?" for _ in keys)
         with db.transaction(inventory.path, write=False) as conn:

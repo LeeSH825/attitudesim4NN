@@ -10,7 +10,7 @@ from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.filters.mekf import sensor_variances
 from .collections import CollectionConflictError, list_collections, read_collection, verify_member
-from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, saved_file
+from .filter_data import list_datasets, open_dataset, recorded_sensor_profiles, recorded_start_metadata, saved_file
 from .runs import read_json
 
 
@@ -20,10 +20,12 @@ def training_sources(store):
             + [dict(kind="dataset", id=x["id"], label=x["label"]) for x in list_datasets(store)])
 
 
-def _profiles(manifest):
+def _profiles(manifest, *, describe=False):
     channels = recorded_sensor_profiles(manifest)
     if manifest.get("schema") == "bee-profile-data-v2":
         for sigmas in manifest["profile_sigmas"].values():
+            if describe and (sigmas["gyro_rad_s"] is None or sigmas["mag_uT"] is None):
+                continue
             sensor_variances(sigmas)
     return {name: sigmas for name, sigmas in manifest["profile_sigmas"].items()
             if name in channels.get("gyro", ()) and name in channels.get("mag", ())}
@@ -98,11 +100,13 @@ def recorded_disturbance_profiles(rows):
 
 
 @contextmanager
-def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_metadata=False, gate_profile=None):
+def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_metadata=False, gate_profile=None,
+                    describe=False):
     """작업 중 원본 읽기 잠금을 유지한다. stage를 주면 묶음의 메타데이터만 투영한다."""
     with ExitStack() as stack:
         roots = {}
         timing_fields = {}
+        start_manifests = []
         gate_windows = [[], []] if gate_metadata or gate_profile is not None else None
         if kind == "dataset":
             root, manifest, info = stack.enter_context(open_dataset(store, key))
@@ -112,7 +116,8 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                 raise ValueError("이 데이터는 데이터셋 관리에서 TRAIN·VALID로 분할한 묶음 버전을 선택하세요.")
             train, valid = len(lock["train"]), len(lock["validation_selection_ids"])
             width = observation_count(root, manifest, [*lock["train"], *lock.get("valid", lock["validation_selection_ids"])])
-            profiles, label = _profiles(manifest), info["label"]
+            start_manifests.append(manifest)
+            profiles, label = _profiles(manifest, describe=describe), info["label"]
             if "gyro_nominal_hz" in manifest:
                 timing_fields["gyro_nominal_hz"] = manifest["gyro_nominal_hz"]
             identity = [sha256_file(root / "manifest.json"), sha256_file(lock_path)]
@@ -165,7 +170,8 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                     raise ValueError("한 묶음의 TRAIN과 VALID에는 같은 공칭 자이로 주파수가 필요합니다.")
                 if "gyro_nominal_hz" in manifest:
                     timing_fields["gyro_nominal_hz"] = manifest["gyro_nominal_hz"]
-                current = _profiles(manifest)
+                start_manifests.append(manifest)
+                current = _profiles(manifest, describe=describe)
                 sample_counts.add(observation_count(directory, manifest, (ref["id"] for ref in member["windows"]),
                                                     member_split=member["split"]))
                 if len(sample_counts) > 1:
@@ -213,6 +219,11 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             raise ValueError("TRAIN·VALID에 공통인 자이로·자력계 프로파일과 같은 표본 잡음 설정이 필요합니다.")
         summary = dict(kind=kind, id=key, label=label, window_s=width, train_windows=train, validation_windows=valid,
                        profiles=sorted(profiles), fingerprint=fingerprint(identity))
+        summary.update(recorded_start_metadata(start_manifests))
+        if describe and any(m.get("schema") == "bee-profile-data-v2" and
+                            any(v["gyro_rad_s"] is None or v["mag_uT"] is None for v in m["profile_sigmas"].values())
+                            for m in start_manifests):
+            summary["unavailable_reason"] = "이 실측 묶음의 필터 잡음(Q·R)이 아직 정해지지 않았습니다."
         if timing_fields.get("gyro_nominal_hz", 10) != 10:
             summary.update(timing_fields)
         if gate_profile in profiles:

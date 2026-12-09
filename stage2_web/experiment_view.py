@@ -200,6 +200,8 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
         item = {**row}
         condition = conditions[item["condition_id"]]
         item["initial"] = condition["config"].get("initial", "raw60")
+        if "initial_state" in condition:
+            item.update({k: condition[k] for k in ("initial_state", "initial_state_usage", "attitude_source", "label")})
         if "stage9" in condition:
             run = condition["stage9"]
             item.update(stage9_run=run["id"], stage9_label=run["label"], stage9_training_profile=run["profile"],
@@ -225,7 +227,7 @@ def write_experiment_csv(stream, experiment, rows, kind, reference_id):
     columns = dict.fromkeys([*identity, *fields])
     for row in rows:
         columns.update(dict.fromkeys(flat(row)))
-    columns.update(dict.fromkeys(f"stage9_{key}" for key in FIELDS if key not in ("mag_disturbance_loss", "gyro_dt_input")))
+    columns.update(dict.fromkeys(f"stage9_{key}" for key in FIELDS if key not in ("mag_disturbance_loss", "gyro_dt_input", "initial_state")))
     if has_rule:
         columns["label"] = None
         columns.update(dict.fromkeys(f"rule_{key}" for key in RULE_CSV_KEYS))

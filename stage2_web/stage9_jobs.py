@@ -17,11 +17,12 @@ from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import (
-    FEATURE_FIELDS, FIELDS, GYRO_MODES, GyroTimeInputNeedsCNN, MAG_DISTURBANCE_LOSSES, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
+    RECORDED_STARTS, START_LABELS, FEATURE_FIELDS, FIELDS, GYRO_MODES, GyroTimeInputNeedsCNN, MAG_DISTURBANCE_LOSSES, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
     nondefault_options, option_fields, resolve_options, validate_feature_options, validate_start_control,
 )
 
 from .collections import CollectionConflictError
+from .filter_data import require_recorded_start
 from .mag_gate_options import mag_gate_label, web_mag_gate
 from .runs import IDENTIFIER, PROJECT, inventory_changed, read_json, write_json
 from .stage9_sources import training_source
@@ -62,7 +63,7 @@ def _validate_training_options(options, *, features, frozen, joint, raw_only):
     values = validate_feature_options(options, features=features, joint=joint)
     if not frozen and values["start"] == "trusted60":
         raise ValueError("믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.")
-    if not frozen and values["start"] != "raw60":
+    if not frozen and values["start"] not in ("raw60", *RECORDED_STARTS):
         raise ValueError("초기화 방식은 센서 고정 Split(C4, C5)에서만 변경할 수 있습니다.")
     if raw_only and "gyro_dt_input" in values:
         raise GyroTimeInputNeedsCNN()
@@ -158,6 +159,7 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
     if "filter_variants" in payload:
         raise ValueError("단일 학습의 필터 옵션은 요청에 직접 지정하세요.")
     options = _web_options(option_fields(payload, keep_start=True), features=features, mode=mode)
+    require_recorded_start(options.get("start"), source.get("recorded_starts", ()))
     gate = web_mag_gate(payload, frozen=mode == "frozen", sigmoid=options.get("injection") == "gain_sigmoid")
     if gate.get("mag_gate_training") in ("frozen", "finetune") or options.get("start") == "trusted60":
         from srcs.datasets.mag_disturbance import validate_gate_classes
@@ -207,7 +209,7 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
                                   if mode != "raw" and pretrained is None else None)
     if mode != "sensor":
         passes = _integer(payload, "passes", 1)
-        first = 0 if options.get("start") == "direct" else 60
+        first = 0 if options.get("start") in ("direct", *RECORDED_STARTS) else 60
         total = math.ceil(source["train_windows"] / params["batch"]) * ((source["window_s"] - first) // 10) * passes
         rounds = total if payload.get("rounds") is None else _integer(payload, "rounds", 1)
         warmup = 0
@@ -220,10 +222,14 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
     return params
 
 
+def _recorded_source(source):
+    return {k: v for k, v in source.items() if k not in ("recorded_starts", "gracefo_measured")}
+
+
 def _job(params, source, key=None):
     key = key or uuid4().hex
     return dict(id=key, name=params["name"], run_id=f"web_stage9/{key}", status="queued", request=params,
-                source=source, created_at=datetime.now(timezone.utc).isoformat())
+                source=_recorded_source(source), created_at=datetime.now(timezone.utc).isoformat())
 
 
 def _group_methods(payload):
@@ -291,23 +297,28 @@ def expand_group_payload(payload):
         options = resolve_options(fields)
         validate_group_options(options, methods)
         return [payload]
+    starts = payload.get("start")
+    starts = starts if isinstance(starts, list) else [starts]
+    state = fields.pop("initial_state", None)
+    if "initial_state" in payload and not any(s in RECORDED_STARTS for s in starts):
+        raise ValueError("초기 상태 수치는 공칭 자세 또는 기준 자세 첫 값에서 시작할 때만 입력하세요.")
     choices = {}
     orders = {"gyro_nn": GYRO_MODES, "mag_nn": MAG_MODES, "mag_disturbance_loss": MAG_DISTURBANCE_LOSSES,
-              "start": ("raw60", "calibrated60", "direct", "trusted60")}
+              "start": ("raw60", "calibrated60", "direct", "trusted60", *RECORDED_STARTS)}
     count = 1
     for key, value in fields.items():
         values = value if key in axes else [value]
         if not values:
             raise ValueError(f"{key}에서 한 가지 이상 선택하세요.")
         for candidate in values:
-            resolve_options({key: candidate})
+            resolve_options({key: candidate, **({"initial_state": state} if key == "start" and candidate in RECORDED_STARTS else {})})
         if len({fingerprint(v) for v in values}) != len(values):
             raise ValueError(f"{key} 선택 목록에 중복이 있습니다.")
         count *= len(values)
         if count > 64:
             raise ValueError("한 번에 만들 수 있는 학습 묶음은 64개 이하입니다.")
         choices[key] = sorted(values, key=orders[key].index) if key in orders else values
-    base = {k: v for k, v in payload.items() if k not in fields}
+    base = {k: v for k, v in payload.items() if k not in fields and k != "initial_state"}
     request_id = base.get("request_id", fingerprint(base)[:32])
     if not isinstance(request_id, str) or not IDENTIFIER.fullmatch(request_id):
         raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")
@@ -320,9 +331,13 @@ def expand_group_payload(payload):
         labels["start"] = "초기화"
     result = []
     for selection in product(*choices.values()):
-        options = resolve_options(dict(zip(choices, selection)))
+        selected = dict(zip(choices, selection))
+        if selected.get("start") in RECORDED_STARTS:
+            selected["initial_state"] = state
+        options = resolve_options(selected)
         validate_group_options(options, methods)
-        fields_text = [f"{label} {options[k]}" for k, label in labels.items()]
+        fields_text = [f"{label} {START_LABELS[options[k]] if k == 'start' and options[k] in RECORDED_STARTS else options[k]}"
+                       for k, label in labels.items()]
         if "gyro_dt_input" in options:
             fields_text.append("시간 간격 입력")
         suffix = " · " + " · ".join(fields_text)
@@ -388,7 +403,9 @@ def _group_plan(payload, source):
         applied = {k: v for k, v in options.items() if mode != "raw" or k == "seed"}
         if mode != "joint":
             applied.pop("mag_disturbance_loss", None)
-        if "start" in options and mode != "frozen":
+        if options.get("start") in RECORDED_STARTS:
+            applied.update(start=options["start"], initial_state=options["initial_state"])
+        elif "start" in options and mode != "frozen":
             applied["start"] = "raw60"
         if mode == "frozen":
             applied.update(gate)
@@ -412,6 +429,7 @@ def _group_plan(payload, source):
             if shared_sensor:
                 parent = job["id"]
     options.update(gate)
+    source = _recorded_source(source)
     identity = [name, source, methods, [job["request"] for job in jobs]]
     if options:
         identity.append(options)
@@ -1054,7 +1072,7 @@ class TrainingJobs:
         key, dependency = job["id"], job.get("depends_on")
         directory, out = self.folder / key, self.output / key
         request = {k: v for k, v in params.items() if k != "evaluate_valid"}
-        worker = dict(source=source, request=request, dataset=str(root), member_roots=roots,
+        worker = dict(source=_recorded_source(source), request=request, dataset=str(root), member_roots=roots,
                       output=str(out), result_path=str(directory / "result.json"))
         if job.get("cluster"):
             worker["record_checkpoint_sha256"] = True
@@ -1108,7 +1126,7 @@ class TrainingJobs:
         agent = getattr(resolver, "agent", None)
         node_id = agent.store.read().get("node_id") if agent is not None else None
         settings = dict(dataset=str(root), member_roots=roots, member_epochs=member_epochs, model=str(out / model),
-                        source=source, run=str(out), output=str(self._evaluation_directory(key)), threads=params["threads"],
+                        source=_recorded_source(source), run=str(out), output=str(self._evaluation_directory(key)), threads=params["threads"],
                         node_id=node_id)
         with ExitStack() as owned:
             with self.lock:

@@ -152,13 +152,32 @@ def _dataset_environment(info, root):
     }
 
 
+def recorded_start_metadata(manifests):
+    """v2에서 보장하는 두 자세와 실측 GRACE-FO 참고 문구의 적용 범위다."""
+    from srcs.training.options import RECORDED_STARTS
+
+    if not manifests or any(m.get("schema") != "bee-profile-data-v2" for m in manifests):
+        return {}
+    gracefo = all(m.get("data_kind") == "실측" and m.get("satellite") in ("GF1", "GF2") for m in manifests)
+    return {"recorded_starts": list(RECORDED_STARTS), "gracefo_measured": gracefo}
+
+
+def require_recorded_start(start, allowed):
+    from srcs.training.options import NOMINAL_UNAVAILABLE, REFERENCE_UNAVAILABLE
+
+    if start == "nominal" and start not in allowed:
+        raise ValueError(NOMINAL_UNAVAILABLE)
+    if start == "reference_first" and start not in allowed:
+        raise ValueError(REFERENCE_UNAVAILABLE)
+
+
 def dataset_details(info, manifest, root=None):
     windows = []
     channels = recorded_sensor_profiles(manifest)
     for row in manifest["records"]:
         label = f"{row['id']:04d} · {row['start_s']:,}–{row['end_s']:,}초 · {row['split']}"
         windows.append({key: row[key] for key in ("id", "start_s", "end_s", "split")} | {"label": label})
-    return {**info, "window_s": manifest["window_s"], "duration_s": manifest["duration_s"],
+    return {**info, **recorded_start_metadata([manifest]), "window_s": manifest["window_s"], "duration_s": manifest["duration_s"],
             "environment": _dataset_environment(info, Path(root) if root is not None else None),
             "profiles": list(manifest["profile_sigmas"]), "sensor_profiles": channels,
             "mekf_input_reason": _mekf_input_reason(channels),

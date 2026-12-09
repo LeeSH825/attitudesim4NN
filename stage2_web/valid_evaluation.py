@@ -29,7 +29,8 @@ from srcs.sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, window_timing
 from srcs.training.artifacts import code_sha256
 from srcs.training.data import TrainingData, acquisition_for_start, make_batch, with_dt_input
 from srcs.training.gain import lane_attitudes
-from srcs.training.options import DIAGNOSTIC_SOURCES, checkpoint_options, diagnostic_reason, options_for_record, validate_checkpoint_timing
+from srcs.training.options import (DIAGNOSTIC_SOURCES, RECORDED_STARTS, checkpoint_options, diagnostic_reason,
+                                   initial_state_record, options_for_record, validate_checkpoint_timing)
 from srcs.training.sensors import sensor_outputs
 
 
@@ -175,14 +176,14 @@ def _correct_lane(ds, ids, sensor):
 
 
 
-def _mekf(task, ds, norm):
+def _mekf(task, ds, norm, initial_state=None):
     i, corrected, initial, expected, selected, center = task
     data = _web_data(ds.window(i))
     g, m = corrected if corrected is not None else (data["gyro_raw_rad_s"], data["mag_raw_uT"])
     if corrected is not None and initial == "raw60":
         initial = ds.acquisition(i)
     result = run_mekf_window(dict(data, gyro_raw_rad_s=g, mag_raw_uT=m), ds.sigmas,
-                             initial=initial)["qhat_wxyz"]
+                             initial=initial, initial_state=initial_state)["qhat_wxyz"]
     diff = None if expected is None else _agreement(result, expected)
     attitude = {}
     metrics = {}
@@ -196,11 +197,11 @@ def _mekf(task, ds, norm):
     return i, attitude, metrics, diff
 
 
-def _start_process(path, profile, roots, norm):
+def _start_process(path, profile, roots, norm, initial_state):
     global _process_window
     torch.set_num_threads(1)
     data = TrainingData(path, profile, member_roots=roots, cache_mib=128)
-    _process_window = partial(_mekf, ds=data, norm=norm)
+    _process_window = partial(_mekf, ds=data, norm=norm, initial_state=initial_state)
 
 
 def _one_window(task):
@@ -223,14 +224,14 @@ def _single_thread_children():
                 os.environ[key] = value
 
 
-def _measure_windows(tasks, ds, norm, processes, member_roots):
+def _measure_windows(tasks, ds, norm, processes, member_roots, initial_state):
     if processes is None:
         for task in tasks:
-            yield _mekf(task, ds, norm)
+            yield _mekf(task, ds, norm, initial_state)
     elif tasks:
         with _single_thread_children():
             context = multiprocessing.get_context("spawn")
-            with context.Pool(processes, _start_process, (ds.path, ds.profile, member_roots, norm)) as pool:
+            with context.Pool(processes, _start_process, (ds.path, ds.profile, member_roots, norm, initial_state)) as pool:
                 yield from pool.imap(_one_window, tasks)
 
 
@@ -245,9 +246,10 @@ def _save_arrays(folder, name, values, compact):
 
 @torch.no_grad()
 def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, member_roots=None,
-             compact=False, progress=None, start="raw60"):
+             compact=False, progress=None, start="raw60", initial_state=None):
     baseline = gain is None and sensor is None
-    if baseline:
+    recorded = initial_state_record(start, initial_state, uses_covariance=gain is None)
+    if baseline and start not in RECORDED_STARTS:
         start = "raw60"
     trusted = start == "trusted60"
     if trusted:
@@ -283,7 +285,7 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
             first = initial["T"] if trusted else 0
             if gain is not None:
                 if i in checked:
-                    expected = run_split(data, ds.sigmas, gain, sensor, chunk_s=30, initial=initial,
+                    expected = run_split(data, ds.sigmas, gain, sensor, chunk_s=30, initial=initial, initial_state=initial_state,
                                          allow_diagnostic=oracle or trusted)
                     if trusted and not np.array_equal(split_q[pos], expected["qhat_wxyz"], equal_nan=True):
                         raise EvaluationError("믿을 초 시작의 단일 창 자세가 웹 추론과 다릅니다.")
@@ -305,12 +307,13 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
                     initial = _direct_mekf_state()
                 expected = None
                 if sensor is not None and i in checked:
-                    expected = run_sensor_nn_mekf(data, ds.sigmas, sensor, initial=initial)["qhat_wxyz"]
+                    expected = run_sensor_nn_mekf(data, ds.sigmas, sensor, initial=initial,
+                                                  initial_state=initial_state)["qhat_wxyz"]
                 tasks.append((i, corrected, initial, expected, i in selected, center))
             elif i in selected and progress:
                 done += 1
                 progress(done, len(ids))
-    for i, attitude, sensor_values, diff in _measure_windows(tasks, ds, norm, mekf_processes, member_roots):
+    for i, attitude, sensor_values, diff in _measure_windows(tasks, ds, norm, mekf_processes, member_roots, initial_state):
         if diff is not None:
             agreement["mekf"] = max(agreement.get("mekf", 0.), diff)
         if i in selected:
@@ -371,7 +374,9 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
                     summary["split_rms_deg"] = rms
                 else:
                     summary[f"{name}_rms_deg"] = float(np.sqrt(np.square(arrays[key]).mean(axis=1)).mean())
-    return dict(**summary, rms_deg=rms,
+    if recorded and gain is not None and sensor is not None:
+        recorded["mekf_initial_state_usage"] = initial_state_record(start, initial_state, uses_covariance=True)["initial_state_usage"]
+    return dict(**summary, **recorded, rms_deg=rms,
                 agreement_max_rad=maximum, agreement_by_method_rad=agreement, agreement_window_ids=checked,
                 train_mean_wxyz=None if center is None else center.tolist(), **details)
 
@@ -456,7 +461,8 @@ def evaluate_job(job):
     # 여러 스레드로 추론한 작업자는 MEKF 한 개를 요청해도 단일 스레드 자식을 사용한다.
     pool_size = processes if threads > 1 else None
     stats = _measure(ds, ids, rows, gain=gain, sensor=sensor, norm=norm, folder=folder, compact=True,
-                     mekf_processes=pool_size, member_roots=roots, progress=progress, start=options["start"])
+                     mekf_processes=pool_size, member_roots=roots, progress=progress, start=options["start"],
+                     initial_state=options.get("initial_state"))
     files = ["attitude.npz"] + (["sensor.npz"] if sensor is not None else [])
     recorded_options = options_for_record(options, config=config)
     if "mag_gate" in saved:

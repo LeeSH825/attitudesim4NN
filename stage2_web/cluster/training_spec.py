@@ -3,8 +3,8 @@ import math
 import re
 from urllib.parse import urlencode
 
-from srcs.training.options import (FIELDS, MAG_GATE_FIELDS, WEB_RECORDED, GyroTimeInputError, TrustedStartRollError,
-                                   nondefault_options, validate_feature_options)
+from srcs.training.options import (FIELDS, MAG_GATE_FIELDS, RECORDED_STARTS, WEB_RECORDED, GyroTimeInputError,
+                                   TrustedStartRollError, nondefault_options, validate_feature_options, validate_initial_state)
 from ..mag_gate_options import web_mag_gate
 
 from . import grants
@@ -173,7 +173,7 @@ def validate_result(kind, result, state, *, evaluate_valid=False, training=None,
         keys = ("method", "status", "selected_step", "selected_round", "best_rms_deg", "rounds",
                 "checkpoint_sha256", "result_asset_id", "error")
         _fields(record, (*keys, "local_id", "dependency_only", "depends_on") if group else keys,
-                (*WEB_RECORDED, "gyro_nominal_hz", *(("evaluation",) if evaluate_valid else ())))
+                (*WEB_RECORDED, "initial_state", "initial_state_usage", "attitude_source", "gyro_nominal_hz", *(("evaluation",) if evaluate_valid else ())))
         hz = record.get("gyro_nominal_hz", 10)
         _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)
         if kind == "evaluate_model":
@@ -197,6 +197,19 @@ def validate_result(kind, result, state, *, evaluate_valid=False, training=None,
             expected = None if record["method"] == "c3" else training.get("gyro_dt_input")
             if record.get("gyro_dt_input") != expected:
                 raise ClusterError("training_mismatch", changed_keys=["gyro_dt_input"])
+            if training.get("start") in RECORDED_STARTS or record.get("start") in RECORDED_STARTS:
+                for key in ("start", "initial_state"):
+                    if record.get(key) != training.get(key):
+                        raise ClusterError("training_mismatch", changed_keys=[key])
+        if "initial_state" in record or record.get("start") in RECORDED_STARTS:
+            try:
+                values = validate_initial_state(record.get("start"), record.get("initial_state"))
+            except ValueError as exc:
+                raise ClusterError("invalid_request") from exc
+            _require(values is not None)
+        for key in ("attitude_source", "initial_state_usage"):
+            if key in record:
+                _require("initial_state" in record and isinstance(record[key], str))
         for key in WEB_RECORDED:
             if key in record:
                 _require(FIELDS[key][1](record[key]))

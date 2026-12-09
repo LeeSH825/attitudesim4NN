@@ -6,13 +6,16 @@ import numpy as np
 
 from . import acquisition
 from .mekf import mekf_propagate, mekf_update, sensor_variances
+from .start_state import recorded_mekf_initial
 
 if "." in __package__:
     from ..attitude.quaternion import qexp, qmul, qnormalize
     from ..sensors.timing import CORRECTION, FULL, HOLD, LEGACY_GYRO_HZ, recorded_legacy_grid, window_timing
+    from ..training.options import initial_state_record
 else:
     from attitude.quaternion import qexp, qmul, qnormalize
     from sensors.timing import CORRECTION, FULL, HOLD, LEGACY_GYRO_HZ, recorded_legacy_grid, window_timing
+    from training.options import initial_state_record
 
 
 def _sensor_data(data, t0_s):
@@ -34,7 +37,8 @@ def _sensor_data(data, t0_s):
     return arrays, timing
 
 
-def _track(data, timing, q, b, P, *, Q, R, Qb, trace, offset=0, t0_s=0., gyro_diagnostics=False, prefix_hold=None):
+def _track(data, timing, q, b, P, *, Q, R, Qb, trace, offset=0, t0_s=0., gyro_diagnostics=False,
+           prefix_hold=None, singular_initial_covariance=False):
     gyro = data["gyro_raw_rad_s"]
     mag_t, mag, field = data["mag_t_s"], data["mag_raw_uT"], data["B_I_uT"]
     qhat = np.empty((len(mag_t) - offset, 4))
@@ -69,7 +73,8 @@ def _track(data, timing, q, b, P, *, Q, R, Qb, trace, offset=0, t0_s=0., gyro_di
                         rates[piece.index] = integrated[piece.index] / piece.full_dt
             q, b, P = mekf_propagate(q, b, P, omega, piece.dt, Q, Qb)
         if j < len(mag_t):
-            q, b, P, record = mekf_update(q, b, P, mag[j], field[j], R, trace=trace)
+            q, b, P, record = mekf_update(q, b, P, mag[j], field[j], R, trace=trace,
+                                         singular_initial_covariance=singular_initial_covariance)
             qhat[j - offset] = q
             if gyro_diagnostics:
                 biases[j - offset] = b
@@ -110,12 +115,17 @@ def run_mekf_from_initial(data, q0, b0, P0, *, Q, R, Qb=0.0, t0_s=0.0, trace=Fal
     return _track(data, timing, q, b, P, Q=Q, R=R, Qb=Qb, t0_s=t0_s, trace=trace)
 
 
-def run_mekf_window(data, sigmas, *, initial, trace=False, gyro_diagnostics=False):
+def run_mekf_window(data, sigmas, *, initial, trace=False, gyro_diagnostics=False, initial_state=None):
     """한 창의 초기화를 선택한다. initial은 'raw60', 계산해 둔 raw60 결과 또는 {q0, b0, P0}다.
 
     gyro_diagnostics는 전체 gyro_t_s의 실제 전파 각속도와 추적 구간
     trace_mag_t_s의 사후 바이어스 상태만 추가로 기록한다.
     """
+    record = initial_state_record(initial, initial_state, uses_covariance=True)
+    qb = 0.0
+    if record:
+        initial = recorded_mekf_initial(data, initial, record)
+        qb = record["initial_state"]["qb_rad2_s3"]
     data, timing = _sensor_data(data, 0.0)
     gyro_t, mag_t = data["gyro_t_s"], data["mag_t_s"]
     if not gyro_t.size:
@@ -143,8 +153,9 @@ def run_mekf_window(data, sigmas, *, initial, trace=False, gyro_diagnostics=Fals
         q, b, P = _initial_state(initial["q0"], initial["b0"], initial["P0"])
         Q = gyro_variance * gyro_t[0] if timing.legacy else gyro_variance / timing.nominal_hz
 
-    result = _track(data, timing, q, b, P, Q=Q, R=R, Qb=0.0, offset=offset, trace=trace,
-                    gyro_diagnostics=gyro_diagnostics, prefix_hold=initial.get("gyro_prefix_hold"))
+    result = _track(data, timing, q, b, P, Q=Q, R=R, Qb=qb, offset=offset, trace=trace,
+                    gyro_diagnostics=gyro_diagnostics, prefix_hold=initial.get("gyro_prefix_hold"),
+                    singular_initial_covariance=bool(record and np.any(np.diag(P) == 0)))
     result["initial"] = initial
     result["trace_mag_t_s"] = result["mag_t_s"]
     if prefix is not None:

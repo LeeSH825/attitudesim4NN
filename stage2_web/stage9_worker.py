@@ -60,7 +60,7 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
     result.update(name=request["name"], selected_step=config["selected_step"], pretrain_updates=config["pretrain_updates"])
     if "start" in request:
         result.update(start=config["start"], gyro_nn=config["gyro_nn"])
-    for key in ("gyro_dt_input", "gyro_nominal_hz"):
+    for key in ("gyro_dt_input", "gyro_nominal_hz", "initial_state", "initial_state_usage", "attitude_source"):
         if key in config:
             result[key] = config[key]
     if job.get("record_checkpoint_sha256"):

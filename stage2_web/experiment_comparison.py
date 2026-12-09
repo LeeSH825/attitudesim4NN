@@ -341,6 +341,8 @@ def summary_row(condition, windows, clean_windows, settled, read, read_clean):
             values = group[column]
             cells[column] = dict(n=len(values), value=float(np.mean(values)) if values else None)
     row = dict(condition_id=condition["id"], label=condition["label"], **cells)
+    if "initial_state" in condition:
+        row.update({k: condition[k] for k in ("initial_state", "initial_state_usage", "attitude_source")})
     if condition.get("config", {}).get("initial") == "trusted60":
         row["fallback_windows"] = sum(condition["id"] in w.get("fallback_conditions", ()) for w in windows)
     if rule := condition.get("config", {}).get("rule_gate"):

@@ -1,11 +1,13 @@
 """필터 분석 화면과 실행 요청이 공유하는 센서·필터 선택 규약."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from math import isfinite
 
 from srcs.attitude.quaternion import qnormalize
 from srcs.datasets.windows import profile_filename
 from srcs.filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS
+from srcs.training.options import RECORDED_STARTS, START_MODES, validate_initial_state
+from .filter_data import recorded_start_metadata, require_recorded_start
 from .stage9_checkpoints import get_stage9_run, stage9_catalog
 
 
@@ -71,6 +73,14 @@ class FilterConfig:
     stage9_run: str | None = None
     stage9_sha256: str | None = None
 
+    initial_state: dict | None = None
+
+    def document(self):
+        result = asdict(self)
+        if self.initial_state is None:
+            del result["initial_state"]
+        return result
+
     @property
     def calibrated(self):
         return self.gyro.model != "none" or self.mag.model != "none"
@@ -81,7 +91,7 @@ class FilterConfig:
 
     @property
     def tracking_start_s(self):
-        return 0 if self.initial == "direct" else RAW60_SECONDS
+        return 0 if self.initial in ("direct", *RECORDED_STARTS) else RAW60_SECONDS
 
     @property
     def unavailable_reason(self):
@@ -174,7 +184,7 @@ def _split_settings(params, baseline, gyro_profile, default_weights, film):
 
 def parse_filter_config(params, window_s, *, manifest=None):
     """기존 단일 프로파일 요청과 센서별 요청을 같은 실행 설정으로 변환한다."""
-    common = {"dataset", "window", "initial", "gyro_sigma_rad_s", "mag_sigma_uT", "q0"}
+    common = {"dataset", "window", "initial", "gyro_sigma_rad_s", "mag_sigma_uT", "q0", "initial_state"}
     legacy_fields = {"profile", "method", "weights_set"}
     sensor_fields = {f"{kind}_{field}" for kind in ("gyro", "mag") for field in ("profile", "model", "weights_set")}
     legacy = not params.keys().isdisjoint(legacy_fields)
@@ -185,8 +195,13 @@ def parse_filter_config(params, window_s, *, manifest=None):
     if params.keys() - (common | allowed):
         raise ValueError("학습 실행, 센서별 설정 또는 기존 단일 프로파일 설정 중 한 형식으로 요청하세요.")
     initial = params.get("initial", "raw60" if preset else None)
-    if initial not in ("direct", "raw60", "calibrated60", "trusted60"):
+    if initial not in START_MODES:
         raise ValueError("필터 초기화 방식을 선택하세요.")
+    if manifest is not None and initial in RECORDED_STARTS:
+        require_recorded_start(initial, recorded_start_metadata([manifest]).get("recorded_starts", ()))
+    if "initial_state" in params and initial not in RECORDED_STARTS:
+        raise ValueError("초기 상태 수치는 공칭 자세 또는 기준 자세 첫 값에서 시작할 때만 입력하세요.")
+    state = validate_initial_state(initial, params.get("initial_state"))
     if initial == "trusted60" and not preset:
         raise ValueError("믿을 초 60개 시작은 시작용 배율을 가진 보정 NN 고정 Split 실행에서만 고를 수 있습니다.")
     if "start_gate_sha256" in params and initial != "trusted60":
@@ -232,7 +247,7 @@ def parse_filter_config(params, window_s, *, manifest=None):
                             initial, gyro_sigma, mag_sigma, q0=q0, split_gain="checkpoint" if is_split else None,
                             split_profile=run.profile if is_split else None, split_weights_set=run.id if is_split else None,
                             split_model="stage9" if is_split else None, stage9_run=run.id,
-                            stage9_sha256=run.checkpoint_sha256, **rule_args)
+                            stage9_sha256=run.checkpoint_sha256, initial_state=state, **rule_args)
     default_weights = "3600s" if window_s == 3600 else "600s"
     if legacy:
         method = params.get("method", "raw_mekf")
@@ -242,7 +257,7 @@ def parse_filter_config(params, window_s, *, manifest=None):
         weights = params.get("weights_set")
         sensor = SensorSelection(params.get("profile"), model,
                                  _choice("weights_sets", default_weights if weights is None else weights))
-        return FilterConfig(sensor, sensor, "mekf", False, initial, gyro_sigma, mag_sigma, q0=q0)
+        return FilterConfig(sensor, sensor, "mekf", False, initial, gyro_sigma, mag_sigma, q0=q0, initial_state=state)
 
     def sensor(kind):
         profile = params.get(f"{kind}_profile")
@@ -260,4 +275,4 @@ def parse_filter_config(params, window_s, *, manifest=None):
     gyro, mag = sensor("gyro"), sensor("mag")
     baseline = _choice("baselines", params.get("baseline", "mekf"))
     split = _split_settings(params, baseline, gyro.profile, default_weights, film)
-    return FilterConfig(gyro, mag, baseline, film, initial, gyro_sigma, mag_sigma, q0=q0, **split)
+    return FilterConfig(gyro, mag, baseline, film, initial, gyro_sigma, mag_sigma, q0=q0, initial_state=state, **split)

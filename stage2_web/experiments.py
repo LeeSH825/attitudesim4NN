@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import lru_cache
 from io import BytesIO
@@ -22,11 +21,11 @@ from srcs.datasets.windows import profile_filename
 
 from .collections import CollectionConflictError, get_collection, verify_member, verify_window_inputs
 from .experiment_limits import parse_worker_count, worker_limits
-from .experiment_metrics import ci_group_reason
+from .experiment_metrics import ci_group_reason, describe_recorded_condition
 from .experiment_rule import RuleGatePlans, rule_eligible
 from .experiment_worker import EvaluationProcess, WorkerExited
 from .filter_analysis import _checkpoint_path, filter_settings
-from .filter_data import open_dataset, prepare_window
+from .filter_data import open_dataset, prepare_window, recorded_start_metadata, require_recorded_start
 from .filter_options import parse_filter_config
 from .runs import IDENTIFIER, PROJECT, own_storage, read_json
 from .stage9_checkpoints import get_stage9_run
@@ -230,6 +229,7 @@ class ExperimentManager:
             configs[width] = []
             for c in conditions:
                 parsed = parse_filter_config(c["config"], width)
+                describe_recorded_condition(c, parsed.baseline == "mekf")
                 profile_filename(parsed.gyro.profile)
                 profile_filename(parsed.mag.profile)
                 profile_pairs.add((parsed.gyro.profile, parsed.mag.profile))
@@ -241,10 +241,14 @@ class ExperimentManager:
         common_start = max(c.tracking_start_s for c in configs[members[0]["window_s"]])
         warnings = {}
         available_by_condition = dict.fromkeys((c["id"] for c in conditions), 0)
+        recorded_starts = {c["config"]["initial"] for c in conditions if "initial_state" in c["config"]}
         for member in members:
             count = len(member["windows"])
+            allowed_starts = None
             try:
                 with open_dataset(self.store, member["id"]) as (root, manifest, _):
+                    if recorded_starts:
+                        allowed_starts = recorded_start_metadata([manifest]).get("recorded_starts", ())
                     verify_member(collection, member["id"], manifest, root, split=split)
                     _, manifest = prepare_window(root, manifest, gyro, member["windows"][0]["id"], mag_profile=mag)
                     for condition, cfg in zip(conditions, configs[member["window_s"]]):
@@ -256,6 +260,9 @@ class ExperimentManager:
             except (OSError, ValueError, KeyError) as exc:
                 reason = str(exc) or "확정한 원본 데이터셋을 열 수 없습니다."
                 warnings[reason] = warnings.get(reason, 0) + count * len(conditions)
+            if allowed_starts is not None:
+                for start in recorded_starts:
+                    require_recorded_start(start, allowed_starts)
         count = sum(len(m["windows"]) for m in members)
         return {
             "name": name.strip() or f"{collection['name']} · {split}", "collection_id": collection["id"],
@@ -586,7 +593,7 @@ class ExperimentManager:
             if config.mag_sigma_uT is None:
                 source["mag_sigma_uT"] = inputs["profile_sigmas"][config.mag.profile]["mag_uT"]
         key = fingerprint([self.implementation, source, inputs["gyro_rate_hz"], inputs["mag_rate_hz"],
-                           asdict(config), weights, row["common_start_s"]])
+                           config.document(), weights, row["common_start_s"]])
         with self.lock:
             previous = self.db.execute("SELECT metrics FROM evaluations WHERE cache_key=?", (key,)).fetchone()
             if previous:

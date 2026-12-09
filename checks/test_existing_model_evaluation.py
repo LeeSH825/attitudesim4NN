@@ -140,6 +140,66 @@ def registration_race(remote):
 
 
 class ModelEvaluation(unittest.TestCase):
+    def test_independent_recorded_start_matches_checkpoint_and_remote_result(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from checks.stage5_executor_cases import TrainingExecutorCases
+        from checks.test_recorded_start_training import INITIAL
+        from srcs.training.options import initial_state_record
+        from stage2_web.cluster import training_exec
+        from stage2_web.cluster.errors import ClusterError
+
+        fx = TrainingExecutorCases()
+        self.addCleanup(fx.doCleanups)
+        fx.setUp()
+        manager = fx.runtime.training
+        key = "d" * 32
+        run_id = "web_stage9/" + key
+        folder = manager.output / key / "evaluation"
+        identity, document = saved_evaluation(folder, 1.0)
+        source = dict(kind="dataset", id=key, fingerprint=identity["fingerprint"])
+        options = dict(start="reference_first", initial_state=INITIAL, gyro_nn="affine_cnn")
+        record = initial_state_record(options["start"], INITIAL, uses_covariance=True)
+        selected = SimpleNamespace(profile=PROFILE, training_source=source, kind="sensor", label="시험용 센서",
+                                   options=options, **identity)
+        document.update(options=options, method="sensor", **record)
+        write_json(folder / "result.json", document)
+        with patch.object(model_evaluation, "model", return_value=selected):
+            job = manager.submit_evaluation(run_id, threads=1)
+            self.assertIs(model_evaluation.pinned_model(manager, job), selected)
+            with self.assertRaisesRegex(ValueError, "초기 상태"):
+                model_evaluation.pinned_model(manager, dict(job, request=dict(job["request"], start="nominal")))
+        self.assertEqual(job["status"], "done")
+        for name in (*record, "start", "gyro_nn"):
+            self.assertEqual(job["request"][name], (record | options)[name])
+        self.assertTrue(model_evaluation.matches(folder, job["request"]))
+        for edits in ({"options": dict(options, start="nominal")}, {"options": dict(options, initial_state={})},
+                      {"initial_state": dict(INITIAL, qb_rad2_s3=0)}, {"attitude_source": "다른 자세"},
+                      {"initial_state_usage": "다른 모델"},
+                      {"initial_state": dict(INITIAL, bias_rad_s=[.001, False, -.0003])}):
+            with self.subTest(edits=edits):
+                write_json(folder / "result.json", dict(document, **edits))
+                self.assertFalse(model_evaluation.matches(folder, job["request"]))
+        write_json(folder / "result.json", document)
+
+        spec = dict(kind="evaluate_model", inputs=dict(source="b"*64, model="c"*64),
+                    params=dict(model_sha256=identity["checkpoint_sha256"]))
+        attempt = dict(spec=spec, local_id=job["id"], updated_at=0)
+        result = training_exec.publish(fx.runtime, attempt)["result"]["run"]
+        self.assertEqual({k: result[k] for k in record}, record)
+        self.assertEqual(result["start"], options["start"])
+
+        spec.update(kind="train_single", params=dict(training={}))
+        failed = dict(job, status="failed", request=dict(job["request"], mode="frozen"))
+        expected = initial_state_record(options["start"], INITIAL, uses_covariance=False)
+        with patch.object(manager, "find_cluster", return_value=failed):
+            result = training_exec.publish(fx.runtime, attempt)["result"]["run"]
+            self.assertEqual({k: result[k] for k in expected}, expected)
+            failed.update(status="done", result=dict(expected, start="nominal"))
+            with self.assertRaises(ClusterError) as mismatch:
+                training_exec.publish(fx.runtime, attempt)
+            self.assertEqual(mismatch.exception.reason, "training_mismatch")
+
     def test_evaluation_registration_and_batch_deletion_have_a_deadline(self):
         from checks.stage0_runtime import sanitize_diagnostic
         for route in ("local", "remote"):

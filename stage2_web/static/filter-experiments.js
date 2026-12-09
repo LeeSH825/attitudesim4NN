@@ -368,7 +368,7 @@ window.FilterExperiments = (() => {
       if (trainingGroup) params.set("group_id", trainingGroup.id);
       const data = await api(root + "/matrix?" + params);
       if (ticket !== matrixRequest) return;
-      matrix = data.conditions.map(c => c.stage9 ? {...c, label:window.Stage9Training.methodLabel(c.stage9)} : c);
+      matrix = data.conditions.map(c => c.stage9 && !c.initial_state ? {...c, label:window.Stage9Training.methodLabel(c.stage9)} : c);
       const workers = el("workers");
       const previous = Number(workers.value);
       const limits = data.worker_limits;
@@ -403,7 +403,7 @@ window.FilterExperiments = (() => {
       if (trainingGroup) {
         el("stage9-note").textContent = `학습 데이터 ${trainingGroup.source.label} · 학습 프로파일 ${trainingGroup.profile}. 원시 MEKF와 학습 모델 ${trained.size}개를 비교합니다. 모델별로 평가할 초기화를 바꾸거나 여러 개 고를 수 있습니다.${commonNoise}`;
       }
-      const builtins = ["direct", "raw60", "calibrated60"].map(initial => {
+      const builtins = ["direct", "raw60", "calibrated60", ...Object.keys(window.Stage9Training.recordedLabels)].map(initial => {
         const group = matrix.filter(item => !item.stage9 && item.config.initial === initial);
         return group.length ? `<fieldset class="fw-model-group"><legend>${window.Stage9Training.startLabel(initial)}</legend>
           ${group.map(item => startChoice(item, item.label, initial !== "calibrated60")).join("")}</fieldset>` : "";
@@ -445,7 +445,7 @@ window.FilterExperiments = (() => {
       for (const condition of data.conditions.filter(c => c.config.rule_gate)) {
         const toggle = models.get(condition.stage9.id);
         if (toggle?.dataset.digest !== condition.stage9.checkpoint_sha256) continue;
-        const item = {...condition, label:window.Stage9Training.methodLabel(condition.stage9)};
+        const item = condition.initial_state ? condition : {...condition, label:window.Stage9Training.methodLabel(condition.stage9)};
         matrix.push(item);
         const start = window.Stage9Training.startLabel(item.config.initial);
         const label = `${item.label} · ${ruleLabel} · 평가 ${start}`;
@@ -477,7 +477,7 @@ window.FilterExperiments = (() => {
     const checked = previous?.digest === digest ? previous.checked : defaultChecked;
     const warning = window.Stage9Training.startWarning(item.stage9, item.config.initial);
     return `<div><label class="exp-choice"><input type="checkbox" data-condition value="${esc(item.id)}" data-digest="${esc(digest)}"
-      aria-describedby="exp-initial-note" ${checked ? "checked" : ""}><span>${esc(label)}</span></label>${ruleHint(rule)}
+      aria-describedby="exp-initial-note" ${checked ? "checked" : ""}><span>${esc(item.initial_state ? item.label : label)}</span></label>${ruleHint(rule)}
       ${warning ? `<p class="alert" role="status" hidden>${esc(warning)}</p>` : ""}</div>`;
   }
   function conditions() {
@@ -494,7 +494,7 @@ window.FilterExperiments = (() => {
       perStart.set(key, (perStart.get(key) || 0) + 1);
     });
     return items.map((c, i) => {
-      if (!c.stage9) return c;
+      if (!c.stage9 || c.initial_state) return c;
       const name = names[i];
       let label = name + " · 평가 " + window.Stage9Training.startLabel(c.config.initial);
       if (perStart.get(name + "/" + c.config.initial) > 1)
