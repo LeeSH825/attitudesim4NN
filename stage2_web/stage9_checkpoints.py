@@ -70,6 +70,11 @@ class Stage9Run:
         return record
 
     @property
+    def validation_window_count(self):
+        config = self.path.with_name("config.json")
+        return _read_json(config, _signature(config)).get("selected_validation_windows")
+
+    @property
     def path(self):
         path = (self._folder or _run_folder(self.id)) / self.filename
         _signature(path)

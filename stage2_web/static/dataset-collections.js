@@ -49,6 +49,7 @@ window.DatasetCollections = (() => {
         </form>
         <p id="dc-replay-status" role="status"></p>
       </section>
+      <section class="card dc-card" id="dc-test-evaluation" hidden></section>
       <fieldset id="dc-builder" class="dc-builder" aria-label="데이터셋 분할 설정">
         <section class="card dc-card">
           <div class="section-bar"><h2>원본 실행</h2><span id="dc-selected" class="dc-total"></span></div>
@@ -482,6 +483,7 @@ window.DatasetCollections = (() => {
     groups.clear();
     if (sourceResult.status === "fulfilled") {
       sources = sourceResult.value.sources;
+      GracefoTestEvaluation.mount(el("test-evaluation"), sources.filter(s => s.gracefo), renderSources);
       const measured = sources.filter(s => s.replay_profiles?.length);
       el("replay-source").innerHTML = '<option value="">실측 묶음 선택</option>' + measured.map(s =>
         `<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("");

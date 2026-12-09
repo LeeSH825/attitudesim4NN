@@ -165,6 +165,9 @@ def _sources(store):
                 if opened[1].get("schema") == "bee-profile-data-v2":
                     from .filter_data import gracefo_metadata
                     member.update(gracefo_metadata([opened[1]]))
+                    if "gracefo" in member:
+                        from .heldout_evaluation import opened_history
+                        member["gracefo"]["test_openings"] = opened_history(store, opened[0], member["manifest_sha256"])
                     if opened[1].get("data_kind") == "실측":
                         from .gracefo_jobs import replay_profiles
                         member["replay_profiles"] = replay_profiles(opened[1]["satellite"])

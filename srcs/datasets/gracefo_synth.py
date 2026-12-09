@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from .collection_split import fingerprint
-from .gracefo_import import FIELD_KEYS, GYRO_NOMINAL_HZ, ROW_KEYS, SPLIT_KEYS, TRUTH_KEYS, check_window_arrays
+from .gracefo_import import FIELD_KEYS, GYRO_NOMINAL_HZ, ROW_KEYS, SPLIT_KEYS, TRUTH_KEYS, check_window_arrays, preparation_item
 from .metadata import sensor_source_hashes, sha256_file, write_json, write_receipt
 from .writer import _publish
 
@@ -30,18 +30,20 @@ TIME_KEYS = ("gyro_start_s", "gyro_t_s", "gyro_arrival_s", "mag_t_s")
 
 def _profile_and_noise(name, satellite, measured_noise):
     sensor_variances(measured_noise)
+    if any(not isinstance(measured_noise.get(k), str) or not measured_noise[k].strip()
+           for k in ("gyro_source", "mag_source")):
+        raise ValueError("합성을 만들려면 실측 묶음에 자이로와 자력계 각각의 필터 잡음 출처가 있어야 합니다.")
     if name in GRACEFO_SATELLITES:
         if GRACEFO_SATELLITES[name] != satellite:
             raise ValueError("실측 위성과 GRACE-FO 센서 프로파일의 위성 번호가 다릅니다.")
-        if not isinstance(measured_noise.get("source"), str) or not measured_noise["source"].strip():
-            raise ValueError("같은 위성의 필터 잡음을 복사하려면 실측 묶음에 그 출처가 있어야 합니다.")
         return load_sensor_config(GRACEFO_SENSOR_MODEL_PATH)["profiles"][name], measured_noise.copy()
     if name not in OTHER_PROFILES:
         raise ValueError("재생에는 GRACE-FO 1·2, BNO086 또는 MTi-2 프로파일을 선택하세요.")
     profile = load_sensor_config()["profiles"][name]
     asd = profile["gyro"]["noise_asd_deg_s_sqrt_hz"]
+    source = "프로파일 백색 잡음(같은 구간 재생, 8 Hz)"
     return profile, dict(gyro_rad_s=np.deg2rad(asd) * np.sqrt(GYRO_NOMINAL_HZ / 2),
-                         mag_uT=profile["mag"]["noise_rms_uT"], source="프로파일 백색 잡음(같은 구간 재생, 8 Hz)")
+                         mag_uT=profile["mag"]["noise_rms_uT"], gyro_source=source, mag_source=source)
 
 
 def _checked_bytes(source, relative, digest):
@@ -75,6 +77,17 @@ def _locked_records(manifest, lock):
     return [rows[i] for i in ids]
 
 
+def _replay_arrays(row, archive, keys):
+    values = {}
+    for key in keys:
+        with preparation_item(row, key):
+            value = archive[key]
+            if row["split"] == "TEST" and value.dtype != np.float64:
+                raise ValueError("실수 배열 형식을 확인하세요.")
+            values[key] = value
+    return values
+
+
 def _write_window(source, output, row, measured_profile, name, profile, seed, realization, no_temperature_terms):
     reference = _checked_bytes(source, row["field"], row["field_sha256"])
     truth = _checked_bytes(source, row["truth"], row["truth_sha256"])
@@ -86,9 +99,9 @@ def _write_window(source, output, row, measured_profile, name, profile, seed, re
         if not (set(TIME_KEYS) <= set(obs.files) and set(TRUTH_KEYS) <= set(targets.files)
                 and {"time_s", *FIELD_KEYS} <= set(field.files)):
             raise ValueError("실측 창에 재생에 필요한 시각, 기준값 또는 토커 전류 배열이 없습니다.")
-        times = {key: obs[key] for key in TIME_KEYS}
-        references = {key: targets[key] for key in TRUTH_KEYS}
-        fields = {key: field[key] for key in FIELD_KEYS}
+        times = _replay_arrays(row, obs, TIME_KEYS)
+        references = _replay_arrays(row, targets, TRUTH_KEYS)
+        fields = _replay_arrays(row, field, FIELD_KEYS)
         if not np.array_equal(field["time_s"], times["mag_t_s"]):
             raise ValueError("자력계 시각과 기준장 시각이 다릅니다.")
         raw = replay_window(profile, times, references, fields, seed=seed, window_id=row["id"],
@@ -133,8 +146,9 @@ def synthesize_gracefo(source, destination, *, profile, seed, realization, no_te
         (root / "windows").mkdir(parents=True)
         records = []
         for row in rows:
-            records.append(_write_window(source, root, row, measured_profile, profile, sensor, seed, realization,
-                                         no_temperature_terms))
+            with preparation_item(row, "합성 센서 배열"):
+                records.append(_write_window(source, root, row, measured_profile, profile, sensor, seed, realization,
+                                             no_temperature_terms))
             if progress is not None:
                 progress(len(records), len(rows))
         (root / "split_lock.json").write_bytes(locked)

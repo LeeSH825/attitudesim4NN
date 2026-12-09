@@ -100,7 +100,7 @@ class TrainingData:
                 if window_id in self._splits:
                     raise ValueError(f"분할에 창 번호 {window_id}가 중복됩니다.")
                 self._splits[window_id] = split
-        self.validation_ids = list(lock["validation_selection_ids"])
+        self.validation_ids = list(lock["valid"] if self._measured_v2 else lock["validation_selection_ids"])
         if any(self._splits.get(i) != "VAL" for i in self.validation_ids):
             raise ValueError("선택한 검증 창은 모두 VAL 분할에 있어야 합니다.")
         self._mag_t = np.arange(1, self.duration_s + 1, dtype=np.float64)

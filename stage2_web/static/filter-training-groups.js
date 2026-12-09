@@ -413,7 +413,9 @@ window.FilterTrainingGroups = (() => {
         el("run-name").textContent = group.name;
         const settings = window.Stage9Training.optionLabel(group, true, group.methods.some(method => method !== "c3"));
         const variants = group.filter_variants ? ` · 필터 조합 ${group.filter_variants.length}개` : "";
-        el("scope").textContent = `${group.source.label} · ${group.profile} · ${group.source.window_s}초 창 · ${settings}${variants}`;
+        const valid = jobs.some(job => job.gracefo && job.status === "done") && Number.isInteger(group.source.validation_windows)
+          ? ` · 모델 선택 VALID ${group.source.validation_windows}창` : "";
+        el("scope").textContent = `${group.source.label} · ${group.profile} · ${group.source.window_s}초 창 · ${settings}${variants}${valid}`;
         el("progress").textContent = `선택한 학습 작업 ${requestedJobs.length}개 중 ${done}개 완료`;
         curveJobs = [];
         el("jobs").innerHTML = jobs.map(job => {

@@ -156,7 +156,7 @@ def _arrays(row, disturbed=False):
 
 def _dataset(ctx, key):
     from ..filter_data import gracefo_metadata, recorded_sensor_profiles, recorded_start_metadata
-    from ..stage9_sources import gate_class_summary, observation_count
+    from ..stage9_sources import gate_class_summary, observation_count, selection_identity
     from srcs.datasets.collection_split import fingerprint
 
     root, name, source = _dataset_location(ctx, key)
@@ -270,9 +270,14 @@ def _dataset(ctx, key):
         return dict(item, reason="source_mismatch", files=[str(exc)])
     verification = "partial" if unverified else "verified"
     splits = files.get("split_lock.json", {}).get("sha256")
+    selection = lock.get("valid" if doc["schema"] == "bee-profile-data-v2" else "validation_selection_ids", [])
+    identity = selection_identity([files["manifest.json"]["sha256"], splits], selection,
+                                  changed=doc["schema"] == "bee-profile-data-v2" and selection != lock.get("validation_selection_ids"))
     info = dict(manifest_sha256=files["manifest.json"]["sha256"], split_sha256=splits,
                 protocol_sha256=files.get("protocol.json", {}).get("sha256"),
-                fingerprint=fingerprint([files["manifest.json"]["sha256"], splits]) if splits else None)
+                fingerprint=fingerprint(identity) if splits else None)
+    if len(identity) > 2:
+        info["previous_selection_fingerprint"] = fingerprint(identity[:2])
     item.update(summary=info, source_verification=verification, legacy_format=bool(unverified),
                 unverified_files=unverified, restrictions=read_provenance(prov)["restrictions"])
     info.update(recorded_start_metadata([doc]))
@@ -285,7 +290,7 @@ def _dataset(ctx, key):
         info["gyro_nominal_hz"] = doc["gyro_nominal_hz"]
     from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
     profiles = sorted(set(channels.get("gyro", ())) & set(channels.get("mag", ())) & set(doc.get("profile_sigmas", ())))
-    selected = len(lock.get("validation_selection_ids", []))
+    selected = len(selection)
     info.update(window_s=width, train_windows=len(lock.get("train", [])),
                 validation_windows=selected if doc["schema"] == "bee-profile-data-v2" else min(VALIDATION_SELECTION_LIMIT, selected),
                 profiles=profiles)
@@ -297,12 +302,12 @@ def _dataset(ctx, key):
                            for key in ("gyro_rad_s", "mag_uT")))
         if not noise_ready:
             item["reason"] = "filter_noise_pending"
-        item["usable_for_training"] = bool(noise_ready and lock.get("train") and lock.get("validation_selection_ids")
+        item["usable_for_training"] = bool(noise_ready and lock.get("train") and selection
             and isinstance(width, (int, float)) and width >= 70 and (width - 60) % 10 == 0
             and profiles)
         if item["usable_for_training"]:
             rows = {r["id"]: r for r in doc["records"]}
-            windows = [[(root, rows[i]) for i in lock[k] if i in rows] for k in ("train", "validation_selection_ids")]
+            windows = [[(root, rows[i]) for i in ids if i in rows] for ids in (lock["train"], selection)]
             info.update(gate_class_summary(windows, profiles, width))
     return item
 
@@ -333,11 +338,10 @@ def _dataset_observation(ctx, key):
 
 
 def _collection(ctx, key):
-    import numpy as np
-    from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
+    from srcs.datasets.split import collection_validation_indices
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
-    from ..stage9_sources import _profiles, common_profile_sigmas, gate_class_summary, observation_count
+    from ..stage9_sources import _profiles, collection_identity, common_profile_sigmas, gate_class_summary, observation_count
     from ..filter_data import gracefo_metadata, recorded_start_metadata
 
     _observe(layout_for(ctx.store).collections / key / "manifest.json")
@@ -349,8 +353,8 @@ def _collection(ctx, key):
     start_manifests = []
     gate_windows = {"TRAIN": [], "VALID": []}
     noise_pending = False
-    nvalid = sum(len(m["windows"]) for m in doc["members"] if m.get("split") == "VALID")
-    selected = set(np.linspace(0, nvalid - 1, min(nvalid, VALIDATION_SELECTION_LIMIT), dtype=int))
+    valid_members = []
+    valid_rows = {}
     member_ids = set()
     for member in doc["members"]:
         local_id = member["id"]
@@ -382,18 +386,26 @@ def _collection(ctx, key):
             first = counts[member["split"]]
             counts[member["split"]] += len(member["windows"])
             durations.add(member["window_s"])
+            if member["split"] == "VALID":
+                valid_members.append((False, len(member["windows"])))
             try:
                 dataset_root = _dataset_location(ctx, local_id)[0]
                 raw = _json(dataset_root / "manifest.json")
                 start_manifests.append(raw)
+                if member["split"] == "VALID":
+                    valid_members[-1] = (raw.get("schema") == "bee-profile-data-v2", len(member["windows"]))
                 frequencies.add(raw.get("gyro_nominal_hz", 10))
                 widths.add(observation_count(dataset_root, raw, (ref["id"] for ref in member["windows"]),
                                              member_split=member["split"]))
                 current_profiles = _profiles(raw)
                 rows = {r["id"]: r for r in raw["records"]}
-                ids = (ref["id"] for i, ref in enumerate(member["windows"], first)
-                       if member["split"] == "TRAIN" or i in selected)
-                gate_windows[member["split"]].extend((dataset_root, rows[i]) for i in ids if i in rows)
+                for idx, ref in enumerate(member["windows"], first):
+                    if ref["id"] in rows:
+                        window = (dataset_root, rows[ref["id"]])
+                        if member["split"] == "VALID":
+                            valid_rows[idx] = window
+                        else:
+                            gate_windows["TRAIN"].append(window)
                 profiles = common_profile_sigmas(profiles, current_profiles)
             except (FileNotFoundError, ValueError, KeyError, OSError):
                 profiles = {}
@@ -409,11 +421,16 @@ def _collection(ctx, key):
     else:
         _simple_files(ctx, item, "collection", "scenario-collection-v1", layout_for(ctx.store).collections / key,
                       ["manifest.json"], deps)
-        item["summary"] = dict(fingerprint=fingerprint([key, doc["preview_token"]]),
+        selected = collection_validation_indices(valid_members)
+        gate_windows["VALID"] = [valid_rows[i] for i in selected if i in valid_rows]
+        identity = collection_identity(dict(doc, id=key), selected)
+        item["summary"] = dict(fingerprint=fingerprint(identity),
                                window_s=next(iter(widths)) if len(widths) == 1 else None,
                                train_windows=counts["TRAIN"],
-                               validation_windows=min(VALIDATION_SELECTION_LIMIT, counts["VALID"]),
+                               validation_windows=len(selected),
                                profiles=sorted(profiles or {}))
+        if len(identity) > 2:
+            item["summary"]["previous_selection_fingerprint"] = fingerprint(identity[:2])
         item["summary"].update(recorded_start_metadata(start_manifests))
         item["summary"].update(gracefo_metadata(start_manifests))
         if len(frequencies) == 1 and frequencies != {10}:

@@ -37,7 +37,7 @@ if __name__ == "__main__":
 import torch
 
 from checks.compare_options_segments import prepare_segments
-from stage2_web.valid_evaluation import _agreement, _measure, _method, selection_digest, sensor_metrics
+from stage2_web.valid_evaluation import _agreement, _measure, _method, _validation_ids, selection_digest, sensor_metrics
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.filters.split_gain import load_gain
@@ -120,7 +120,7 @@ def _evaluate(args, run, layout=None):
         segments = prepare_segments(input_dir)
         ds = TrainingData(root, profile, member_roots=members, cache_mib=128)
         rows = {row["window_id"]: row for row in windows}
-        ids = ds.ids("VALID")[:args.max_windows]
+        ids = _validation_ids(ds, args.max_windows)
         if not ids or any(rows[i]["split"] != "VALID" for i in ids):
             raise ValueError("입력 투영에 평가할 VALID 창이 필요합니다.")
         source_fingerprint = source["fingerprint"]

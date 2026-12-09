@@ -49,7 +49,8 @@ def _source(runtime, evidence, preferred):
                     continue
                 for alias in asset["aliases"]:
                     summary = alias.get("summary") or {}
-                    if not alias.get("usable_for_training") or summary.get("fingerprint") != evidence["fingerprint"]:
+                    accepted = (summary.get("fingerprint"), summary.get("previous_selection_fingerprint"))
+                    if not alias.get("usable_for_training") or evidence["fingerprint"] not in accepted:
                         continue
                     if any(evidence.get(k) and summary.get(k) != evidence[k] for k in HASHES[1:]
                            if kind == "dataset" or summary.get(k) is not None):
@@ -163,7 +164,8 @@ def prepare(runtime, attempt):
             raise ClusterError("source_mismatch")
         with TemporaryDirectory(dir=runtime.training.folder, prefix=".checking-") as tmp:
             try:
-                with training_source(runtime.store, source["kind"], source_id, stage=Path(tmp)) as (actual, root, _):
+                with training_source(runtime.store, source["kind"], source_id, stage=Path(tmp),
+                                     evaluation_fingerprint=recorded["fingerprint"]) as (actual, root, _):
                     hashes = sha256_file(root / "manifest.json"), sha256_file(root / "split_lock.json")
                     if (actual["fingerprint"] != source["fingerprint"] or hashes != (run.manifest_sha256, run.split_sha256)
                             or any(source[k] is not None and source[k] != digest for k, digest in zip(HASHES[1:], hashes))):

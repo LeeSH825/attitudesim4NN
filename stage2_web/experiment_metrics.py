@@ -135,6 +135,14 @@ def condition_scale_description(condition):
 def matrix_response(options, *, training_group=None, rule_plans=None):
     """선택한 센서 입력에서 비교할 학습 체크포인트와 초기화 조합을 덧붙인다."""
     conditions = build_matrix(options)
+    mode = options.get("sigma_mode")
+    if mode is not None and mode not in ("common", "bundle"):
+        raise ValueError("필터 잡음에 공통값 또는 묶음 값을 선택하세요.")
+    comparison_sigmas = {} if mode == "bundle" else {
+        "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
+    if mode == "common":
+        for condition in conditions:
+            condition["config"].update(comparison_sigmas)
     if training_group is not None:
         conditions = [c for c in conditions if c["id"] == "mekf-raw60-raw"]
         runs, warnings = _group_runs(training_group), []
@@ -145,8 +153,6 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
         return {"conditions": conditions}
     reasons = {}
     pending = False
-    comparison_sigmas = {} if options.get("source_sigmas") == "true" else {
-        "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
     for run in runs:
         start_digest = run.get("start_gate_sha256")
         run = {key: value for key, value in run.items() if key != "start_gate_sha256"}

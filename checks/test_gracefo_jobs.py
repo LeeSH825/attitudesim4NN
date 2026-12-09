@@ -117,6 +117,49 @@ class GracefoJobs(unittest.TestCase):
                 self.assertFalse((folder / "data").exists())
                 self.assertFalse((folder / "results.zip").exists())
 
+    def test_damaged_preparation_input_only_reports_test_window_and_item(self):
+        import traceback
+        import numpy as np
+        from checks.test_gracefo_test_evaluation import fixture
+
+        marker = "비공개-고정자료-오류값"
+        with isolated_layout() as layout:
+            key = fixture(layout)
+            source = layout.jobs / key / "data/stage3"
+            manifest = read_json(source / "manifest.json")
+            row = next(r for r in manifest["records"] if r["split"] == "TEST")
+            receipt = (source / row["truth"]).with_name("receipt.json")
+            original = receipt.read_bytes()
+            receipt.write_bytes(marker.encode("utf-8"))
+            try:
+                register_measured(source, layout)
+            except ValueError as exc:
+                self.assertEqual(str(exc), f"TEST 창 {row['id']}의 receipt.json 항목을 확인하세요.")
+                self.assertNotIn(marker, "".join(traceback.format_exception(exc)))
+            else:
+                self.fail("잘못된 TEST 영수증이 등록됐습니다.")
+            receipt.write_bytes(original)
+            # TRAIN 사본에서 합성에 필요한 TEST 입력 하나만 손상시킨다.
+            train = next(r for r in manifest["records"] if r["split"] == "TRAIN")
+            with np.load(source / train["truth"], allow_pickle=False) as truth:
+                arrays = dict(truth)
+            arrays["gyro_true_rad_s"] = np.full(arrays["gyro_true_rad_s"].shape, marker)
+            np.savez_compressed(source / row["truth"], **arrays)
+            row["truth_sha256"] = sha256_file(source / row["truth"])
+            write_json(receipt, row)
+            write_json(source / "manifest.json", manifest)
+            with closing(RunStore(layout.runtime, layout=layout)) as store:
+                batch = store.batches.create(dict(inputs(key), realizations=1), replay=True)["id"]
+                result = wait_batch(store, batch)
+                self.assertEqual(result["status"], "failed")
+                message = f"TEST 창 {row['id']}의 gyro_true_rad_s 항목을 확인하세요."
+                self.assertIn(message, result["error"])
+                self.assertNotIn(marker, result["error"])
+                directory = layout.jobs / result["jobs"][0]["id"]
+                log = (directory / "worker.log").read_bytes()
+                self.assertNotIn(marker.encode("utf-8"), log)
+                self.assertFalse((directory / "data").exists())
+
     def test_two_realizations_in_generation_queue(self):
         with isolated_layout() as layout:
             source = measured_fixture(layout)

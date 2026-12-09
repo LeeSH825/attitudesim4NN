@@ -44,7 +44,8 @@ window.BatchRecords = (function batchRecords(){
   function recordDetail(host, record, options) {
     const {view, onPage, onRefresh, onDelete, onSplit, highlight} = options;
     const plan = record.plan, c = record.counts;
-    const action = {failed: ["retry", "실패한 작업 다시 시도"], paused: ["resume", "생성 계속"], running: ["pause", "추가 실행 일시 정지"], queued: ["pause", "추가 실행 일시 정지"]}[record.status];
+    const retryCancelled = record.status === "cancelled" && plan?.gracefo_replay && !c.running;
+    const action = retryCancelled ? ["retry", "취소한 합성 다시 시도"] : {failed: ["retry", "실패한 작업 다시 시도"], paused: ["resume", "생성 계속"], running: ["pause", "추가 실행 일시 정지"], queued: ["pause", "추가 실행 일시 정지"]}[record.status];
     const disabled = actionBusy.has(record.id) ? "disabled" : "";
     const collectionId = encodeURIComponent(record.collection_id || "");
     const remove = onDelete && !record.remote && !record.cluster

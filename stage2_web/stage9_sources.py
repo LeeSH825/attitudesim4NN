@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
+from srcs.datasets.split import collection_validation_indices
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.filters.mekf import sensor_variances
@@ -43,9 +44,10 @@ def common_profile_sigmas(previous, incoming):
         if sigmas == other:
             common[name] = sigmas
         else:
-            settings = {k: v for k, v in sigmas.items() if k != "source"}
-            if settings == {k: v for k, v in other.items() if k != "source"}:
-                common[name] = settings
+            sources = {"source", "gyro_source", "mag_source"}
+            settings = {k: v for k, v in sigmas.items() if k not in sources}
+            if settings == {k: v for k, v in other.items() if k not in sources}:
+                common[name] = {k: v for k, v in sigmas.items() if k not in sources or other.get(k) == v}
     return common
 
 
@@ -118,9 +120,36 @@ def recorded_disturbance_profiles(rows):
     return {profile for row in rows for profile in row.get("disturbance", {}).get("files", {})}
 
 
+def selection_identity(identity, selected, *, changed):
+    if changed:
+        return [*identity, {"validation_selection_ids": selected}]
+    return identity
+
+
+def collection_identity(collection, selected):
+    return selection_identity([collection["id"], collection["preview_token"]], selected,
+                              changed=len(selected) > VALIDATION_SELECTION_LIMIT)
+
+
+def matches_collection_fingerprint(store, collection, expected):
+    if fingerprint([collection["id"], collection["preview_token"]]) == expected:
+        return True
+    members = [m for m in collection["members"] if m["split"] == "VALID"]
+    if sum(len(m["windows"]) for m in members) <= VALIDATION_SELECTION_LIMIT:
+        return False
+    sizes = []
+    try:
+        for member in members:
+            with open_dataset(store, member["id"]) as (_, manifest, _):
+                sizes.append((manifest.get("schema") == "bee-profile-data-v2", len(member["windows"])))
+    except (FileNotFoundError, KeyError):
+        return False
+    return fingerprint(collection_identity(collection, collection_validation_indices(sizes))) == expected
+
+
 @contextmanager
 def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_metadata=False, gate_profile=None,
-                    describe=False):
+                    describe=False, evaluation_fingerprint=None):
     """작업 중 원본 읽기 잠금을 유지한다. stage를 주면 묶음의 메타데이터만 투영한다."""
     with ExitStack() as stack:
         roots = {}
@@ -133,16 +162,21 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             lock = read_json(lock_path)
             if lock.get("window_policy") == "scenario_group":
                 raise ValueError("이 데이터는 데이터셋 관리에서 TRAIN·VALID로 분할한 묶음 버전을 선택하세요.")
-            train, valid = len(lock["train"]), len(lock["validation_selection_ids"])
+            selection = lock["valid"] if manifest.get("schema") == "bee-profile-data-v2" else lock["validation_selection_ids"]
+            train, valid = len(lock["train"]), len(selection)
             width = observation_count(root, manifest, [*lock["train"], *lock.get("valid", lock["validation_selection_ids"])])
             start_manifests.append(manifest)
             profiles, label = _profiles(manifest, describe=describe), info["label"]
             if "gyro_nominal_hz" in manifest:
                 timing_fields["gyro_nominal_hz"] = manifest["gyro_nominal_hz"]
             identity = [sha256_file(root / "manifest.json"), sha256_file(lock_path)]
+            if evaluation_fingerprint is not None and evaluation_fingerprint == fingerprint(identity):
+                selection = lock["validation_selection_ids"]
+                valid = len(selection)
+            identity = selection_identity(identity, selection, changed=selection != lock.get("validation_selection_ids"))
             if gate_windows is not None:
                 rows = {row["id"]: row for row in manifest["records"]}
-                for split, ids in zip(gate_windows, (lock["train"], lock["validation_selection_ids"])):
+                for split, ids in zip(gate_windows, (lock["train"], selection)):
                     split.extend((root, rows[i]) for i in ids)
         elif kind == "collection":
             dependencies = None
@@ -173,8 +207,7 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             duration = widths.pop()
             sample_counts = set()
             train = sum(len(m["windows"]) for m in members if m["split"] == "TRAIN")
-            valid = min(VALIDATION_SELECTION_LIMIT, sum(len(m["windows"]) for m in members if m["split"] == "VALID"))
-            identity = [collection["id"], collection["preview_token"]]
+            valid_members = []
             frequencies = set()
             profiles = None
             records = []
@@ -184,6 +217,8 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                 member_key = "asset:" + dependencies[dataset] if dependencies is not None else dataset
                 directory, manifest, _ = stack.enter_context(open_dataset(store, member_key))
                 verify_member(collection, dataset, manifest, directory, split=member["split"])
+                if member["split"] == "VALID":
+                    valid_members.append((manifest.get("schema") == "bee-profile-data-v2", len(member["windows"])))
                 frequencies.add(manifest.get("gyro_nominal_hz", 10))
                 if len(frequencies) > 1:
                     raise ValueError("한 묶음의 TRAIN과 VALID에는 같은 공칭 자이로 주파수가 필요합니다.")
@@ -215,13 +250,19 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                     splits[split.lower()].append(idx)
             root = None
             width = sample_counts.pop()
+            selection = collection_validation_indices(valid_members)
+            identity = collection_identity(collection, selection)
+            if len(identity) > 2 and evaluation_fingerprint == fingerprint(identity[:2]):
+                # 이 모델을 선택했던 분할 파일을 복원한다. 독립 평가는 lock의 valid 전체를 읽는다.
+                selection = collection_validation_indices([(False, sum(count for _, count in valid_members))])
+                identity = identity[:2]
+            valid = len(selection)
             if gate_windows is not None:
-                selection = np.linspace(0, len(gate_windows[1]) - 1, valid, dtype=int)
                 gate_windows[1] = [gate_windows[1][i] for i in selection]
             if stage is not None:
                 root = Path(stage) / "input"
                 root.mkdir(exist_ok=True)
-                chosen = [splits["valid"][i] for i in np.linspace(0, len(splits["valid"]) - 1, valid, dtype=int)]
+                chosen = [splits["valid"][i] for i in selection]
                 write_json(root / "split_lock.json", dict(splits, window_s=duration, validation_selection_ids=chosen,
                                                            collection_id=collection["id"], preview_token=collection["preview_token"]))
                 recorded = gracefo_metadata(start_manifests)

@@ -509,6 +509,12 @@ class BatchManager:
                 return self._view(record, detail=True)
             allowed = {"pause": ("running", "queued"), "resume": ("paused",), "retry": ("failed",),
                        "cancel": ("running", "queued", "paused", "failed")}
+            if action == "retry" and state == "cancelled" and record["plan"].get("gracefo_replay"):
+                if record["active"] is not None:
+                    _, member = self._state(record, record["active"])
+                    if member and member["status"] in ("queued", "running"):
+                        raise CollectionConflictError("실행 중인 합성 작업이 중단된 뒤 다시 시도하세요.")
+                allowed[action] = (*allowed[action], "cancelled")
             if state not in allowed[action]:
                 raise CollectionConflictError("현재 상태에서는 요청한 일괄 생성 작업을 수행할 수 없습니다.")
             if action == "retry":

@@ -43,7 +43,32 @@ _GRID_EQUIVALENT_CHANGES = {
 }
 
 
-def evaluation_digest(path, digest, *, previous_grid=False):
+# GRACE-FO가 없는 비교는 이전 버전의 같은 계산에 해당하는 지문을 사용한다.
+_NON_GRACEFO_CHANGES = {
+    "stage9_checkpoints.py": (
+        "3c6ff8aa56d26d44bd709384151f9698d31cbb9774fe3e1a6e68c2c39f45657a",
+        "497c4cb0f8c9f1f8abc5c0b59bc97252822396581613e6c419c2889ac5706bf2",
+    ),
+    "data.py": (
+        "ea4fc50505454e7be15cefb9489d18d40260216a6258ea1ecfdecfe8972dface",
+        "4d532bafd84b64d2015c3adf0df29d37c357678521072099e68a8351e4c4f356",
+    ),
+    "experiment_metrics.py": (
+        "ea9383cba67a4a0bc3ee895ba950c7b9aecaa3e282f5a00f153213b885baa698",
+        "dc9595fb8d50e1d3c00d267bb895e45747f459c9c85a293264253e1017111e6f",
+    ),
+    "experiments.py": (
+        "f25714987053e0054afc64b7a5fc2c7ebca2d82839bb6192789d1347c74b4666",
+        "cd96e6cc11401c52c1342799520fde393b441c04ad9b40e205357dc6535242ee",
+    ),
+}
+
+
+def evaluation_digest(path, digest, *, previous_grid=False, non_gracefo=False):
+    if non_gracefo or previous_grid:
+        change = _NON_GRACEFO_CHANGES.get(path.name)
+        if change and digest == change[0]:
+            digest = change[1]
     if previous_grid:
         equivalent = _GRID_EQUIVALENT_CHANGES.get(path.name)
         if equivalent and digest == equivalent[0]:

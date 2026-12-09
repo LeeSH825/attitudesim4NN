@@ -32,7 +32,7 @@ def check_empty(box, submit):
     expect(submit).to_be_disabled()
     expect(box.locator("[data-initial-error]")).to_contain_text("모두 입력")
     expect(box.locator("[data-gracefo-hint]").first).to_be_visible()
-    expect(box.locator("[data-gracefo-hint]").first).to_contain_text("0.065 / 0.027 / 0.010")
+    expect(box.locator("[data-gracefo-hint]").first).to_contain_text("GF1 추천: 축별 0.0651 / 0.0268 / 0.0094")
 
 
 def group_form(page, origin):

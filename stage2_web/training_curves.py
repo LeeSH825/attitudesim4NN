@@ -134,7 +134,7 @@ def display_curve(curve, max_points=MAX_POINTS):
 
 def imported_curve_runs(store):
     from .cluster import imports
-    from .stage9_checkpoints import inspect_checkpoint
+    from .stage9_checkpoints import _web_result, inspect_checkpoint
 
     root = layout_for(store).runs / "cluster"
     if not root.is_dir() or root.resolve() != root:
@@ -147,11 +147,17 @@ def imported_curve_runs(store):
         if not IDENTIFIER.fullmatch(directory.name) or directory.resolve() != directory or not directory.is_dir():
             continue
         identifier = "cluster/" + directory.name
+        web = (directory / "web_result.json").is_file()
         try:
-            model = inspect_checkpoint(directory, identifier=identifier, web=(directory / "web_result.json").is_file())
+            model = inspect_checkpoint(directory, identifier=identifier, web=web)
+            outcome = _web_result(directory, web) or {}
+            result = dict(id=identifier, name=model.label, asset_id=assets.get(identifier))
+            if outcome.get("gracefo") is True or (model.training_source or {}).get("gracefo"):
+                count = model.validation_window_count
+                if type(count) is int and count > 0:
+                    result["selected_validation_windows"] = count
         except ValueError:
             continue
-        result = dict(id=identifier, name=model.label, asset_id=assets.get(identifier))
         if getattr(model, "start_gate_sha256", None) and (directory / "evaluation/result.json").is_file():
             result["trusted_evaluation"] = True
         models.append(result)

@@ -15,7 +15,7 @@ from srcs.training.options import RECORDED_STARTS, SCALE_FIELDS, recorded_scales
 from .jobs import _publish_output
 from .runs import IDENTIFIER, inventory_changed, write_json
 from .stage9_checkpoints import inspect_checkpoint
-from .stage9_sources import training_source
+from .stage9_sources import matches_collection_fingerprint, training_source
 
 
 def model_folder(manager, run_id):
@@ -265,18 +265,17 @@ def _source(store, expected, kind, key):
     if kind != expected.get("kind") or not isinstance(key, str):
         raise ValueError("모델의 원본 학습 자료를 선택하세요.")
     try:
-        with training_source(store, kind, key) as (source, _, _):
+        with training_source(store, kind, key, evaluation_fingerprint=expected.get("fingerprint")) as (source, _, _):
             if source["fingerprint"] == expected.get("fingerprint"):
                 return source
     except (FileNotFoundError, KeyError):
         pass
     if kind == "collection":
         from .collections import get_collection, list_collections
-        from srcs.datasets.collection_split import fingerprint
         for entry in list_collections(store):
             doc = get_collection(store, entry["id"])
-            if fingerprint([doc["id"], doc["preview_token"]]) == expected.get("fingerprint"):
-                with training_source(store, kind, doc["id"]) as (source, _, _):
+            if matches_collection_fingerprint(store, doc, expected.get("fingerprint")):
+                with training_source(store, kind, doc["id"], evaluation_fingerprint=expected["fingerprint"]) as (source, _, _):
                     if source["fingerprint"] == expected["fingerprint"]:
                         return source
     raise ValueError("모델과 일치하는 원본 학습 자료를 찾을 수 없습니다.")

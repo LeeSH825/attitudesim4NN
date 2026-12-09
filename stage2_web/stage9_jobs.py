@@ -206,6 +206,8 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
                 matched = (source["manifest_sha256"], source["split_sha256"]) == (run.manifest_sha256, run.split_sha256)
             else:
                 matched = (metadata.get("training_source") or {}).get("fingerprint") == source["fingerprint"]
+            if source.get("gracefo"):
+                matched = matched and run.validation_window_count == source["validation_windows"]
             if not matched:
                 raise ValueError("같은 데이터와 고정 분할에서 사전학습한 센서를 선택하세요.")
         params.update(pretrained=pretrained, pretrained_sha256=expected)
@@ -1200,10 +1202,12 @@ class TrainingJobs:
                         return
                 member_epochs = {}
                 extra = {"member_epochs": member_epochs} if params.get("evaluate_valid") else {}
+                if standalone:
+                    extra["evaluation_fingerprint"] = params["fingerprint"]
                 source, root, roots = leases.enter_context(training_source(
                     self.store, params["source_kind"], params["source_id"], stage=directory, **extra))
                 changed = (source["fingerprint"] != params["fingerprint"] if standalone
-                           else source != self.records[key]["source"])
+                           else _recorded_source(source) != self.records[key]["source"])
                 if changed:
                     raise ValueError("대기 중 학습 데이터가 바뀌었습니다. 원본을 확인하고 다시 시작하세요.")
                 if standalone:

@@ -246,7 +246,7 @@ def _save_arrays(folder, name, values, compact):
 
 @torch.no_grad()
 def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, member_roots=None,
-             compact=False, progress=None, start="raw60", initial_state=None):
+             compact=False, progress=None, start="raw60", initial_state=None, agreement_ids=None):
     baseline = gain is None and sensor is None
     recorded = initial_state_record(start, initial_state, uses_covariance=gain is None)
     if baseline and start not in RECORDED_STARTS:
@@ -260,10 +260,10 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     rolled = gain is not None and gain.split.feature_control == "batch_roll" and not trusted
     oracle = gain is not None and bool(DIAGNOSTIC_SOURCES.intersection(gain.split.feature_sources))
     center = _mean_attitude(ds, rows) if baseline else None
-    if not baseline and not rolled and len(ds.ids("VALID")) < 2:
+    if agreement_ids is None and not baseline and not rolled and len(ds.ids("VALID")) < 2:
         raise EvaluationError("웹 추론과 비교할 VALID 창 두 개가 필요합니다.")
     # 한 창만 저장할 때에도 둘째 창에서 웹 추론 일치 여부를 확인한다.
-    checked = [] if baseline or rolled else ds.ids("VALID")[:2]
+    checked = [] if baseline or rolled else (ds.ids("VALID")[:2] if agreement_ids is None else agreement_ids)
     work = list(dict.fromkeys([*ids, *checked]))
     selected = set(ids)
     arrays, metrics = defaultdict(list), defaultdict(list)
@@ -410,6 +410,12 @@ def _identity(root, member_epochs, source, recorded=None):
     return rows
 
 
+def _validation_ids(dataset, limit):
+    ids = dataset.ids("VALID")
+    # GRACE-FO 원본과 그 투영에서는 기능 시험 인자를 받더라도 전체 VAL을 평가한다.
+    return ids if getattr(dataset, "requires_filter_scales", False) else ids[:limit]
+
+
 def evaluate_job(job):
     from stage2_web.cluster.capabilities import _version
 
@@ -449,7 +455,7 @@ def evaluate_job(job):
     if (ds.manifest_sha256, ds.split_sha256) != (config["dataset"]["manifest_sha256"], config["dataset"]["split_sha256"]):
         raise EvaluationError("평가 입력과 학습한 자료의 지문이 다릅니다.")
     rows = _identity(root, settings.get("member_epochs", {}), source, config.get("training_source"))
-    ids = ds.ids("VALID")[:settings.get("max_windows")]
+    ids = _validation_ids(ds, settings.get("max_windows"))
     if not ids:
         raise EvaluationError("입력 투영에 평가할 VALID 창이 필요합니다.")
 

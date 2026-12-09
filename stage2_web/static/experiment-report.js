@@ -176,7 +176,8 @@ window.ExperimentReport = (() => {
   function renderWindows() {
     const start = page * pageSize;
     el("windows").innerHTML = filteredRows.slice(start,start + pageSize).map((r,i) =>
-      `<tr><th scope="row">${esc(r.dataset_label || r.dataset_id)} · 창 ${esc(r.window_id)}${r.metrics?.tracking_start_s == null ? "" : ` · 시작 ${fmt(r.metrics.tracking_start_s)}초${r.metrics.fallback_all ? " · 모든 초로 시작한 창" : ""}`} (${fmt(r.start_s)}–${fmt(r.end_s)}초)</th>
+      `<tr><th scope="row">${esc(r.dataset_label || r.dataset_id)} · 창 ${esc(r.window_id)}${r.metrics?.tracking_start_s == null ? "" : ` · 시작 ${fmt(r.metrics.tracking_start_s)}초${r.metrics.fallback_all ? " · 모든 초로 시작한 창" : ""}`} (${fmt(r.start_s)}–${fmt(r.end_s)}초)${r.filter_sigmas ?
+          `<div>필터 σ · 자이로 ${esc(String(r.filter_sigmas.gyro_sigma_rad_s))} rad/s · 자력계 ${esc(String(r.filter_sigmas.mag_sigma_uT))} µT</div>` : ""}</th>
       <td>${fmt(r.sensor_seed)}</td><td>${fmt(r.metrics?.common_rmse_deg)}</td><td>${signed(delta(r))}</td>
       <td>${fmt(r.metrics?.error_at_60_deg)}</td><td>${fmt(r.metrics?.final_error_deg)}</td>
       <td>${fmt(r.metrics?.common_samples)}</td><td>${r.status === "failed" ? esc(r.error || "실패") : "완료"}</td><td><button class="exp-link" data-row="${start+i}">그래프 보기</button></td></tr>`).join("");

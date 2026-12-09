@@ -15,7 +15,7 @@ from srcs.datasets.split import as_utc
 from stage2_web.collections import get_collection
 from stage2_web.experiments import _OfflineSources
 from stage2_web.filter_data import open_dataset
-from stage2_web.stage9_sources import training_source
+from stage2_web.stage9_sources import matches_collection_fingerprint, selection_identity, training_source
 from stage2_web.storage import validate_active
 
 
@@ -53,7 +53,7 @@ def _local_collection(store, key, digest):
         raise ValueError("묶음 ID 또는 실행에 기록된 묶음 지문이 필요합니다.")
     if key is not None:
         doc = get_collection(store, key)
-        if digest and fingerprint([doc["id"], doc["preview_token"]]) != digest:
+        if digest and not matches_collection_fingerprint(store, doc, digest):
             raise ValueError("선택한 묶음과 실행의 학습 데이터 지문이 다릅니다.")
         return doc
     for path in sorted(layout_for(store).collections.glob("*/manifest.json")):
@@ -61,7 +61,7 @@ def _local_collection(store, key, digest):
             doc = get_collection(store, path.parent.name)
         except FileNotFoundError:
             continue
-        if fingerprint([doc["id"], doc["preview_token"]]) == digest:
+        if matches_collection_fingerprint(store, doc, digest):
             return doc
     raise ValueError(f"이 runtime에서 학습 데이터 지문에 맞는 묶음을 찾을 수 없습니다: {digest}")
 
@@ -146,6 +146,8 @@ def evaluation_source(runtime, output, *, config=None, collection=None, dataset=
             _check_hashes(root, recorded)
         lock, manifest = (_read(root / name) for name in ("split_lock.json", "manifest.json"))
         hashes = [sha256_file(root / name) for name in ("manifest.json", "split_lock.json")]
+        if manifest.get("schema") == "bee-profile-data-v2" and recorded.get("fingerprint") != fingerprint(hashes):
+            hashes = selection_identity(hashes, lock["valid"], changed=lock["valid"] != lock.get("validation_selection_ids"))
         source = dict(recorded or dict(kind="dataset", id=root.name), fingerprint=fingerprint(hashes))
         if recorded.get("fingerprint", source["fingerprint"]) != source["fingerprint"]:
             raise ValueError("고정 분할 데이터셋 지문이 실행과 다릅니다.")
@@ -185,7 +187,8 @@ def evaluation_source(runtime, output, *, config=None, collection=None, dataset=
                 if any(r["id"] in refs and r["split"] in ("TEST", "GUARD")
                        for r in original_manifest["records"]):
                     raise ValueError("원본의 TEST 또는 GUARD 창을 평가에 사용할 수 없습니다.")
-        with training_source(store, "collection", doc["id"], stage=output) as (source, root, roots):
+        with training_source(store, "collection", doc["id"], stage=output,
+                             evaluation_fingerprint=recorded.get("fingerprint")) as (source, root, roots):
             projected = _read(root / "manifest.json")["records"]
             visibility = {key: _contacts(store, key) for key in members}
             rows = [_window_info(row, members[row["source_dataset"]], groups[row["source_dataset"]],

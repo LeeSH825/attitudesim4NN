@@ -13,7 +13,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 import numpy as np
 
 from srcs.configs.paths import RUNTIME_DIR
-from srcs.datasets.gracefo_import import GYRO_NOMINAL_HZ, _sigmas, check_window_arrays
+from srcs.datasets.gracefo_import import GYRO_NOMINAL_HZ, _sigmas, check_window_arrays, preparation_item
 from srcs.datasets.gracefo_synth import OTHER_PROFILES, _checked_bytes, _locked_records, _profile_and_noise, synthesize_gracefo
 from srcs.datasets.metadata import sha256_file
 from srcs.sensors.gracefo_replay import temperature_terms_status
@@ -154,19 +154,21 @@ def register_measured(source, layout):
         for row in _locked_records(doc, lock):
             relative = Path("windows") / f"{row['id']:04d}"
             (dest / relative).mkdir(parents=True)
-            receipt = saved_file(source / relative / "receipt.json").read_bytes()
-            if json.loads(receipt) != row or set(row["profiles"]) != {profile}:
-                raise ValueError("실측 창의 영수증과 목록이 다릅니다.")
-            (dest / relative / "receipt.json").write_bytes(receipt)
+            with preparation_item(row, "receipt.json"):
+                receipt = saved_file(source / relative / "receipt.json").read_bytes()
+                if json.loads(receipt) != row or set(row["profiles"]) != {profile}:
+                    raise ValueError("실측 창의 영수증과 목록이 다릅니다.")
+                (dest / relative / "receipt.json").write_bytes(receipt)
             entry = row["profiles"][profile]
             arrays = {}
             for filename, path, digest in (("truth.npz", row["truth"], row["truth_sha256"]),
                                             ("field_reference.npz", row["field"], row["field_sha256"]),
                                             (f"{profile}.npz", entry["path"], entry["sha256"])):
-                if path != (relative / filename).as_posix():
-                    raise ValueError("실측 창의 파일 이름 또는 폴더가 올바르지 않습니다.")
-                content = _checked_bytes(source, path, digest)
-                (dest / path).write_bytes(content)
+                with preparation_item(row, filename):
+                    if path != (relative / filename).as_posix():
+                        raise ValueError("실측 창의 파일 이름 또는 폴더가 올바르지 않습니다.")
+                    content = _checked_bytes(source, path, digest)
+                    (dest / path).write_bytes(content)
                 if row["split"] != "TEST":
                     with np.load(BytesIO(content), allow_pickle=False) as series:
                         arrays.update({k: series[k] for k in series.files})

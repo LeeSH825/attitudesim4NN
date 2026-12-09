@@ -52,7 +52,8 @@ def drive():
                 '<meta charset="utf-8"><div id="fw-training"></div><div id="filter-training-groups"></div>'
                 '<div id="node-result"></div>')
         if path == "/api/stage9":
-            result = dict(sources=[source], jobs=jobs, imported_runs=[dict(id=imported_id, asset_id=asset, name="가져온 실행")])
+            result = dict(sources=[source], jobs=jobs, imported_runs=[dict(
+                id=imported_id, asset_id=asset, name="가져온 실행", selected_validation_windows=19)])
         elif path == "/api/stage9/source":
             result = source
         elif path == "/api/stage9/options":
@@ -152,6 +153,7 @@ def drive():
             with page.expect_request(lambda req: unquote(req.url).endswith("/web_stage9/second/curve")):
                 form.locator("[name=job]").select_option("second")
             form.locator("[name=job]").select_option(imported_id)
+            expect(form.locator('[data-role="progress"]')).to_have_text("노드에서 가져온 학습 실행 · 모델 선택 VALID 19창")
             expect(form.get_by_role("button", name="곡선만 가져오기")).to_be_visible()
             assert len(deferred) == 1
             with page.expect_event("requestfinished", predicate=lambda req: unquote(req.url).endswith("/web_stage9/second/curve")):

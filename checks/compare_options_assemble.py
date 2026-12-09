@@ -13,7 +13,7 @@ from srcs.datasets.metadata import sha256_file, write_json
 from srcs.training.data import TrainingData
 from stage2_web.experiments import _OfflineSources
 from stage2_web.filter_data import local_datasets
-from stage2_web.valid_evaluation import _method, _save_arrays
+from stage2_web.valid_evaluation import _method, _save_arrays, _validation_ids
 
 
 def dataset_path(layout, config):
@@ -77,7 +77,7 @@ def assemble(args, run, layout=None):
     root, members, windows, source = evaluation_source(
         layout, source_folder, config=config, collection=args.collection, dataset=dataset)
     ds = TrainingData(root, config["dataset"]["profile"], member_roots=members or None, cache_mib=128)
-    ids = ds.ids("VALID")[:args.max_windows]
+    ids = _validation_ids(ds, args.max_windows)
     rows = {r["window_id"]: r for r in windows}
     identity = dict(window_ids=ids, epochs=[rows[i]["epoch_utc"] for i in ids],
                     dataset_ids=[rows[i]["dataset_id"] for i in ids])

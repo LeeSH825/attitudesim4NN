@@ -230,6 +230,8 @@ window.FilterExperiments = (() => {
     el("content").innerHTML = `<section class="card dc-card exp-section"><h2>평가 데이터</h2>
       <div class="exp-fields">${field("collection", "묶음 버전")}${field("split", "분할")}
         ${field("gyro", "Gyro 평가 프로파일")}${field("mag", "Mag 평가 프로파일")}
+        <label class="field" id="exp-noise-field" hidden><span>비교에 쓸 필터 잡음 σ</span><select id="exp-noise-mode">
+          <option value="">선택하세요</option><option value="common">공통값</option><option value="bundle">묶음 값</option></select></label>
         <label class="field"><span>기본 제공 가중치의 학습 창</span><select id="exp-weights">
           <option value="600s">600초 가중치</option><option value="3600s">3600초 가중치</option></select></label>
         <label class="field"><span>동시 평가 프로세스</span><select id="exp-workers" disabled></select></label>
@@ -249,6 +251,7 @@ window.FilterExperiments = (() => {
         <button type="button" class="button" disabled id="exp-start">실험 시작</button></div></section>`;
     el("collection").onchange = loadCollection;
     el("split").onchange = splitChanged;
+    el("noise-mode").onchange = loadMatrix;
     for (const key of ["gyro","mag","weights"]) el(key).onchange = loadMatrix;
     el("matrix").onchange = syncSelection;
     el("reference").onchange = invalidate;
@@ -322,6 +325,7 @@ window.FilterExperiments = (() => {
     const ticket = ++scopeRequest;
     const id = el("collection").value;
     snapshot = null;
+    el("noise-field").hidden = true;
     resetMatrix();
     for (const key of ["split","gyro","mag"]) el(key).replaceChildren();
     if (!id) { notice("비교에 사용할 평가 묶음을 선택하세요."); return; }
@@ -346,6 +350,8 @@ window.FilterExperiments = (() => {
   }
   function splitChanged() {
     const subset = members();
+    el("noise-field").hidden = !subset.some(m => m.gracefo);
+    el("noise-mode").value = "";
     for (const key of ["gyro","mag"]) {
       const profiles = [...new Set(subset.flatMap(m => m.sensor_profiles[key] || []))];
       const previous = el(key).value;
@@ -361,6 +367,10 @@ window.FilterExperiments = (() => {
   async function loadMatrix() {
     resetMatrix();
     const ticket = matrixRequest;
+    if (!el("noise-field").hidden && !el("noise-mode").value) {
+      notice("GRACE-FO 비교에는 필터 잡음의 공통값 또는 묶음 값을 선택하세요.");
+      return;
+    }
     if (!el("gyro").value || !el("mag").value) {
       notice("이 분할에는 비교에 필요한 Gyro·Mag 입력 프로파일이 없습니다.");
       return;
@@ -368,7 +378,7 @@ window.FilterExperiments = (() => {
     try {
       const params = new URLSearchParams({gyro_profile:el("gyro").value, mag_profile:el("mag").value,
         weights_set:el("weights").value, include_stage9:"true", include_rule_gate:"false"});
-      if (members().some(m => m.gracefo)) params.set("source_sigmas", "true");
+      if (!el("noise-field").hidden) params.set("sigma_mode", el("noise-mode").value);
       if (trainingGroup) params.set("group_id", trainingGroup.id);
       const data = await api(root + "/matrix?" + params);
       if (ticket !== matrixRequest) return;
@@ -398,7 +408,7 @@ window.FilterExperiments = (() => {
       el("presets").querySelector('[data-preset="stage9"]').disabled = !hasStage9;
       const noise = data.comparison_sigmas;
       const commonNoise = noise ? ` 공통 필터 잡음은 Gyro ${noise.gyro_rad_s} rad/s, Mag ${noise.mag_uT} µT입니다. 초기화 방식과 관계없이 모든 조건에 같은 잡음을 씁니다.`
-        : params.has("source_sigmas") ? " 학습 체크포인트는 각 입력 묶음의 프로파일에 기록된 필터 잡음을 씁니다." : "";
+        : params.get("sigma_mode") === "bundle" ? " 각 입력 묶음의 프로파일에 기록된 필터 잡음을 씁니다." : "";
       const gyro = el("gyro").value, mag = el("mag").value;
       const crossProfiles = [...new Set(Array.from(trained.values(), items => items[0].stage9.profile))].filter(p => p !== gyro || p !== mag);
       const transfer = crossProfiles.length ? ` ${crossProfiles.join(", ")}에서 학습한 가중치도 같은 평가 입력에 적용합니다.` : "";
@@ -533,6 +543,7 @@ window.FilterExperiments = (() => {
   }
   function payload() {
     return {collection_id: snapshot.id, split: el("split").value,
+      ...(el("noise-field").hidden ? {} : {sigma_mode:el("noise-mode").value}),
       name: el("name").value.trim() || `${snapshot.name} · ${el("split").value} 비교`,
       ...(el("workers").disabled ? {} : {workers:Number(el("workers").value)}),
       conditions: namedConditions(conditions()), reference_id: el("reference").value};

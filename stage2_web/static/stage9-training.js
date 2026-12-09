@@ -85,7 +85,7 @@ window.Stage9Training = (() => {
     reference_first:"이 자료에는 기준 자세(SCA1B) 첫 값이 없어 이 시작 방식을 쓸 수 없습니다.",
   };
   const gracefoHints = {
-    attitude_std_deg:"GRACE-FO 추천: 축별 0.065 / 0.027 / 0.010° (TRAIN 공칭 자세 오차의 축별 RMS)",
+    attitude_std_deg:{GF1:"0.0651 / 0.0268 / 0.0094", GF2:"0.0600 / 0.0240 / 0.0096"},
     bias_std_rad_s:"GRACE-FO 추천: 초기 바이어스 0, 표준편차 1e-4 °/s",
     qb_rad2_s3:"GRACE-FO 추천: Qb = 0",
     separation:"공칭 자세와 SCA1B 첫 값의 차이: 크기 중앙값 0.04°, 95 % 0.13–0.18°, 최대 0.27° (TRAIN·VAL)",
@@ -144,7 +144,7 @@ window.Stage9Training = (() => {
       ${initialFields.map(([key, label, unit, axes]) => `<div class="field-grid">${axes.map(axis =>
         `<label class="field"><span>${label} ${axis} (${unit})</span><input type="number" step="any" required
           ${key === "bias_rad_s" ? "" : 'min="0"'} data-initial-key="${key}"></label>`).join("")}</div>
-          ${gracefoHints[key] ? `<p class="hint" data-gracefo-hint hidden>${gracefoHints[key]}</p>` : ""}`).join("")}
+          ${gracefoHints[key] ? `<p class="hint" data-gracefo-hint="${key}" hidden>${key === "attitude_std_deg" ? "" : gracefoHints[key]}</p>` : ""}`).join("")}
       <p class="hint" data-bias-degrees></p><p class="hint" data-state-usage hidden>초기 공분산·바이어스·랜덤워크는 이 모델에는 쓰이지 않음. MEKF에서는 입력값을 사용합니다.</p>
       <p class="hint" data-reference-start hidden>기준 자세(SCA1B)의 첫 값을 시작 자세로 사용하는 참고 행입니다.</p>
       <p class="hint" data-initial-error role="status"></p>
@@ -164,6 +164,11 @@ window.Stage9Training = (() => {
     box.querySelector("[data-state-usage]").hidden = !unused;
     box.querySelector("[data-reference-start]").hidden = !modes.includes("reference_first");
     for (const hint of box.querySelectorAll("[data-gracefo-hint]")) hint.hidden = !(data.gracefo || data.gracefo_measured);
+    const attitudeHint = box.querySelector('[data-gracefo-hint="attitude_std_deg"]');
+    const satellites = new Set((data.gracefo?.members || [data.gracefo]).map(m => m?.satellite));
+    attitudeHint.textContent = [...satellites].filter(s => gracefoHints.attitude_std_deg[s]).map(s =>
+      `${s} 추천: 축별 ${gracefoHints.attitude_std_deg[s]}° (TRAIN 공칭 자세 오차의 축별 RMS)`).join(" · ");
+    attitudeHint.hidden = !attitudeHint.textContent;
     const values = initialStateValues(box);
     const degrees = n => Number.isFinite(n) ? (n * (180 / Math.PI)).toLocaleString("ko-KR", {maximumSignificantDigits:6}) : "—";
     box.querySelector("[data-bias-degrees]").textContent = `초기 바이어스 ${values.bias_rad_s.map(degrees).join(" / ")} °/s · 표준편차 ${degrees(values.bias_std_rad_s)} °/s`;
@@ -636,10 +641,13 @@ window.Stage9Training = (() => {
       role("valid-window").hidden = true;
       role("evaluation-actions").replaceChildren();
       if (!id) { role("progress").textContent = "저장된 학습 기록이 없습니다."; return; }
-      if (imported.some(run => run.id === id)) {
-        role("progress").textContent = "노드에서 가져온 학습 실행";
+      const importedRun = imported.find(run => run.id === id);
+      if (importedRun) {
+        const count = importedRun.selected_validation_windows;
+        role("progress").textContent = "노드에서 가져온 학습 실행" +
+          (Number.isInteger(count) ? ` · 모델 선택 VALID ${count}창` : "");
         await showCurve(id, seq);
-        if (imported.find(run => run.id === id)?.trusted_evaluation) await showValidWindow(id, seq);
+        if (importedRun.trusted_evaluation) await showValidWindow(id, seq);
         return;
       }
       try {
@@ -651,6 +659,8 @@ window.Stage9Training = (() => {
         if (p.round != null) parts.push(`이득 학습 ${p.round}/${job.request.rounds}라운드`);
         else if (p.pretrain_step != null) parts.push(`센서 사전학습 ${p.pretrain_step}/${job.request.pretrain_updates}회`);
         else if (job.status === "running" && !job.evaluation) parts.push("입력 준비·TRAIN 정규화");
+        if (job.gracefo && job.status === "done" && Number.isInteger(job.source?.validation_windows))
+          parts.push(`모델 선택 VALID ${job.source.validation_windows}창`);
         if (r.best_round != null) parts.push(`선택 라운드 ${r.best_round}`);
         if (r.selected_step != null) parts.push(`사전학습 선택 step ${r.selected_step}`);
         if (r.best_rms_deg != null || p.val_rms != null) parts.push(`VALID RMS ${(r.best_rms_deg ?? p.val_rms).toFixed(4)}°`);

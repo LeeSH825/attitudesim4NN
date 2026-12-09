@@ -58,6 +58,8 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
         result = {key: stats[key] for key in ("rounds", "best_round", "best_rms_deg")}
     config = json.loads((dest / "config.json").read_bytes())
     result.update(name=request["name"], selected_step=config["selected_step"], pretrain_updates=config["pretrain_updates"])
+    if getattr(ds, "requires_filter_scales", False) is True:
+        result.update(gracefo=True, selected_validation_windows=config["selected_validation_windows"])
     if "start" in request:
         result.update(start=config["start"], gyro_nn=config["gyro_nn"])
     for key in ("gyro_cnn_scale_deg_s", "attitude_scale_deg", "scale_usage", "gyro_dt_input", "gyro_nominal_hz", "initial_state", "initial_state_usage", "attitude_source"):

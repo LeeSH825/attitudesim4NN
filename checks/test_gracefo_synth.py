@@ -118,7 +118,8 @@ class GracefoSynthesis(unittest.TestCase):
                 sigmas = result["profile_sigmas"][name]
                 self.assertEqual(sigmas["gyro_rad_s"], np.deg2rad(sensor["gyro"]["noise_asd_deg_s_sqrt_hz"]) * 2)
                 self.assertEqual(sigmas["mag_uT"], sensor["mag"]["noise_rms_uT"])
-                self.assertEqual(sigmas["source"], "프로파일 백색 잡음(같은 구간 재생, 8 Hz)")
+                self.assertEqual(sigmas["gyro_source"], "프로파일 백색 잡음(같은 구간 재생, 8 Hz)")
+                self.assertEqual(sigmas["mag_source"], sigmas["gyro_source"])
 
     def test_remote_catalog_and_cache_read_full_profile_name(self):
         from checks.stage2_artifact_cases import test_context

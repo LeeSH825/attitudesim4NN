@@ -23,14 +23,13 @@ from stage2_web.stage9_sources import observation_count
 
 
 PROFILE = "GRACE-FO-GF1"
-TEST_FILTER_NOISE = {"gyro_rad_s": 0.0001, "mag_uT": 0.2, "source": "고정 자료 시험용"}
+TEST_FILTER_NOISE = {"gyro_rad_s": 0.0001, "mag_uT": 0.2, "gyro_source": "자이로 고정 자료 시험용", "mag_source": "자력계 고정 자료 시험용"}
 INITIAL = {"q0": np.array([1., 0., 0., 0.]), "b0": np.zeros(3), "P0": np.eye(6) * 1e-6}
 
 
-def fixed_extract(root):
-    folder = root / "GF1"
+def fixed_extract(root, *, width=70, satellite="GF1"):
+    folder = root / satellite
     folder.mkdir(parents=True)
-    width = 70
     for i, split in enumerate(("TRAIN", "VAL"), 1):
         end = np.arange(-511, 8 * width + 1, dtype=float) / 8
         mag_t = np.arange(width) + .598
@@ -45,16 +44,36 @@ def fixed_extract(root):
                  mag_torquer_current_mA=np.arange(6 * width, dtype=float).reshape(width, 6),
                  q_true_wxyz=np.tile(nominal, (width + 1, 1)), gyro_true_rad_s=gyro, mag_true_B_uT=field)
         utc = datetime(2019, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=i * width)
-        record = dict(id=i, satellite="GF1", split=split, t0_gps=i * width,
+        record = dict(id=i, satellite=satellite, split=split, t0_gps=i * width,
                       start_s=i * width, end_s=(i + 1) * width, t0_utc=utc.isoformat(),
-                      window_name=f"BOTH-{split}-01", satellite_window_name=f"C-{split}-BOTH-01",
+                      window_name=f"BOTH-{split}-01", satellite_window_name=f"{'C' if satellite == 'GF1' else 'D'}-{split}-BOTH-01",
                       npz_sha256=sha256_file(path), window_list_sha256="a" * 64, script_sha256={"fixture": "b" * 64},
                       packages={}, rules={},
                       field_model={"name": "시험용 자기장", "core_nmax": 20, "static_nmax": 110,
                                    "input_sha256": {"fixture": "c" * 64}})
         write_json(path.with_suffix(".json"), record)
     report = {key: record[key] for key in ("window_list_sha256", "field_model", "script_sha256", "packages", "rules")}
-    write_json(root / "extraction.json", dict(report, rejected=[], windows={"GF1": {"TRAIN": 1, "VAL": 1}}))
+    write_json(root / "extraction.json", dict(report, rejected=[], windows={satellite: {"TRAIN": 1, "VAL": 1}}))
+
+
+def reviewed_fixture(root, satellite, width=70):
+    pairs = []
+    for i, split in enumerate(("TRAIN", "VAL"), 1):
+        start = i * width
+        utc = (datetime(2019, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=start)).isoformat()
+        times = dict(split=split, t0_gps=start, t1_gps=start + width)
+        pair = dict(times, window_id=f"BOTH-{split}-01")
+        for key in ("C", "D"):
+            pair[key] = dict(times, window_id=f"{key}-{split}-BOTH-01", t0_utc=utc)
+        pairs.append(pair)
+    path = root / "검토_창.json"
+    # 원본 목록의 순서와 관계없이 추출기는 GPS 시작 시각 순으로 번호를 부여한다.
+    write_json(path, list(reversed(pairs)))
+    digest = sha256_file(path)
+    for record_path in [root / "extraction.json", *(root / satellite).glob("*.json")]:
+        record = json.loads(record_path.read_bytes())
+        write_json(record_path, dict(record, window_list_sha256=digest))
+    return path
 
 
 class GracefoImport(unittest.TestCase):
@@ -250,10 +269,57 @@ class GracefoImport(unittest.TestCase):
                   self.assertRaisesRegex(PermissionError, "TEST")):
                 read(None, experiment, "측정", 3)
 
+    def test_reviewed_window_list_cli_matches_each_satellite(self):
+        for satellite in ("GF1", "GF2"):
+            with self.subTest(satellite=satellite):
+                root = self.root / satellite / "고정_목록_시험"
+                fixed_extract(root, width=80, satellite=satellite)
+                path = reviewed_fixture(root, satellite, width=80)
+                dest = root / "묶음"
+                args = ["gracefo_import", str(root), str(dest), "--satellite", satellite,
+                        "--window-list", str(path)]
+                with patch("sys.argv", args):
+                    importer.main()
+                manifest = json.loads((dest / "manifest.json").read_bytes())
+                self.assertEqual(manifest["window_list_sha256"], sha256_file(path))
+                self.assertEqual(manifest["window_s"], 80)
+                self.assertEqual([row["id"] for row in manifest["records"]], [1, 2])
+                self.assertEqual(json.loads((dest / "split_lock.json").read_bytes())["valid"], [2])
+
+    def test_reviewed_list_digest_and_each_extracted_window_must_match(self):
+        path = reviewed_fixture(self.root, "GF1")
+        dest = self.root / "발행_금지"
+        original = path.read_bytes()
+        with patch.object(importer, "_save_window", side_effect=AssertionError("배열 접근")):
+            path.write_bytes(original + b" ")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                importer.import_gracefo(self.root, dest, "GF1", window_list=path)
+            path.write_bytes(original)
+            report_path = self.root / "extraction.json"
+            report = json.loads(report_path.read_bytes())
+            write_json(report_path, dict(report, window_list_sha256="e" * 64))
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                importer.import_gracefo(self.root, dest, "GF1", window_list=path)
+            write_json(report_path, report)
+            rec = self.root / "GF1/0002.json"
+            doc = json.loads(rec.read_bytes())
+            for changes in (dict(split="TRAIN"), dict(window_name="다른 공통 창"),
+                            dict(satellite_window_name="다른 위성 창"), dict(t0_utc="2019-02-01T00:00:00Z"),
+                            dict(t0_gps=141, start_s=141, end_s=211), dict(end_s=211)):
+                with self.subTest(changes=changes):
+                    write_json(rec, dict(doc, **changes))
+                    with self.assertRaises(ValueError):
+                        importer.import_gracefo(self.root, dest, "GF1", window_list=path)
+            rec.unlink()
+            with self.assertRaisesRegex(ValueError, "개수"):
+                importer.import_gracefo(self.root, dest, "GF1", window_list=path)
+            write_json(rec.with_name("0003.json"), dict(doc, id=3))
+            with self.assertRaisesRegex(ValueError, "번호"):
+                importer.import_gracefo(self.root, dest, "GF1", window_list=path)
+            self.assertFalse(dest.exists())
+
     def test_damaged_or_incomplete_input_is_not_published(self):
         dest = self.root / "미완성"
-        with self.assertRaisesRegex(ValueError, "237"):
-            importer.import_gracefo(self.root, dest, "GF1")
         doc, path, digest = self.entries[-1]
         self.entries[-1] = (dict(doc, npz_sha256="f" * 64), path, digest)
         with self.assertRaisesRegex(ValueError, "SHA-256"):

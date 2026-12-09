@@ -102,6 +102,38 @@ class TrainingCurves(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.api("../" + self.key)
 
+    def test_imported_model_selection_count_from_gracefo_worker(self):
+        from stage2_web.stage9_worker import _train
+
+        model_id = imports.local_run_id("7" * 64)
+        directory = self.layout.runs / model_id
+        directory.mkdir(parents=True)
+        request = dict(mode="sensor", profile="시험", cache_mib=0, name="원격 실행",
+                       threads=1, batch=1, pretrain_updates=1)
+        worker = dict(request=request, source={"kind": "collection"}, member_roots={}, dataset="",
+                      output=str(directory))
+        (self.root / "worker.json").write_text(json.dumps(worker), encoding="utf-8")
+        config = dict(selected_validation_windows=19, selected_step=1, pretrain_updates=1)
+        (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        for gracefo in (False, True):
+            with self.subTest(gracefo=gracefo):
+                data = SimpleNamespace(requires_filter_scales=gracefo)
+                _train(self.root, Mock(return_value=data), Mock(), None, Mock(return_value={}))
+                result = json.loads((directory / "web_result.json").read_bytes())
+                model = SimpleNamespace(label=request["name"], training_source=None, validation_window_count=19)
+                expected = dict(id=model_id, name=request["name"], asset_id=None)
+                if gracefo:
+                    self.assertIs(result["gracefo"], True)
+                    self.assertEqual(result["selected_validation_windows"], config["selected_validation_windows"])
+                    expected["selected_validation_windows"] = config["selected_validation_windows"]
+                else:
+                    self.assertNotIn("gracefo", result)
+                    self.assertNotIn("selected_validation_windows", result)
+                with patch("stage2_web.stage9_checkpoints.inspect_checkpoint", return_value=model):
+                    self.assertEqual(imported_curve_runs(self.store), [expected])
+                    model.validation_window_count = None
+                    self.assertNotIn("selected_validation_windows", imported_curve_runs(self.store)[0])
+
     def test_import_repair_and_hash_verification(self):
         model = "3" * 64
         local = imports.local_run_id(model)
@@ -136,7 +168,7 @@ class TrainingCurves(unittest.TestCase):
         self.assertTrue(data["curve_available"])
         self.assertEqual(data["source"], "imported")
         self.assertEqual(data["training"][0]["phases"], [dict(objective=2)])
-        with patch("stage2_web.stage9_checkpoints.inspect_checkpoint", return_value=SimpleNamespace(label="원격 실행")):
+        with patch("stage2_web.stage9_checkpoints.inspect_checkpoint", return_value=SimpleNamespace(label="원격 실행", training_source=None)):
             self.assertEqual(imported_curve_runs(self.store), [dict(id=local, name="원격 실행", asset_id=model)])
         path.unlink()
         self.assertFalse(self.api(local)["curve_available"])

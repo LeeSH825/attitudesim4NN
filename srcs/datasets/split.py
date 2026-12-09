@@ -20,6 +20,17 @@ else:
 DEFAULT_RECEIPTS_PATH = RECEIPTS_PATH
 
 
+def collection_validation_indices(members):
+    """원래 순서를 유지하며 v2의 VALID 전부와 기존 자료의 균등 선택 창을 합친다."""
+    full, limited = [], []
+    offset = 0
+    for use_all, count in members:
+        (full if use_all else limited).extend(range(offset, offset + count))
+        offset += count
+    picks = np.linspace(0, len(limited) - 1, min(len(limited), VALIDATION_SELECTION_LIMIT), dtype=int)
+    return sorted(full + [limited[i] for i in picks])
+
+
 def as_utc(value):
     """시간대가 명시된 ISO 시각 또는 datetime을 UTC로 통일한다."""
     try:

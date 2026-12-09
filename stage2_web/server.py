@@ -157,6 +157,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(400, "UTF-8 JSON 형식으로 설정을 입력하세요.") from None
         if not isinstance(document, dict):
             raise ClientError(400, "설정은 JSON 객체여야 합니다.")
+        if "confirm_test" in document and urlsplit(self.path).path != "/api/stage9/test-evaluations":
+            raise ClientError(400, "TEST 개봉 확인은 TEST 평가에서만 보낼 수 있습니다.")
         return document
 
     def _submit(self):
@@ -608,6 +610,18 @@ class Handler(BaseHTTPRequestHandler):
     def _stage9_request(self, path, query):
         manager = self.store.training
         read = self.command in ("GET", "HEAD")
+        if read and path.startswith("/api/stage9/test-evaluations/"):
+            from .heldout_evaluation import saved_result
+            return self._json(200, saved_result(self.store, path.removeprefix("/api/stage9/test-evaluations/")))
+        if path == "/api/stage9/test-evaluations":
+            from .heldout_evaluation import evaluate, preview
+            if read:
+                params = parse_qs(query, keep_blank_values=True, max_num_fields=1)
+                if set(params) != {"dataset_id"} or len(params["dataset_id"]) != 1:
+                    raise ValueError("TEST 평가에 쓸 묶음을 선택하세요.")
+                return self._json(200, preview(manager, params["dataset_id"][0]))
+            if self.command == "POST":
+                return self._json(200, evaluate(manager, self._json_object()))
         if read and path.startswith("/api/stage9/runs/") and path.endswith("/evaluation-window"):
             from .model_evaluation import evaluation_window
             identifier = path[len("/api/stage9/runs/"):-len("/evaluation-window")]
@@ -757,6 +771,9 @@ class Handler(BaseHTTPRequestHandler):
                                            window_id=params.get("window"), split=split)
                 if detail:
                     result = dataset_details(info, manifest, root)
+                    if "gracefo" in result:
+                        from .heldout_evaluation import opened_history
+                        result["gracefo"]["test_openings"] = opened_history(self.store, root)
                     if collection is not None:
                         result["windows"] = [
                             {**window, "split": split, "label":

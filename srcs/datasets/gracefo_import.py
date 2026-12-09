@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -31,13 +32,33 @@ GYRO_NOMINAL_HZ = 8
 GYRO_HISTORY_S = 64
 
 
+class _TestPreparationError(ValueError):
+    """TEST 준비 작업이 공개할 수 있는 창 번호·항목 이름만 보관한다."""
+
+
+@contextmanager
+def preparation_item(row, label):
+    if row["split"] != "TEST":
+        yield
+        return
+    try:
+        yield
+    except _TestPreparationError:
+        raise
+    except Exception:
+        pass
+    else:
+        return
+    raise _TestPreparationError(f"TEST 창 {row['id']}의 {label} 항목을 확인하세요.") from None
+
+
 def _sigmas(noise):
     if noise is None:
         return {"gyro_rad_s": None, "mag_uT": None, "status": "미정"}
-    if (not isinstance(noise, dict) or set(noise) != {"gyro_rad_s", "mag_uT", "source"}
+    if (not isinstance(noise, dict) or set(noise) != {"gyro_rad_s", "mag_uT", "gyro_source", "mag_source"}
             or any(type(noise[key]) not in (int, float) for key in ("gyro_rad_s", "mag_uT"))
-            or not isinstance(noise["source"], str) or not noise["source"].strip()):
-        raise ValueError("필터 잡음 파일에는 자이로·자력계 표본 표준편차 두 수와 출처 문구가 필요합니다.")
+            or any(not isinstance(noise[key], str) or not noise[key].strip() for key in ("gyro_source", "mag_source"))):
+        raise ValueError("필터 잡음 파일에는 자이로와 자력계 각각의 표본 표준편차와 출처 문구가 필요합니다.")
     sensor_variances(noise)
     return noise.copy()
 
@@ -46,11 +67,12 @@ def _source_records(source, satellite):
     if satellite not in ("GF1", "GF2"):
         raise ValueError("위성은 GF1 또는 GF2를 지정하세요.")
     entries = []
-    for path in sorted((Path(source) / satellite).glob("[0-9][0-9][0-9][0-9].json")):
+    records = (p for p in (Path(source) / satellite).glob("*.json") if re.fullmatch(r"[0-9]{4,}", p.stem))
+    for path in sorted(records, key=lambda p: int(p.stem)):
         payload = path.read_bytes()
         doc = json.loads(payload)
         if (doc.get("satellite") != satellite or type(doc.get("id")) is not int
-                or doc["id"] < 1 or doc["id"] != int(path.stem)
+                or doc["id"] < 1 or path.stem != f"{doc['id']:04d}"
                 or doc.get("split") not in SPLIT_KEYS or any(key not in doc for key in ROW_KEYS)
                 or type(doc.get("start_s")) not in (int, float) or type(doc.get("end_s")) not in (int, float)
                 or not np.isfinite(doc["end_s"] - doc["start_s"])
@@ -119,10 +141,12 @@ def _write_bundle(entries, destination, satellite, noise):
     first = entries[0][0]
     extraction = (entries[0][1].parent.parent / "extraction.json").read_bytes()
     report = json.loads(extraction)
+    if any(doc["window_list_sha256"] != report.get("window_list_sha256") for doc, _, _ in entries):
+        raise ValueError("검토한 창 목록의 SHA-256이 창별 기록과 전체 추출 기록에서 다릅니다.")
     if (any(row["satellite"] == satellite for row in report["rejected"])
             or report["windows"].get(satellite) != Counter(doc["split"] for doc, _, _ in entries)
             or any(doc[key] != report[key] for doc, _, _ in entries
-                   for key in ("window_list_sha256", "field_model", "script_sha256", "packages", "rules"))):
+                   for key in ("field_model", "script_sha256", "packages", "rules"))):
         raise ValueError("위성별 창 기록과 전체 추출 기록이 일치하고 거절된 창이 없어야 합니다.")
     dest = Path(destination).absolute()
     if dest.exists() or dest.is_symlink():
@@ -150,7 +174,7 @@ def _write_bundle(entries, destination, satellite, noise):
                         counts={key: len(lock[key]) for key in ("train", "valid", "test", "guard")})
         write_json(root / "protocol.json", protocol)
         manifest = dict(schema="bee-profile-data-v2", status="READY", data_kind="실측", satellite=satellite,
-                        name=f"GRACE-FO 실측 {satellite} (2019-01, {width:,g} s)", window_s=width,
+                        name=f"GRACE-FO 실측 {satellite} ({first['t0_utc'][:7]}, {width:,g} s)", window_s=width,
                         duration_s=duration, gyro_nominal_hz=GYRO_NOMINAL_HZ, gyro_history_s=GYRO_HISTORY_S,
                         gyro_arrival="L1B available(자이로 4개 시각 중 마지막)", mag_time_shift="시각 이동 없음",
                         mag_torquer_current_mA=dict(channels=["1A", "2A", "3A", "1B", "2B", "3B"],
@@ -170,14 +194,35 @@ def _write_bundle(entries, destination, satellite, noise):
     return manifest
 
 
-def import_gracefo(source, destination, satellite, *, filter_noise=None):
-    """검토한 2019년 1월 창 목록 전체를 가져온다. 빠진 창이 있으면 발행하지 않는다."""
+def _check_reviewed_windows(entries, window_list, satellite):
+    payload = Path(window_list).read_bytes()
+    if sha256(payload).hexdigest() != entries[0][0]["window_list_sha256"]:
+        raise ValueError("검토한 창 목록 파일의 SHA-256이 추출 기록과 다릅니다.")
+    try:
+        pairs = json.loads(payload)
+        if not isinstance(pairs, list) or not all(isinstance(pair, dict) for pair in pairs):
+            raise ValueError("검토한 창 목록에는 공통 창의 배열이 필요합니다.")
+        ordered = sorted(pairs, key=lambda pair: pair["t0_gps"])
+        if len(ordered) != len(entries):
+            raise ValueError("검토한 창 목록과 추출 기록의 창 개수가 다릅니다.")
+        satellite_key = "C" if satellite == "GF1" else "D"
+        for number, (pair, (doc, _, _)) in enumerate(zip(ordered, entries), 1):
+            member = pair[satellite_key]
+            if any(member[key] != pair[key] for key in ("split", "t0_gps", "t1_gps")):
+                raise ValueError(f"검토한 목록에서 {number}번 공통 창과 위성 창의 분할 또는 GPS 시각이 다릅니다.")
+            expected = dict(id=number, split=pair["split"], window_name=pair["window_id"],
+                            satellite_window_name=member["window_id"], t0_utc=member["t0_utc"],
+                            t0_gps=pair["t0_gps"], start_s=pair["t0_gps"], end_s=pair["t1_gps"])
+            if any(doc[key] != value for key, value in expected.items()):
+                raise ValueError(f"추출 기록과 검토한 창 목록의 {number}번 창 번호·분할·이름 또는 시각이 다릅니다.")
+    except (KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("검토한 창 목록의 JSON 형식과 위성별 분할·이름·시각 항목을 확인하세요.") from None
+
+
+def import_gracefo(source, destination, satellite, *, window_list, filter_noise=None):
+    """추출에 사용한 검토 목록과 같은 창을 빠짐없이 확인한 뒤 한 위성의 묶음을 발행한다."""
     entries = _source_records(source, satellite)
-    docs = [entry[0] for entry in entries]
-    if ([doc["id"] for doc in docs] != list(range(1, 238))
-            or Counter(doc["split"] for doc in docs) != {"TRAIN": 127, "VAL": 47, "TEST": 63}
-            or docs[0]["end_s"] - docs[0]["start_s"] != 5400):
-        raise ValueError("5,400초 창 237개의 번호와 분할(TRAIN 127, VAL 47, TEST 63)을 확인하세요.")
+    _check_reviewed_windows(entries, window_list, satellite)
     return _write_bundle(entries, destination, satellite, filter_noise)
 
 
@@ -186,11 +231,12 @@ def main():
     parser.add_argument("source", type=Path, help="위성별 추출 폴더의 상위 경로")
     parser.add_argument("destination", type=Path, help="완성된 묶음을 쓸 새 경로")
     parser.add_argument("--satellite", required=True, choices=("GF1", "GF2"), help="묶음에 넣을 위성")
+    parser.add_argument("--window-list", type=Path, required=True, help="추출에 사용한 검토 완료 공통 창 목록 JSON")
     parser.add_argument("--filter-noise", type=Path, help="공칭 표본 표준편차와 출처를 담은 JSON 파일")
     args = parser.parse_args()
     try:
         noise = json.loads(args.filter_noise.read_bytes()) if args.filter_noise else None
-        import_gracefo(args.source, args.destination, args.satellite, filter_noise=noise)
+        import_gracefo(args.source, args.destination, args.satellite, window_list=args.window_list, filter_noise=noise)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"가져오기를 마치지 못했습니다. {exc}\n")
 

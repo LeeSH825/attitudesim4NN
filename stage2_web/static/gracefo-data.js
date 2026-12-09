@@ -10,8 +10,10 @@ window.GracefoData = (() => {
     ];
     for (const [profile, noise] of Object.entries(info.profile_sigmas || {})) {
       rows.push(["센서 프로파일", profile], ["필터 잡음 σ", noise.gyro_rad_s == null || noise.mag_uT == null
-        ? "미정" : `자이로 ${noise.gyro_rad_s} rad/s · 자력계 ${noise.mag_uT} µT`], ["잡음 출처", noise.source]);
+        ? "미정" : `자이로 ${noise.gyro_rad_s} rad/s · 자력계 ${noise.mag_uT} µT`], ["자이로 σ 출처", noise.gyro_source], ["자력계 σ 출처", noise.mag_source]);
     }
+    for (const record of info.test_openings || []) rows.push(["TEST 개봉 기록",
+      `이 묶음의 TEST는 이미 열렸습니다 (${record.opened_at}, ${record.run_id})`]);
     if (info.data_kind === "합성") rows.push(["원본 실측 묶음 SHA-256", info.source_manifest_sha256],
       ["시드", info.seed], ["실현", info.realization], ["온도·태양전지·히터 항", info.temperature_terms_status]);
     return '<dl class="fw-settings-list">' + rows.filter(([,v]) => v != null).map(([k,v]) =>
@@ -27,7 +29,7 @@ window.GracefoData = (() => {
     const inputs = ["보정 후(오프셋 + 3×3 + 토커 6개)", "오프셋만 보정", "보정 안 함"];
     return `<table><caption>${satellite} 자력계 R 참고 · TRAIN 축별 RMS (µT, x / y / z)</caption>
       <thead><tr><th>입력</th><th>축별 RMS</th></tr></thead><tbody>` + inputs.map((name,i) =>
-      `<tr><th scope="row">${name}</th><td>${noiseRms[satellite][i]}</td></tr>`).join("") + "</tbody></table><p>실측 묶음 σ 출처 · TRAIN 역산, 조정 세션 추천 → 사용자 승인 2026-12-09</p>";
+      `<tr><th scope="row">${name}</th><td>${noiseRms[satellite][i]}</td></tr>`).join("") + "</tbody></table>";
   }
   return {markup, noiseHint};
 })();
