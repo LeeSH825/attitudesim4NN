@@ -34,9 +34,10 @@ GYRO_HISTORY_S = 64
 def _sigmas(noise):
     if noise is None:
         return {"gyro_rad_s": None, "mag_uT": None, "status": "미정"}
-    if (not isinstance(noise, dict) or set(noise) != {"gyro_rad_s", "mag_uT"}
-            or any(type(value) not in (int, float) for value in noise.values())):
-        raise ValueError("필터 잡음 파일에 자이로와 자력계의 표본 표준편차 두 수가 필요합니다.")
+    if (not isinstance(noise, dict) or set(noise) != {"gyro_rad_s", "mag_uT", "source"}
+            or any(type(noise[key]) not in (int, float) for key in ("gyro_rad_s", "mag_uT"))
+            or not isinstance(noise["source"], str) or not noise["source"].strip()):
+        raise ValueError("필터 잡음 파일에는 자이로·자력계 표본 표준편차 두 수와 출처 문구가 필요합니다.")
     sensor_variances(noise)
     return noise.copy()
 
@@ -70,16 +71,8 @@ def _source_records(source, satellite):
     return entries
 
 
-def _save_window(root, entry, profile, width, epoch_gps):
-    doc, path, digest = entry
-    payload = path.read_bytes()
-    if sha256(payload).hexdigest() != doc["npz_sha256"]:
-        raise ValueError(f"추출 창 {doc['id']}의 배열 SHA-256이 기록과 다릅니다.")
-    with np.load(BytesIO(payload), allow_pickle=False) as archive:
-        keys = PROFILE_KEYS + TRUTH_KEYS + FIELD_KEYS
-        if not set(keys).issubset(archive.files):
-            raise ValueError(f"추출 창 {doc['id']}에 필요한 배열이 없습니다.")
-        arrays = {key: archive[key] for key in keys}
+def check_window_arrays(arrays, width, window_id):
+    """실측에서 물려받는 시각·기준 배열과 저장할 센서 관측의 v2 형식을 검사한다."""
     ng = len(arrays["gyro_t_s"])
     nm = len(arrays["mag_t_s"])
     if nm != width:
@@ -92,8 +85,22 @@ def _save_window(root, entry, profile, width, epoch_gps):
     for key, shape in shapes.items():
         array = arrays[key]
         if array.dtype != np.float64 or array.shape != shape or not np.isfinite(array).all():
-            raise ValueError(f"추출 창 {doc['id']}의 {key} 배열 형식을 확인하세요.")
+            raise ValueError(f"창 {window_id}의 {key} 배열 형식을 확인하세요.")
     window_timing(arrays, GYRO_NOMINAL_HZ, width)
+    return ng
+
+
+def _save_window(root, entry, profile, width, epoch_gps):
+    doc, path, digest = entry
+    payload = path.read_bytes()
+    if sha256(payload).hexdigest() != doc["npz_sha256"]:
+        raise ValueError(f"추출 창 {doc['id']}의 배열 SHA-256이 기록과 다릅니다.")
+    with np.load(BytesIO(payload), allow_pickle=False) as archive:
+        keys = PROFILE_KEYS + TRUTH_KEYS + FIELD_KEYS
+        if not set(keys).issubset(archive.files):
+            raise ValueError(f"추출 창 {doc['id']}에 필요한 배열이 없습니다.")
+        arrays = {key: archive[key] for key in keys}
+    ng = check_window_arrays(arrays, width, doc["id"])
     folder = root / "windows" / f"{doc['id']:04d}"
     folder.mkdir()
     np.savez_compressed(folder / f"{profile}.npz", **{key: arrays[key] for key in PROFILE_KEYS})
@@ -179,7 +186,7 @@ def main():
     parser.add_argument("source", type=Path, help="위성별 추출 폴더의 상위 경로")
     parser.add_argument("destination", type=Path, help="완성된 묶음을 쓸 새 경로")
     parser.add_argument("--satellite", required=True, choices=("GF1", "GF2"), help="묶음에 넣을 위성")
-    parser.add_argument("--filter-noise", type=Path, help="공칭 표본 표준편차를 담은 JSON 파일")
+    parser.add_argument("--filter-noise", type=Path, help="공칭 표본 표준편차와 출처를 담은 JSON 파일")
     args = parser.parse_args()
     try:
         noise = json.loads(args.filter_noise.read_bytes()) if args.filter_noise else None

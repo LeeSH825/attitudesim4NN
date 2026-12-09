@@ -2,7 +2,7 @@
 
 from .common import make_rng, truth_arrays
 from .profiles import profile_enabled, profile_sigmas
-from .response import apply_clean, temperature_at
+from .response import apply_clean, require_no_torquer_current, temperature_at
 
 if "." in __package__:
     from ..configs import stage3
@@ -29,6 +29,8 @@ def _measurement_sigmas(profile, noise_scale):
     """구형 모델의 생략 가능한 enabled를 해석하고 활성 센서의 측정 잡음만 구한다."""
     if not profile_enabled(profile, require_flag=False):
         raise ValueError("측정값을 만들려면 해당 프로파일의 enabled를 true로 지정해야 합니다.")
+    if "mag" in profile:
+        require_no_torquer_current(profile["mag"])
     return profile_sigmas(profile, noise_scale)
 
 

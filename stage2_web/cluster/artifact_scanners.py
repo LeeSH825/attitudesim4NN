@@ -336,7 +336,7 @@ def _collection(ctx, key):
     from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
-    from ..stage9_sources import _profiles, gate_class_summary, observation_count
+    from ..stage9_sources import _profiles, common_profile_sigmas, gate_class_summary, observation_count
     from ..filter_data import recorded_start_metadata
 
     _observe(layout_for(ctx.store).collections / key / "manifest.json")
@@ -393,8 +393,7 @@ def _collection(ctx, key):
                 ids = (ref["id"] for i, ref in enumerate(member["windows"], first)
                        if member["split"] == "TRAIN" or i in selected)
                 gate_windows[member["split"]].extend((dataset_root, rows[i]) for i in ids if i in rows)
-                profiles = current_profiles if profiles is None else {
-                    k: v for k, v in profiles.items() if current_profiles.get(k) == v}
+                profiles = common_profile_sigmas(profiles, current_profiles)
             except (FileNotFoundError, ValueError, KeyError, OSError):
                 profiles = {}
     item["members"] = details

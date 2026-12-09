@@ -31,6 +31,24 @@ def _profiles(manifest, *, describe=False):
             if name in channels.get("gyro", ()) and name in channels.get("mag", ())}
 
 
+def common_profile_sigmas(previous, incoming):
+    """공통 잡음 설정을 찾는다. 출처가 모두 같으면 출처 문구도 함께 보존한다."""
+    if previous is None:
+        return incoming
+    common = {}
+    for name, sigmas in previous.items():
+        if name not in incoming:
+            continue
+        other = incoming[name]
+        if sigmas == other:
+            common[name] = sigmas
+        else:
+            settings = {k: v for k, v in sigmas.items() if k != "source"}
+            if settings == {k: v for k, v in other.items() if k != "source"}:
+                common[name] = settings
+    return common
+
+
 def observation_count(root, manifest, ids, *, member_split=None):
     """선택한 창의 기준장 시각으로 학습·검증 일정에 쓸 자력계 표본 수를 구한다."""
     if "gyro_nominal_hz" not in manifest:
@@ -176,8 +194,7 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                                                     member_split=member["split"]))
                 if len(sample_counts) > 1:
                     raise ValueError("한 묶음의 TRAIN과 VALID에는 같은 자력계 표본 수가 필요합니다.")
-                profiles = current if profiles is None else {
-                    name: sigmas for name, sigmas in profiles.items() if current.get(name) == sigmas}
+                profiles = common_profile_sigmas(profiles, current)
                 if gate_windows is not None:
                     rows = {row["id"]: row for row in manifest["records"]}
                     split_windows = gate_windows[0 if member["split"] == "TRAIN" else 1]

@@ -8,6 +8,7 @@ from srcs.training.options import (FIELDS, MAG_GATE_FIELDS, RECORDED_STARTS, WEB
 from ..mag_gate_options import web_mag_gate
 
 from . import grants
+from .artifacts import is_gracefo_profile
 from .errors import ClusterError
 
 BUDGET = ("batch", "threads", "cache_mib", "pretrain_updates", "passes", "rounds", "warmup", "validate_every")
@@ -49,7 +50,7 @@ def validate(kind, inputs, params):
         _require(mode in ("raw", "sensor", "frozen", "joint"))
         keys = ("mode", "profile", "features", "batch", "threads", "cache_mib", "pretrain_updates")
         _fields(cfg, keys if mode == "sensor" else (*keys, *SCHEDULE), (*FIELDS, *MAG_GATE_FIELDS, "evaluate_valid"))
-        _require(_identifier(cfg["profile"]) and type(cfg["features"]) is bool
+        _require((_identifier(cfg["profile"]) or is_gracefo_profile(cfg["profile"])) and type(cfg["features"]) is bool
                  and (not cfg["features"] or mode in ("joint", "frozen")))
         _require(("pretrained" in inputs) == ("pretrained" in params))
         if "pretrained" in inputs:
@@ -58,7 +59,7 @@ def validate(kind, inputs, params):
     else:
         methods = params["methods"]
         _require(isinstance(methods, list) and methods and methods == [m for m in METHODS if m in methods])
-        _require(_identifier(params["profile"]))
+        _require(_identifier(params["profile"]) or is_gracefo_profile(params["profile"]))
         required = {"batch", "threads", "cache_mib"}
         if any(m != "c3" for m in methods):
             required.add("pretrain_updates")

@@ -38,9 +38,18 @@ def validate_path(path):
     if not isinstance(path, str) or len(path) > 512:
         raise UnsupportedPath("unsupported_path")
     parts = path.split("/")
+    if len(parts) == 3 and parts[0] == "windows" and re.fullmatch("[0-9]{4}", parts[1]) and parts[2].endswith(".npz"):
+        if not parts[2].isascii() and is_gracefo_profile(parts[2][:-4]):
+            return path
     if len(parts) > 16 or any(not _COMPONENT.fullmatch(p) or p.endswith(".") or _DEVICE.fullmatch(p) for p in parts):
         raise UnsupportedPath("unsupported_path")
     return path
+
+
+def is_gracefo_profile(name):
+    from srcs.sensors.profiles import GRACEFO_SATELLITES
+
+    return isinstance(name, str) and name in GRACEFO_SATELLITES
 
 
 def validate_model_id(identifier):

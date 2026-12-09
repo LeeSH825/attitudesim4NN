@@ -21,11 +21,17 @@ else:
 
 
 SENSOR_MODEL_SCHEMA = "bee1012-sensor-model-v1"
+GRACEFO_SENSOR_MODEL_PATH = SENSOR_MODEL_PATH.with_name("sensor_model_gracefo.jsonc")
+GRACEFO_SATELLITES = {
+    "GRACE-FO 1 (Astrix 120 · TFM100SH)": "GF1",
+    "GRACE-FO 2 (Astrix 120 · TFM100SH)": "GF2",
+}
 
 # 키 이름에 기준 자기장의 단위를 포함해 기존 50 µT 계수를 다른 크기로 오해하지 않도록 한다.
 _MAG_A2_KEY = f"nonlinear_a2_uT_at_{NONLINEAR_REFERENCE_UT:g}uT"
 _MAG_A3_KEY = f"nonlinear_a3_uT_at_{NONLINEAR_REFERENCE_UT:g}uT"
 _CROSS_KEYS = {"cross_percent", "cross_deg"}
+_MAG_MATRICES = {"matrix_A": (3, 3), "torquer_C_uT_per_mA": (3, 6)}
 _VECTOR_KEYS = {
     "gyro": {"b0_deg_s", "scale_percent", "kb_deg_s_per_C", "ks_percent_per_C",
              "slow_bias_sd_deg_s"},
@@ -90,6 +96,8 @@ def _validate_sensor(sensor, kind, path, *, allow_null):
     _object(sensor, path)
     required = _VECTOR_KEYS[kind] | _SCALAR_KEYS[kind]
     unknown = sensor.keys() - required - _CROSS_KEYS - {"use_temperature"}
+    if kind == "mag":
+        unknown -= _MAG_MATRICES.keys()
     if unknown:
         raise ValueError(f"{path}에 정의되지 않은 항목이 있습니다: {', '.join(sorted(unknown))}")
     missing = required - sensor.keys()
@@ -100,6 +108,14 @@ def _validate_sensor(sensor, kind, path, *, allow_null):
 
     for key, value in sensor.items():
         field = f"{path}.{key}"
+        if key in _MAG_MATRICES:
+            rows, cols = _MAG_MATRICES[key]
+            elements = np.asarray(value, dtype=object)
+            if elements.shape != (rows, cols):
+                raise ValueError(f"{field}에는 {rows}행 {cols}열의 계수 행렬을 지정하세요.")
+            for element in elements.flat:
+                _number(element, field)
+            continue
         if key == "use_temperature":
             if not isinstance(value, bool):
                 raise ValueError(f"{field}에는 true 또는 false를 지정해야 합니다.")
@@ -122,6 +138,10 @@ def _validate_sensor(sensor, kind, path, *, allow_null):
             raise ValueError(f"{field}은 0에서 1 사이여야 합니다.")
         if key.startswith(("noise_", "slow_bias_sd_")) and np.any(np.asarray(value) < 0):
             raise ValueError(f"{field}은 0 이상이어야 합니다.")
+    if "matrix_A" in sensor:
+        for key in {"scale_percent", *_CROSS_KEYS} & sensor.keys():
+            if sensor[key] is None or np.any(sensor[key]):
+                raise ValueError("자력계 전체 응답 행렬을 쓰면 척도와 교차축 계수가 모두 0이어야 합니다.")
     # 스위치가 없던 v1 프로파일은 항상 온도 항을 사용했다. 입력을 바꾸지 않고
     # 당시 의미를 복원해 데이터셋의 profiles.json에도 선택을 명시한다.
     return sensor if "use_temperature" in sensor else {**sensor, "use_temperature": True}
@@ -239,6 +259,10 @@ def _affine(sensor, unit, factor):
     # 기존 SI 계수 사전은 온도 항을 항상 사용한다. 끌 때에도 kb·ks 값은 보존한다.
     if not sensor["use_temperature"]:
         coeffs["use_temperature"] = False
+    if "matrix_A" in sensor:
+        coeffs["C"] = np.asarray(sensor["matrix_A"], dtype=float)
+    if "torquer_C_uT_per_mA" in sensor:
+        coeffs["torquer_C_uT_per_mA"] = np.asarray(sensor["torquer_C_uT_per_mA"], dtype=float)
     return coeffs
 
 

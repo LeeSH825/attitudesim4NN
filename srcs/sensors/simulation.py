@@ -9,7 +9,7 @@ from .common import make_rng, on_grid, truth_arrays
 from .measurements import sensor_rngs
 from .processes import platform_field, slow_bias, sunlit, temperature_series
 from .profiles import load_sensor_config, profile_sigmas, resolve_sensor_profile, validate_profiles
-from .response import additive_bias, gyro_clean, mag_clean
+from .response import additive_bias, gyro_clean, mag_clean, require_no_torquer_current
 
 if "." in __package__:
     from ..configs import stage3
@@ -45,6 +45,7 @@ class SensorStream:
 
         profile = config["profiles"][profile_name]
         self.si = resolve_sensor_profile(profile)
+        require_no_torquer_current(self.si["mag"])
         self.sigma_g, self.sigma_m = profile_sigmas(profile, noise_scale)
         self.temperature = config["temperature"]
         self.reference_C = config["reference_C"]

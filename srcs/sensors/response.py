@@ -83,8 +83,14 @@ def gyro_clean(omega, T_g, b_g, si, reference_C=stage3.REFERENCE_C):
     return apply_clean(omega, T_g, si["gyro"], reference_C) + b_g
 
 
-def mag_clean(m_B, T_m, b_m, m_p, si, reference_C=stage3.REFERENCE_C):
-    """자력계 출력 [µT] = apply_clean(B_s, T_m) + f(B_s) + b_m.
+def require_no_torquer_current(mag):
+    """토커 전류 입력이 없는 생성기에 전류 의존 프로파일을 넘겼는지 검사한다."""
+    if "torquer_C_uT_per_mA" in mag and np.any(mag["torquer_C_uT_per_mA"]):
+        raise ValueError("토커 전류 계수는 기록된 토커 전류가 있는 같은 구간 재생에서만 쓸 수 있습니다.")
+
+
+def mag_clean(m_B, T_m, b_m, m_p, si, reference_C=stage3.REFERENCE_C, *, torquer_current_mA=None):
+    """자력계 출력 [µT] = apply_clean(B_s, T_m) + C·I + f(B_s) + b_m.
 
     m_B는 본체 좌표계로 회전한 지구 자기장이고, m_p는 위성 전류가 만드는
     본체 자기장이다. T_m은 측정 순간의 온도 [°C], b_m은 느린 바이어스 [µT]다.
@@ -92,4 +98,18 @@ def mag_clean(m_B, T_m, b_m, m_p, si, reference_C=stage3.REFERENCE_C):
     # 센서에 실제로 걸리는 B_s는 두 자기장의 합이다. 기본 응답과 비선형 항 모두 이 합을 입력받는다.
     sensed_field = np.asarray(m_B, dtype=np.float64) + m_p
     affine_field = apply_clean(sensed_field, T_m, si["mag"], reference_C)
+    if "torquer_C_uT_per_mA" in si["mag"]:
+        if torquer_current_mA is None:
+            require_no_torquer_current(si["mag"])
+        else:
+            # 전류 열 순서 1A, 2A, 3A, 1B, 2B, 3B. 출력축의 가산 항이므로 A를 다시 곱하지 않는다.
+            message = "자력계 표본마다 유한한 토커 전류 6개(mA)가 필요합니다."
+            try:
+                current = np.asarray(torquer_current_mA)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(message) from exc
+            if (current.shape != (*sensed_field.shape[:-1], 6) or current.dtype.kind not in "fiu"
+                    or not np.isfinite(current).all()):
+                raise ValueError(message)
+            affine_field += current @ si["mag"]["torquer_C_uT_per_mA"].T
     return affine_field + mag_nonlinear(sensed_field, si) + b_m

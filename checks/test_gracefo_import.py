@@ -23,7 +23,7 @@ from stage2_web.stage9_sources import observation_count
 
 
 PROFILE = "GRACE-FO-GF1"
-TEST_FILTER_NOISE = {"gyro_rad_s": 0.0001, "mag_uT": 0.2}
+TEST_FILTER_NOISE = {"gyro_rad_s": 0.0001, "mag_uT": 0.2, "source": "고정 자료 시험용"}
 INITIAL = {"q0": np.array([1., 0., 0., 0.]), "b0": np.zeros(3), "P0": np.eye(6) * 1e-6}
 
 
