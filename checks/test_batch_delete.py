@@ -51,9 +51,12 @@ def fixture(custom=False):
         for key in (MEMBER, SECOND):
             path = layout.jobs / key / "data" / "stage3" / "manifest.json"
             manifest = runs.read_json(path)
+            manifest["records"].append(dict(id=2, split="TEST"))
+            lock_path = path.with_name("split_lock.json")
+            document(lock_path, dict(runs.read_json(lock_path), valid=[1], test=[2]))
             for index, row in enumerate(manifest["records"]):
                 row.update(start_s=index * 80, end_s=(index + 1) * 80)
-            document(path, dict(manifest, window_s=80, duration_s=160))
+            document(path, dict(manifest, window_s=80, duration_s=240))
             document(path.with_name("protocol.json"), {"gyro_rate_hz": 10, "mag_rate_hz": 1})
         yield layout
 
@@ -292,7 +295,7 @@ class DeletionTests(unittest.TestCase):
             with self.assertRaisesRegex(collections.CollectionConflictError, "삭제 중인 묶음입니다"):
                 operation()
         with serve(store) as api:
-            code, body = api.request("POST", "/api/experiments", dict(collection_id=version, split="VALID"))
+            code, body = api.request("POST", "/api/experiments", dict(collection_id=version, split="TEST"))
             self.assertEqual(code, 409)
             self.assertIn("삭제 중인 묶음입니다", str(body))
             for path, field in (("history", "entries"), ("batches", "batches"), ("collections/sources", "sources"),
@@ -476,11 +479,13 @@ def exercise_races():
         with fixture() as layout, closing(open_store(layout)) as store, serve(store) as api, ThreadPoolExecutor(2) as pool:
             validated, release = Event(), Event()
             if kind == "experiment":
-                version = collections.create_collection(store, SPLIT, source_batch_id=BATCH)["id"]
+                test_split = dict(SPLIT, ratios=dict(TRAIN=0, VALID=0, TEST=100))
+                version = collections.create_collection(store, test_split, source_batch_id=BATCH)["id"]
                 owner, method = store.experiments, "_plan"
                 route = "/api/experiments"
                 config = dict(initial="direct", profile="MTI2_COMMON_SPEC", method="raw_mekf")
-                payload = dict(collection_id=version, split="VALID", reference_id="raw", workers=1,
+                payload = dict(collection_id=version, split="TEST", reference_id="raw", workers=1,
+                               raw_noise=dict(gyro=dict(mode="manual", value=1e-5), mag=dict(mode="manual", value=.1)),
                                conditions=[dict(id="raw", label="기준", config=config)])
             else:
                 owner, method = collections, "_preview"

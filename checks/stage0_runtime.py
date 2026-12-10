@@ -79,6 +79,11 @@ def generation_payload(sample=False):
     }
 
 
+def training_generation_payload():
+    # 앞 여덟 창의 TRAIN·VALID를 유지하고 마지막 창에 실제 비콘 수신이 있도록 한다.
+    return dict(generation_payload(), epoch_utc_iso="2026-10-07T04:48:52Z", duration_s=800)
+
+
 class LocalAPI:
     def __init__(self, port):
         self.port = port

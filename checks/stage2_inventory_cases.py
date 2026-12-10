@@ -13,6 +13,7 @@ import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from checks.stage0_runtime import safe_state
 from checks.stage1_coordinator_cases import CoordinatorCases
@@ -171,7 +172,8 @@ class InventoryCases(unittest.TestCase):
         normal = dataset(self.inv, self.b, legacy=True)
         for folder, count, complete in ((root, 20_000, False), (normal, 30, True)):
             doc = json.loads((folder / "manifest.json").read_bytes())
-            for idx in range(3, count + 3):
+            first = max(row["id"] for row in doc["records"]) + 1
+            for idx in range(first, count + first):
                 prefix = f"windows/{idx:04d}/"
                 row = dict(id=idx, split="TRAIN", truth=prefix+"truth.npz", field=prefix+"field.npz",
                            profiles={}, start_s=idx*80, end_s=(idx+1)*80)
@@ -260,19 +262,22 @@ class InventoryCases(unittest.TestCase):
         self.assertEqual((seq, count), (self.inv.status()["seq"], self.inv.file_hashes))
         result = self.store.jobs / self.a / "results.zip"
         stamp = result.stat().st_mtime_ns
-        result.write_bytes(b"second")
+        with ZipFile(result, "a") as archive:
+            archive.comment = b"second"
         os.utime(result, ns=(stamp+1_000_000_000, stamp+1_000_000_000))
         self.inv.scan()
         self.assertEqual(count+1, self.inv.file_hashes)
         item = self.inv.lookup_item("generation", self.a)
         self.assertNotEqual(aid, item["asset"]["asset_id"])
         self.assertEqual(2, item["revision"])
-        result.write_bytes(b"third!")
+        with ZipFile(result, "a") as archive:
+            archive.comment = b"third!"
         base = self.inv._hash_stream
         def change(source):
             digest = base(source)
             if Path(source.name) == result:
-                result.write_bytes(b"fourth")
+                with ZipFile(result, "a") as archive:
+                    archive.comment = b"fourth"
                 now = result.stat().st_mtime_ns + 100_000_000
                 os.utime(result, ns=(now, now))
             return digest
@@ -287,7 +292,7 @@ class InventoryCases(unittest.TestCase):
         dataset(self.inv, self.a)
         path = self.store.folder / "collections" / self.group / "manifest.json"
         json_file(path, {"schema": "scenario-collection-v1", "id": self.group, "name": "group",
-                         "preview_token": "preview", "members": [{"id": self.a}]})
+                         "preview_token": "preview", "members": [{"id": self.a, "split": "TRAIN", "windows": [{"id": 0}], "window_s": 80}]})
         self.select("collection", self.group)
         started, release = threading.Event(), threading.Event()
         hash_stream = self.inv._hash_stream
@@ -327,7 +332,7 @@ class InventoryCases(unittest.TestCase):
         second = dataset(self.inv, self.b, source_parent="second")
         path = self.store.folder / "collections" / self.group / "manifest.json"
         json_file(path, {"schema": "scenario-collection-v1", "id": self.group, "name": "two", "preview_token": "original",
-                         "members": [{"id": self.a}, {"id": self.b}]})
+                         "members": [{"id": self.a, "split": "TRAIN", "windows": [{"id": 0}], "window_s": 80}, {"id": self.b, "split": "TRAIN", "windows": [{"id": 0}], "window_s": 80}]})
         self.select("collection", self.group)
         cursor = self.sync(None)
         prior = self.inv.lookup_item("dataset", self.a)
@@ -387,7 +392,7 @@ class InventoryCases(unittest.TestCase):
         first = dataset(self.inv, self.a)
         path = self.store.folder / "collections" / self.group / "manifest.json"
         json_file(path, {"schema": "scenario-collection-v1", "id": self.group, "name": "shared",
-                         "preview_token": "preview", "members": [{"id": self.a}]})
+                         "preview_token": "preview", "members": [{"id": self.a, "split": "TRAIN", "windows": [{"id": 0}], "window_s": 80}]})
         self.inv.set_shares({"selected": [{"scope": "generation", "local_id": self.a},
                                           {"scope": "collection", "local_id": self.group}]})
         self.inv.scan()
@@ -431,7 +436,8 @@ class InventoryCases(unittest.TestCase):
             response = self.post(body)
             if body["mode"] == "snapshot":
                 path = self.store.jobs / self.a / "results.zip"
-                path.write_bytes(b"between snapshot pages and end")
+                with ZipFile(path, "a") as archive:
+                    archive.comment = b"between snapshot pages and end"
                 self.inv.scan()
             return response
         cursor = self.sync(None, receive)

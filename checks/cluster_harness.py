@@ -16,7 +16,7 @@ import time
 import traceback
 import unittest
 
-from checks.stage0_runtime import PROJECT, generation_payload, safe_state
+from checks.stage0_runtime import PROJECT, generation_payload, safe_state, training_generation_payload
 from checks.stage4_privacy import inspect_live_jobs
 from checks.test_stage1_cluster_e2e import LOCAL, Node, wait_for
 from checks.test_stage2_inventory_e2e import (
@@ -170,14 +170,15 @@ class Network:
     def prepare_input(self, seed=None):
         seed = self.seed if seed is None else seed
         fifth = self.nodes[5]
-        cfg = generation_payload()
+        cfg = training_generation_payload() if self.fixture == "single" else generation_payload()
         cfg["stage3"]["seed"] = seed
         if self.fixture == "single":
             key = fifth.ok("/api/jobs", dict(cfg,name="A"))["id"]
             completed(fifth,"/api/jobs/" + key)
             kind = "dataset"
             lock = read(fifth.state / "runtime/jobs" / key / "data/stage3/split_lock.json")
-            CHECK.assertEqual([lock[k] for k in ("train","guard","validation_selection_ids")], [list(range(5)),[5],[6,7]])
+            CHECK.assertEqual([lock[k] for k in ("train","guard","validation_selection_ids")], [list(range(5)), [5, 8], [6, 7]])
+            CHECK.assertEqual(lock["test"], [9])
             splits = {(None,i):label for label,field in (("TRAIN","train"),("VALID","validation_selection_ids"),
                       ("GUARD","guard"),("TEST","test")) for i in lock[field]}
             keys = [key]
@@ -196,7 +197,7 @@ class Network:
             key = completed(fifth, "/api/batches/" + batch["id"])["collection_id"]
             collection = fifth.ok("/api/collections/" + key)
             CHECK.assertEqual([collection["counts"][s]["groups"] for s in RATIOS], [1,1,1])
-            keys = [m["id"] for m in collection["members"]]
+            keys = [m["id"] for m in collection["members"] if m["split"] != "TEST"]
             splits = {(m["id"], w["id"]):m["split"] for m in collection["members"] for w in m["windows"]}
             share = dict(scope="collection",local_id=key)
             kind = "collection"

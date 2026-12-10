@@ -33,7 +33,7 @@ class WorkerFailureCases(unittest.TestCase):
         self.manager = stage9_jobs.TrainingJobs(self.store, self.folder / "output", start=False)
         self.manager.readiness = training_readiness.TrainingReadiness()
         self.addCleanup(self.manager.close)
-        self.source = dict(kind="dataset", id="input", label="입력", profiles=["common"])
+        self.source = dict(kind="dataset", id="input", label="입력", profiles=["common"], test_windows=1)
         self.enterContext(patch.object(stage9_jobs, "training_source",
             side_effect=lambda *a, **kw: nullcontext((self.source, self.folder, {}))))
         self.torch = self.folder / "torch"

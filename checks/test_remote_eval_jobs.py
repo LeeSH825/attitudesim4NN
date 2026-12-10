@@ -13,7 +13,7 @@ from unittest.mock import patch
 import psutil
 
 from checks.compare_options_fixture import PROFILE, make_runtime
-from checks.stage0_runtime import PROJECT, safe_state
+from checks.stage0_runtime import BASE_COPIES, PROJECT, safe_state
 from checks.test_stage1_cluster_e2e import Node, wait_for
 from srcs.datasets.metadata import sha256_file, write_json
 from stage2_web import stage9_jobs
@@ -21,7 +21,7 @@ from stage2_web.cluster import jobs, training_exec, training_spec
 from stage2_web.cluster.errors import ClusterError
 
 
-def request_records(enabled=None, *, replay=False):
+def request_records(enabled=None, *, replay=False, archived=False):
     """ID와 시각만 고정하고 두 버전의 기록과 원격 스냅샷을 만든다."""
     from datetime import datetime, timezone
     from itertools import count
@@ -42,6 +42,8 @@ def request_records(enabled=None, *, replay=False):
             asset_id = spec["inputs"]["source"]
             source = dict(kind=origin["kind"], id="asset:" + asset_id, label="자료", fingerprint=origin["fingerprint"],
                           profiles=["MTI2_COMMON_SPEC"], window_s=80, train_windows=4, validation_windows=1)
+            if not archived:
+                source["test_windows"] = 1
             if origin["kind"] == "dataset":
                 source.update(manifest_sha256=origin["manifest_sha256"], split_sha256=origin["split_sha256"])
             alias = dict(origin_node_id=origin["origin_node_id"], local_id=origin["origin_local_id"],
@@ -65,6 +67,9 @@ def request_records(enabled=None, *, replay=False):
             else:
                 frozen = training_spec.snapshot(rt, dict(kind=spec["kind"], target_node_id=spec["target_node_id"],
                                                          params=params))
+            if replay and not archived:
+                for job in [local, *local.get("jobs", [])]:
+                    assert job["source"].pop("test_windows") == 1
             rows.append(dict(record=local, spec=frozen, digest=jobs.request_digest(frozen)))
     return rows
 
@@ -176,7 +181,7 @@ class Requests(unittest.TestCase):
 
     def test_base_model_and_completion_bytes(self):
         import inspect
-        base = PROJECT / ".tmp/base-584ecf2"
+        base = BASE_COPIES / "base-584ecf2"
         if not (base / "stage2_web/stage9_jobs.py").is_file():
             self.skipTest("584ecf2 기준 사본이 필요합니다.")
         safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
@@ -190,7 +195,7 @@ class Requests(unittest.TestCase):
                     "from stage2_web import stage9_jobs\nfrom stage2_web.cluster import training_spec, jobs\n"
                     "assert Path(stage9_jobs.__file__).resolve().is_relative_to(Path.cwd())\n"
                     + inspect.getsource(request_records) + "\n" + inspect.getsource(finished_models)
-                    + "\nprint(json.dumps(finished_models(Path(sys.argv[1]), Path(sys.argv[2]), request_records(replay=True))))")
+                    + "\nprint(json.dumps(finished_models(Path(sys.argv[1]), Path(sys.argv[2]), request_records(replay=True, archived=True))))")
             proc = subprocess.run([sys.executable, "-B", "-c", code, str(root / "old"), str(fixtures)],
                                   cwd=base, env={**os.environ, "PYTHONPATH": ""}, capture_output=True)
             self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf8", errors="replace"))
@@ -199,7 +204,7 @@ class Requests(unittest.TestCase):
             self.assertEqual(current, previous)
 
     def test_base_records_and_digests(self):
-        base = PROJECT / ".tmp/base-584ecf2"
+        base = BASE_COPIES / "base-584ecf2"
         if not (base / "stage2_web/stage9_jobs.py").is_file():
             self.skipTest("584ecf2 기준 사본이 필요합니다.")
         import inspect
@@ -207,7 +212,7 @@ class Requests(unittest.TestCase):
         code = ("import json\nfrom pathlib import Path\nfrom unittest.mock import patch\n"
                 "from stage2_web import stage9_jobs\nfrom stage2_web.cluster import training_spec, jobs\n"
                 "assert Path(stage9_jobs.__file__).resolve().is_relative_to(Path.cwd())\n"
-                + inspect.getsource(request_records) + "\nprint(json.dumps(request_records(replay=True), ensure_ascii=True))")
+                + inspect.getsource(request_records) + "\nprint(json.dumps(request_records(replay=True, archived=True), ensure_ascii=True))")
         proc = subprocess.run([sys.executable, "-B", "-c", code], cwd=base,
                               env={**os.environ, "PYTHONPATH": ""}, capture_output=True, check=True)
         # Preserve insertion order as well as values in persisted JSON and remote request bodies.

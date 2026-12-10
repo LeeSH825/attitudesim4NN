@@ -5,7 +5,7 @@ import subprocess
 import unittest
 
 from checks.browser_env import browser_environment, browser_python
-from checks.stage0_runtime import PROJECT
+from checks.stage0_runtime import BASE_COPIES
 from checks.stage6_test_paths import check_paths
 
 
@@ -25,7 +25,7 @@ class EvaluationForms(unittest.TestCase):
         self.run_forms()
 
     def test_original_request_bytes(self):
-        base = PROJECT / ".tmp/base-584ecf2/stage2_web/static"
+        base = BASE_COPIES / "base-584ecf2/stage2_web/static"
         if not (base / "stage9-training.js").is_file():
             self.skipTest("584ecf2 학습 양식 기준 사본이 필요합니다.")
         self.run_forms(str(base))

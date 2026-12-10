@@ -200,11 +200,11 @@ def projections(root):
     original = stage9_sources.training_source
     document = cache_validation.collection_document
     @contextmanager
-    def tracked(store, kind, key, *, stage=None):
+    def tracked(store, kind, key, **kwargs):
         # Mark the projection before the original code chooses eligible members.
         if isinstance(key, str) and key.startswith("asset:"):
             append(root / "projection.jsonl", {"asset_id": key[6:], "entry": "training_source", "kind": kind})
-        with original(store, kind, key, stage=stage) as opened:
+        with original(store, kind, key, **kwargs) as opened:
             yield opened
     def member_document(*args, **kwargs):
         doc = document(*args, **kwargs)

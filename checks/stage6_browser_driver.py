@@ -306,7 +306,7 @@ class Driver:
         expect(dialog.locator(f'p[title="{target}"]')).to_contain_text(target[:8])
         if kind in ("training","group"):
             expect(dialog.locator("code")).to_have_attribute("title", self.cfg["asset_id"])
-            expect(dialog).to_contain_text("원시 센서" if kind == "training" else "C4, C5, 의존 C2")
+            expect(dialog).to_contain_text("원시 센서" if kind == "training" else "C3, C4, 의존 C2")
             expect(dialog.locator(f'[data-origin-node-id="{self.cfg["node5"]}"]')).to_contain_text(self.source_label)
         self.shot(page, kind + "-preview")
         dialog.get_by_role("button", name="제출", exact=True).click()
@@ -344,9 +344,7 @@ class Driver:
             raise AssertionError("source_version_missing")
         expect(form.locator("[data-role=source]")).to_contain_text("선택 VALID")
         form.locator("[name=mode]").select_option("raw")
-        toggle = form.get_by_label("학습이 끝나면 VALID 전체 평가")
-        expect(toggle).to_be_checked()
-        toggle.uncheck()
+        expect(form.get_by_label("학습이 끝나면 VALID 전체 평가")).to_have_count(0)
         form.locator("[name=start]").select_option("raw60")
         for key,value in {"rounds":1,"passes":1,"batch":1,"threads":1,"cache_mib":16,"validate_every":1}.items():
             form.locator(f"[name={key}]").fill(str(value))
@@ -360,11 +358,10 @@ class Driver:
         page.locator("#ft-source").select_option("dataset:asset:" + self.cfg["asset_id"])
         expect(page.locator("#ft-source-note")).to_contain_text("선택 VALID")
         page.locator("#ft-none").click()
-        toggle = page.locator("#ft-evaluate")
-        expect(toggle).to_be_checked()
-        toggle.uncheck()
+        expect(page.locator("#ft-evaluate")).to_have_count(0)
+        page.locator('#ft-start-options [value="calibrated60"]').uncheck()
         page.locator('#ft-start-options [value="raw60"]').check()
-        for method in ("c4","c5"):
+        for method in ("c3","c4"):
             page.locator(f'input[name=method][value={method}]').check()
         page.get_by_text("학습 예산",exact=True).filter(visible=True).click()
         for key,value in {"batch":1,"passes":1,"pretrain_updates":1,"rounds":1,"threads":1,"cache_mib":16,"validate_every":1}.items():
@@ -497,17 +494,19 @@ class Driver:
         for field,caption in (("attempt_id","시도 ID"),("local_id","로컬 ID")):
             group[field] = summary.get_by_text(re.compile("^" + caption + " · ")).inner_text().split(" · ")[1]
         self.shot(page,"group-summary")
-        for method in ("c2","c4","c5"):
+        for method in ("c2","c3","c4"):
             title = re.compile(rf"^{method.upper()}(?: · |$)")
             row = summary.locator("tbody tr").filter(has=page.get_by_role("cell", name=title))
             expect(row).to_have_count(1)
             cells = row.locator("td").all_inner_texts()
-            lid, asset, expected_sha = cells[1], cells[7], cells[6]
+            headers = summary.locator("thead th").all_inner_texts()
+            fields = dict(zip(headers, cells, strict=True))
+            lid, asset, expected_sha = (fields[key] for key in ("로컬 ID", "결과 자산 ID", "가중치 SHA-256"))
             if not JOB.fullmatch(lid) or not ASSET.fullmatch(asset) or not ASSET.fullmatch(expected_sha):
                 raise AssertionError("group_child_identifiers")
             curve = body.get_by_role("heading",name="학습 곡선 · " + lid, exact=True).locator("..")
             path = jid + "/result/" + lid + "/"
-            self.result_part(page,curve,"VALID 곡선",path + "curve")
+            self.result_part(page,curve,"학습 곡선",path + "curve")
             chart = curve.locator(".curve-panel canvas:visible").first
             expect(chart).to_be_visible()
             chart.scroll_into_view_if_needed()
@@ -562,7 +561,7 @@ class Driver:
         else:
             self.result_part(page,body,"학습 설정",jid + "/result/config")
             expect(body.locator("pre")).to_contain_text("config")
-            self.result_part(page,body,"VALID 곡선",jid + "/result/curve")
+            self.result_part(page,body,"학습 곡선",jid + "/result/curve")
             expect(body.locator(".curve-panel canvas:visible").first).to_be_visible()
             label = "모델 다운로드"
         body.locator("canvas:visible").first.scroll_into_view_if_needed()
@@ -640,7 +639,7 @@ def off_forms(browser, config, *, observations=None):
     if urlsplit(base).hostname != "127.0.0.1":
         raise ValueError("invalid_local_origin")
     source = {"id":"sample", "label":"로컬 시험 원천", "kind":"dataset", "profiles":["MTI2_COMMON_SPEC"],
-              "pretrained":[], "train_windows":5, "validation_windows":2, "window_s":80}
+              "pretrained":[], "train_windows":5, "validation_windows":2, "test_windows":1, "window_s":80}
     posts = []
     for unavailable in ((False, True) if observations is None else (False,)):
         ctx = browser.new_context()
@@ -694,48 +693,47 @@ def off_forms(browser, config, *, observations=None):
         page.goto(base + "/#filter")
         page.locator("#fw-tab-training").click()
         form = page.locator("#fw-training form")
+        expect(form.locator('[data-role="source"]')).to_contain_text("선택 VALID 2개")
         form.locator("[name=mode]").select_option("raw")
         form.locator("[name=start]").select_option("raw60")
         form.locator("[name=rounds]").fill("1")
         expect(form.get_by_label("실행 위치")).to_have_count(0)
         if observations is not None:
             observations.append(form.evaluate("el => el.outerHTML"))
-        toggle = form.get_by_label("학습이 끝나면 VALID 전체 평가")
-        expect(toggle).to_be_checked()
+        expect(form.get_by_label("학습이 끝나면 VALID 전체 평가")).to_have_count(0)
         form.get_by_role("button", name="학습 시작").click()
         page.get_by_role("dialog", name="학습 요청 확인").get_by_role("button", name="학습 시작").click()
         expect(form.locator("[data-role=notice]")).to_contain_text("로컬 제출")
         enabled = posts[-1][1]
-        toggle.uncheck()
         form.get_by_role("button", name="학습 시작").click()
         page.get_by_role("dialog", name="학습 요청 확인").get_by_role("button", name="학습 시작").click()
         expect(form.locator("[data-role=notice]")).to_contain_text("로컬 제출")
         fixed = dict(source_kind="dataset",source_id="sample",profile="MTI2_COMMON_SPEC",name="",
                      batch=128,threads=1,cache_mib=1024,passes=1,validate_every=200,start="raw60")
-        if enabled != dict(posts[-1][1], evaluate_valid=True) or posts[-1] != (
+        if enabled != posts[-1][1] or posts[-1] != (
                 "/api/stage9/jobs",dict(fixed,rounds=1,mode="raw",features=False)):
             raise AssertionError("single_training_post_changed")
         page.goto(base + "/#filters")
+        expect(page.locator("#ft-source-note")).to_contain_text("선택 VALID 2개")
         expect(page.get_by_label("실행 위치")).to_have_count(0)
+        page.locator('#ft-start-options [value="calibrated60"]').uncheck()
         page.locator('#ft-start-options [value="raw60"]').check()
         if observations is not None:
             expect(page.locator("#ft-start")).to_be_enabled()
             observations.append(page.locator("#ft-form").evaluate("el => el.outerHTML"))
-        toggle = page.locator("#ft-evaluate")
-        expect(toggle).to_be_checked()
+        expect(page.locator("#ft-evaluate")).to_have_count(0)
         page.locator("#ft-start").click()
         page.get_by_role("dialog", name="학습 요청 확인").get_by_role("button", name="학습 시작").click()
         expect(page.locator("#ft-create-error")).to_contain_text("로컬 제출")
         enabled = dict(posts[-1][1])
         enabled.pop("request_id")
-        toggle.uncheck()
         page.locator("#ft-start").click()
         page.get_by_role("dialog", name="학습 요청 확인").get_by_role("button", name="학습 시작").click()
         expect(page.locator("#ft-create-error")).to_contain_text("로컬 제출")
         path, request = posts[-1]
         if path != "/api/stage9/groups" or not JOB.fullmatch(request.pop("request_id", "")):
             raise AssertionError("group_training_route_changed")
-        if enabled != dict(request, evaluate_valid=True) or request != dict(fixed,rounds=None,methods=["c3"]):
+        if enabled != request or request != dict(fixed,rounds=None,methods=["c3"]):
             raise AssertionError("group_training_post_changed")
         ctx.close()
     if len(posts) != (10 if observations is None else 5):

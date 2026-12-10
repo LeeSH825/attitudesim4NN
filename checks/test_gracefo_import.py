@@ -56,6 +56,22 @@ def fixed_extract(root, *, width=70, satellite="GF1", splits=("TRAIN", "VAL")):
     write_json(root / "extraction.json", dict(report, rejected=[], windows={satellite: {k: splits.count(k) for k in splits}}))
 
 
+def received_fixture(source, wire, provenance):
+    """전송 목록에 있는 파일로 수신 폴더를 구성하고 고정 TEST가 제외됐는지 확인한다."""
+    from shutil import copyfile
+
+    received = source.with_name(source.name + "_수신")
+    heldout = json.loads((source / "split_lock.json").read_bytes())["test"]
+    for item in wire["files"]:
+        name = item["path"]
+        if any(name.startswith(f"windows/{i:04d}/") for i in heldout):
+            raise AssertionError(f"TEST 창 파일이 전송 목록에 들어 있습니다: {name}")
+        destination = received / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(provenance if name == "orbit_export/provenance.json" else source / name, destination)
+    return received
+
+
 def reviewed_fixture(root, satellite, width=70):
     pairs = []
     for i, split in enumerate(("TRAIN", "VAL"), 1):
@@ -351,7 +367,9 @@ class GracefoImport(unittest.TestCase):
         from stage2_web.cluster.cache_validation import CacheValidationError, verify_tree
 
         root = self.root / "전송_미정"
-        importer._write_bundle(self.entries, root, "GF1", None)
+        source = self.root / "원본"
+        fixed_extract(source, splits=("TRAIN", "VAL", "TEST"))
+        importer._write_bundle(importer._source_records(source, "GF1"), root, "GF1", None)
         ctx = test_context(self.root)
         key = "a" * 32
         with patch.object(artifact_scanners, "_dataset_location", return_value=(root, "시험 묶음", "project")):
@@ -363,13 +381,11 @@ class GracefoImport(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "필터 잡음"):
                 training_spec.catalog_training_source(None, dict(kind="dataset", asset_id=aid))
         wire = json.loads((ctx.exports / "manifests" / f"{aid}.json").read_bytes())
-        prov = root / "orbit_export/provenance.json"
-        prov.parent.mkdir()
-        prov.write_bytes((ctx.exports / "dataset" / key / "provenance.json").read_bytes())
+        received = received_fixture(root, wire, ctx.exports / "dataset" / key / "provenance.json")
         self.assertEqual(wire["schema"], "bee-profile-data-v2")
-        verify_tree(root, wire, None)
+        verify_tree(received, wire, None)
         with self.assertRaises(CacheValidationError) as error:
-            verify_tree(root, dict(wire, schema="bee-profile-data-v1"), None)
+            verify_tree(received, dict(wire, schema="bee-profile-data-v1"), None)
         self.assertEqual(error.exception.reason, "protocol_error")
 
 

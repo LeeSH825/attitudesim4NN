@@ -31,7 +31,8 @@ BASE = BASE_COPIES / "base-6f1b968"
 FEATURE_BASE = BASE_COPIES / "base-0373150"
 INJECTION_BASE = BASE_COPIES / "base-ee8906c"
 SOURCE = dict(kind="dataset", id="sample", label="자료", profiles=["profile"], window_s=80,
-              train_windows=8, validation_windows=2, manifest_sha256="a" * 64, split_sha256="b" * 64)
+              train_windows=8, validation_windows=2, manifest_sha256="a" * 64, split_sha256="b" * 64, test_windows=1)
+ARCHIVED_SOURCE = {key: value for key, value in SOURCE.items() if key != "test_windows"}
 GROUP = dict(name="조건", source_kind="dataset", source_id="sample", profile="profile",
              batch=2, threads=1, cache_mib=2, pretrain_updates=2, passes=1, rounds=None, validate_every=2,
              methods=["c2", "c3", "c4", "c5", "c6", "c7"], request_id="1" * 32)
@@ -63,7 +64,7 @@ plan = _group_plan(group, source)
 print(json.dumps([_settings(single,source), [j['request'] for j in plan['jobs']], plan['request_sha256']]))
 """
         result = subprocess.run([sys.executable, "-B", "-c", code], cwd=BASE,
-                                input=json.dumps([SINGLE, GROUP, SOURCE]).encode("ascii"), capture_output=True,
+                                input=json.dumps([SINGLE, GROUP, ARCHIVED_SOURCE]).encode("ascii"), capture_output=True,
                                 env=dict(os.environ, PYTHONPATH="", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
                                          OPENBLAS_NUM_THREADS="1"), check=True)
         expected = json.loads(result.stdout)
@@ -106,7 +107,7 @@ print(json.dumps([_settings(single,source), [j['request'] for j in plan['jobs']]
                 disk = json.loads((manager.group_folder / (saved["id"] + ".json")).read_bytes())
                 for actual, job in zip(row["jobs"], disk["jobs"], strict=True):
                     method, request = job["method"], job["request"]
-                    expected = start if method in ("c4", "c5") else "raw60"
+                    expected = start if method in ("c4", "c5") or (method == "c2" and start == "calibrated60") else "raw60"
                     gyro = "legacy" if method == "c3" else "legacy_uncapped"
                     self.assertEqual((request["start"], request["gyro_nn"]), (expected, gyro))
                     self.assertEqual((actual["start"], actual["gyro_nn"]), (expected, gyro))
@@ -125,7 +126,9 @@ print(json.dumps([_settings(single,source), [j['request'] for j in plan['jobs']]
                     self.assertEqual(request["start"], entry["start"] if job["method"] == "c4" else "raw60")
                     self.assertEqual(request.get("mag_disturbance_loss"),
                                      entry.get("mag_disturbance_loss") if job["method"] == "c6" else None)
-            for methods in (["c2"], ["c2", "c3"], ["c7"]):
+            sensor = manager.create_group(dict(GROUP, methods=["c2"], start="calibrated60"))
+            self.assertEqual(sensor["jobs"][0]["request"]["start"], "calibrated60")
+            for methods in (["c2", "c3"], ["c7"]):
                 with self.subTest(methods=methods), self.assertRaisesRegex(ValueError, "센서 고정"):
                     manager.create_group(dict(GROUP, methods=methods, start="calibrated60"))
             for mode in ("joint", "sensor", "raw"):
@@ -143,6 +146,7 @@ print(json.dumps([_settings(single,source), [j['request'] for j in plan['jobs']]
         request = dict(SINGLE, pretrained="trained/sensor", pretrained_sha256="c" * 64, seed=17)
         with patch("stage2_web.stage9_checkpoints.get_stage9_run") as lookup:
             model = lookup.return_value
+            model.validation_window_count = SOURCE["validation_windows"]
             model.kind, model.profile = "sensor", SINGLE["profile"]
             model.manifest_sha256, model.split_sha256 = SOURCE["manifest_sha256"], SOURCE["split_sha256"]
             model.public.return_value = dict(options=dict(seed=13, gyro_nn="affine_cnn", mag_nn="direction"))
@@ -166,9 +170,11 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
     print(json.dumps([_group_plan(g, src), [_settings(dict(s, features=f), src) for f in (False,True)]]))
 """
         baseline = subprocess.run([sys.executable, "-B", "-c", script], cwd=base,
-                                  input=json.dumps([SINGLE, GROUP, SOURCE]).encode("ascii"),
+                                  input=json.dumps([SINGLE, GROUP, ARCHIVED_SOURCE]).encode("ascii"),
                                   capture_output=True, check=True, env=dict(os.environ, PYTHONPATH=""))
         expected_group, singles = json.loads(baseline.stdout)
+        for record in [expected_group, *expected_group["jobs"]]:
+            record["source"]["test_windows"] = SOURCE["test_windows"]
         for extra in ({}, {"filter_variants": [{}]}, {"filter_variants": [explicit]}):
             with self.subTest(extra=extra), patch("stage2_web.stage9_jobs.datetime") as clock, patch(
                     "stage2_web.stage9_jobs.uuid4", side_effect=[SimpleNamespace(hex=str(i)*32) for i in range(7)]):
@@ -206,7 +212,7 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
         single, group = dict(SINGLE, start="raw60"), dict(GROUP, start="raw60")
         def requests(directory, gate):
             return subprocess.check_output([sys.executable, "-B", "-c", script], cwd=directory,
-                input=json.dumps([dict(single, **gate), dict(group, **gate), SOURCE]).encode(),
+                input=json.dumps([dict(single, **gate), dict(group, **gate), SOURCE if directory == ROOT else ARCHIVED_SOURCE]).encode(),
                 env=dict(os.environ, PYTHONPATH=""))
         expected = requests(base, {})
         for gate in ({}, {"mag_gate": "none"}):

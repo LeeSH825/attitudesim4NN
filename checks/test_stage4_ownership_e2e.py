@@ -147,18 +147,19 @@ class OwnershipProcessesTest(unittest.TestCase):
         # Prepare one real version with TRAIN and VALID for both managers.
         base = generation_payload()
         members = []
-        for day in (10, 11):
+        for day in (10, 11, 12):
             document = dict(base, duration_s=80, epoch_utc_iso=f"2026-10-{day}T02:03:38Z",
                             stage3=dict(base["stage3"], window_policy="scenario_group"))
             key = node.ok("/api/jobs", document)["id"]
             completed(node, "/api/jobs/" + key)
             members.append(key)
         collection = node.ok("/api/collections", dict(name="복구 시험", dataset_ids=members,
-                             ratios={"TRAIN": 50, "VALID": 50, "TEST": 0}))["id"]
+                             ratios={"TRAIN": 34, "VALID": 33, "TEST": 33}))["id"]
         profile = "MTI2_COMMON_SPEC"
         matrix = node.ok(f"/api/experiments/matrix?gyro_profile={profile}&mag_profile={profile}")["conditions"]
         condition = next(c for c in matrix if c["id"] == "mekf-direct-raw")
-        experiment = dict(collection_id=collection, split="VALID", conditions=[condition],
+        experiment = dict(collection_id=collection, split="TEST", conditions=[condition],
+                          raw_noise={k: {"mode": "dataset"} for k in ("gyro", "mag")},
                           reference_id=condition["id"], workers=1)
         train = dict(start="raw60", source_kind="collection", source_id=collection, profile=profile, batch=1, passes=1, threads=1,
                      cache_mib=16, rounds=1, validate_every=1, mode="raw", features=False)

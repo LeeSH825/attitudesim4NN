@@ -304,7 +304,7 @@ class PretrainingRuns(unittest.TestCase):
                 gate, source = read_mag_gate(path, "log_linear", cfg["mag_gate_sha256"])
                 self.assertEqual(source, cfg["mag_gate_source"])
                 self.assertEqual(source["train_counts"], dict(windows=4, open_seconds=76, closed_seconds=40))
-                self.assertEqual(source["selection_counts"], dict(windows=1, open_seconds=19, closed_seconds=10))
+                self.assertEqual(source["selection_counts"], dict(windows=2, open_seconds=38, closed_seconds=20))
                 self.assertEqual((source["steps_per_cycle"], source["lr"]), (100, 0.01))
                 rows = [json.loads(line) for line in (out / pretraining.PRETRAIN_LOG).read_bytes().splitlines()]
                 self.assertEqual(len(rows), source["cycles"])

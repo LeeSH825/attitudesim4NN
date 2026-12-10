@@ -49,7 +49,7 @@ class TrainingContracts(unittest.TestCase):
         spec = self.rows[1]["spec"]
         pinned = spec["params"]["source"]
         aid = spec["inputs"]["source"]
-        source = dict(pinned, profiles=["profile"], train_windows=2, validation_windows=2,
+        source = dict(pinned, profiles=["profile"], train_windows=2, validation_windows=2, test_windows=1,
                       window_s=80, id="asset:" + aid, label="교란 자료")
         common = dict(source=dict(kind="collection", asset_id=aid), profile="profile", start="raw60",
                       pretrain_updates=1, batch=1, threads=1, cache_mib=0, passes=1, validate_every=1,
@@ -86,7 +86,7 @@ class TrainingContracts(unittest.TestCase):
         spec = self.rows[1]["spec"]
         src = spec["params"]["source"]
         info = dict(fingerprint=src["fingerprint"],profiles=["MTI2_COMMON_SPEC"],window_s=80,
-                    train_windows=1,validation_windows=1)
+                    train_windows=1,validation_windows=1,test_windows=1)
         alias = dict(origin_node_id=src["origin_node_id"],local_id=src["origin_local_id"],display_name="A",
                      usable_for_training=True,kind="collection",summary=info)
         aid = spec["inputs"]["source"]

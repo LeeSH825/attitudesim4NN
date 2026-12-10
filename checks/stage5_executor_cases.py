@@ -127,13 +127,21 @@ class TrainingExecutorCases(unittest.TestCase):
 
     def published(self, attempt):
         training_exec.publish(self.runtime, attempt)
-        self.inventory.scan()
-        self.assertIsNone(training_exec.publish(self.runtime, attempt))
-        state, _, _ = self.inventory.snapshot()
-        self.inventory._ack({"seq": state["seq"], "epoch": state["epoch"]}, state["epoch"])
-        result = training_exec.publish(self.runtime, attempt)
-        self.assertIsNotNone(result)
-        return result["result"]
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            # 실제 워커처럼 스캔 도중 바뀌어 다시 등록된 파일을 다음 검사에서 읽는다.
+            with self.inventory.cond:
+                changes = self.inventory.dirty
+                self.inventory.dirty = set()
+            self.assertTrue(changes, "미게시 결과를 검사할 인벤토리 변경 항목이 없습니다.")
+            self.inventory.scan(changes)
+            self.assertIsNone(training_exec.publish(self.runtime, attempt))
+            state, _, _ = self.inventory.snapshot()
+            self.inventory._ack({"seq": state["seq"], "epoch": state["epoch"]}, state["epoch"])
+            result = training_exec.publish(self.runtime, attempt)
+            if result is not None:
+                return result["result"]
+        self.fail("학습 결과의 인벤토리 게시 대기 시간 초과")
 
     def test_preparation_failure_registers_nothing(self):
         a = self.attempt()
@@ -431,7 +439,7 @@ class TrainingExecutorCases(unittest.TestCase):
         root.mkdir(parents=True, exist_ok=True)
         cfg = dict(dataset=dict(profile=profile, manifest_sha256=source["manifest_sha256"],
                                 split_sha256=source["split_sha256"]), training_source=source,
-                   pretrain_updates=1, selected_step=1, window_s=80)
+                   pretrain_updates=1, selected_step=1, window_s=80, selected_validation_windows=1)
         model = dict(kind="stage9_pretrained_sensor", config=cfg, selected_step=1, sensor={"w": torch.ones(2)})
         name = "pretrain_selected.pt"
         torch.save(model, root / name)
@@ -505,9 +513,10 @@ class TrainingExecutorCases(unittest.TestCase):
         for i, split in enumerate(("TRAIN", "VALID", "TEST"), 1):
             local = f"{i:032x}"
             _, files = scientific_files(self.fx.sender, local, str(i), 10+i)
-            key, manifest, origin = self.fx.stage(files, local_id=local)
-            self.fx.cache.publish(key, manifest, origin)
-            deps[local] = key
+            if split != "TEST":
+                key, manifest, origin = self.fx.stage(files, local_id=local)
+                self.fx.cache.publish(key, manifest, origin)
+                deps[local] = key
             members.append(dict(id=local, split=split, window_s=80, windows=[dict(id=0,start_s=0,end_s=80)],
                                 manifest_sha256=sha256(files["manifest.json"]).hexdigest(),
                                 protocol_sha256=sha256(files["protocol.json"]).hexdigest(),

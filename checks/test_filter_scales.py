@@ -27,7 +27,7 @@ from stage2_web.stage9_jobs import _group_plan, _settings, expand_group_payload,
 LEGACY_SCALES = dict(gyro_cnn_scale_deg_s=[1., 2., 5.], attitude_scale_deg=2.)
 SMALL_SCALES = dict(gyro_cnn_scale_deg_s=[.0002, .0003, .0004], attitude_scale_deg=.2)
 SOURCE = dict(kind="dataset", id="test", label="시험", profiles=["profile"], train_windows=2,
-              validation_windows=2, window_s=80)
+              validation_windows=2, window_s=80, test_windows=1)
 GROUP = dict(profile="profile", batch=2, threads=1, cache_mib=0, pretrain_updates=1, passes=1, rounds=1,
              validate_every=1, methods=["c2", "c3", "c4"], request_id="1" * 32, start="raw60")
 

@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from checks.stage2_artifact_cases import test_context
-from checks.test_gracefo_import import PROFILE, fixed_extract
+from checks.test_gracefo_import import PROFILE, fixed_extract, received_fixture
 from srcs.datasets import gracefo_import as importer
 from srcs.datasets.metadata import sha256_file
 from srcs.filters.mekf import sensor_variances
@@ -52,7 +52,7 @@ class GracefoNoise(unittest.TestCase):
     def test_bundle_keeps_arrays_and_noise_consumers_agree(self):
         with TemporaryDirectory(dir=os.environ["TEMP"]) as temporary:
             root = Path(temporary)
-            fixed_extract(root)
+            fixed_extract(root, splits=("TRAIN", "VAL", "TEST"))
             entries = importer._source_records(root, "GF1")
             pending = importer._write_bundle(entries, root / "미정", "GF1", None)
             noise = json.loads((NOISE_FILES / "filter_noise_GF1.json").read_bytes())
@@ -91,10 +91,8 @@ class GracefoNoise(unittest.TestCase):
             self.assertTrue(item["usable_for_training"], item.get("reason"))
             self.assertTrue(item["summary"]["gracefo_measured"])
             wire = json.loads((ctx.exports / "manifests" / (item["asset"]["asset_id"] + ".json")).read_bytes())
-            provenance = bundle / "orbit_export" / "provenance.json"
-            provenance.parent.mkdir()
-            provenance.write_bytes((ctx.exports / "dataset" / key / "provenance.json").read_bytes())
-            verify_tree(bundle, wire, None)
+            received = received_fixture(bundle, wire, ctx.exports / "dataset" / key / "provenance.json")
+            verify_tree(received, wire, None)
 
     def test_collection_projection_records_common_source(self):
         noise = json.loads((NOISE_FILES / "filter_noise_GF1.json").read_bytes())

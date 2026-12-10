@@ -7,6 +7,7 @@ import re
 from shutil import copyfile, rmtree
 import subprocess
 import sys
+import traceback
 from uuid import uuid4
 
 from checks.browser_env import browser_environment, browser_python
@@ -407,6 +408,11 @@ def worker(config):
         except Exception as exc:
             phase = viewer.phase if viewer else "로컬 폼 비교"
             diagnostic = type(exc).__name__
+            if config["mode"] == "forms":
+                frames = traceback.extract_tb(exc.__traceback__)
+                line = next((f.lineno for f in reversed(frames) if Path(f.filename).name == "stage6_browser_driver.py"), None)
+                if line is not None:
+                    diagnostic += f" · 양식 검사 {line}행"
             if viewer:
                 # Report common rendering exceptions from status feedback without including arbitrary text.
                 alerts = viewer.page.locator('#cluster-nodes [role=status], #cluster-nodes .alert').all_text_contents()

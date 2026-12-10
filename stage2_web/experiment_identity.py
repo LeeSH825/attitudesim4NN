@@ -45,6 +45,15 @@ _GRID_EQUIVALENT_CHANGES = {
 
 # GRACE-FO가 없는 비교는 이전 버전의 같은 계산에 해당하는 지문을 사용한다.
 _NON_GRACEFO_CHANGES = {
+    # 같은 구간 합성과 센서 생성의 확장은 기존 BEE 저장 관측의 평가 계산에 관여하지 않는다.
+    "gracefo_replay.py": (
+        "ed91e0064228bfdf0d6fef9c4db76a47affed563d9d9b05b47902ad777f3470f",
+        "9df968c392422b056a69a3889cc3c254b5c5375175e8af9ecb69bf1aa8d338c5",
+    ),
+    "simulation.py": (
+        "6bf808cd6267f2865984a0fb0906155f7bc02d7b9730d3f8c17faf7e052aae56",
+        "af20b768b208f2059dfc7b4a0c1b8cd5453fd94ff9ce67fb8225066559d2e64a",
+    ),
     "stage9_checkpoints.py": (
         "3c6ff8aa56d26d44bd709384151f9698d31cbb9774fe3e1a6e68c2c39f45657a",
         "497c4cb0f8c9f1f8abc5c0b59bc97252822396581613e6c419c2889ac5706bf2",

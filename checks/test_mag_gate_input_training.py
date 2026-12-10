@@ -15,7 +15,8 @@ import numpy as np
 import torch
 
 from checks.compare_default_training import compare_values
-from checks.compare_options_fixture import PROFILE, make_dataset
+from checks.compare_options_fixture import PROFILE, compare_recorded_artifact, make_dataset
+from checks.stage0_runtime import BASE_COPIES
 from srcs.filters.mag_gate import MagGate, read_mag_gate, save_mag_gate
 from srcs.filters.sensor_nn_mekf import run_sensor_nn_mekf
 from srcs.filters.split_filter import run_split
@@ -31,7 +32,7 @@ from stage2_web.stage9_checkpoints import _models
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = ROOT / ".tmp/base-1208bac"
+BASE = BASE_COPIES / "base-1208bac"
 FORMS = ("log_linear", "square_linear", "mlp")
 METHODS = ("attitude", "frozen", "finetune")
 FILES = ("joint_initial.pt", "resume.pt", "best.pt")
@@ -63,13 +64,18 @@ class GateTraining(unittest.TestCase):
         cls.ds = TrainingData(make_dataset(cls.root / "input", duration=90), PROFILE)
         cls.sensor_path = runner.pretrain(cls.ds, cls.root / "sensor", pretrain_updates=0, batch=2, threads=1)
 
+    def gate_source(self, form):
+        return dict(fixture=form, dataset=dict(profile=PROFILE, manifest_sha256=self.ds.manifest_sha256,
+                                               split_sha256=self.ds.split_sha256),
+                    validation_windows=len(self.ds.ids("VALID")))
+
     def gate_file(self, form):
         gate = MagGate(form, seed=13, scales=(1.5, 0.8), constants=(0.28, 0.07, 174.))
         with torch.no_grad():
             for param in gate.parameters():
                 param.add_(0.01)
         path = self.root / f"{form}.pt"
-        save_mag_gate(path, gate, {"fixture": form})
+        save_mag_gate(path, gate, self.gate_source(form))
         return gate, path
 
     def _roundtrip(self, form, method):
@@ -103,7 +109,7 @@ class GateTraining(unittest.TestCase):
                 for k, p in original.named_parameters():
                     compare_values(initial["gain"][f"mag_gate.{k}"], p.detach(), k)
                 self.assertEqual(config["mag_gate_sha256"], file_sha(path))
-                self.assertEqual(config["mag_gate_source"], {"fixture": form})
+                self.assertEqual(config["mag_gate_source"], self.gate_source(form))
                 self.assertEqual(gate.scales, original.scales)
                 self.assertEqual(gate.constants, original.constants)
             else:
@@ -195,7 +201,7 @@ class GateTraining(unittest.TestCase):
                              constants=list(gate.constants.values()))
                 torch.save(saved, path)
                 restored, source = read_mag_gate(path, form, file_sha(path))
-                self.assertEqual(source, {"fixture": form})
+                self.assertEqual(source, self.gate_source(form))
                 self.assertEqual((restored.scales, restored.constants), (gate.scales, gate.constants))
                 for k, p in restored.named_parameters():
                     compare_values(saved["state"][k].double(), p.detach(), k)
@@ -241,7 +247,10 @@ class GateTraining(unittest.TestCase):
                 compare_values(previous["gain"].state_dict(), current["gain"].state_dict(), "이득 상태")
                 self.assertEqual(sorted(p.name for p in left.iterdir()), sorted(p.name for p in right.iterdir()))
                 for name in (*LOGS, *FILES, "pretrain.jsonl", "pretrain_selected.pt"):
-                    self.assertEqual(file_sha(left / name), file_sha(right / name), name)
+                    if name in ("config.json", "pretrain_selected.pt", "resume.pt"):
+                        compare_recorded_artifact(left / name, right / name, len(self.ds.ids("TEST")))
+                    else:
+                        self.assertEqual(file_sha(left / name), file_sha(right / name), name)
                 checkpoint = left / "best.pt"
                 previous_gain, current_gain = old_gain(checkpoint), load_gain(checkpoint, allow_mag_gate=True)
                 previous_sensor, current_sensor = old_sensor(checkpoint), load_sensor(checkpoint)

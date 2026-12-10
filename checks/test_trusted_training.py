@@ -138,7 +138,7 @@ class TrustedWindowTrainingTest(unittest.TestCase):
         with self.assertRaises(ValueError) as cli:
             train(self.ds, self.ds.path.parent / "invalid", sensor_nn=True, joint=False, options=options)
         with self.assertRaises(ValueError) as web:
-            _settings(dict(mode="frozen", profile=PROFILE, features=False, **options), dict(profiles=[PROFILE]))
+            _settings(dict(mode="frozen", profile=PROFILE, features=False, **options), dict(profiles=[PROFILE], test_windows=1))
         self.assertEqual(str(cli.exception), message)
         self.assertEqual(str(web.exception), message)
 

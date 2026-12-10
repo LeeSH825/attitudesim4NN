@@ -306,8 +306,14 @@ def _item(value):
                 _require(summary[key] is None or type(summary[key]) in (int, float) and summary[key] >= 0)
         else:
             _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
-                                "recorded_starts", "gracefo_measured", "gracefo", "window_s", "gyro_nominal_hz", "train_windows", "validation_windows", "profiles", "mag_gate_no_disturbance_profiles", "mag_gate_no_clean_profiles"))
-            for key in ("train_windows", "validation_windows"):
+                                "recorded_starts", "gracefo_measured", "gracefo", "window_s", "gyro_nominal_hz",
+                                "train_windows", "validation_windows", "test_windows", "previous_selection_fingerprint",
+                                "archived_selection_fingerprint", "profiles", "mag_gate_no_disturbance_profiles",
+                                "mag_gate_no_clean_profiles"))
+            for key in ("previous_selection_fingerprint", "archived_selection_fingerprint"):
+                if key in summary:
+                    _hash(summary[key])
+            for key in ("train_windows", "validation_windows", "test_windows"):
                 if key in summary:
                     _integer(summary[key])
             if "gracefo" in summary:

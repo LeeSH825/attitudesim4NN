@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from checks.test_gracefo_import import fixed_extract
+from checks.test_gracefo_import import fixed_extract, received_fixture
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.gracefo_import import _source_records, _write_bundle
 from srcs.datasets.gracefo_synth import synthesize_gracefo
@@ -126,6 +126,10 @@ class GracefoSynthesis(unittest.TestCase):
         from stage2_web.cluster import artifact_scanners
         from stage2_web.cluster.cache_validation import verify_tree
 
+        source = self.root / "전체 추출"
+        fixed_extract(source, splits=("TRAIN", "VAL", "TEST"))
+        self.source = self.root / "전체 원본"
+        _write_bundle(_source_records(source, "GF1"), self.source, "GF1", self.noise)
         result = self.build()
         ctx = test_context(self.root)
         key = "b" * 32
@@ -135,10 +139,8 @@ class GracefoSynthesis(unittest.TestCase):
         self.assertEqual(item["summary"]["profiles"], [GF1])
         self.assertFalse(item["summary"]["gracefo_measured"])
         wire = json.loads((ctx.exports / "manifests" / (item["asset"]["asset_id"] + ".json")).read_bytes())
-        provenance = self.dest / "orbit_export/provenance.json"
-        provenance.parent.mkdir()
-        provenance.write_bytes((ctx.exports / "dataset" / key / "provenance.json").read_bytes())
-        verify_tree(self.dest, wire, None)
+        received = received_fixture(self.dest, wire, ctx.exports / "dataset" / key / "provenance.json")
+        verify_tree(received, wire, None)
         self.assertIn(result["records"][0]["profiles"][GF1]["path"], [f["path"] for f in wire["files"]])
 
     def test_satellite_missing_noise_and_atomic_publication(self):

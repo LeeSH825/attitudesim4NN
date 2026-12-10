@@ -22,6 +22,7 @@ import numpy as np
 import torch
 
 from checks.compare_default_training import compare_values
+from checks.compare_options_fixture import compare_recorded_artifact
 from checks.compare_options_fixture import PROFILE, make_dataset
 from checks.test_disturbance_identity import fixture as disturbance_dataset
 from srcs.datasets.metadata import sha256_file, write_json
@@ -111,9 +112,9 @@ class DisturbanceLoss(unittest.TestCase):
                     self.assertEqual(sorted(p.name for p in current.iterdir()), sorted(p.name for p in reference.iterdir()))
                     for path in reference.iterdir():
                         output = current / path.name
-                        if path.suffix == ".pt":
-                            compare_values(load_checkpoint(path), load_checkpoint(output), path.name)
-                        if path.suffix in (".pt", ".jsonl", ".json"):
+                        if path.name in ("config.json", "pretrain_selected.pt", "resume.pt"):
+                            compare_recorded_artifact(path, output, len(self.ds.ids("TEST")))
+                        elif path.suffix in (".pt", ".jsonl", ".json"):
                             self.assertEqual(sha256_file(path), sha256_file(output), path.name)
 
     def _initial_sensor(self):
@@ -229,7 +230,7 @@ class DisturbanceLoss(unittest.TestCase):
 
 class DisturbanceRequests(unittest.TestCase):
     source = dict(kind="dataset", id="sample", label="합성 창", profiles=[PROFILE], window_s=80,
-                  train_windows=4, validation_windows=2)
+                  train_windows=4, validation_windows=2, test_windows=1)
     group = dict(name="교란", start="raw60", source_kind="dataset", source_id="sample", profile=PROFILE, request_id="2" * 32,
                  batch=2, threads=1, cache_mib=1, pretrain_updates=1, passes=1, rounds=2, validate_every=1,
                  methods=["c2", "c3", "c4", "c5", "c6", "c7"])

@@ -22,7 +22,7 @@ from stage2_web.stage9_jobs import _group_plan, _settings, expand_group_payload
 STATE = dict(attitude_std_deg=[1., 2., 3.], bias_rad_s=[.001, -.002, .003],
              bias_std_rad_s=.004, qb_rad2_s3=4.e-8)
 SOURCE = dict(kind="dataset", id="fixture", label="시험용 자료", profiles=[PROFILE], window_s=70,
-              train_windows=1, validation_windows=1)
+              train_windows=1, validation_windows=1, test_windows=1)
 GROUP = dict(gyro_cnn_scale_deg_s=[.0002] * 3, attitude_scale_deg=.2, methods=["c2", "c3", "c4", "c5", "c6", "c7"], profile=PROFILE, batch=1, threads=1,
              cache_mib=0, pretrain_updates=1, passes=1, rounds=2, warmup=1, validate_every=1)
 

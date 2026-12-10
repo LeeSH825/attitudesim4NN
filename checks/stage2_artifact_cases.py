@@ -7,6 +7,7 @@ import shutil
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from zipfile import ZipFile
 from unittest.mock import patch
 
 from checks.stage0_runtime import PROJECT, safe_state
@@ -35,20 +36,25 @@ def dataset(ctx, key, source_parent="p", legacy=False, policy="beacon"):
               "attitude": {"model": "nadir"}, "magnetic_field": {"model": "igrf"}}
     json_file(directory / "configuration.json", config)
     json_file(directory / "summary.json", {})
-    (directory / "results.zip").write_bytes(b"result")
+    with ZipFile(directory / "results.zip", "w") as archive:
+        archive.writestr("summary.json", "{}")
+        archive.comment = b"first!"
     lock = {"train": [0], "validation_selection_ids": [2], "epoch_utc": "2026-10-09T02:03:38Z",
             "physical_parent_id": source_parent, "window_policy": policy}
+    if policy != "scenario_group":
+        lock.update(valid=[2], guard=[1], test=[3])
     json_file(root / "split_lock.json", lock)
     json_file(root / "profiles.json", {})
     json_file(root / "protocol.json", {})
     doc = {"status": "READY", "schema": "bee-profile-data-v1", "source_parent_id": source_parent,
-           "window_policy": policy, "duration_s": 240, "window_s": 80, "profile_sigmas": {"common": {}},
+           "window_policy": policy, "duration_s": 240 if policy == "scenario_group" else 320, "window_s": 80, "profile_sigmas": {"common": {}},
            "records": []}
     if not legacy:
         for field, name in (("split_sha256", "split_lock"), ("protocol_sha256", "protocol"),
                             ("source_profiles_sha256", "profiles")):
             doc[field] = digest(root / (name + ".json"))
-    for idx, role in enumerate(("TRAIN", "GUARD", "VALID")):
+    roles = ("TRAIN", "GUARD", "VALID") if policy == "scenario_group" else ("TRAIN", "GUARD", "VALID", "TEST")
+    for idx, role in enumerate(roles):
         folder = root / "windows" / f"{idx:04d}"
         row = dict(id=idx, split="UNASSIGNED" if policy == "scenario_group" and role != "GUARD" else role,
                    start_s=80 * idx, end_s=(idx + 1) * 80)
@@ -222,7 +228,7 @@ class ArtifactCases(unittest.TestCase):
         self.assertEqual(missing["restrictions"], ["provenance_missing"])
 
     def test_collection_dependencies_and_original_bytes(self):
-        keys = [self.key, "b" * 32]
+        keys = [self.key, "b" * 32, "e" * 32]
         children = {}
         for key in keys:
             dataset(self.ctx, key, source_parent=key)
@@ -232,14 +238,14 @@ class ArtifactCases(unittest.TestCase):
         doc = {"schema": "scenario-collection-v1", "id": key, "name": "Pair", "preview_token": "fixed",
                "members": [dict(id=k, windows=[{"id": 0}], window_s=80, split=s,
                                 manifest_sha256=children[k]["summary"]["manifest_sha256"])
-                           for k,s in zip(keys, ("TRAIN", "VALID"))]}
+                           for k,s in zip(keys, ("TRAIN", "VALID", "TEST"))]}
         def scan(value):
             json_file(path, value)
             rows = artifacts.scan_item(self.ctx, "collection", key)
             self.assertTrue(all(r["via"] == "collection" for r in rows[:-1]))
             return rows[-1]
         entry = scan(doc)
-        self.assertEqual(entry["asset"]["dependencies"], {k: v["asset"]["asset_id"] for k,v in children.items()})
+        self.assertEqual(entry["asset"]["dependencies"], {k: children[k]["asset"]["asset_id"] for k in keys[:2]})
         self.assertTrue(entry["usable_for_training"])
         self.assertEqual(entry["summary"]["mag_gate_no_disturbance_profiles"], ["common"])
         for changed in (dict(doc, preview_token="new"), dict(doc, members=list(reversed(doc["members"]))),

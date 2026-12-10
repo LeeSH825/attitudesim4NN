@@ -143,13 +143,13 @@ class Browser(unittest.TestCase):
                 with serve(store) as service:
                     code, collection = service.request("POST", "/api/collections", {
                         "name": "센서 교란 포함 시험", "dataset_ids": [JOB],
-                        "ratios": {"TRAIN": 0, "VALID": 100, "TEST": 0}})
+                        "ratios": {"TRAIN": 0, "VALID": 0, "TEST": 100}})
                     self.assertEqual(code, 201, collection)
                     code, matrix = service.request("GET", "/api/experiments/matrix?gyro_profile=test&mag_profile=test")
                     self.assertEqual(code, 200, matrix)
                     raw = next(row for row in matrix["conditions"] if row["id"] == "mekf-direct-raw")
                     code, run = service.request("POST", "/api/experiments", {
-                        "collection_id": collection["id"], "split": "VALID", "conditions": [raw],
+                        "collection_id": collection["id"], "split": "TEST", "raw_noise": dict(gyro=dict(mode="dataset"), mag=dict(mode="dataset")), "conditions": [raw],
                         "reference_id": raw["id"], "workers": 1})
                     self.assertEqual(code, 202, run)
                     result = subprocess.run([browser_python(), "-B", "-m", "checks.test_disturbance_browser",

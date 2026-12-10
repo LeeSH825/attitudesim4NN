@@ -13,6 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from checks.stage0_runtime import training_generation_payload
 from checks.stage0_runtime import _scratch, generation_payload, safe_state, sanitize_diagnostic
 from checks.test_stage1_cluster_e2e import LOCAL, Node, http, safe_reason, wait_for
 
@@ -87,7 +88,7 @@ def dataset_oracle(node, job_id):
     paths = {name: root / name for name in ("manifest.json", "profiles.json", "protocol.json", "split_lock.json")
              if (root / name).is_file()}
     for row in manifest["records"]:
-        if row.get("split") == "GUARD":
+        if row.get("split") in ("GUARD", "TEST"):
             continue
         for rel in [row["truth"], row["field"], *(v["path"] for v in row["profiles"].values())]:
             paths[rel] = root / rel
@@ -211,13 +212,14 @@ class InventoryProcessesTest(unittest.TestCase):
 
         third_id = enroll(third, ["read"])
         fifth_id = enroll(fifth, ["read", "serve"])
-        gen = generation_payload()
+        gen = training_generation_payload()
         key = fifth.ok("/api/jobs", dict(gen, name="A"))["id"]
         completed(fifth, "/api/jobs/" + key)
         directory = fifth.state / "runtime" / "jobs" / key
         lock = json.loads((directory / "data/stage3/split_lock.json").read_bytes())
         self.assertEqual([lock[k] for k in ("train", "guard", "validation_selection_ids")],
-                         [list(range(5)), [5], [6, 7]])
+                         [list(range(5)), [5, 8], [6, 7]])
+        self.assertEqual(lock["test"], [9])
         self.assertFalse(second.process)
         copy = second.state / "runtime/jobs" / key
         shutil.copytree(directory, copy)

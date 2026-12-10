@@ -64,7 +64,7 @@ class ProviderCases(unittest.TestCase):
         self.assertTrue(self.service.configure(self.config)["listening"])
         self.agent.tick()
         self.key = uuid4().hex
-        self.data = b'{"test":"payload"}'
+        self.data = b'{"members":[]}'
         self.file = self.store.folder / "collections" / self.key / "manifest.json"
         self.file.parent.mkdir(parents=True)
         self.file.write_bytes(self.data)
@@ -373,7 +373,7 @@ class ProviderCases(unittest.TestCase):
         source = RunStore(self.store.folder)
         self.addCleanup(source.close)
         self.inv.store = source
-        member = dict(id=mid, split="TEST", window_s=80, windows=[{"id": 0, "start_s": 0, "end_s": 80}],
+        member = dict(id=mid, split="TRAIN", window_s=80, windows=[{"id": 0, "start_s": 0, "end_s": 80}],
                       manifest_sha256=sha256(files["manifest.json"]).hexdigest(),
                       split_sha256=sha256(files["split_lock.json"]).hexdigest())
         keys = [uuid4().hex for _ in range(count)]

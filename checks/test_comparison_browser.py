@@ -30,6 +30,7 @@ def checkpoints(root, profile):
                    rounds=4, pretrain_updates=2, window_s=3600, selected_step=1, features=True,
                    sensor_nn=True, joint=False, **options)
         document(folder / "config.json", cfg)
+        (folder / "validation.jsonl").write_bytes(b'{"round":1,"eligible":true,"mean_rms_deg":1}\n{"round":4,"eligible":true,"mean_rms_deg":2}\n')
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
             torch.save(dict(norm=norm, gain=build_gain(norm, True, options=options).state_dict(),
@@ -96,7 +97,7 @@ def experiments(stack, layout, service, store):
                                           series=dict(gain_factor=[.3, .7] * 1800,
                                                       gyro_correction_deg_s=[[.1, .2, .3]] * 3600))))
     configs = [("raw", "원시 MEKF", dict(initial="direct", gyro_profile=PROFILE, mag_profile=PROFILE)),
-               ("adjusted", "MEKF 2", dict(initial="direct", gyro_profile=PROFILE, mag_profile=PROFILE, mag_sigma_uT=2.))]
+               ("adjusted", "MEKF 2", dict(initial="direct", gyro_profile=PROFILE, mag_profile=PROFILE, q0=[0.99, 0.1, 0., 0.]))]
     configs += [(f"model{i}", "학습 조건 " + str(i), dict(stage9_run=name, initial="direct"))
                 for i, name in enumerate(model_ids)]
     conditions = [dict(id=cid, label=label, config=params) for cid, label, params in configs]
@@ -104,8 +105,9 @@ def experiments(stack, layout, service, store):
     store.experiments.start()
     for identifier in ("a" * 32, "b" * 32):
         dataset = next(row["id"] for row in list_datasets(store) if identifier in row["id"])
-        col = create_collection(store, dict(name=identifier[0], dataset_ids=[dataset], ratios=dict(TRAIN=0, VALID=100, TEST=0)))
-        record = store.experiments.create(dict(name="한 시간 비교 " + identifier[0], workers=1, split="VALID",
+        col = create_collection(store, dict(name=identifier[0], dataset_ids=[dataset], ratios=dict(TRAIN=0, VALID=0, TEST=100)))
+        record = store.experiments.create(dict(name="한 시간 비교 " + identifier[0], workers=1, split="TEST",
+                    raw_noise=dict(gyro=dict(mode="dataset"), mag=dict(mode="dataset")),
                     collection_id=col["id"], conditions=conditions, reference_id="raw"))
         result = service.wait("/api/experiments/" + record["id"], timeout=100)
         if result["failed"]:

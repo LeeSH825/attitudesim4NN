@@ -402,6 +402,11 @@ if "stage2_web.valid_evaluation_worker" in sys.orig_argv and (root / "hold-model
                 self.assertNotIn("evaluation", original)
                 run = node.state / "runs" / original["run_id"]
                 self.assertFalse((run / "evaluation").exists())
+                def final_record():
+                    state = node.ok("/api/stage9/jobs/" + train["id"]).get("test_evaluation", {})
+                    self.assertNotEqual(state.get("state"), "failed", state)
+                    return state.get("state") == "complete"
+                wait_for("원본 모델의 최종 TEST 기록", final_record, 120)
                 inputs = [run / "best.pt", run / "config.json", run / "web_result.json",
                           runtime / "stage9" / train["id"] / "job.json",
                           runtime / "stage9" / train["id"] / "worker.log"]

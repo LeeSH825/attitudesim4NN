@@ -335,7 +335,7 @@ class ReceiverCases(unittest.TestCase):
         member, member_id = self.item, "b" * 32
         member_sha = digest(self.server.files[0])
         manifest = dict(schema="scenario-collection-v1", id="c" * 32, members=[
-            dict(id=member_id, manifest_sha256=member_sha)])
+            dict(id=member_id, manifest_sha256=member_sha, split="TRAIN")])
         self._set_asset({"manifest.json": ledger.canonical_json(manifest)}, {member_id: member["asset_id"]})
         def plan(path, body):
             self.assertIn(member["asset_id"], body["local"])

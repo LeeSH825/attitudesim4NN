@@ -47,6 +47,7 @@ class MagGateWeb(unittest.TestCase):
         collection = read_version(layout, initial)
         for member in collection["members"]:
             member.update(label=member["id"], scenario_id=member["id"])
+        cls.test_count = sum(len(m["windows"]) for m in collection["members"] if m["split"] == "TEST")
         cls.collection = publish_version(layout, collection)
         cls.store = cls.enterClassContext(closing(RunStore(layout.runtime, layout=layout, start=False)))
         cls.store.experiments.start()
@@ -116,13 +117,13 @@ class MagGateWeb(unittest.TestCase):
         self.assertIn("자력계 배율 꼴 1 · 방법 A", condition["label"])
         member = seed_families([condition])["families"][0]["members"][0]
         self.assertEqual((member["mag_gate"], member["gain_sigmoid"]), ("log_linear", False))
-        spec = self.request("experiments", dict(collection_id=self.collection["id"], split="VALID", workers=1,
+        spec = self.request("experiments", dict(collection_id=self.collection["id"], split="TEST", workers=1,
                                                conditions=[condition], reference_id=condition["id"]))
         rid = spec["id"]
         wait_for("배율 모델로 실험 창 평가", lambda: self.store.experiments.get(rid)["status"] in ("done", "failed"), 90)
         rows = self.request(f"experiments/{rid}/windows.csv")
         self.assertEqual([(r["status"], r["stage9_mag_gate"], r["stage9_mag_gate_training"]) for r in rows],
-                         [("done", "log_linear", "attitude")] * 2)
+                         [("done", "log_linear", "attitude")] * self.test_count)
         row = rows[0]
         internals = experiment_internals(self.store.experiments, rid, row["dataset_id"],
                                          int(row["window_id"]), condition["id"])
@@ -167,7 +168,7 @@ class MagGateWeb(unittest.TestCase):
                          and row["config"]["initial"] == "raw60")
         self.assertEqual(condition["stage9"]["options"], RECORDED)
         cfg = condition["config"]
-        spec = self.request("experiments", dict(collection_id=self.collection["id"], split="VALID", workers=1,
+        spec = self.request("experiments", dict(collection_id=self.collection["id"], split="TEST", workers=1,
                                                conditions=[condition], reference_id=condition["id"]))
         rid = spec["id"]
         def ended():
@@ -175,10 +176,10 @@ class MagGateWeb(unittest.TestCase):
             return row if row["status"] in ("done", "failed") else None
 
         result = wait_for("실험 창 평가", ended, 90)
-        self.assertEqual((result["status"], result["completed"], result["failed"]), ("done", 2, 0),
+        self.assertEqual((result["status"], result["completed"], result["failed"]), ("done", self.test_count, 0),
                          self.store.experiments.rows(rid) or result)
         rows = self.request(f"experiments/{rid}/windows.csv")
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), self.test_count)
         self.assertTrue(all(row["status"] == "done" for row in rows))
         scenarios = self.request(f"experiments/{rid}/scenarios.csv")
         self.assertTrue(scenarios)

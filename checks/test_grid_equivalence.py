@@ -87,10 +87,14 @@ class GridEquivalence(unittest.TestCase):
         with TemporaryDirectory(dir=os.environ["TEMP"]) as scratch:
             root = Path(scratch)
             dataset = root / "data"
-            _dataset(dataset, 80, ["TRAIN", "TRAIN", "VAL", "VAL"], True)
+            _dataset(dataset, 80, ["TRAIN", "TRAIN", "VAL", "VAL", "TEST"], True)
             for code, output in ((baseline, "baseline"), (project, "current")):
                 subprocess.run([sys.executable, "-B", "-c", command, __file__, str(dataset), str(root / output)],
                                cwd=code, check=True, timeout=140, env={**os.environ, "PYTHONPATH": ""})
             before, after = (torch.load(root / name / "comparison.pt", weights_only=True)
                              for name in ("baseline", "current"))
+            from checks.compare_options_fixture import legacy_run_settings
+            for key in ("config.json", "resume.pt", "pretrain_selected.pt"):
+                cfg = after[key] if key == "config.json" else after[key]["config"]
+                self.assertEqual(cfg.pop("run_settings"), legacy_run_settings(cfg, 1))
             compare_values(before, after, "기존 격자")

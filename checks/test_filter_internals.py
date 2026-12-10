@@ -109,7 +109,7 @@ class FilterInternals(unittest.TestCase):
         (sample / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         cls.folder, cls.manifest = prepare_window(sample, manifest, PROFILE, 0)
         collection = create_collection(cls.store, dict(name="필터 내부 값", dataset_ids=["sample-600s"],
-                                                      ratios=dict(TRAIN=0, VALID=100, TEST=0)))
+                                                      ratios=dict(TRAIN=0, VALID=0, TEST=100)))
         weights = root / "weights"
         stack.enter_context(patch.dict(os.environ, BEE1012_WEIGHTS_DIR=str(weights)))
         cls.checkpoint = weights / "600s" / PROFILE / "PROPOSED.pt"
@@ -133,7 +133,8 @@ class FilterInternals(unittest.TestCase):
         cls.params = {"raw": raw, "corrected": corrected, "split": split,
                       "calibrated_mekf": dict(corrected, initial="calibrated60"),
                       "calibrated_split": dict(split, initial="calibrated60")}
-        cls.payload = dict(collection_id=collection["id"], split="VALID", workers=1, reference_id="raw",
+        cls.payload = dict(collection_id=collection["id"], workers=1, split="TEST",
+                    raw_noise=dict(gyro=dict(mode="dataset"), mag=dict(mode="dataset")), reference_id="raw",
                            conditions=[dict(id=k, label=k, config=v) for k, v in cls.params.items()])
         cls.manager = experiments.ExperimentManager(cls.store)
         stack.callback(cls.manager.close)

@@ -74,11 +74,12 @@ def _evaluation_payload(node):
     local = node.ok("/api/jobs", source)["id"]
     completed(node, "/api/jobs/" + local)
     collection = node.ok("/api/collections", {"name": "평가 두 창", "dataset_ids": [local],
-                                               "ratios": {"TRAIN": 0, "VALID": 100, "TEST": 0}})
+                                               "ratios": {"TRAIN": 0, "VALID": 0, "TEST": 100}})
     profile = "MTI2_COMMON_SPEC"
     matrix = node.ok("/api/experiments/matrix?" + urlencode({"gyro_profile": profile, "mag_profile": profile}))
     raw = next(c for c in matrix["conditions"] if c["id"] == "mekf-direct-raw")
-    payload = {"name": "CPU 2개 평가", "collection_id": collection["id"], "split": "VALID", "workers": 2,
+    payload = {"name": "CPU 2개 평가", "collection_id": collection["id"], "split": "TEST", "workers": 2,
+               "raw_noise": {k: {"mode": "dataset"} for k in ("gyro", "mag")},
                "conditions": [raw], "reference_id": raw["id"]}
     preview = node.ok("/api/experiments/preview", payload)
     if preview["window_count"] < 2 or preview["workers"] != 2:

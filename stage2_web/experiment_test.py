@@ -29,7 +29,7 @@ def test_member(collection, dataset, root, manifest, window_id):
 
 def open_test_window(store, spec, collection, dataset, root, manifest, window_id):
     from .heldout_evaluation import _append_opening, _directory
-    if spec["split"] != "TEST" or spec["collection_sha256"] != fingerprint(collection):
+    if spec["split"] != "TEST" or spec.get("collection_sha256") != fingerprint(collection):
         raise CollectionConflictError("확정한 TEST 비교와 묶음 지문이 다릅니다.")
     member, row = test_member(collection, dataset, root, manifest, window_id)
     weights = spec["checkpoint_sha256"]

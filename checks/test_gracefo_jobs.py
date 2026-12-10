@@ -18,9 +18,9 @@ from stage2_web.runs import RunStore, read_json
 PROFILE = next(name for name, satellite in GRACEFO_SATELLITES.items() if satellite == "GF1")
 
 
-def measured_fixture(layout):
+def measured_fixture(layout, splits=("TRAIN", "VAL")):
     root = layout.state.parent / "extracted"
-    fixed_extract(root)
+    fixed_extract(root, splits=splits)
     dest = layout.state.parent / "실측"
     _write_bundle(_source_records(root, "GF1"), dest, "GF1", TEST_FILTER_NOISE)
     return dest
@@ -43,6 +43,7 @@ def wait_batch(store, key):
 class GracefoJobs(unittest.TestCase):
     def test_fixed_test_role_is_locked_before_reading_window_files(self):
         from stage2_web import experiment_view
+        from stage2_web.collections import CollectionConflictError
         with isolated_layout() as layout:
             root = layout.state.parent / "창 없는 목록"
             root.mkdir()
@@ -54,7 +55,7 @@ class GracefoJobs(unittest.TestCase):
                   patch.object(experiment_view, "open_dataset", return_value=nullcontext((root, manifest, {}))),
                   patch.object(experiment_view, "verified_input_file", side_effect=AssertionError("TEST 파일 접근"))):
                 for read in (experiment_view.window_truth, experiment_view.window_gyro_reference, experiment_view.window_mag_reference):
-                    with self.assertRaisesRegex(PermissionError, "TEST"):
+                    with self.assertRaisesRegex(CollectionConflictError, "확정한 TEST"):
                         read(None, spec, "측정", 3)
 
     def test_register_checks_each_window_before_publication(self):
@@ -162,7 +163,7 @@ class GracefoJobs(unittest.TestCase):
 
     def test_two_realizations_in_generation_queue(self):
         with isolated_layout() as layout:
-            source = measured_fixture(layout)
+            source = measured_fixture(layout, splits=("TRAIN", "VAL", "TEST"))
             key = register_measured(source, layout)
             with closing(RunStore(layout.runtime, layout=layout)) as store:
                 original = layout.jobs / key / "data/stage3/windows/0002/field_reference.npz"
@@ -203,7 +204,9 @@ class GracefoJobs(unittest.TestCase):
                 bad = dict(original, windows=[{"id": 1}])
                 with self.assertRaisesRegex(ValueError, "고정 분할"):
                     verify_member({"members": [bad]}, key, doc, folder, split="VALID")
-                spec = {"id": "valid", "name": name, "collection_id": version["id"], "split": "VALID",
+                test = create_collection(store, dict(name="같은 TEST 창", dataset_ids=[key, result["jobs"][0]["id"]],
+                                                     ratios=dict(TRAIN=0, VALID=0, TEST=100)))
+                spec = {"id": "test", "name": name, "collection_id": test["id"], "split": "TEST",
                         "conditions": [dict(id="raw", label="원시 MEKF", config=dict(initial="direct", baseline="mekf"))]}
                 with (patch.object(store.experiments, "list", return_value=[spec]),
                       patch.object(store.experiments, "get", return_value=spec)):

@@ -139,6 +139,7 @@ class TrainingCurves(unittest.TestCase):
         local = imports.local_run_id(model)
         target = self.layout.runs / local
         target.mkdir(parents=True)
+        (target / "config.json").write_bytes(b'{"rounds":1}')
         self.rows("training", [dict(round=1, phases=[dict(phase="gain", branch=0, objective=2, clip=.5)])])
         wire = curve_bytes(self.folder, dict(selected_round=1), lambda path: path.exists())
         manifest = artifacts.asset_manifest("training_curve", "orbit-studio-training-curve/1", [

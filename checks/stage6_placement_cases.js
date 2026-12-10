@@ -58,7 +58,8 @@ async function run(name) {
     assert.deepEqual(titles, [
       "C2", "C5 · 특징 은닉 · 대조군 없음 · 정규화 60~70초 · 전달 FiLM", "C5 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 전달 어텐션 · 진단용",
       "C7 · 특징 은닉 · 대조군 없음 · 정규화 60~70초 · 전달 FiLM", "C7 · 특징 참값 벡터 · 대조군 없음 · 정규화 창 전체 · 전달 어텐션 · 진단용"
-    ].map((title, i) => title + " · " + actualStarts[i] + " · 자이로 보정 NN 잔차 CNN (상한 없음)"));
+    ].map((title, i) => title + " · " + actualStarts[i] + " · 자이로 보정 NN 잔차 CNN (상한 없음)"
+      + " · 자이로 CNN 출력 크기 1 / 2 / 5 °/s · 기존 값 · 자세 단위 D 2° · 기존 값" + (i === 0 ? " · 이 모델에는 쓰이지 않음" : "")));
     return;
   }
   if (name === "open-result") {

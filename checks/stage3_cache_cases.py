@@ -31,14 +31,15 @@ def scientific_files(ctx, local_id, parent="mission-1", day=9):
     root = dataset(ctx, local_id, source_parent=parent)
     doc = json.loads((root / "manifest.json").read_bytes())
     lock = json.loads((root / "split_lock.json").read_bytes())
-    lock.update(epoch_utc=f"2026-10-{day:02d}T02:03:38Z", valid=[2], guard=[1], test=[], window_s=80)
+    lock.update(epoch_utc=f"2026-10-{day:02d}T02:03:38Z", valid=[2], guard=[1], test=[3], window_s=80)
     json_file(root / "split_lock.json", lock)
     doc.update(split_sha256=digest(root / "split_lock.json"),
                profile_sigmas={k: {"gyro_rad_s": 0.01, "mag_uT": 0.2} for k in ("common", "other")})
     for row in doc["records"]:
         if row["split"] == "GUARD":
             continue
-        row["split"] = "VAL" if row["id"] == 2 else "TRAIN"
+        if row["split"] == "VALID":
+            row["split"] = "VAL"
         folder = root / "windows" / f"{row['id']:04d}"
         gyro = np.arange(800 * 3).reshape(800, 3) / 100
         mag = np.arange(80 * 3).reshape(80, 3) / 100
@@ -55,7 +56,8 @@ def scientific_files(ctx, local_id, parent="mission-1", day=9):
             row["profiles"][profile] = {"path": target.relative_to(root).as_posix(), "sha256": digest(target)}
         json_file(folder / "receipt.json", row)
     json_file(root / "manifest.json", doc)
-    files = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    files = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*")
+             if p.is_file() and not p.is_relative_to(root / "windows" / "0003")}
     files["orbit_export/provenance.json"] = artifacts.provenance_bytes(root, doc, lock, "workbench")
     return root, files
 
@@ -408,16 +410,17 @@ class CacheCases(unittest.TestCase):
         for idx, role in enumerate(("TRAIN", "VALID", "TEST")):
             local = f"{idx+1:032x}"
             root, files = scientific_files(self.sender, local, str(idx), 10 + idx)
-            if role == "TEST":
+            if role == "VALID":
                 # Legacy dataset: the saved collection is the only evidence for its original lock hash.
                 legacy_manifest = json.loads(files["manifest.json"])
                 del legacy_manifest["split_sha256"]
                 files["manifest.json"] = json.dumps(legacy_manifest).encode()
                 (root / "manifest.json").write_bytes(files["manifest.json"])
                 legacy_files = files
-            args = self.stage(files, local_id=local)
-            self.cache.publish(*args)
-            deps[local] = args[0]
+            if role != "TEST":
+                args = self.stage(files, local_id=local)
+                self.cache.publish(*args)
+                deps[local] = args[0]
             members.append(dict(id=local, split=role, window_s=80, windows=[dict(id=0, start_s=0, end_s=80)],
                                 manifest_sha256=sha256(files["manifest.json"]).hexdigest(),
                                 protocol_sha256=sha256(files["protocol.json"]).hexdigest(),
@@ -441,8 +444,9 @@ class CacheCases(unittest.TestCase):
             self.assertEqual(b["asset_id"], args[0])
             self.assertEqual(roots[members[0]["id"]], str(self.cache.root / "objects" / deps[members[0]["id"]]))
             with self.assertRaises(ClusterError):
-                self.cache.remove(deps[members[-1]["id"]])
-        wrong_member = members[-1]
+                self.cache.remove(deps[members[1]["id"]])
+            self.assertNotIn(members[-1]["id"], roots)
+        wrong_member = members[1]
         original_lock = legacy_files["split_lock.json"]
         changed_lock = original_lock.replace(b" ", b"\t", 1)
         self.assertEqual(sum(a != b for a,b in zip(original_lock, changed_lock, strict=True)), 1)

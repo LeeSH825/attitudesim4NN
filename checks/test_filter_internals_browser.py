@@ -152,13 +152,14 @@ class FilterInternalsBrowser(unittest.TestCase):
             with closing(RunStore(layout.runtime, start=False, layout=layout)) as store, serve(store) as service:
                 dataset = next(d["id"] for d in list_datasets(store) if JOB in d["id"])
                 collection = create_collection(store, {"name": "내부 값", "dataset_ids": [dataset],
-                                               "ratios": {"TRAIN": 0, "VALID": 100, "TEST": 0}})
+                                               "ratios": {"TRAIN": 0, "VALID": 0, "TEST": 100}})
                 conditions = [
                     {"id": key, "label": label, "config": {"gyro_profile": "test", "mag_profile": "test",
-                     "initial": "direct", "mag_sigma_uT": sigma}}
-                    for key, label, sigma in (("direct", "MEKF · 1 µT", 1.), ("second", "MEKF · 2 µT", 2.))
+                     "initial": "direct", "q0": initial}}
+                    for key, label, initial in (("direct", "MEKF · 단위 자세", [1., 0., 0., 0.]), ("second", "MEKF · 다른 시작 자세", [0.99, 0.1, 0., 0.]))
                 ]
-                experiment = store.experiments.create(dict(name="내부 값", workers=1, split="VALID",
+                experiment = store.experiments.create(dict(name="내부 값", workers=1, split="TEST",
+                    raw_noise=dict(gyro=dict(mode="dataset"), mag=dict(mode="dataset")),
                     collection_id=collection["id"], conditions=conditions, reference_id="direct"))
                 store.experiments.start()
                 completed = service.wait("/api/experiments/" + experiment["id"], timeout=120)

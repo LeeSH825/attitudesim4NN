@@ -74,7 +74,9 @@ class TrainingResultTransfers(unittest.TestCase):
         ctx = test_context(self.net.root / "summary")
         def expected(kind, schema, files, dependencies=None):
             rows = [dict(path=name, bytes=len(raw), sha256=sha256(raw).hexdigest()) for name, raw in files.items()]
-            return sha256(artifacts.asset_manifest(kind, schema, rows, dependencies)).hexdigest()
+            wire = dict(format="orbit-studio-asset/1", kind=kind, schema=schema, dependencies=dependencies or {},
+                        files=sorted(rows, key=lambda row: row["path"].encode("utf-8")))
+            return sha256(json.dumps(wire, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
         members, deps = [], {}
         for i, split in enumerate(("TRAIN", "VALID", "TEST")):
@@ -95,8 +97,20 @@ class TrainingResultTransfers(unittest.TestCase):
         *_, item = artifacts.scan_item(ctx, "collection", group)
         self.assertEqual([item["summary"][k] for k in ("window_s", "train_windows", "validation_windows", "profiles")],
                          [80, 1, 1, ["common", "other"]])
-        self.assertEqual(item["asset"]["asset_id"],
-                         expected("collection", "scenario-collection-v1", {"manifest.json": path.read_bytes()}, deps))
+        manifest = {"manifest.json": path.read_bytes()}
+        public_deps = {m["id"]: deps[m["id"]] for m in members if m["split"] != "TEST"}
+        self.assertEqual(item["asset"]["dependencies"], public_deps)
+        self.assertEqual(item["asset"]["asset_id"], expected("collection", "scenario-collection-v1", manifest, public_deps))
+        self.assertNotEqual(item["asset"]["asset_id"], expected("collection", "scenario-collection-v1", manifest, deps))
+        # TEST 의존성이 없는 컬렉션은 기존 자산 지문을 그대로 읽으며 학습 가능 여부만 별도로 판단한다.
+        doc = json.loads(manifest["manifest.json"])
+        doc["members"] = [m for m in members if m["split"] != "TEST"]
+        json_file(path, doc)
+        *_, saved = artifacts.scan_item(ctx, "collection", group)
+        self.assertFalse(saved["usable_for_training"])
+        self.assertEqual(saved["reason"], "missing_test_windows")
+        self.assertEqual(saved["asset"]["asset_id"], expected("collection", "scenario-collection-v1",
+                                                              {"manifest.json": path.read_bytes()}, public_deps))
 
     def test_web_sensor_transfer_pinned_origin_and_cache(self):
         import torch

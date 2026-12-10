@@ -98,7 +98,7 @@ class RemoteEvaluation(unittest.TestCase):
             wait_for("학습 노드", lambda: any(n["node_id"] == node and "evaluate_valid" in
                      (n.get("capabilities") or {}).get("job_kinds", []) for n in origin.ok("nodes")["nodes"]), 60)
             body = dict(name="평가 자료", base_config=generation_payload(), duration_s=80, window_s=80,
-                        count=2, replicas=2, spacing_s=86400, ratios={"TRAIN":50, "VALID":50, "TEST":0})
+                        count=3, replicas=2, spacing_s=86400, ratios={"TRAIN":34, "VALID":33, "TEST":33})
             created = origin.ok("/api/batches", body)
             def batch_ready():
                 doc = origin.ok("/api/batches/" + created["id"])

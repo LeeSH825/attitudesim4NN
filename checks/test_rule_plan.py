@@ -61,7 +61,7 @@ class RulePlan(unittest.TestCase):
         manager = self.enterContext(closing(ExperimentManager(store)))
         dataset_id = "sample-600s"
         dataset = local_datasets(store)[dataset_id]
-        _dataset(dataset, 70, ["TRAIN"] * 30 + ["VAL"], rotating=False)
+        _dataset(dataset, 70, ["TRAIN"] * 30 + ["VAL", "TEST"], rotating=False)
         with training_source(store, "dataset", dataset_id) as (source, _, _):
             identity = dict(source)
         model = layout.runs / "rule_test"
@@ -74,6 +74,7 @@ class RulePlan(unittest.TestCase):
         config = dict(options, sensor_nn=True, features=False, joint=False, rounds=1, pretrain_updates=1,
                       window_s=70, training_source=identity, dataset=training)
         write_json(model / "config.json", config)
+        (model / "validation.jsonl").write_bytes(b'{"round":1,"eligible":true,"mean_rms_deg":1.0}\n')
         with torch.random.fork_rng(devices=[]):
             sensor = build_sensor(norm)
             gain = build_gain(norm, context=False, options=options)
@@ -81,11 +82,11 @@ class RulePlan(unittest.TestCase):
                        model / "best.pt")
         eval_id = "sample-3600s"
         evaluation = local_datasets(store)[eval_id]
-        _dataset(evaluation, 70, ["VAL"], rotating=True, first=9)
+        _dataset(evaluation, 70, ["TEST"], rotating=True, first=9)
         evaluation_manifest = evaluation / "manifest.json"
         write_json(evaluation_manifest, dict(json.loads(evaluation_manifest.read_bytes()), source_parent_id="rule-test"))
         collection = create_collection(store, dict(name="평가", dataset_ids=[eval_id],
-                                                    ratios={"TRAIN": 0, "VALID": 100, "TEST": 0}))
+                                                    ratios={"TRAIN": 0, "VALID": 0, "TEST": 100}))
         query = dict(gyro_profile=PROFILE, mag_profile=PROFILE, include_stage9="true")
 
         def matrix(**kw):
@@ -103,7 +104,7 @@ class RulePlan(unittest.TestCase):
             settings = rule["config"]["rule_gate"]
             self.assertEqual((settings["training_fingerprint"], settings["FIRST"], settings["window_ids"]),
                              (identity["fingerprint"], 60, list(range(30))))
-            body = dict(collection_id=collection["id"], split="VALID", conditions=[rule], reference_id=rule["id"])
+            body = dict(collection_id=collection["id"], split="TEST", conditions=[rule], reference_id=rule["id"])
             self.assertEqual(manager.preview(body)["conditions"], [rule])
             self.assertNotIn("window_common_start", manager.preview(body))
             self.assertNotIn("start_gate_sha256", manager.preview(body)["conditions"][0]["config"])

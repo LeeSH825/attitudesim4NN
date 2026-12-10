@@ -1,6 +1,7 @@
 """결정적 합성 창과 읽기 전용 묶음 시험 자료를 만든다."""
 
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 
 import numpy as np
@@ -80,9 +81,36 @@ def make_runtime(root, *, duration=120):
                                                                        skipped_intervals_s=[], slew_s=7)))
         refs = [dict(id=r["id"], start_s=r["start_s"], end_s=r["end_s"], source_split="UNASSIGNED")
                 for r in rows]
-        members.append(dict(id=key, split=split, windows=refs, window_s=duration, epoch_utc=epoch,
+        members.append(dict(id=key, label=key, split=split, windows=refs, window_s=duration, epoch_utc=epoch,
                             manifest_sha256=sha256_file(directory / "manifest.json")))
         groups.append(dict(id=f"group-{i}", split=split, dataset_ids=[key]))
-    preview = dict(name="합성 묶음", preview_token="a" * 64, members=members, groups=groups)
+    counts = {m["split"]: dict(groups=1, datasets=1, windows=len(m["windows"])) for m in members}
+    preview = dict(name="합성 묶음", preview_token="a" * 64, members=members, groups=groups, counts=counts)
     return publish_version(root, preview)["id"]
 
+
+def legacy_run_settings(config, test_count):
+    """이 고정 자료로 학습한 실행에서 기존 설정에 추가되는 기록을 대조한다."""
+    return dict(mag_nn="legacy", seed=config["seed"], validation_windows=config["selected_validation_windows"],
+                test_windows=test_count, gyro_rad_s=1e-5, mag_uT=0.1,
+                gyro_source="데이터셋 profile_sigmas", mag_source="데이터셋 profile_sigmas")
+
+
+def compare_recorded_artifact(reference, current, test_count):
+    """추가 기록을 독립적으로 검증하고 기존 배열·설정은 같은 값인지 비교한다."""
+    from checks.compare_default_training import compare_values
+    from srcs.training.artifacts import load_checkpoint
+
+    if reference.suffix == ".pt":
+        before, after = (load_checkpoint(p) for p in (reference, current))
+        if "config" not in before:
+            compare_values(before, after, reference.name)
+            if reference.read_bytes() != current.read_bytes():
+                raise AssertionError(f"{reference.name} 바이트가 다릅니다.")
+            return
+        config = after["config"]
+    else:
+        before, after = (json.loads(p.read_bytes()) for p in (reference, current))
+        config = after
+    compare_values(legacy_run_settings(config, test_count), config.pop("run_settings"), "실행 설정 기록")
+    compare_values(before, after, reference.name)

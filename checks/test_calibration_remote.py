@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from checks.stage0_runtime import BASE_COPIES
 from srcs.training.options import option_fields
 from stage2_web.cluster import jobs, training_exec, training_spec
 from stage2_web.cluster.errors import ClusterError
@@ -53,7 +54,7 @@ class RemoteOptions(unittest.TestCase):
             pinned = spec["params"]
             source = pinned["source"]
             info = dict(fingerprint=source["fingerprint"], profiles=["MTI2_COMMON_SPEC"], window_s=80,
-                        train_windows=1, validation_windows=1)
+                        train_windows=1, validation_windows=1, test_windows=1)
             if source["kind"] == "dataset":
                 info.update(manifest_sha256=source["manifest_sha256"], split_sha256=source["split_sha256"])
             alias = dict(origin_node_id=source["origin_node_id"], local_id=source["origin_local_id"],
@@ -194,7 +195,7 @@ for probe in json.load(sys.stdin):
         raise AssertionError("old executor accepted an unknown option")
 """
         for commit in ("6f1b968", "0373150", "ee8906c"):
-            base = PROJECT / f".tmp/base-{commit}"
+            base = BASE_COPIES / f"base-{commit}"
             if not (base / "stage2_web/cluster/training_spec.py").is_file():
                 self.skipTest(f"{commit} 기준 커밋의 사본이 필요합니다.")
             probes = []
@@ -286,7 +287,7 @@ class RemoteWorkers(unittest.TestCase):
             worker = json.loads((self.harness.runtime.training.folder / child["id"] / "worker.json").read_bytes())
             request = worker["request"]
             expected = dict(options, **variant)
-            if child["method"] not in ("c4", "c5"):
+            if child["method"] not in ("c2", "c4", "c5"):
                 expected["start"] = "raw60"
             if child["method"] == "c3":
                 expected = dict(seed=options["seed"], gyro_nn="legacy", start="raw60")

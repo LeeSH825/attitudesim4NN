@@ -175,10 +175,10 @@ class ServiceTest(unittest.TestCase):
         root = self.store.jobs / DONE / "data" / "stage3"
         root.mkdir(parents=True)
         profile = "MTI2_COMMON_SPEC"
-        splits = {"train": list(range(5)), "guard": [5], "valid": [6, 7], "test": [],
+        splits = {"train": list(range(5)), "guard": [5], "valid": [6, 7], "test": [8],
                   "validation_selection_ids": [6, 7], "window_policy": "beacon"}
         records = [{"id": i, "split": split, "start_s": i * 80, "end_s": (i + 1) * 80}
-                   for split, ids in [("TRAIN", splits["train"]), ("GUARD", [5]), ("VAL", [6, 7])] for i in ids]
+                   for split, ids in [("TRAIN", splits["train"]), ("GUARD", [5]), ("VAL", [6, 7]), ("TEST", [8])] for i in ids]
         (root / "split_lock.json").write_bytes(json_bytes(splits))
         manifest = {"schema": "bee-profile-data-v1", "status": "READY", "window_s": 80,
                     "records": records, "profile_sigmas": {profile: {}},

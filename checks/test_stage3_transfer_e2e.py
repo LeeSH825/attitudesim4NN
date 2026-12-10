@@ -300,6 +300,8 @@ class Stage3TransferE2E(unittest.TestCase):
             oracles = {}
             deps = {}
             for m in collection["members"]:
+                if m["split"] == "TEST":
+                    continue
                 aid, wire = dataset_oracle(self.fifth, m["id"])
                 deps[m["id"]] = aid
                 oracles[aid] = json.loads(wire)["files"]

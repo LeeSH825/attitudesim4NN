@@ -29,7 +29,7 @@ from srcs.training.sensors import _mag_check_priors
 from stage2_web import stage9_sources, valid_evaluation
 
 
-def irregular_dataset(root, *, duration=80, count=None, splits=("TRAIN", "TRAIN", "VAL")):
+def irregular_dataset(root, *, duration=80, count=None, splits=("TRAIN", "TRAIN", "VAL", "TEST")):
     _dataset(root, duration, splits, rotating=True)
     manifest = json.loads((root / "manifest.json").read_bytes())
     mag = np.arange(count or duration) + 0.598

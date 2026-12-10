@@ -63,6 +63,7 @@ def group_form(page, origin):
     expect(reference).to_be_enabled()
     page.locator("#ft-none").click()
     page.locator('#ft-methods [value="c3"]').check()
+    nominal.uncheck()
     reference.check()
     submit = page.locator("#ft-start")
     check_empty(box, submit)
@@ -197,7 +198,7 @@ class RecordedStartBrowser(unittest.TestCase):
                 job(layout, identifier)
             _dataset(layout.jobs / V1 / "data/stage3", 70, ["TRAIN", "VAL"], rotating=True)
             source = layout.runtime.parent / "recorded"
-            fixed_extract(source)
+            fixed_extract(source, splits=("TRAIN", "VAL", "TEST"))
             for identifier, noise in ((V2, TEST_FILTER_NOISE), (PENDING, None)):
                 _write_bundle(_source_records(source, "GF1"), layout.jobs / identifier / "data/stage3", "GF1", noise)
             with closing(RunStore(layout.runtime, start=False, layout=layout)) as store, serve(store) as service:

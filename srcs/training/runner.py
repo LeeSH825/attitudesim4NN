@@ -101,9 +101,13 @@ def _config(ds, threads, batch, options, *, features, record_web_options, sensor
     return config
 
 
-def _pretrain_config(ds, source, updates, batch, threads, selected_step=None):
+def _validate_pretrain_updates(updates):
     if type(updates) is not int or updates < 0:
         raise ValueError("사전학습 횟수는 0 이상의 정수여야 합니다.")
+
+
+def _pretrain_config(ds, source, updates, batch, threads, selected_step=None):
+    _validate_pretrain_updates(updates)
     return dict(pretrain_source=source, pretrain_updates=updates, selected_step=selected_step,
                 pretrain_batch=batch, pretrain_sample_size=min(batch, len(ds.ids("TRAIN"))) if batch else 0,
                 pretrain_threads=threads)
@@ -143,6 +147,7 @@ def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=12
     options = validate_feature_options(options, features=False, joint=False)
     if options["start"] not in ("raw60", "calibrated60", *RECORDED_STARTS):
         raise ValueError("필터 시작 방식은 센서를 고정하는 Split 학습에서만 변경할 수 있습니다.")
+    _validate_pretrain_updates(pretrain_updates)
     _setup(threads, seed=options["seed"])
     config = _config(ds, threads, batch, options, features=False, record_web_options=record_web_options, sensor_only=True)
     if options["start"] in RECORDED_STARTS:

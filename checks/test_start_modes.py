@@ -70,10 +70,23 @@ class StartOptionsTest(unittest.TestCase):
         for mode in ("direct", "calibrated60"):
             for sensor_nn, joint in ((False, False), (True, True)):
                 with self.subTest(mode=mode, sensor_nn=sensor_nn, joint=joint), self.assertRaisesRegex(
-                        ValueError, "[가-힣]"):
+                        ValueError, "센서를 고정"):
                     runner.train(None, None, sensor_nn=sensor_nn, joint=joint, options={"start": mode})
-            with self.subTest(pretrain=mode), self.assertRaisesRegex(ValueError, "[가-힣]"):
+        for mode in ("direct", "trusted60"):
+            with self.subTest(pretrain=mode), self.assertRaisesRegex(ValueError, "필터 시작 방식"):
                 runner.pretrain(None, None, options={"start": mode})
+        with self.assertRaisesRegex(ValueError, "사전학습 횟수"):
+            runner.pretrain(None, None, pretrain_updates=-1, options={"start": "calibrated60"})
+
+    def test_sensor_pretraining_accepts_calibrated_start(self):
+        TMP.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=TMP) as temp:
+            root = Path(temp)
+            ds = TrainingData(make_dataset(root / "dataset", duration=80), PROFILE)
+            selected = runner.pretrain(ds, root / "sensor", pretrain_updates=0, batch=2,
+                                       options={"start": "calibrated60"})
+            self.assertEqual(runner.load_checkpoint(selected)["options"]["start"], "calibrated60")
+            self.assertEqual(json.loads((selected.parent / "config.json").read_bytes())["start"], "calibrated60")
 
     def test_schedule(self):
         ids = [2, 4, 6, 7, 9]

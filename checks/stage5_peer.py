@@ -62,42 +62,33 @@ def report_test_reads(net, aid, copy_reads):
     phases = ("provider_payload", "received_hash", "cache_validation", "source_oracle", "copy_oracle")
     totals = {phase: Counter(file_reads=0, read_calls=0) for phase in phases}
     records = defaultdict(lambda: Counter(file_reads=0, read_calls=0))
-    expected = set()
     original = net.splits[aid]
-    test_members = {member for (member, _), role in original.items() if role == "TEST"}
-    for asset, entries in net.oracles[aid].items():
+    for asset in net.oracles[aid]:
         if asset not in net.file_origins:
             continue
         member, windows, source_reads = net.file_origins[asset]
-        for entry in entries:
-            name = entry["path"]
-            window = windows.get(name)
-            if (original.get((member, window)) != "TEST"
-                    and not (window is None and member in test_members)):
-                continue
-            expected.add((asset, name))
+        split_member = None if net.fixture == "single" else member
+        forbidden = {name for name, window in windows.items()
+                     if original.get((split_member, window)) == "TEST"}
+        advertised = {entry["path"] for entry in net.oracles[aid][asset]}
+        CHECK.assertFalse(forbidden & advertised, "전송 자산에 TEST 창 파일이 있습니다.")
+        for name in forbidden:
             for phase, count in (("source_oracle", source_reads[name]),
                                  ("copy_oracle", copy_reads[asset, name])):
-                counts = records[phase, asset, member, window, name]
-                counts.update(file_reads=count, read_calls=count)
-    for number in (3, 5):
-        for event in lines(net.nodes[number].root / "copy-reads.jsonl"):
-            asset, name = event["asset_id"], event["path"]
-            if (asset, name) in expected:
-                member, windows, _ = net.file_origins[asset]
-                counts = records[event["phase"], asset, member, windows.get(name), name]
-                counts.update(file_reads=1, read_calls=event["reads"])
-    observed = {phase: set() for phase in phases}
+                if count:
+                    records[phase, asset, member, windows[name], name].update(file_reads=count, read_calls=count)
+        for number in (3, 5):
+            for event in lines(net.nodes[number].root / "copy-reads.jsonl"):
+                name = event["path"]
+                if event["asset_id"] == asset and name in forbidden:
+                    records[event["phase"], asset, member, windows[name], name].update(
+                        file_reads=1, read_calls=event["reads"])
     rows = []
-    for (phase, asset, member, window, name), counts in sorted(records.items(), key=lambda r: str(r[0])):
+    for (phase, asset, member, window, name), counts in records.items():
         totals[phase].update(counts)
-        if counts["file_reads"] > 0:
-            observed[phase].add((asset, name))
         rows.append(dict(phase=phase, asset_id=asset, source_dataset=member, source_window_id=window,
                          file=name, **counts))
-    for phase in phases:
-        CHECK.assertEqual(observed[phase], expected, phase)
-    CHECK.assertEqual(bool(expected), net.fixture == "collection")
+    CHECK.assertFalse(rows, rows)
     return dict(totals=totals, files=rows)
 
 
@@ -188,7 +179,10 @@ def check_splits(net, aid, control=False):
         CHECK.assertEqual([(v["original"],v["window"]) for v in attempted],[("GUARD",5)])
         CHECK.assertEqual(len([e for e in denied if e["entry"]=="window" and e["window"]==5]),1)
     elif control:
-        CHECK.assertTrue(any(v["original"]=="TEST" for v in violations),"원본 분할 위반을 검출하지 못했습니다.")
+        projected = lines(node.root / "projection.jsonl")
+        CHECK.assertTrue(any(r.get("split") == "TEST" for r in projected))
+        CHECK.assertFalse(access)
+        CHECK.assertFalse(consumed)
     else:
         CHECK.assertEqual(violations,[])
         CHECK.assertTrue(any(original.get((r["member"],r["window"]))=="TRAIN" for r in consumed))
@@ -204,8 +198,9 @@ def control_run(mode, fixture, seed, report):
         aid = net.prepare_input()
         third = net.nodes[3]
         (third.root / ("call-guard" if fixture=="single" else "remap-test")).touch()
-        net.finish(third,third.ok("jobs",net.body("train_single",aid))["job_id"])
-        check_splits(net,aid,True)
+        job = third.ok("jobs", net.body("train_single", aid))["job_id"]
+        net.finish(third, job, expected="failed" if fixture == "collection" else "succeeded")
+        check_splits(net, aid, True)
 
 
 def local_reference(net, aid):

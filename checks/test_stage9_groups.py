@@ -16,7 +16,7 @@ from stage2_web.stage9_jobs import TrainingJobs
 @contextmanager
 def source(store, kind, key, *, stage=None):
     yield dict(kind=kind, id=key, label="검사 데이터", profiles=["test"], window_s=80,
-               train_windows=4, validation_windows=1, fingerprint="a" * 64,
+               train_windows=4, validation_windows=1, test_windows=1, fingerprint="a" * 64,
                manifest_sha256="b" * 64, split_sha256="c" * 64), store.folder, {}
 
 

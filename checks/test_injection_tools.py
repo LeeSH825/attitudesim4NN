@@ -17,6 +17,7 @@ from checks.compare_options_eval import _method
 from checks.compare_options_fixture import PROFILE, _dataset, make_runtime
 from checks.compare_options_report import make_report
 from checks.compare_options_smoke import _verify_models, smoke, write_report
+from checks.stage0_runtime import BASE_COPIES
 from srcs.datasets.metadata import write_json
 from srcs.training.options import INJECTIONS
 from stage2_web.stage9_checkpoints import inspect_checkpoint
@@ -35,11 +36,11 @@ class InjectionToolsTest(unittest.TestCase):
         self.root = Path(scratch.name)
 
     def test_default_request_matches_base(self):
-        base = PROJECT / ".tmp" / "base-ee8906c"
+        base = BASE_COPIES / "base-ee8906c"
         if not (base / "stage2_web" / "stage9_jobs.py").is_file():
             self.skipTest("기준 코드 사본이 필요합니다.")
         source = dict(kind="dataset", id="sample", label="합성 자료", profiles=[PROFILE],
-                      train_windows=8, validation_windows=4, window_s=100)
+                      train_windows=8, validation_windows=4, window_s=100, test_windows=1)
         request = dict(mode="frozen", features=True, profile=PROFILE, batch=4, threads=1,
                        cache_mib=128, pretrain_updates=3, passes=1, rounds=6, validate_every=3)
         script = """import json, sys

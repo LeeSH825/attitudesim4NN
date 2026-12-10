@@ -175,12 +175,12 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual(query(first.cluster/"agent.sqlite3","SELECT kind,local_id FROM cluster_imports WHERE asset_id=?",
                                    imported["asset_id"]),[("training_result","cluster/" + imported["asset_id"][:32])])
             children = {c["method"]:c for c in detail["result"]["children"]}
-            self.assertEqual(set(children),{"c2","c4","c5"})
+            self.assertEqual(set(children),{"c2","c3","c4"})
             self.assertEqual(set(group["children"]),set(children))
             for method, observed in group["children"].items():
                 child = children[method]
                 self.assertEqual(child["dependency_only"], method == "c2")
-                self.assertEqual(child["depends_on"], None if method == "c2" else children["c2"]["local_id"])
+                self.assertEqual(child["depends_on"], children["c2"]["local_id"] if method == "c4" else None)
                 self.assertEqual((observed["local_id"],observed["asset_id"],observed["sha256"]),
                                  (child["local_id"],child["result_asset_id"],child["checkpoint_sha256"]))
                 self.assertTrue(query(first.cluster/"coordinator.sqlite3","SELECT 1 FROM assets WHERE asset_id=?",observed["asset_id"]))

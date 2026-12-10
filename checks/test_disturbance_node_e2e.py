@@ -68,8 +68,8 @@ class DisturbanceNodeTests(unittest.TestCase):
                 version=1, init_window="allow",
                 manual=[dict(kind="bias_step", sensor="mag", profile="*", unit="uT", axis="y",
                              magnitude=3, start_s=69, duration_s=None)])
-            request = dict(name="배율 학습 자료", base_config=base, duration_s=310, window_s=310, count=2,
-                           replicas=1, spacing_s=86400, ratios={"TRAIN": 50, "VALID": 50, "TEST": 0}, sensor_seed=173)
+            request = dict(name="배율 학습 자료", base_config=base, duration_s=310, window_s=310, count=3,
+                           replicas=1, spacing_s=86400, ratios={"TRAIN": 34, "VALID": 33, "TEST": 33}, sensor_seed=173)
             collection = local_batch(origin, request)["collection_id"]
             origin.ok("shares", {"selected": [dict(scope="collection", local_id=collection)]})
             origin.ok("rescan", {})
@@ -173,13 +173,13 @@ class DisturbanceNodeTests(unittest.TestCase):
                              magnitude=3, start_s=10, duration_s=None)],
                 random=[dict(kind="bias_step", sensor="gyro", profile="*", unit="deg/s", axis="random_axis",
                              rate_per_hour=360, magnitude=[-0.2, 0.2], duration_s=[2, 10])])
-            request = dict(name="교란 입력", base_config=base, duration_s=80, window_s=80, count=2,
-                           replicas=1, spacing_s=86400, ratios={"TRAIN": 50, "VALID": 50, "TEST": 0}, sensor_seed=173)
+            request = dict(name="교란 입력", base_config=base, duration_s=80, window_s=80, count=3,
+                           replicas=1, spacing_s=86400, ratios={"TRAIN": 34, "VALID": 33, "TEST": 33}, sensor_seed=173)
             plan = receiver.ok("/api/batches/preview", request)
             job = submit(receiver, producer_id, "generate_batch", dict(
                 name=request["name"], request=dict(request, preview_token=plan["preview_token"])))
             remote = producer.ok("/api/batches/" + job["result"]["local_id"])
-            self.assertEqual(remote["counts"]["done"], 2)
+            self.assertEqual(remote["counts"]["done"], 3)
             self.assertEqual(remote["plan"]["preview_token"], job["spec"]["params"]["plan_token"])
             asset = job["result"]["assets"]["collection"]
             listing = wait_for("묶음 광고", lambda: next((a for a in receiver.ok("catalog?kind=collection")["assets"]
@@ -195,7 +195,7 @@ class DisturbanceNodeTests(unittest.TestCase):
             collection = receiver.ok("/api/collections/" + local_id)
             dependencies = listing["dependencies"]
             self.assertEqual(collection["disturbance_windows_by_split"], {"TRAIN": 1, "VALID": 1})
-            self.assertEqual({m["id"] for m in collection["members"]}, {"asset:" + d for d in dependencies.values()})
+            self.assertEqual({m["id"] for m in collection["members"] if m["split"] != "TEST"}, {"asset:" + d for d in dependencies.values()})
             source = producer.ok(source_url("collection", remote["collection_id"]))
             imported_source = receiver.ok(source_url("collection", local_id))
             self.assertEqual((imported_source["train_windows"], imported_source["validation_windows"]), (1, 1))
@@ -211,11 +211,16 @@ class DisturbanceNodeTests(unittest.TestCase):
             self.assertEqual(training["spec"]["inputs"]["source"], asset)
 
             replay = local_batch(receiver, request)
-            self.assertEqual(replay["counts"]["done"], 2)
+            self.assertEqual(replay["counts"]["done"], 3)
             cache = safe_state(receiver.ok("status")["cache_dir"]) / "objects"
+            original = producer.ok("/api/collections/" + remote["collection_id"])
+            split_by_job = {member["id"]: member["split"] for member in original["members"]}
             for index, (row, copy) in enumerate(zip(remote["jobs"], replay["jobs"], strict=True)):
                 seed = request["sensor_seed"] + index
                 self.assertEqual((row["sensor_seed"], copy["sensor_seed"]), (seed, seed))
+                if row["id"] not in dependencies:
+                    self.assertEqual(split_by_job[row["id"]], "TEST")
+                    continue
                 member_asset = dependencies[row["id"]]
                 endpoint = "/api/datasets/" + member_asset
                 summary = receiver.ok(endpoint + "/disturbance-summary")

@@ -108,12 +108,12 @@ class DisturbedReaders(TestCase):
         scores = []
         for key in keys:
             status, collection = api.request("POST", "/api/collections", {
-                "name": "센서 비교", "dataset_ids": [key], "ratios": {"TRAIN": 0, "VALID": 100, "TEST": 0}})
+                "name": "센서 비교", "dataset_ids": [key], "ratios": {"TRAIN": 0, "VALID": 0, "TEST": 100}})
             self.assertEqual(status, 201, collection)
             count = len(collection["members"][0]["windows"])
             self.assertGreaterEqual(count, 2)
             conditions = [chosen[n] for n in (names[:1] if key == keys[0] else names)]
-            spec = {"collection_id": collection["id"], "split": "VALID", "conditions": conditions,
+            spec = {"collection_id": collection["id"], "split": "TEST", "raw_noise": dict(gyro=dict(mode="dataset"), mag=dict(mode="dataset")), "conditions": conditions,
                     "reference_id": names[0], "workers": 1}
             status, run = api.request("POST", "/api/experiments", spec)
             self.assertEqual(status, 202, run)

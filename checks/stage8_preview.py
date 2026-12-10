@@ -11,6 +11,7 @@ from unittest.mock import patch
 from checks.stage0_runtime import PROJECT, LANE_ROOT, _scratch, generation_payload, safe_state
 from checks.test_stage1_cluster_e2e import LOCAL, Node, wait_for
 from checks.test_stage2_inventory_e2e import instrument_node, isolate_caches, support_source
+from checks.test_stage4_jobs_e2e import cleanup_tree
 
 
 RESERVED_PORTS = {8012, 8439, 8443, 8444}
@@ -87,8 +88,10 @@ def preview(port=0, *, empty=False, keep=False, mode=None):
         raise ValueError("작업 트리의 임시 폴더를 확인하세요.")
     parent.mkdir(exist_ok=True, parents=True)
     with ExitStack() as stack:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory(
-            prefix="stage8-preview-", dir=parent, delete=not keep)))
+        root = safe_state(Path(tempfile.mkdtemp(prefix="stage8-preview-", dir=parent)))
+        if not keep:
+            # Chromium이 마지막 로그 핸들을 닫을 때까지 시험 전용 폴더의 정리를 재시도한다.
+            stack.callback(cleanup_tree, root)
         temp = root / "temp"
         temp.mkdir()
         env = dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(temp))

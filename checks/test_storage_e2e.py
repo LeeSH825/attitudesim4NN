@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 from checks.stage0_runtime import LocalAPI, generation_payload, safe_state
 from checks.stage6_test_paths import check_paths
-from checks.test_stage1_cluster_e2e import Node
+from checks.test_stage1_cluster_e2e import Node, wait_for
 from checks.test_stage2_inventory_e2e import instrument_node, isolate_caches, support_source
 
 
@@ -53,14 +53,14 @@ class StorageLifecycle(unittest.TestCase):
         single = node.ok("/api/jobs", {"duration_s": 2, "orbit_source": "elements", "name": "저장 위치 시험"})["id"]
         api.wait("/api/jobs/" + single)
         batch = node.ok("/api/batches", {"name": "학습 입력", "base_config": generation_payload(),
-                        "duration_s": 80, "window_s": 80, "spacing_s": 86400, "count": 2, "replicas": 1,
-                        "ratios": {"TRAIN": 50, "VALID": 50, "TEST": 0}})["id"]
+                        "duration_s": 80, "window_s": 80, "spacing_s": 86400, "count": 3, "replicas": 1,
+                        "ratios": {"TRAIN": 34, "VALID": 33, "TEST": 33}})["id"]
         done = api.wait("/api/batches/" + batch)
-        self.assertEqual(done["counts"]["done"], 2)
+        self.assertEqual(done["counts"]["done"], 3)
         collection = done["collection_id"]
         collection_path = "/api/collections/" + collection
         members = node.ok(collection_path)["members"]
-        self.assertEqual({member["split"] for member in members}, {"TRAIN", "VALID"})
+        self.assertEqual({member["split"] for member in members}, {"TRAIN", "VALID", "TEST"})
         training = node.ok("/api/stage9/jobs", dict(name="짧은 학습", start="raw60", source_kind="collection", source_id=collection,
                            profile=profile, mode="raw", features=False, passes=1, batch=1, threads=1,
                            cache_mib=16, rounds=1, validate_every=1))["id"]
@@ -69,7 +69,8 @@ class StorageLifecycle(unittest.TestCase):
         conditions = node.ok("/api/experiments/matrix?" + sensors)["conditions"]
         raw = next(row for row in conditions if row["id"] == "mekf-direct-raw")
         experiment = node.ok("/api/experiments", dict(name="저장 위치 시험", collection_id=collection,
-                             split="VALID", workers=1, conditions=[raw], reference_id=raw["id"]))["id"]
+                             split="TEST", workers=1, raw_noise={k: {"mode": "dataset"} for k in ("gyro", "mag")},
+                             conditions=[raw], reference_id=raw["id"]))["id"]
         exp_path = "/api/experiments/" + experiment
         evaluated = api.wait(exp_path)
         self.assertEqual(evaluated["failed"], 0)
@@ -82,6 +83,12 @@ class StorageLifecycle(unittest.TestCase):
         read_paths = ["/api/jobs", "/api/jobs/" + single, "/api/batches", "/api/batches/" + batch,
                       "/api/collections", collection_path, "/api/stage9", "/api/stage9/jobs/" + training,
                       "/api/experiments", exp_path, exp_path + "/results", filter_settings]
+        def final_test_complete():
+            result = node.ok("/api/stage9/jobs/" + training).get("test_evaluation", {})
+            self.assertNotEqual(result.get("state"), "failed", result)
+            return result.get("state") == "complete"
+
+        wait_for("저장 위치 변경 전 최종 TEST 완료", final_test_complete, 120)
         before = {path: read_json(node, path) for path in read_paths}
         self.assertTrue(before[filter_settings]["available"])
         self.assertTrue(before[exp_path + "/results"]["rows"])

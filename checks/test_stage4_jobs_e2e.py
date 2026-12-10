@@ -319,8 +319,8 @@ class RemoteGenerationCases(unittest.TestCase):
 
     def test_remote_batch_generation(self):
         # Node 2 builds and runs the whole batch, then shares its collection as the job's result.
-        request = dict(name="원격 묶음", base_config=generation_payload(), duration_s=80, window_s=80, count=2,
-                       replicas=2, spacing_s=86400, ratios={"TRAIN": 50, "VALID": 50, "TEST": 0})
+        request = dict(name="원격 묶음", base_config=generation_payload(), duration_s=80, window_s=80, count=3,
+                       replicas=2, spacing_s=86400, ratios={"TRAIN": 34, "VALID": 33, "TEST": 33})
         preview = self.first.ok("/api/batches/preview", request)
         jid = self.submit({"request_id": secrets.token_hex(16), "target_node_id": self.ids[2], "kind": "generate_batch",
                            "params": {"name": request["name"],
@@ -333,19 +333,19 @@ class RemoteGenerationCases(unittest.TestCase):
             return record if record["status"] == "succeeded" else None
         result = wait_for("원격 묶음 결과", poll, 420)
         params = result["spec"]["params"]
-        self.assertEqual(params["total_runs"], 4)
+        self.assertEqual(params["total_runs"], 6)
         self.assertNotIn("preview_token", params["request"])
         local = result["result"]["local_id"]
         batch = self.second.ok("/api/batches/" + local)
-        self.assertEqual((batch["status"], batch["counts"]["done"], batch["counts"]["total"]), ("done", 4, 4))
+        self.assertEqual((batch["status"], batch["counts"]["done"], batch["counts"]["total"]), ("done", 6, 6))
         # The token is computed from the request as sent (profiles resolved), and the node reached it.
         self.assertEqual(batch["plan"]["preview_token"], params["plan_token"])
         collection = self.second.ok("/api/collections/" + batch["collection_id"])
-        self.assertEqual(len(collection["members"]), 4)
+        self.assertEqual(len(collection["members"]), 6)
         aid = result["result"]["assets"]["collection"]
         states = list(dict.fromkeys(e["state"] for e in result["events"]))
         self.assertEqual(states, ["accepted", "preparing", "running", "publishing", "succeeded"])
-        self.assertEqual(result["summary"]["batch"], {"total": 4, "done": 4, "failed": 0})
+        self.assertEqual(result["summary"]["batch"], {"total": 6, "done": 6, "failed": 0})
         # The issuer only previewed; nothing ran there.
         self.assertEqual((self.first.ok("/api/batches")["batches"], starts(self.first)), ([], []))
         listed = wait_for("공유된 묶음", lambda: next((a for a in self.third.ok("catalog?kind=collection")["assets"]
@@ -357,14 +357,16 @@ class RemoteGenerationCases(unittest.TestCase):
             return reply if reply["state"] == "imported" else None
         reply = wait_for("묶음 가져오기", imported, 180)
         local = self.first.ok("/api/collections/" + reply["local_id"])
-        self.assertTrue(all(m["id"].startswith("asset:") for m in local["members"]))
+        self.assertTrue(all(m["id"].startswith("heldout-" if m["split"] == "TEST" else "asset:")
+                            for m in local["members"]))
         self.assertEqual(sorted(m["split"] for m in local["members"]), sorted(m["split"] for m in collection["members"]))
         self.assertEqual(self.first.ok("import", {"asset_id": aid, "kind": "collection"})["local_id"], reply["local_id"])
         self.assertEqual([i["asset_id"] for i in self.first.ok("imports")["imports"]], [aid])
         profile = "MTI2_COMMON_SPEC"
         matrix = self.first.ok("/api/experiments/matrix?" + urlencode({"gyro_profile": profile, "mag_profile": profile}))
         raw = next(c for c in matrix["conditions"] if c["id"] == "mekf-direct-raw")
-        preview = self.first.ok("/api/experiments/preview", {"collection_id": reply["local_id"], "split": "VALID",
+        preview = self.second.ok("/api/experiments/preview", {"collection_id": batch["collection_id"], "split": "TEST",
+                                                              "raw_noise": {"gyro": {"mode": "dataset"}, "mag": {"mode": "dataset"}},
                                                               "conditions": [raw], "reference_id": raw["id"]})
         self.assertEqual((preview["available_total"], preview["total"]), (2, 2))
         # Trimming keeps the imported files, and removing them by hand is refused.
