@@ -6,7 +6,6 @@ datasets.stage2.write_stage2_dataset의 입력 읽기 및 검사를 원본과 �
 """
 
 from collections import Counter
-import json
 from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,9 +15,8 @@ import numpy as np
 from ..configs import stage3
 from ..datasets.metadata import sha256_file, write_json, write_manifest, write_receipt, write_split_lock
 from ..datasets.split import as_utc, scenario_windows, split_windows
-from ..datasets.stage2 import _truth_chunks
-from ..datasets.windows import TruthWindowSource, profile_filename, window_arrays
-from ..datasets.writer import _profile_channels, _profile_settings, _publish, _receipt_source
+from ..datasets.windows import profile_filename, window_arrays, window_sensor_times
+from ..datasets.writer import _profile_channels, _profile_settings, _publish, _receipt_source, _window_source
 from ..sensors import measurements, simulation
 from ..sensors.profiles import SENSOR_MODEL_SCHEMA
 from . import WindowState, realize
@@ -27,14 +25,14 @@ from .field_stream import FieldStream
 
 def _write_windows(root, records, truth_window, profiles, channels, model, env, seed, width, noise_scale,
                    sigmas, history, torquer_term):
-    get_truth = truth_window if callable(truth_window) else TruthWindowSource(truth_window)
+    sampling = truth_window.rates
     state = WindowState(history)
     streams = {}
     if model:
         before_response = history.get("field_injection") == "before_response"
         for name, kinds in channels.items():
             options = dict(config=profiles, seed=seed, window_s=width, noise_scale=noise_scale, channels=kinds,
-                           torquer_term=torquer_term)
+                           torquer_term=torquer_term, sampling=sampling)
             if before_response and "mag" in kinds:
                 streams[name] = FieldStream(env, name, state=state, **options)
             else:
@@ -47,7 +45,7 @@ def _write_windows(root, records, truth_window, profiles, channels, model, env, 
     if end < duration and history["disturbances"]:
         records = [*records, dict(id=records[-1]["id"] + 1, start_s=end, end_s=duration, split="TAIL")]
     for row in records:
-        truth = get_truth(row["start_s"], row["end_s"])
+        truth = truth_window(row["start_s"], row["end_s"])
         save = row["split"] not in ("GUARD", "TAIL")
         raw = {name: stream.sample(truth, include_gyro_bias=save, include_mag_bias=save)
                for name, stream in streams.items()}
@@ -56,7 +54,7 @@ def _write_windows(root, records, truth_window, profiles, channels, model, env, 
         folder = root / "windows" / f"{row['id']:04d}"
         if save:
             folder.mkdir()
-            truth_npz, field_npz = window_arrays(truth, row["start_s"], row["end_s"])
+            truth_npz, field_npz = window_arrays(truth, row["start_s"], row["end_s"], sampling)
             np.savez_compressed(folder / "truth.npz", **truth_npz)
             np.savez_compressed(folder / "field_reference.npz", **field_npz)
         files, window_ids = {}, set()
@@ -66,11 +64,12 @@ def _write_windows(root, records, truth_window, profiles, channels, model, env, 
                 arrays = raw[name]
             else:
                 rngs = measurements.sensor_rngs(seed, profile["rng_id"], row["id"])
-                arrays = measurements.sensor_output(truth, profile, *rngs, noise_scale, channels=kinds)
+                arrays = measurements.sensor_output(truth, profile, *rngs, noise_scale, channels=kinds, gyro_hz=sampling.gyro)
             baseline = getattr(streams.get(name), "baseline_mag", None)
             ids, components = state.apply(name, profile["rng_id"], row["id"], arrays, sigmas[name],
                                           baseline_mag=baseline, saved=save)
             if save:
+                window_sensor_times(arrays, truth, row["start_s"], sampling)
                 np.savez_compressed(folder / profile_filename(name), **arrays)
                 if ids:
                     path = folder / ("disturbance_" + profile_filename(name))
@@ -127,7 +126,8 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
     if not split["records"]:
         raise ValueError("데이터셋 기간에 완전한 창이 한 개 이상 있어야 합니다.")
     duration, width, seed = int(duration_s), split["window_s"], int(seed)
-    config, model, available_sigmas = _profile_settings(profiles, noise_scale)
+    truth_window = _window_source(truth_window, duration, width)
+    config, model, available_sigmas = _profile_settings(profiles, noise_scale, gyro_hz=truth_window.rates.gyro)
     channels = _profile_channels(available_sigmas, sensor_profiles, native=model)
     if sensor_profiles is not None:
         config = {**config, "profiles": {name: config["profiles"][name] for name in channels}}
@@ -139,7 +139,8 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
         raise ValueError("그림자와 느린 바이어스를 계산하려면 같은 임무의 궤도·환경 env가 필요합니다.")
 
     starts = [row["start_s"] for row in split["records"] if row["split"] != "GUARD"]
-    history = realize(disturbances, seed, duration, channels, saved_starts=starts, window_s=width, native=model)
+    history = realize(disturbances, seed, duration, channels, saved_starts=starts, window_s=width,
+                      native=model, sampling=truth_window.rates)
     dest.parent.mkdir(parents=True, exist_ok=True)
     # 같은 파일시스템에서 완성본만 공개한다. 예외 발생 시 임시 출력만 정리되어 재실행할 수 있다.
     with TemporaryDirectory(prefix=".stage3-", dir=dest.parent) as temporary:
@@ -156,6 +157,7 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
             sensor_dir=Path(simulation.__file__).parent, prepare_path=__file__,
             model=SENSOR_MODEL_SCHEMA if model else "noise_only", noise_scale=noise_scale,
             source_manifest_sha256=source_manifest_sha256, sensor_profiles=sensor_profiles, torquer_term=torquer_term,
+            sampling=truth_window.rates,
         )
         manifest["disturbances"] = write_history(root, history)
         write_json(root / "manifest.json", manifest)
@@ -175,46 +177,7 @@ def write_stage2_dataset(source_dir, out_dir, *, window_s=stage3.WINDOW_S, seed=
     profiles는 기본 센서 설정을 바꿀 때 쓰는 설정 딕셔너리 또는 파일 경로다.
     sensor_profiles는 센서 종류별로 실제 생성할 장치 이름 목록이다.
     """
-    stage3.validate_sensor_settings()
-    root = Path(source_dir).expanduser()
-    if not root.is_dir():
-        raise NotADirectoryError(f"데이터 생성 결과 폴더 또는 results.zip을 푼 폴더를 지정해야 합니다: {root}")
-    if not (root / "manifest.json").is_file() and (root / "data" / "manifest.json").is_file():
-        root = root / "data"
-    manifest_path = root / "manifest.json"
-    run_path = root / "environment" / "run.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    run = json.loads(run_path.read_text(encoding="utf-8"))
-    if manifest.get("format_version") != 1 or run.get("format_version") != 1:
-        raise ValueError("manifest.json과 environment/run.json의 format_version은 1이어야 합니다.")
-
-    counts = manifest["counts"]
-    duration = counts["duration_s"]
-    config = run["config"]
-    if type(duration) is not int or duration < 0 or config["duration_s"] != duration:
-        raise ValueError("manifest.json과 environment/run.json의 duration_s가 일치해야 합니다.")
-    if (counts["gyro_samples"] != stage3.GYRO_HZ * duration or counts["mag_samples"] != stage3.MAG_HZ * duration
-            or counts["environment_samples"] != duration + 1):
-        raise ValueError(f"센서 데이터셋 설정과 일치하는 자이로 {stage3.GYRO_HZ} Hz, 자력계 {stage3.MAG_HZ} Hz, 환경 1 Hz 참값이 필요합니다.")
-    first, last = manifest["truth"]["first_index"], manifest["truth"]["last_index"]
-    if (type(first) is not int or type(last) is not int or first < 1 or last < first
-            or counts["truth_chunks"] != last - first + 1):
-        raise ValueError("참값 청크의 인덱스 범위와 개수를 확인해야 합니다.")
-
-    env_path = root / "environment" / "environment.npz"
-    # run.json은 초기 상태·실행 설정 및 환경 NPZ의 원래 해시를 함께 기록한다.
-    if sha256_file(env_path) != run["environment_npz_sha256"]:
-        raise ValueError(f"환경 데이터의 SHA-256이 {run_path}의 기록과 다릅니다.")
-    with np.load(env_path, allow_pickle=False) as data:
-        env = {key: data[key] for key in ("t_s", "r_I_m", "sun_I_m")}
-    if (env["t_s"].shape != (duration + 1,) or env["r_I_m"].shape != (duration + 1, 3)
-            or env["sun_I_m"].shape != (duration + 1, 3)):
-        raise ValueError("환경 시각과 위치 배열의 크기가 실행 기간과 일치하지 않습니다.")
-
-    return write_dataset(
-        out_dir, _truth_chunks(root, first, last), duration, profiles=profiles, disturbances=disturbances,
-        window_s=window_s, seed=seed, noise_scale=noise_scale, env=env, epoch_utc=config["epoch_utc_iso"],
-        timestamps_path=timestamps_path, physical_parent_id=f"stage2-run-sha256:{sha256_file(run_path)}",
-        source_manifest_sha256=sha256_file(manifest_path), sensor_profiles=sensor_profiles, window_policy=window_policy,
-        torquer_term=torquer_term,
-    )
+    from ..datasets.stage2 import write_stage2_dataset as convert
+    return convert(source_dir, out_dir, window_s=window_s, seed=seed, noise_scale=noise_scale,
+                   profiles=profiles, timestamps_path=timestamps_path, sensor_profiles=sensor_profiles,
+                   window_policy=window_policy, torquer_term=torquer_term, disturbances=disturbances)

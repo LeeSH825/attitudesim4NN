@@ -72,7 +72,7 @@ class EarthPointingTest(unittest.TestCase):
         np.testing.assert_array_equal(earth(times, 1), scheduled(times, 1))
 
     def test_web_request_stores_earth_settings_and_runs(self):
-        base = {"duration_s": 4, "orbit_source": "elements"}
+        base = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 4, "orbit_source": "elements"}
         cfg = build_config({**base, "attitude": {"model": "earth_pointing"}})
         self.assertEqual(set(cfg["attitude"]), {"model", "knot_step_s", "sun_axis_B", "roll_axis_B",
                                                 "earth_axis_B", "earth_roll_axis_B"})

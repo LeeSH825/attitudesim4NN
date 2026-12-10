@@ -14,7 +14,7 @@ from srcs.datasets import split, write_dataset
 
 def truth_window(left, right):
     """정수 초 경계에서 잘라도 임무 전체에서 같은 값이 되는 2c 참값을 만든다."""
-    hz = stage3.GYRO_HZ
+    hz = 10
     edges = np.arange(left * hz, right * hz + 1) / hz
     t = edges[1:]
     m = np.arange(left + 1, right + 1, dtype=float)
@@ -37,7 +37,7 @@ def expected_arrays(truth, profile, seed, window_id, scale):
     gyro_rng = np.random.Generator(np.random.PCG64([*entropy, stage3.GYRO_WHITE_ID]))
     mag_rng = np.random.Generator(np.random.PCG64([*entropy, stage3.MAG_WHITE_ID]))
     gyro_asd = np.deg2rad(profile["gyro_asd_deg_s_sqrt_hz"])
-    gyro_sigma = gyro_asd * np.sqrt(stage3.GYRO_HZ / 2) * scale
+    gyro_sigma = gyro_asd * np.sqrt(10 / 2) * scale
     mag_sigma = profile["mag_output_rms_uT"] * scale
     return {
         "gyro_t_s": truth["t_gyro_edges_s"][1:],

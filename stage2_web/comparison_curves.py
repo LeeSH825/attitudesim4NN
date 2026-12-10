@@ -155,7 +155,8 @@ def comparison_curves(store, experiment, dataset_id, window, params):
                         seconds = np.asarray(result["time_s"])
                         raw_mean = np.rad2deg(gyro_update_means(raw[:, axis], timing, seconds))
                         values = raw_mean - np.asarray(delta)[:, axis]
-                        add("calibrated", label + " · 보정 자이로 (1초 평균)", seconds, values)
+                        interval = "1초" if timing.mag_rate_hz == 1 else "자력계 구간"
+                        add("calibrated", label + f" · 보정 자이로 ({interval} 평균)", seconds, values)
     return {"lines": lines}
 
 

@@ -229,7 +229,7 @@ class InventoryProcessesTest(unittest.TestCase):
         cancelled = fifth.ok("/api/stage9/jobs", dict(job, name="취소 이력"))["id"]
         fifth.ok("/api/stage9/jobs/" + cancelled + "/cancel", {})
         completed(fifth, "/api/stage9/jobs/" + train)
-        hidden = fifth.ok("/api/jobs", {"name": "B", "duration_s": 2, "orbit_source": "elements"})["id"]
+        hidden = fifth.ok("/api/jobs", {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "name": "B", "duration_s": 2, "orbit_source": "elements"})["id"]
         member_ids = []
         for day in (10, 11):
             member = dict(gen, duration_s=80, epoch_utc_iso=f"2026-10-{day}T02:03:38Z",

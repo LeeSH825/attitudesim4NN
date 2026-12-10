@@ -59,7 +59,7 @@ class SampleTimes(unittest.TestCase):
             self.assertTrue(all(row["disturbance"]["files"] for row in manifest["records"]))
             old_paths = {p.relative_to(old) for p in old.rglob("*") if p.is_file()}
             new_paths = {p.relative_to(new) for p in new.rglob("*") if p.is_file()}
-            self.assertEqual(old_paths, new_paths)
+            self.assertEqual(old_paths | {Path("generation_source.json")}, new_paths)
             for path in sorted(old_paths - {Path("manifest.json")}):
                 self.assertTrue((old / path).read_bytes() == (new / path).read_bytes(), str(path))
             base_manifest = json.loads((old / "manifest.json").read_bytes())

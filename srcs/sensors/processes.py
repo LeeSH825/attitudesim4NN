@@ -31,7 +31,7 @@ def sunlit(r_I_m, sun_I_m, *, earth_radius_m=None):
     return ~in_shadow
 
 
-def temperature_series(sunlit, temperature, *, previous=None, gyro_hz=None):
+def temperature_series(sunlit, temperature, *, previous=None, gyro_hz=None, mag_hz=1):
     """D+1개의 정수 초 일조 표본으로 D초 동안의 자이로·자력계 온도 [°C]를 구한다.
 
     정수 초 k의 일조 여부가 다음 1초의 목표 온도 T*를 정한다. 일조 중에는
@@ -61,7 +61,12 @@ def temperature_series(sunlit, temperature, *, previous=None, gyro_hz=None):
     interval_targets = targets[:-1, None]
     gyro = (nodes[:-1, None] - interval_targets) * midpoint_decay
     gyro += interval_targets
-    return gyro.ravel(), nodes[1:]
+    if mag_hz == 1:
+        return gyro.ravel(), nodes[1:]
+    offsets = np.arange(1, mag_hz + 1) / mag_hz
+    mag = interval_targets + (nodes[:-1, None] - interval_targets) * np.exp(-offsets / tau)
+    mag[:, -1] = nodes[1:]
+    return gyro.ravel(), mag.ravel()
 
 
 def slow_bias(n, dt_s, sd, tau_s, rng, previous=None):
@@ -95,18 +100,18 @@ def slow_bias(n, dt_s, sd, tau_s, rng, previous=None):
 
 
 def platform_field(t_s, sunlit, si, *, start_s=0):
-    """자력계의 정수 초 시각마다 태양전지·히터 전류가 만드는 본체 좌표계 자기장 [µT]을 구한다.
+    """자력계의 측정 시각마다 태양전지·히터 전류가 만드는 본체 좌표계 자기장 [µT]을 구한다.
 
     m_p(t) = S(t)·platform_sunlit_uT + H(t)·platform_heater_uT.
     S와 H는 각각 일조 여부와 히터 켜짐 여부(0 또는 1)다. 두 설정값은 본체 xyz 벡터다.
     sunlit[0]은 임무 시각 start_s에 해당하며, 반환 배열의 각 행은 t_s의 한 시각에 대응한다.
     """
     t = np.asarray(t_s, dtype=np.float64)
-    if t.ndim != 1 or np.any(~np.isfinite(t)) or np.any(t != np.floor(t)):
-        raise ValueError("t_s는 정수 초 시각으로 구성된 1차원 배열이어야 합니다.")
+    if t.ndim != 1 or np.any(~np.isfinite(t)):
+        raise ValueError("자력계 시각은 유한한 1차원 배열이어야 합니다.")
     if not np.isfinite(start_s) or start_s != np.floor(start_s):
         raise ValueError("start_s는 정수 초여야 합니다.")
-    indices = t.astype(np.int64) - int(start_s)
+    indices = np.floor(t - start_s).astype(np.int64)
     flags = np.asarray(sunlit, dtype=bool)
     if flags.ndim != 1 or np.any(indices < 0) or np.any(indices >= flags.size):
         raise ValueError("일조 이력에 요청한 모든 시각의 표본이 필요합니다.")

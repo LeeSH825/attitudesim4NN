@@ -117,7 +117,7 @@ class ServiceTest(unittest.TestCase):
         from stage2_web.configuration import build_config
         from stage2_web.runs import _json_value
 
-        settings = {"orbit_source": "elements", "duration_s": 4}
+        settings = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "orbit_source": "elements", "duration_s": 4}
         document = {"name": "  시험 생성  ", "upload_id": None, **settings}
         status, record = self.post(JOB_URL, document)
         self.assertEqual(status, 202)
@@ -140,7 +140,7 @@ class ServiceTest(unittest.TestCase):
         self.store.uploads.mkdir(exist_ok=True)
         states = np.tile([7_000_000., 0., 0., 0., 7_500., 0.], (5, 1))
         np.save(self.store.uploads / (upload + ".npy"), states)
-        document = {"name": "CSV", "orbit_source": "external", "upload_id": upload}
+        document = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "name": "CSV", "orbit_source": "external", "upload_id": upload}
         status, record = self.post(JOB_URL, document)
         self.assertEqual(status, 202)
         self.assertEqual((record["duration_s"], record["orbit_source"]), (4, "external"))
@@ -227,7 +227,7 @@ class ServiceTest(unittest.TestCase):
                 self.assertEqual(record.pop("run_id"), "web_stage9/" + key)
             return record
 
-        payload = {"name": "  비교  ", "upload_id": None, "orbit_source": "elements", "duration_s": 4}
+        payload = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "name": "  비교  ", "upload_id": None, "orbit_source": "elements", "duration_s": 4}
         original = payload.copy()
         direct = generation(payload)
         self.assertEqual(payload, original)

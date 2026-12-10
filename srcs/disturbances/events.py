@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from ..configs import stage3
+from ..configs.truth import LEGACY_RATES
 from ..filters.acquisition import RAW60_SECONDS
 from ..sensors.common import make_rng
 from .sample_times import SampleTimeline
@@ -160,7 +160,7 @@ def _event(row, source, source_index, event_index, start, duration, channels, rn
         timeline.apply(event, include_end, duration)
         return event
 
-    hz = stage3.GYRO_HZ if sensor == "gyro" else stage3.MAG_HZ
+    hz = LEGACY_RATES.gyro if sensor == "gyro" else LEGACY_RATES.mag
     max_tick = int(duration * hz)
     first = _first_tick(start, hz)
     if kind == "spike":
@@ -178,7 +178,7 @@ def _event(row, source, source_index, event_index, start, duration, channels, rn
 
 
 def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, native,
-            sample_times=None, history_times=None, realization=None):
+            sample_times=None, history_times=None, realization=None, sampling=None):
     """저장 창과 표본 시각에 맞춰 실현한다. 여러 실현에서 같은 SampleTimeline을 재사용할 수 있다."""
     cfg = canonical(settings, duration_s, channels, native)
     clear = cfg["init_window"] == "clear"
@@ -196,6 +196,9 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
     elif sample_times is not None:
         timeline = SampleTimeline(sample_times, history_times, saved_starts=saved_starts, window_s=window_s,
                                   duration_s=duration_s, init_window=cfg["init_window"])
+    elif sampling is not None and sampling != LEGACY_RATES:
+        timeline = SampleTimeline.regular(sampling, saved_starts=saved_starts, window_s=window_s,
+                                          duration_s=duration_s, init_window=cfg["init_window"])
     entropy_suffix = () if realization is None else (realization,)
     for i, row in enumerate(cfg.get("manual", [])):
         start = row["time_s" if row["kind"] == "spike" else "start_s"]
@@ -231,7 +234,7 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
                   rng_rule=RNG_RULE, order=order, overlap_rule="Overlaps allowed. Add in ID order, then stuck, then saturation in ID order.",
                   ids_encoding=IDS_ENCODING, units={"gyro": "rad/s", "mag": "uT", "time": "s"},
                   disturbances=events, windows={}, warnings=warnings)
-    if timeline is not None:
+    if sample_times is not None:
         record.update(
             initialization_rule=f"Every window start: start_s < t <= start_s + {RAW60_SECONDS}s, including history.",
             time_rule="Mission seconds from split_lock.epoch_utc. Window start plus sensor sample time, including gyro history.",
@@ -241,6 +244,8 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
             noise_sigma_rule=("Gyro white sigma per sample: ASD[rad/s/sqrt(Hz)] * sqrt(1/(2*dt_i)); "
                               "magnetometer white sigma: profile noise_rms_uT."),
         )
+    if sampling is not None and sampling != LEGACY_RATES:
+        record["time_rule"] = "Mission seconds at the generated sensor samples (k/Hz), including guard windows and the tail."
     if realization is not None:
         record["realization"] = realization
         record["rng_rule"] = RNG_RULE.replace("generator_index]", "generator_index,realization]").replace(
@@ -252,7 +257,7 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
     return record
 
 
-def normalize(settings, seed, duration_s, channels, *, saved_starts, window_s, native):
+def normalize(settings, seed, duration_s, channels, *, saved_starts, window_s, native, sampling=None):
     """설정 단계에서도 같은 사건 수 상한, 스파이크 길이와 마스크 가능 여부를 검사한다."""
     return realize(settings, seed, duration_s, channels, saved_starts=saved_starts,
-                   window_s=window_s, native=native)["settings"]
+                   window_s=window_s, native=native, sampling=sampling)["settings"]

@@ -34,12 +34,16 @@ def validate(kind, inputs, params):
     _require(isinstance(params["name"], str) and len(params["name"]) <= 100)
     src = params["source"]
     _fields(src, ("kind", "origin_node_id", "origin_local_id", "fingerprint", "manifest_sha256", "split_sha256"),
-            ("gyro_nominal_hz", "gracefo"))
+            ("gyro_nominal_hz", "mag_rate_hz", "gracefo"))
     if "gracefo" in src:
         _require(src["gracefo"] is True)
     if "gyro_nominal_hz" in src:
         hz = src["gyro_nominal_hz"]
-        _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0 and hz != 10)
+        _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)
+    if "mag_rate_hz" in src:
+        mag = src["mag_rate_hz"]
+        _require(type(mag) is int and mag > 0 and "gyro_nominal_hz" in src)
+        _require(mag == 1 or src["gyro_nominal_hz"] % mag == 0)
     _require(src["kind"] in ("dataset", "collection") and grants.node_id(src["origin_node_id"])
              and _identifier(src["origin_local_id"]) and grants.is_digest(src["fingerprint"]))
     for key in ("manifest_sha256", "split_sha256"):
@@ -155,7 +159,7 @@ def validate_progress(kind, summary, *, evaluate_valid=False):
         _validate_children(rows)
 
 
-def validate_result(kind, result, state, *, evaluate_valid=False, training=None, gyro_nominal_hz=10):
+def validate_result(kind, result, state, *, evaluate_valid=False, training=None, gyro_nominal_hz=10, mag_rate_hz=1):
     from .jobs import _fields, _id, _require, _uint
 
     evaluate_valid = evaluate_valid or kind == "evaluate_model"
@@ -177,9 +181,11 @@ def validate_result(kind, result, state, *, evaluate_valid=False, training=None,
         keys = ("method", "status", "selected_step", "selected_round", "best_rms_deg", "rounds",
                 "checkpoint_sha256", "result_asset_id", "error")
         _fields(record, (*keys, "local_id", "dependency_only", "depends_on") if group else keys,
-                (*WEB_RECORDED, *SCALE_FIELDS, "scale_usage", "initial_state", "initial_state_usage", "attitude_source", "gyro_nominal_hz", *(("evaluation",) if evaluate_valid else ())))
+                (*WEB_RECORDED, *SCALE_FIELDS, "scale_usage", "initial_state", "initial_state_usage", "attitude_source", "gyro_nominal_hz", "mag_rate_hz", *(("evaluation",) if evaluate_valid else ())))
         hz = record.get("gyro_nominal_hz", 10)
         _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)
+        mag = record.get("mag_rate_hz", 1)
+        _require(type(mag) is int and mag > 0 and (mag == 1 or hz % mag == 0))
         if kind == "evaluate_model":
             _require("evaluation" in record and record["result_asset_id"] == result["assets"]["model"])
         if "evaluation" in record:
@@ -214,6 +220,8 @@ def validate_result(kind, result, state, *, evaluate_valid=False, training=None,
                 raise ClusterError("training_mismatch", changed_keys=list(SCALE_FIELDS))
             if hz != gyro_nominal_hz:
                 raise ClusterError("training_mismatch", changed_keys=["gyro_nominal_hz"])
+            if mag != mag_rate_hz:
+                raise ClusterError("training_mismatch", changed_keys=["mag_rate_hz"])
             expected = None if record["method"] == "c3" else training.get("gyro_dt_input")
             if record.get("gyro_dt_input") != expected:
                 raise ClusterError("training_mismatch", changed_keys=["gyro_dt_input"])
@@ -311,8 +319,7 @@ def snapshot(runtime, body):
                   manifest_sha256=source.get("manifest_sha256"), split_sha256=source.get("split_sha256")))
     if source.get("gracefo") or source.get("gracefo_measured"):
         frozen["source"]["gracefo"] = True
-    if source.get("gyro_nominal_hz", 10) != 10:
-        frozen["source"]["gyro_nominal_hz"] = source["gyro_nominal_hz"]
+    frozen["source"].update(gyro_nominal_hz=source.get("gyro_nominal_hz", 10), mag_rate_hz=source.get("mag_rate_hz", 1))
     if single:
         payload = dict(params)
         model = params.get("pretrained")

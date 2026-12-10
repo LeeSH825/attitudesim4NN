@@ -130,7 +130,8 @@ class JobNode(AuditedNode):
 
 def short_generation():
     baseline = generation_payload()
-    return {"duration_s": 12, "epoch_utc_iso": baseline["epoch_utc_iso"], "orbit_source": "elements"}
+    return {"duration_s": 12, "epoch_utc_iso": baseline["epoch_utc_iso"], "orbit_source": "elements",
+            "truth": baseline["truth"]}
 
 
 def starts(node):

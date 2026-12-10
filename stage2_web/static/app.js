@@ -73,7 +73,7 @@ const state = {
   settings: null,
   sensorProfiles: {},
   sensorChannelProfiles: {},
-  sensorRates: {},
+  sensorRates: {gyro: "", mag: ""},
   selected: null,
   job: null,
   history: [],
@@ -205,8 +205,8 @@ function textArea(id, title, placeholder, rows) {
 }
 function sensorControls(settings) {
   const catalog = state.options.choices;
-  const rateHint = hint("참값을 생성할 때 자이로의 샘플링 주파수는 자력계 주파수의 정수 배수여야 합니다.");
-  if (catalog?.stage3_error || !settings?.sensors || !catalog?.stage3_truth ||
+  const rateHint = hint("샘플링 주파수는 양의 정수 Hz로 입력하세요. 자이로는 자력계의 정수배여야 합니다.");
+  if (catalog?.stage3_error || !settings?.sensors ||
       !Array.isArray(catalog.stage3_sensor_types) || !catalog.stage3_sensor_model) {
     // 센서 모델 설정을 읽지 못해도 참값의 표본율은 조정할 수 있다.
     const cards = [["gyro", "Gyro · 자이로"], ["mag", "Mag · 자력계"]].map(([kind, label]) =>
@@ -214,10 +214,8 @@ function sensorControls(settings) {
     const message = catalog?.stage3_error || "센서 모델 설정을 불러오려면 웹 서버를 다시 시작한 뒤 새로고침하세요.";
     return section("센서 설정", "signal", `<div class="sensor-cards">${cards}</div>` + rateHint + hint(esc(message)));
   }
-  const rates = catalog.stage3_truth;
   const generationHint = hint(`선택한 센서의 측정값을 로컬에 저장합니다. 필터 분석에는 Gyro와 Mag가 모두 필요합니다. ` +
-    `한 센서에 프로파일을 여러 개 추가하면 같은 참값으로 프로파일마다 측정값을 만듭니다. ` +
-    `센서 데이터셋을 생성할 때는 Gyro ${esc(rates.gyro_rate_hz)} Hz, Mag ${esc(rates.mag_rate_hz)} Hz가 필요합니다.`);
+    `한 센서에 프로파일을 여러 개 추가하면 같은 참값으로 프로파일마다 측정값을 만듭니다.`);
   const manage = '<button type="button" id="manage-sensors" class="mini-button" aria-haspopup="dialog" aria-controls="sensor-list-dialog">센서 추가·제거</button>';
   return section("센서 설정", "signal",
     '<div class="sensor-cards" id="stage3-profiles"></div><p id="stage3-no-sensors" class="hint" hidden>선택한 센서가 없어 참값까지만 생성합니다.</p>' +
@@ -522,10 +520,7 @@ function renderForms() {
     '<button type="button" id="open-ground-station" class="mini-button">지상국 설정 열기</button>';
   get("station-visibility-enabled").disabled = !Object.hasOwn(a, "station_visibility");
   get("wheel-list").value = JSON.stringify(v.wheels, null, 2);
-  state.sensorRates = Object.fromEntries(Object.entries(truth)
-    .filter(([key]) => key.endsWith("_rate_hz"))
-    .map(([key, value]) => [key.slice(0, -"_rate_hz".length), String(value)]));
-  state.pendingSensorRates = new Set();
+  state.sensorRates = {gyro: "", mag: ""};
   get("panel-truth").innerHTML =
     sensorControls(d.stage3) +
     (d.stage3 && !state.options.choices.stage3_error ? Disturbances.html() : "") +
@@ -836,6 +831,7 @@ function validateFields() {
     if (!skip && !el.checkValidity()) {
       revealField(el);
       el.reportValidity();
+      if (el.hasAttribute("data-sensor-rate")) throw new Error("자이로와 자력계에 양의 정수 Hz를 입력하세요.");
       throw new Error("강조된 입력값을 확인하세요.");
     }
   }
@@ -899,15 +895,7 @@ function validateStage3(cfg) {
     invalid("stage3-seed", "난수 시드는 정확하게 표현할 수 있는 0 이상의 정수여야 합니다.");
   if (!Number.isFinite(output.noise_scale) || output.noise_scale < 0)
     invalid("stage3-scale", "백색 잡음 배율에는 0 이상의 수를 입력하세요.");
-  if (!output.enabled) return;
-  for (const [key, required] of Object.entries(state.options.choices.stage3_truth)) {
-    if (cfg.truth?.[key] === required) continue;
-    const kind = key.slice(0, -"_rate_hz".length);
-    const label = state.options.choices.stage3_sensor_types.find(type => type.id === kind)?.label ?? kind;
-    invalid(get(kind) ? kind : "manage-sensors",
-      `센서 데이터셋을 생성하려면 ${label}의 샘플링 주파수가 ${required} Hz여야 합니다. ` +
-      (get(kind) ? "센서 카드에서 주파수를 수정하세요." : "센서 추가·제거에서 해당 카드를 다시 추가한 뒤 주파수를 수정하세요."));
-  }
+
 }
 function payload(batchTiming) {
   validateFields();
@@ -1101,6 +1089,7 @@ function payload(batchTiming) {
   }
   validateSpacecraftInertia(cfg);
   validateForceSurfaces(cfg);
+  validateSensorRates(cfg.truth);
   validateStage3(cfg);
   Disturbances.attach(cfg);
   if (cfg.stage3 && get("sensor-model-editor")) {
@@ -1888,7 +1877,6 @@ function installListeners() {
       get("spacecraft-status").textContent = "";
     }
     if (e.target.hasAttribute("data-sensor-rate")) {
-      state.pendingSensorRates.delete(e.target.id);
       state.sensorRates[e.target.id] = e.target.value;
     }
     updateRow(e.target);
@@ -1900,13 +1888,6 @@ function installListeners() {
     if (e.target.matches("[data-channel-profile]")) {
       const channel = e.target.closest("[data-sensor-channel]");
       rememberSensorRows(channel);
-      const kind = channel.dataset.sensorChannel;
-      if (isGracefoProfile(e.target.value)) {
-        state.pendingSensorRates.add(kind);
-        get(kind).value = "";
-      } else if (!state.sensorChannelProfiles[kind].some(isGracefoProfile) && state.pendingSensorRates.delete(kind)) {
-        get(kind).value = state.sensorRates[kind];
-      }
       syncSensorRateHints(channel);
       syncTemperatureControls();
     }

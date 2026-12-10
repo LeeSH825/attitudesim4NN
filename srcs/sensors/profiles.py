@@ -206,7 +206,7 @@ def load_sensor_config(path=SENSOR_MODEL_PATH):
     return validate_profiles(config)
 
 
-def _nominal_sigmas(profile):
+def _nominal_sigmas(profile, gyro_hz=GYRO_HZ):
     """센서 사양에 해당하는 축별 백색 잡음 표준편차를 구한다."""
     if "gyro_asd_deg_s_sqrt_hz" in profile:  # 구형 V5는 오차 계수와 별도로 잡음 사양을 최상위에 둔다.
         asd = _number(profile["gyro_asd_deg_s_sqrt_hz"], "gyro_asd_deg_s_sqrt_hz")
@@ -216,17 +216,17 @@ def _nominal_sigmas(profile):
         rms = _number(profile["mag"].get("noise_rms_uT"), "noise_rms_uT")
     if min(asd, rms) < 0:
         raise ValueError("잡음 밀도와 RMS는 0 이상이어야 합니다.")
-    return np.deg2rad(asd) * np.sqrt(GYRO_HZ / 2), rms
+    return np.deg2rad(asd) * np.sqrt(gyro_hz / 2), rms
 
 
-def profile_sigmas(profile, noise_scale=NOISE_SCALE):
+def profile_sigmas(profile, noise_scale=NOISE_SCALE, *, gyro_hz=GYRO_HZ):
     """측정식 raw = clean + σ·z에 넣을 축당 백색 잡음 표준편차 (σ_g, σ_m)를 구한다.
 
     자이로는 잡음 밀도[°/s/√Hz]를 rad/s/√Hz로 바꾸고 표본 주파수의 절반인
     대역폭[Hz]의 제곱근을 곱한다. 자력계는 출력 RMS[µT]를 사용한다.
     마지막으로 두 센서에 실험별 noise_scale을 곱한다.
     """
-    sigma_gyro, sigma_mag = _nominal_sigmas(profile)
+    sigma_gyro, sigma_mag = _nominal_sigmas(profile, gyro_hz)
     if _number(noise_scale, "noise_scale") < 0:
         raise ValueError("noise_scale은 0 이상이어야 합니다.")
     return sigma_gyro * noise_scale, sigma_mag * noise_scale
@@ -266,7 +266,7 @@ def _affine(sensor, unit, factor):
     return coeffs
 
 
-def resolve_sensor_profile(profile):
+def resolve_sensor_profile(profile, *, gyro_hz=GYRO_HZ):
     """활성 프로파일 하나를 자이로[rad/s]·자력계[µT] 계산에 쓸 계수 사전으로 변환한다.
 
     gyro와 mag에는 각각 _affine()의 계수가 들어간다. 나머지 키는 백색 잡음,
@@ -276,7 +276,7 @@ def resolve_sensor_profile(profile):
     mag = _validate_sensor(profile.get("mag"), "mag", "mag", allow_null=False)
     if not profile_enabled(profile, require_flag=True):
         raise ValueError("센서 계수를 사용하려면 해당 프로파일의 enabled를 true로 지정해야 합니다.")
-    sigma_gyro, sigma_mag = _nominal_sigmas(profile)
+    sigma_gyro, sigma_mag = _nominal_sigmas(profile, gyro_hz)
     radians_per_degree = np.pi / 180
     return {
         "gyro": _affine(gyro, "deg_s", radians_per_degree),

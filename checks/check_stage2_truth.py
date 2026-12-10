@@ -609,6 +609,9 @@ def qa_rows(rep, group, att, env, cfg, core, where, ref_qa):
     return qa
 
 
+REFERENCE_SAMPLING = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}}
+
+
 def test_2c(rep, U, ref, cfg_orig, core, gen, spline, out2b):
     f_mean, f_truth = U['gyro_mean'], U['truth_signals']
     env = ref['env']
@@ -651,7 +654,7 @@ def test_2c(rep, U, ref, cfg_orig, core, gen, spline, out2b):
     errors = []
     for name, a in inputs:
         try:
-            truth = call_user(f_truth, a, env_in, 0, cfg_orig['duration_s'])
+            truth = call_user(f_truth, a, env_in, 0, cfg_orig['duration_s'], cfg=REFERENCE_SAMPLING)
             used = (name, a)
             break
         except Exception as ex:
@@ -666,8 +669,8 @@ def test_2c(rep, U, ref, cfg_orig, core, gen, spline, out2b):
 
     def chunked():
         mid = 2500
-        a = call_user(f_truth, used[1], frozen(env), 0, mid)
-        b = call_user(f_truth, used[1], frozen(env), mid, cfg_orig['duration_s'], previous_q=np.asarray(a['q_true_wxyz'])[-1].copy())
+        a = call_user(f_truth, used[1], frozen(env), 0, mid, cfg=REFERENCE_SAMPLING)
+        b = call_user(f_truth, used[1], frozen(env), mid, cfg_orig['duration_s'], previous_q=np.asarray(a['q_true_wxyz'])[-1].copy(), cfg=REFERENCE_SAMPLING)
         worst, where = 0.0, ''
         for k in TRUTH_KEYS:
             if k in ('t_gyro_edges_s', 'q_true_wxyz'):
@@ -923,7 +926,7 @@ def main():
         try:
             att = Att(U['make_attitude'](frozen(env_user), copy.deepcopy(cfg_user)), '내 2a → 내 2b')
             qa_rows(rep, '종단', att, env_user, cfg_ref, core, '내 env', ref_qa)
-            truth = U['truth_signals'](att.obj, frozen(env_user), 0, cfg_orig['duration_s'])
+            truth = U['truth_signals'](att.obj, frozen(env_user), 0, cfg_orig['duration_s'], cfg=REFERENCE_SAMPLING)
             truth_rows(rep, '종단', truth, ref_mode['truth'], '내 2a→2b→2c')
             if all(k in truth for k in TRUTH_KEYS):
                 truth_qa(rep, '종단', truth, '내 2a→2b→2c', ref_stats)

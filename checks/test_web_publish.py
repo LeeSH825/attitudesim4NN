@@ -75,7 +75,7 @@ class PublishOutputTest(unittest.TestCase):
             self.assertEqual(source.read_bytes(), b"new")
 
     def test_failed_data_move_rolls_back_archive(self):
-        cfg = build_config({"duration_s": 2, "orbit_source": "elements", "stage3": {"enabled": False}})
+        cfg = build_config({"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 2, "orbit_source": "elements", "stage3": {"enabled": False}})
         real_rename = Path.rename
         with TemporaryDirectory() as temp:
             directory = Path(temp)

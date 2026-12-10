@@ -57,7 +57,7 @@ def _observations(stack, config, hidden, stride):
 
 def collect(folder, manifest, config, hidden):
     prepared = analysis.EvaluationWindow()
-    stride = max(1, (manifest["window_s"] + 599) // 600)
+    stride = max(1, int(manifest["window_s"] * manifest.get("mag_rate_hz", 1) + 599) // 600)
     runner = analysis._FILTER_RUNNERS[config.baseline]
     run = None
 

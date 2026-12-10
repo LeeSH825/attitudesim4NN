@@ -143,10 +143,10 @@ def run_mekf_window(data, sigmas, *, initial, trace=False, gyro_diagnostics=Fals
     offset = 0
     prefix = None
     if "q_prefix" in initial:
-        offset = acquisition.RAW60_SECONDS
+        offset = acquisition.RAW60_SECONDS * timing.mag_rate_hz
         prefix = np.asarray(initial["q_prefix"], dtype=np.float64)
         if len(mag_t) < offset or prefix.shape != (offset, 4) or not np.isfinite(prefix).all():
-            raise ValueError("초기화에는 처음 자력계 시각 60개의 자세가 필요합니다.")
+            raise ValueError("초기화에는 처음 60초의 자력계 시각별 자세가 필요합니다.")
         q, b, P = _initial_state(initial["q60"], initial["bias60"], initial["P60"])
         Q = gyro_variance / timing.nominal_hz
     else:

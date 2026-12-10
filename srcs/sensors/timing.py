@@ -64,6 +64,7 @@ class Timing:
     mag: np.ndarray
     nominal_hz: float
     legacy: bool
+    mag_rate_hz: int = 1
 
     @cached_property
     def extended(self):
@@ -188,14 +189,18 @@ def _times(values, name):
     return values
 
 
-def window_timing(window, gyro_nominal_hz=None, window_s=None, *, origin=0., restore_grid=False):
+def window_timing(window, gyro_nominal_hz=None, window_s=None, *, origin=0., restore_grid=False, mag_rate_hz=None):
     """창 시작 기준 시각을 검사한다. 시각 없는 기존 메모리 입력은 10 Hz 격자를 쓴다."""
     cached = window.get("_timing")
+    mag_hz = window.get("mag_rate_hz", 1 if mag_rate_hz is None else mag_rate_hz)
+    if (isinstance(mag_hz, (bool, np.bool_)) or not isinstance(mag_hz, (int, np.integer)) or mag_hz < 1
+            or mag_rate_hz is not None and mag_hz != mag_rate_hz):
+        raise ValueError("창과 자료에는 같은 양의 정수 자력계 주파수가 필요합니다.")
     hz = window.get("gyro_nominal_hz", gyro_nominal_hz)
     if "gyro_nominal_hz" in window and gyro_nominal_hz is not None and hz != gyro_nominal_hz:
         raise ValueError("창과 자료의 공칭 자이로 주파수가 다릅니다.")
     if (isinstance(cached, Timing) and origin == 0 and not restore_grid and hz == cached.nominal_hz
-            and type(hz) is not bool and not isinstance(hz, np.bool_)
+            and cached.mag_rate_hz == mag_hz and type(hz) is not bool and not isinstance(hz, np.bool_)
             and all(window.get(name) is axis and not axis.flags.writeable for name, axis in (
                 ("gyro_start_s", cached.start), ("gyro_t_s", cached.end),
                 ("gyro_arrival_s", cached.arrival), ("mag_t_s", cached.mag)))
@@ -207,7 +212,7 @@ def window_timing(window, gyro_nominal_hz=None, window_s=None, *, origin=0., res
         mag = _times(window["mag_t_s"], "자력계")
     elif "gyro_t_s" not in window and "mag_t_s" not in window:
         n = len(window["mag_raw_uT"])
-        if len(window["gyro_raw_rad_s"]) != n * LEGACY_GYRO_HZ:
+        if mag_hz != 1 or len(window["gyro_raw_rad_s"]) != n * LEGACY_GYRO_HZ:
             raise ValueError("10 Hz 격자 이외의 자료에는 자이로와 자력계의 시각이 필요합니다.")
         end = np.arange(1, n * LEGACY_GYRO_HZ + 1) / LEGACY_GYRO_HZ
         mag = np.arange(1, n + 1, dtype=np.float64)
@@ -224,7 +229,7 @@ def window_timing(window, gyro_nominal_hz=None, window_s=None, *, origin=0., res
     if "time_s" in window and not np.array_equal(window["time_s"], mag):
         raise ValueError("기준장 시각은 자력계 측정 시각과 같아야 합니다.")
     extended = (start.size and start[0] < origin) or not np.array_equal(arrival, end)
-    stored_grid_hz = recorded_integer_hz(end, mag, origin) if restore_grid and not extended else None
+    stored_grid_hz = recorded_integer_hz(end, mag, origin) if restore_grid and not extended and mag_hz == 1 else None
     if origin:
         start, end, arrival, mag = (axis - origin for axis in (start, end, arrival, mag))
     if stored_grid_hz is not None:
@@ -235,14 +240,16 @@ def window_timing(window, gyro_nominal_hz=None, window_s=None, *, origin=0., res
             or (window_s is not None and np.any(mag > window_s))):
         raise ValueError("자력계 시각은 창 시작보다 뒤이며 자이로 측정 범위 안에 있어야 합니다.")
     delta = np.diff(mag)
-    if np.any(delta <= 0) or np.any(mag[1:] < mag[:-1] + .999) or np.any(mag[1:] > mag[:-1] + 1.001):
-        raise ValueError("자력계 측정은 1초마다 있어야 하며 허용 오차는 1밀리초입니다.")
+    period = 1 / mag_hz
+    if (np.any(delta <= 0) or np.any(mag[1:] < mag[:-1] + (period - .001))
+            or np.any(mag[1:] > mag[:-1] + (period + .001))):
+        raise ValueError(f"자력계 측정은 {period:g}초마다 있어야 하며 허용 오차는 1밀리초입니다.")
     if extended and len(mag):
         first = np.searchsorted(mag, end, side="left")
         deadline = first[first + 1 < len(mag)] + 1
         if np.any(arrival[first + 1 < len(mag)] > mag[deadline]):
             raise ValueError("자이로 값은 유지한 뒤 다음 자력계 관측까지 도착해야 합니다.")
-    legacy = (not extended and len(end) == len(mag) * LEGACY_GYRO_HZ
+    legacy = (mag_hz == 1 and not extended and len(end) == len(mag) * LEGACY_GYRO_HZ
               and np.array_equal(end, np.arange(1, len(end) + 1) / LEGACY_GYRO_HZ)
               and np.array_equal(mag, np.arange(1, len(mag) + 1)))
     if hz is None:
@@ -257,7 +264,7 @@ def window_timing(window, gyro_nominal_hz=None, window_s=None, *, origin=0., res
     start, end, arrival, mag = (axis.copy() for axis in (start, end, arrival, mag))
     for axis in (start, end, arrival, mag):
         axis.setflags(write=False)
-    return Timing(start, end, arrival, mag, float(hz), legacy)
+    return Timing(start, end, arrival, mag, float(hz), legacy, int(mag_hz))
 
 
 def recorded_integer_hz(end, mag, origin):
@@ -278,13 +285,13 @@ def recorded_legacy_grid(end, mag, origin):
     return recorded_integer_hz(end, mag, origin) == LEGACY_GYRO_HZ
 
 
-def stored_window_timing(raw, field_times, left, window_s, gyro_nominal_hz=None):
+def stored_window_timing(raw, field_times, left, window_s, gyro_nominal_hz=None, mag_rate_hz=None):
     """v1 파일의 임무 시각 또는 창 기준 시각을 동일한 창 기준으로 옮긴다."""
     mag = _times(raw["mag_t_s"], "자력계")
     # v1의 임무 시각은 receipt의 창 시작 뒤에 기록된다.
     origin = left if len(mag) and mag[-1] > window_s else 0.
     return window_timing({**raw, "time_s": field_times}, gyro_nominal_hz, window_s,
-                         origin=origin, restore_grid=True)
+                         origin=origin, restore_grid=True, mag_rate_hz=mag_rate_hz)
 
 
 def pack_pieces(timings, off_s, length_s, gyro_starts=None, *, prefix_holds=None):

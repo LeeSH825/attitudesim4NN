@@ -1755,6 +1755,7 @@ def test_3b_store(rep, U, R, work, args):
     test_3b_store_3600(rep, U, R, work, args)
 
 
+REFERENCE_RATES = {"gyro_rate_hz": 10, "mag_rate_hz": 1}
 MINI3600_D, MINI3600_CUT = 23_400, 12_000
 MINI3600_RECEIPTS = [0.0, 100.5, 23_000.0]
 
@@ -1768,10 +1769,10 @@ def test_3b_store_3600(rep, U, R, work, args):
         rep.add(g, f'{label}', status='SKIP', note='2단계 함수가 없어 참값을 만들 수 없음: ' + ', '.join(missing))
         return
     t0 = time.perf_counter()
-    cfg = U['scenario_config'](duration_s=MINI3600_D)
+    cfg = U['scenario_config'](duration_s=MINI3600_D, truth=REFERENCE_RATES)
     env = U['propagate_environment'](cfg)
     att = U['make_attitude'](env, cfg)
-    truth = U['truth_signals'](att, env, 0, MINI3600_D)
+    truth = U['truth_signals'](att, env, 0, MINI3600_D, cfg=cfg)
     epoch = datetime.fromisoformat(cfg['epoch_utc_iso'].replace('Z', '+00:00')).isoformat().replace('+00:00', 'Z')
     src = work / 'mini3600_source'
     make_source_run(src, truth, epoch, MINI3600_D, MINI3600_CUT)
@@ -1816,7 +1817,7 @@ def test_3b_store_model(rep, U, R, work, args):
         return
     fn = U['write_dataset']
     t0 = time.perf_counter()
-    cfg = U['scenario_config'](duration_s=MINI3600_D)
+    cfg = U['scenario_config'](duration_s=MINI3600_D, truth=REFERENCE_RATES)
     env = U['propagate_environment'](cfg)
     att = U['make_attitude'](env, cfg)
     epoch = datetime.fromisoformat(cfg['epoch_utc_iso'].replace('Z', '+00:00')).isoformat().replace('+00:00', 'Z')
@@ -1827,7 +1828,7 @@ def test_3b_store_model(rep, U, R, work, args):
     names = list(R.noise_cfg['profiles'])
     for W, D, cut, recs, run in ((600, MINI_D, MINI_CUT, MINI_RECEIPTS, not args.no_run),
                                  (3600, MINI3600_D, MINI3600_CUT, MINI3600_RECEIPTS, False)):
-        truth = U['truth_signals'](att, env, 0, D)
+        truth = U['truth_signals'](att, env, 0, D, cfg=cfg)
         envD = dict(r_I_m=r_all[:D + 1].copy(), sun_I_m=sun_all[:D + 1].copy())
         src = work / f'model{W}_source'
         make_source_run(src, truth, epoch, D, cut)
@@ -1872,20 +1873,20 @@ def test_3b_store_model(rep, U, R, work, args):
 
 # ----------------------------------------------------------------------------- 데이터셋 전체
 def stage2_truth_chunks(U, duration, days, rep):
-    cfg = U['scenario_config'](duration_s=duration)
+    cfg = U['scenario_config'](duration_s=duration, truth=REFERENCE_RATES)
     t0 = time.perf_counter()
     env = U['propagate_environment'](cfg)
     att = U['make_attitude'](env, cfg)
     rep.add('데이터셋', '2단계 참값 다시 만들기 (내 srcs)', status='INFO',
             note=f'환경 + 자세 {time.perf_counter() - t0:.0f}초, epoch {cfg["epoch_utc_iso"]}')
     if days is None and U['iter_truth_chunks'] is not None:
-        for chunk in U['iter_truth_chunks'](att, env):
+        for chunk in U['iter_truth_chunks'](att, env, cfg=cfg):
             yield cfg, chunk
         return
     step = 86_400
     for d in (days if days is not None else range(-(-duration // step))):
         lo, hi = d * step, min(duration, (d + 1) * step)
-        yield cfg, U['truth_signals'](att, env, lo, hi)
+        yield cfg, U['truth_signals'](att, env, lo, hi, cfg=cfg)
 
 
 def test_dataset(rep, U, R, data, work, args):

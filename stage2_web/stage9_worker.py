@@ -64,7 +64,7 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
         result.update(gracefo=True, selected_validation_windows=config["selected_validation_windows"])
     if "start" in request:
         result.update(start=config["start"], gyro_nn=config["gyro_nn"])
-    for key in ("gyro_cnn_scale_deg_s", "attitude_scale_deg", "scale_usage", "gyro_dt_input", "gyro_nominal_hz", "initial_state", "initial_state_usage", "attitude_source"):
+    for key in ("gyro_cnn_scale_deg_s", "attitude_scale_deg", "scale_usage", "gyro_dt_input", "gyro_nominal_hz", "mag_rate_hz", "initial_state", "initial_state_usage", "attitude_source"):
         if key in config:
             result[key] = config[key]
     if job.get("record_checkpoint_sha256"):

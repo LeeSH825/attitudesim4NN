@@ -7,6 +7,28 @@ import numpy as np
 from ..filters.acquisition import RAW60_SECONDS
 
 
+class _RegularClock:
+    """생성 참값과 같은 k/Hz 시각을 검색하되 임무 전체 배열은 만들지 않는다."""
+
+    def __init__(self, duration, hz):
+        self.size = duration * hz
+        self.hz = hz
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, index):
+        if not 0 <= index < self.size:
+            raise IndexError(index)
+        return (index + 1) / self.hz
+
+    def searchsorted(self, time, side="left"):
+        search = bisect_left if side == "left" else bisect_right
+        if isinstance(time, (list, tuple)):
+            return [search(self, t) for t in time]
+        return search(self, time)
+
+
 class _Axis:
     def __init__(self, times, excluded):
         self.times = times
@@ -63,6 +85,19 @@ class SampleTimeline:
             # 같은 시각이 여러 창에 저장되면 각각의 저장 표본으로 센다.
             full = np.sort(np.concatenate((core, history)), kind="stable") if history.size else core
             self.full[sensor] = _Axis(full, masks)
+
+    @classmethod
+    def regular(cls, sampling, *, saved_starts, window_s, duration_s, init_window):
+        """생성 창, 완충 구간과 꼬리의 표본을 같은 실제 시각 규칙으로 검색한다."""
+        timeline = cls.__new__(cls)
+        starts = tuple(sorted(saved_starts))
+        timeline.geometry = (starts, window_s, duration_s, init_window)
+        width = min(window_s, RAW60_SECONDS)
+        excluded = [(s, s + width) for s in starts] if init_window == "clear" else []
+        timeline.core = {sensor: _Axis(_RegularClock(duration_s, hz), excluded)
+                         for sensor, hz in (("gyro", sampling.gyro), ("mag", sampling.mag))}
+        timeline.full = timeline.core
+        return timeline
 
     def count_samples(self, event):
         """양 끝을 포함한 기록 구간에 속하는 저장 행을 이력과 함께 센다."""

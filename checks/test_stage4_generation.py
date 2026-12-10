@@ -50,6 +50,7 @@ class GenerationCases(unittest.TestCase):
         self.runner = self.runtime("two", 88.5)
         self.body = dict(request_id=uuid4().hex, target_node_id=self.target, kind="generate",
                          params=dict(name="생성", document=dict(orbit_source="elements", duration_s=120,
+                             truth=dict(gyro_rate_hz=10, mag_rate_hz=1),
                              spacecraft_profile="studio-sat", ground_station_profile="studio-gs",
                              attitude={"model": "scheduled_pointing"})))
 

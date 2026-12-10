@@ -155,7 +155,7 @@ def _test_data(root, manifest, rows, profile, directory):
     write_json(directory / "manifest.json", dict(manifest, records=rows,
                 split_sha256=sha256_file(directory / "split_lock.json")))
     ds = TestWindows(directory, profile, cache_mib=0)
-    if "gyro_nominal_hz" in manifest:
+    if ds.mag_rate_hz == 1 and "gyro_nominal_hz" in manifest:
         from srcs.training.data import _verified_arrays
         first = rows[0]["profiles"][profile]
         ds.window_s = len(_verified_arrays(root, first["path"], first["sha256"], ("mag_t_s",))["mag_t_s"])

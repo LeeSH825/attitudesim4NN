@@ -58,7 +58,12 @@ _GYRO_FIELDS = ("gyro_time_s", "rate_est_rad_s", "bias_time_s", "bias_est_rad_s"
 _MAG_FIELDS = ("mag_used_uT", "correction_time_s", "mag_correction_uT")
 
 
-def _implementation_hash(*, previous_grid=False, non_gracefo=False):
+def _sampled_generation(manifest):
+    return (manifest.get("schema") == "bee-profile-data-v1" and "mag_rate_hz" in manifest
+            and (manifest.get("gyro_nominal_hz", 10), manifest["mag_rate_hz"]) != (10, 1))
+
+
+def _implementation_hash(*, previous_grid=False, non_gracefo=False, variable_sampling=False):
     from .experiment_identity import evaluation_digest
     files = [Path(__file__), Path(__file__).with_name("filter_analysis.py"),
              Path(__file__).with_name("experiment_metrics.py"), Path(__file__).with_name("filter_options.py"),
@@ -77,7 +82,9 @@ def _implementation_hash(*, previous_grid=False, non_gracefo=False):
             versions[package] = None
     sources = {}
     for path in files:
-        digest = evaluation_digest(path, sha256_file(path), previous_grid=previous_grid, non_gracefo=non_gracefo or previous_grid)
+        digest = sha256_file(path)
+        if not variable_sampling:
+            digest = evaluation_digest(path, digest, previous_grid=previous_grid, non_gracefo=non_gracefo or previous_grid)
         if digest is not None:
             sources[path.relative_to(PROJECT).as_posix()] = digest
     return fingerprint([versions, sources])
@@ -204,6 +211,7 @@ class ExperimentManager:
         self.implementation = _implementation_hash()
         self.grid_implementation = _implementation_hash(previous_grid=True)
         self.non_gracefo_implementation = _implementation_hash(non_gracefo=True)
+        self.sampled_implementation = _implementation_hash(variable_sampling=True)
         self.rule_plans = RuleGatePlans(store)
 
     def start(self, *, only=None):
@@ -244,6 +252,7 @@ class ExperimentManager:
         if "sigma_mode" in payload:
             raise ValueError("원시 입력 MEKF의 자이로와 자력계에 데이터셋 값 또는 직접 입력을 선택하세요.")
         has_gracefo = False
+        variable_sampling = False
         raw = any(_raw_reference(c["config"]) for c in conditions)
         if raw and not payload.get("raw_noise"):
             raise ValueError("원시 입력 MEKF의 자이로와 자력계 잡음을 각각 선택하세요.")
@@ -303,6 +312,8 @@ class ExperimentManager:
                             and manifest.get("satellite") in ("GF1", "GF2")
                             and manifest.get("data_kind") in ("실측", "합성")):
                         has_gracefo = True
+                    if _sampled_generation(manifest):
+                        variable_sampling = True
                     if manifest.get("schema") == "bee-profile-data-v2" or "gyro_nominal_hz" in manifest:
                         previous_grid = False
                     if recorded_starts:
@@ -331,6 +342,8 @@ class ExperimentManager:
                 for start in recorded_starts:
                     require_recorded_start(start, allowed_starts)
         implementation = self.implementation if has_gracefo else self.non_gracefo_implementation
+        if variable_sampling:
+            implementation = self.sampled_implementation
         count = sum(len(m["windows"]) for m in members)
         return {
             "name": name.strip() or f"{collection['name']} · {split}", "collection_id": collection["id"],
@@ -555,14 +568,17 @@ class ExperimentManager:
         identifier = spec["id"]
         collection = get_collection(self.store, spec["collection_id"])
         if (fingerprint(collection) != spec["collection_sha256"]
-                or spec["implementation_sha256"] not in (self.implementation, self.grid_implementation, self.non_gracefo_implementation)):
+                or spec["implementation_sha256"] not in (self.implementation, self.grid_implementation,
+                                                         self.non_gracefo_implementation, self.sampled_implementation)):
             raise CollectionConflictError("실험 등록 후 데이터셋 버전 또는 필터 구현이 변경되었습니다. 새 실험으로 평가하세요.")
-        if spec["implementation_sha256"] != self.implementation:
+        if spec["implementation_sha256"] != self.sampled_implementation:
             for member in collection["members"]:
                 if member["split"] == spec["split"] and member["windows"]:
                     with open_dataset(self.store, member["id"]) as (_, manifest, _):
-                        if (manifest.get("schema") == "bee-profile-data-v2" and manifest.get("satellite") in ("GF1", "GF2")
-                                and manifest.get("data_kind") in ("실측", "합성")):
+                        if _sampled_generation(manifest):
+                            raise CollectionConflictError("현재 표본 주기로 새 실험을 등록하세요.")
+                        if (spec["implementation_sha256"] != self.implementation and manifest.get("schema") == "bee-profile-data-v2"
+                                and manifest.get("satellite") in ("GF1", "GF2") and manifest.get("data_kind") in ("실측", "합성")):
                             raise CollectionConflictError("GRACE-FO 필터 잡음을 명시하여 새 실험으로 평가하세요.")
                         if (spec["implementation_sha256"] == self.grid_implementation
                                 and (manifest.get("schema") == "bee-profile-data-v2" or "gyro_nominal_hz" in manifest)):

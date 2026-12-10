@@ -146,14 +146,16 @@ def _files(directory, request):
                         if lane == "split" and doc.get("options", {}).get("start") == "trusted60":
                             times = doc.get("tracking_start_s")
                             indices = doc.get("tracking_start_index", times)
+                            mag_hz = doc.get("mag_rate_hz", 1)
                             if (not isinstance(times, list) or len(times) != len(ids)
                                     or any(type(t) not in (int, float) or not np.isfinite(t) or t <= 0 for t in times)
                                     or stored["tracking_start_s"].tolist() != times
                                     or not isinstance(indices, list) or len(indices) != len(ids)
                                     or ("tracking_start_index" in doc
                                         and stored["tracking_start_index"].tolist() != indices)
+                                    or type(mag_hz) is not int or mag_hz < 1
                                     or errors.ndim != 2 or len(errors) != len(indices)
-                                    or any(type(t) is not int or not 60 <= t <= 300 or t % 10 or t >= len(e)
+                                    or any(type(t) is not int or not 60 * mag_hz <= t <= 300 * mag_hz or t % (10 * mag_hz) or t >= len(e)
                                            or not np.isnan(e[:t]).all() or not np.isfinite(e[t:]).all()
                                            for t, e in zip(indices, errors))):
                                 raise ValueError("창별 시작 시각과 자세 추적 구간이 다릅니다.")

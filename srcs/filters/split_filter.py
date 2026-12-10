@@ -296,7 +296,7 @@ def trusted_acquisition(window, sigmas, sensor, start_gate):
     if sensor is None or start_gate is None:
         raise ValueError("믿을 초 60개 시작에는 고정된 보정 NN과 시작용 배율이 필요합니다.")
     timing = window_timing(window)
-    limit = min(len(timing.mag), STOP_TIMES[-1])
+    limit = min(len(timing.mag), STOP_TIMES[-1] * timing.mag_rate_hz)
     gyro, mag = corrected_arrays(sensor, window["gyro_raw_rad_s"][:timing.counts[limit]],
                                  window["mag_raw_uT"][:limit], start_s=0, timing=timing)
     return initialize_trusted60(gyro, mag, window["B_I_uT"][:limit], sigmas, start_gate,
@@ -359,7 +359,7 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     field = np.asarray(data["B_I_uT"], dtype=np.float64)
     if mag_t.ndim != 1:
         raise ValueError("자력계 시각은 1차원 배열이어야 합니다.")
-    if initial == "raw60" and mag_t.size < RAW60_SECONDS:
+    if initial == "raw60" and mag_t.size < RAW60_SECONDS * timing.mag_rate_hz:
         raise ValueError("raw60 초기화에는 최소 60초의 자력계 시각이 필요합니다.")
     seconds = mag_t.size
     for rows, count in ((gyro, len(gyro_t)), (mag, seconds), (field, seconds)):
@@ -369,20 +369,20 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     if initial == "trusted60":
         initialization = (dict(saved_initial) if saved_initial is not None else
                           trusted_acquisition(data, sigmas, sensor, getattr(gain, "start_gate", None)))
-        start_time_s = initialization["T"]
-        if start_time_s not in STOP_TIMES or start_time_s > seconds:
+        start_time_s = initialization["T"] * timing.mag_rate_hz
+        if initialization["T"] not in STOP_TIMES or start_time_s > seconds:
             raise ValueError("믿을 초 60개 시작 시각이 창 범위를 벗어났습니다.")
         qhat[:start_time_s] = np.nan
         start_q = initialization["q_T"]
         source = "trusted60"
     elif initial == "raw60":
-        start_time_s = RAW60_SECONDS
+        start_time_s = RAW60_SECONDS * timing.mag_rate_hz
         if saved_initial is None:
             initialization = initialize_raw60(gyro, mag, field, sigmas, timing=timing)
         else:
             initialization = dict(saved_initial)
             prefix = np.asarray(initialization["q_prefix"])
-            if prefix.shape != (RAW60_SECONDS, 4) or not np.isfinite(prefix).all():
+            if prefix.shape != (start_time_s, 4) or not np.isfinite(prefix).all():
                 raise ValueError("raw60 초기화에는 처음 60초의 유한한 추정 자세가 필요합니다.")
         qhat[:start_time_s] = initialization["q_prefix"]
         start_q = initialization["q60"]
@@ -414,8 +414,9 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
     if held is not None and not timing.extended:
         gyro_used[held[0]] = held[1]
     history = {}
-    for start_s in range(start_time_s, seconds, chunk_s):
-        stop_s = min(start_s + chunk_s, seconds)
+    chunk_samples = chunk_s * timing.mag_rate_hz
+    for start_s in range(start_time_s, seconds, chunk_samples):
+        stop_s = min(start_s + chunk_samples, seconds)
         arrived, stop = timing.counts[[start_s, stop_s]]
         start = timing.gyro_slice_start(start_s, stop_s - start_s)
         pieces = None
@@ -452,6 +453,8 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
         if trace:
             state, tracked, records = result
             chunk = {key: torch.stack([row[key][0] for row in records]).cpu().numpy() for key in records[0]}
+            if "mag_gate_age_s" in chunk and timing.mag_rate_hz != 1:
+                chunk["mag_gate_age_s"] /= timing.mag_rate_hz
             j = np.arange(stop_s - start_s)
             last = timing.counts[start_s + 1:stop_s + 1] - 1
             dt = (np.full(j.size, LEGACY_DT) if timing.legacy else

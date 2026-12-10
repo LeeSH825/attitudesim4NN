@@ -160,13 +160,24 @@ def _numbers(value):
             _require(type(number) in (float, int))
 
 
+def _sample_rates(record):
+    if "gyro_nominal_hz" in record:
+        hz = record["gyro_nominal_hz"]
+        _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)
+    if "mag_rate_hz" in record:
+        mag = record["mag_rate_hz"]
+        _require(type(mag) is int and mag > 0 and "gyro_nominal_hz" in record)
+        _require(mag == 1 or record["gyro_nominal_hz"] % mag == 0)
+
+
 def _history(record, kind, local_id):
-    allowed = HISTORY_KEYS.union(SCALE_FIELDS, {"scale_usage"}) if kind == "training" else HISTORY_KEYS
+    allowed = HISTORY_KEYS.union(SCALE_FIELDS, {"scale_usage", "gyro_nominal_hz", "mag_rate_hz"}) if kind == "training" else HISTORY_KEYS
     _keys(record, (), allowed)
     _require(kind in ("training", "generation") and record.get("local_run_id", local_id) == local_id)
     for key in ("features", "sensor_nn", "joint", "stage3_published", "include_in_zip"):
         if record.get(key) is not None:
             _require(type(record[key]) is bool)
+    _sample_rates(record)
     if "scale_usage" in record:
         usage = record["scale_usage"]
         present = set(SCALE_FIELDS).intersection(record)
@@ -306,7 +317,7 @@ def _item(value):
                 _require(summary[key] is None or type(summary[key]) in (int, float) and summary[key] >= 0)
         else:
             _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
-                                "recorded_starts", "gracefo_measured", "gracefo", "window_s", "gyro_nominal_hz",
+                                "recorded_starts", "gracefo_measured", "gracefo", "window_s", "gyro_nominal_hz", "mag_rate_hz",
                                 "train_windows", "validation_windows", "test_windows", "previous_selection_fingerprint",
                                 "archived_selection_fingerprint", "profiles", "mag_gate_no_disturbance_profiles",
                                 "mag_gate_no_clean_profiles"))
@@ -321,9 +332,7 @@ def _item(value):
                 _public(summary["gracefo"])
             if "recorded_starts" in summary or "gracefo_measured" in summary:
                 _require(summary.get("recorded_starts") == list(RECORDED_STARTS) and type(summary.get("gracefo_measured")) is bool)
-            if "gyro_nominal_hz" in summary:
-                hz = summary["gyro_nominal_hz"]
-                _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)
+            _sample_rates(summary)
             if summary.get("window_s") is not None:
                 _require(type(summary["window_s"]) in (int, float))
             if "profiles" in summary:

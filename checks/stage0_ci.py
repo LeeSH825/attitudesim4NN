@@ -36,6 +36,7 @@ TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped ch
                            "checks.test_recorded_start_filters checks.test_recorded_start_training checks.test_recorded_start_web checks.test_recorded_start_comparison",
                            "checks.test_gracefo_noise checks.test_gracefo_profiles checks.test_gracefo_replay checks.test_gracefo_synth",
                            "checks.test_gracefo_sim_profiles checks.test_disturbance_sample_times checks.test_gracefo_synth_disturbances",
+                           "checks.test_generation_rates checks.test_filter_sample_rates checks.test_sampling_rate_web",
                            "checks.test_filter_scales checks.test_gracefo_jobs checks.test_gracefo_pairs checks.test_gracefo_web checks.test_gracefo_test_evaluation checks.test_final_evaluation checks.test_training_partitions")
 
 

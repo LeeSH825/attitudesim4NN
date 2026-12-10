@@ -40,7 +40,7 @@ class SimulationProfiles(TestCase):
         for name, profile in self.gracefo["profiles"].items():
             self.assertEqual(catalog["stage3_sensor_model"]["profiles"][name], profile)
         old = self.request()
-        del old["stage3"]["profiles"], old["truth"]
+        del old["stage3"]["profiles"]
         saved = configuration.build_config(old)["stage3"]
         self.assertEqual(saved["profiles"], bee)
         self.assertEqual(list(saved["sensor_model"]["profiles"]), bee)
@@ -67,7 +67,7 @@ class SimulationProfiles(TestCase):
         for key in ("gyro_rate_hz", "mag_rate_hz"):
             request = self.request(torquer_term="none")
             del request["truth"][key]
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "양의 정수 Hz"):
                 configuration.build_config(request)
         for settings in ({}, {"torquer_term": None}, {"torquer_term": "currents"}):
             with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, "torquer_term"):

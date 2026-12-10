@@ -163,7 +163,7 @@ class OwnershipProcessesTest(unittest.TestCase):
                           reference_id=condition["id"], workers=1)
         train = dict(start="raw60", source_kind="collection", source_id=collection, profile=profile, batch=1, passes=1, threads=1,
                      cache_mib=16, rounds=1, validate_every=1, mode="raw", features=False)
-        gen = {"duration_s": 2, "orbit_source": "elements"}
+        gen = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 2, "orbit_source": "elements"}
         hold = node.root / "hold-workers"
         hold.touch()
         first = node.ok("/api/jobs", gen)["id"]
@@ -228,7 +228,7 @@ class OwnershipProcessesTest(unittest.TestCase):
         node.start(mode="off")
         hold = node.root / "hold-workers"
         hold.touch()
-        doc = {"duration_s": 2, "orbit_source": "elements"}
+        doc = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 2, "orbit_source": "elements"}
         active = node.ok("/api/jobs", doc)["id"]
         queued = node.ok("/api/jobs", doc)["id"]
         pid_file = node.root / "runs.pid"

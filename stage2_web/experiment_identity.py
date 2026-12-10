@@ -73,7 +73,87 @@ _NON_GRACEFO_CHANGES = {
 }
 
 
+# 기존 표본 시각에서 동등한 것으로 확인한 버전에만 원래 평가 지문을 적용한다.
+_SAMPLING_EQUIVALENT = {
+    "acquisition.py": (
+        "ac2c4598a73296407215b1ac682b7e2a204c960e879d05225b2aa354a680ac67",
+        "f5fac8a7db5c8c5c499ae3c46c47ac514e1b38666c87e2db1ba18a0e5b716892",
+    ),
+    "data.py": (
+        "676318538b0e5fc7ea3fd60c1bdb4bd3d1aa5553f8fb276bcd71f88c0764394e",
+        "9bfbd0d55a1aeeed62e52930f94f84b788a494b3be3bf35a2bbd72c29c1b44ff",
+    ),
+    "experiment_metrics.py": (
+        "8a1b22b3a2f39c9b1a779f535713a672b5028801ba3f01632f35fb7e813cbe58",
+        "1472afa99256229b4191923f7a6de69feea06fc58ebe1981a93e8af0bd5d5bc8",
+    ),
+    "experiments.py": (
+        "28aa1d04fdc17520b56fa9f578016a8a473b5245a345091f45e418ae5690d69e",
+        "68c50ae9c9ea59aa00d3dd8744ea26a8d5b48fc3a700f0ada4a09e55433a04b1",
+    ),
+    "filter_analysis.py": (
+        "2dacb25396c935cef5ab8d7fb99ab89cf104d8fc67638a4581223fe034d8ebfd",
+        "58f36201ad375c7f49a26872f0c2ad021927de463492b3f3b9b21d36570ae020",
+    ),
+    "gain.py": (
+        "0e3be5c5d01b3fd545381580d45f6d8e3e7dcc8e845d7cba2e28c68eab740852",
+        "52e6be792539c2d1c683f77883498a3f8d0ae06e8c8ba6a7ccb5b0b059edc543",
+    ),
+    "measurements.py": (
+        "f342d6fa726e4fa27ea8548e19554b3b999099f5268191b4f5964755b2aed94a",
+        "1b94f311ae6a55bf010d6d6c68aeb6d6afa0aca871deb47603ff8a2e79d48a71",
+    ),
+    "processes.py": (
+        "3bacc02b12c5412689ae23746228ac687f9902183cb6a5a82b669710e197b285",
+        "d2d9856d54618bf1f596024c2e4208b8121932a1bb78bebabfa9e0fea75ad9c7",
+    ),
+    "profiles.py": (
+        "7b09f8daf4e3cbd6cd5be7d7c7ea4249cf3cd353bcb226d32ba45ef4733dcb43",
+        "82c75706af9adba0934e45c3d726c3569219f63b99a2ea2ea315590851bb2c2e",
+    ),
+    "rule_gate.py": (
+        "6a407cb194e52eba70551a52acc46ecd88a20417e4b065fa6a2b32971cd1792b",
+        "d4a1700500c4bff7feaff3ddac12bb296c5216bdd6c4e342e0f11540847c3a0c",
+    ),
+    "sensor_nn_mekf.py": (
+        "d3c72b4f194336b05f434f27807dd53f13f65e076131085afb01852113c412a5",
+        "593e249f36e06cc267fb996c1f68c1d9cc7a144143457c4baef7b339c9f6cbd3",
+    ),
+    "sensors.py": (
+        "0dc1fb605efd564ef45db8783ad43014154b4954a04ecff65abb28bcca04e957",
+        "f2654bfc93d2ee0676e4107ee0a1544ce01b7775f35b2e72a6838986514dce15",
+    ),
+    "simulation.py": (
+        "8fec2791d8a16ff8d69d723f818d4519f8c92041d2470f6969d7f209bbb09e24",
+        "6bf808cd6267f2865984a0fb0906155f7bc02d7b9730d3f8c17faf7e052aae56",
+    ),
+    "split_filter.py": (
+        "89730abc5662110aaaf9f6b3f94b5b9dd7bb86a19d4128f1cc947e61038d75f2",
+        "92fa75f29b02f8415350b2d07f1846ea062655380ec57978c591539861b13b27",
+    ),
+    "timing.py": (
+        "c463acdc5c694e397a57daaa3fac40b87d8edeaee5f6c5dd6d939909b1117548",
+        "a01500363ae9492932777f99377ea88d17626db6011a0d6165783919c33db913",
+    ),
+    "tracking.py": (
+        "f38ae3f1768215566b24bfb86ce913fc3692b805417f75ef113e8b4c6d9b3a8f",
+        "292f0647bce89d02440225a7e594dd6aeda74ee82009169b8782664d351ff698",
+    ),
+    "trusted_start.py": (
+        "c807fca6beb561180dadb546d1d255700c7336b29f6ef8bc21a0779326672cc8",
+        "96e891310ab7e6e97fe319c84ac10fa7d8b66382ef4ae38a8550a1e53102d6f8",
+    ),
+    "windows.py": (
+        "93d6ed870e73c250dd29b4ff60e7730bd05456b4407ca50b9cddf5660dbec2fe",
+        "aa544eca75c633d2e0987fb6c189754b7376eea19988d76ad71e2ca83fb025c0",
+    ),
+}
+
+
 def evaluation_digest(path, digest, *, previous_grid=False, non_gracefo=False):
+    sampling = _SAMPLING_EQUIVALENT.get(path.name)
+    if sampling and digest == sampling[0]:
+        digest = sampling[1]
     if non_gracefo or previous_grid:
         change = _NON_GRACEFO_CHANGES.get(path.name)
         if change and digest == change[0]:

@@ -190,7 +190,7 @@ def _window_set(store, spec):
                 truth = truth_hash(root / "windows" / f"{ident:04d}", row)
                 signature = fingerprint([epoch, ident, start, end, truth])
                 windows.append(dict(signature=signature, dataset_id=dataset, window_id=ident, epoch_utc=epoch,
-                                    start_s=start, window_s=end-start, **overlays_for_row(records, row, profiles)))
+                                    start_s=start, window_s=end-start, **overlays_for_row(records, row, profiles, manifest=manifest)))
     # A collection may intentionally contain two copies of the same physical window.
     counts = Counter()
     starts = {}

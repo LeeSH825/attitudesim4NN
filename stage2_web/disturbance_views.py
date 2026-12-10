@@ -12,6 +12,7 @@ import shutil
 import numpy as np
 
 from srcs.configs import stage3
+from srcs.configs.truth import LEGACY_RATES, SamplingRates
 from srcs.datasets.split import read_receipt_seconds, scenario_windows, split_windows
 from srcs.datasets.windows import profile_filename
 from srcs.sensors.profiles import SENSOR_MODEL_SCHEMA
@@ -43,11 +44,12 @@ def sensor_disturbances(output, cfg, *, normalize_only=False, seed=None, preview
             channels.setdefault(choice["profile"], []).append(kind)
     else:
         channels = {name: list(stage3.sensor_types_for_model(native=native)) for name in output["profiles"]}
+    rates = SamplingRates.checked(cfg["truth"]["gyro_rate_hz"], cfg["truth"]["mag_rate_hz"])
     method = normalize if normalize_only else realize
     record = method(output["disturbances"], output["seed"] if seed is None else seed, duration, channels,
-                    saved_starts=starts, window_s=width, native=native)
+                    saved_starts=starts, window_s=width, native=native, sampling=rates)
     if preview_counts:
-        _preview_counts(record, starts, width)
+        _preview_counts(record, starts, width, rates)
     return record
 
 
@@ -59,10 +61,10 @@ def _saved_through(tick, hz, starts, width):
     return index * width * hz + min(width * hz, tick - starts[index] * hz)
 
 
-def _preview_counts(record, starts, width):
+def _preview_counts(record, starts, width, rates):
     """표본 격자로 활성 표본과 저장 창의 표본 수를 세고, 실제 출력 변화는 생성 후에 센다."""
     for event in record["disturbances"]:
-        hz = stage3.GYRO_HZ if event["sensor"] == "gyro" else stage3.MAG_HZ
+        hz = rates.gyro if event["sensor"] == "gyro" else rates.mag
         total = saved = 0
         for span in event["applied_intervals"]:
             first, last = round(span["start_s"] * hz), round(span["end_s"] * hz)
@@ -126,11 +128,14 @@ def read_overlay_records(store, dataset_id, manifest, root):
     return events, passes
 
 
-def overlays_for_row(records, row, profiles):
+def overlays_for_row(records, row, profiles, *, manifest=None):
     events, intervals = records
     start, stop = row["start_s"], row["end_s"]
     passes = [{"start_s": max(a, start) - start, "end_s": min(b, stop) - start}
               for a, b in (intervals or ()) if a < stop and b > start]
+    manifest = manifest or {}
+    rates = {"gyro": manifest.get("gyro_nominal_hz", LEGACY_RATES.gyro),
+             "mag": manifest.get("mag_rate_hz", LEGACY_RATES.mag)}
     disturbances = []
     for event_id in row.get("disturbance", {}).get("ids", ()):
         event = events[event_id]
@@ -139,7 +144,7 @@ def overlays_for_row(records, row, profiles):
         if profile not in event["profiles"]:
             continue
         # Sensor windows own samples in (start, stop], including the last sample.
-        first = start if "t0_gps" in row else start + 1 / (stage3.GYRO_HZ if sensor == "gyro" else stage3.MAG_HZ)
+        first = start if "t0_gps" in row else start + 1 / rates[sensor]
         magnitude = next((event[k] for k in ("vector", "magnitude", "rate", "factor", "limit") if k in event), None)
         unit = UNITS.get(event.get("unit"), "")
         size = f"{_values(magnitude)} {unit}".strip() if magnitude is not None else "직전 출력 유지"
@@ -154,7 +159,7 @@ def overlays_for_row(records, row, profiles):
 
 
 def window_overlays(store, dataset_id, manifest, row, profiles, *, root):
-    return overlays_for_row(read_overlay_records(store, dataset_id, manifest, root), row, profiles)
+    return overlays_for_row(read_overlay_records(store, dataset_id, manifest, root), row, profiles, manifest=manifest)
 
 
 def write_record_zip(stream, root):
@@ -236,7 +241,7 @@ def sensor_window(root, query):
             if sensor + "_t_s" not in file:
                 continue
             t = file[sensor + "_t_s"]
-            if manifest.get("schema") == "bee-profile-data-v2":
+            if manifest.get("schema") == "bee-profile-data-v2" or "mag_rate_hz" in manifest:
                 t = entry["start_s"] + t
             raw = file[f"{sensor}_raw_{unit}"]
             component = delta.get(f"{sensor}_disturbance_{unit}")

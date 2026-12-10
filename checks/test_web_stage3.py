@@ -35,7 +35,7 @@ class WebSensorOutputTest(unittest.TestCase):
                    "mag": {"profile": mag, "use_temperature": True}}
 
         def build(settings):
-            return build_config({"duration_s": 4, "orbit_source": "elements",
+            return build_config({"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 4, "orbit_source": "elements",
                                  "stage3": {"window_s": 4, "enabled": True, **settings}})["stage3"]
 
         saved = build({"sensors": sensors})
@@ -92,7 +92,7 @@ class WebSensorOutputTest(unittest.TestCase):
         self.assertEqual(build_config({**request, "stage3": saved})["stage3"], saved)
 
     def test_truth_only_request_works_without_a_sensor_catalog(self):
-        base = {"duration_s": 4, "orbit_source": "elements"}
+        base = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 4, "orbit_source": "elements"}
         off = {"enabled": False}
         old_form = {**options()["defaults"]["stage3"], "enabled": False}
         del old_form["include_in_zip"]
@@ -127,7 +127,7 @@ class WebSensorOutputTest(unittest.TestCase):
             self.assertEqual([sensor["id"] for sensor in catalog], ["gyro", "mag"])
             self.assertTrue(all(not sensor["supports_temperature"] for sensor in catalog))
             selected = {"gyro": {"profile": "B"}, "mag": {"profile": "A", "use_temperature": False}}
-            request = {"duration_s": 2, "orbit_source": "elements",
+            request = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 2, "orbit_source": "elements",
                        "stage3": {"enabled": True, "window_s": 2, "sensors": selected}}
             stored = build_config(request)["stage3"]
             self.assertEqual(stored["sensors"]["gyro"], {"profile": "B", "use_temperature": False})
@@ -142,7 +142,7 @@ class WebSensorOutputTest(unittest.TestCase):
         duration = 4
         cfg = build_config({
             "duration_s": duration, "orbit_source": "elements",
-            "truth": {"chunk_duration_s": 2},
+            "truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1, "chunk_duration_s": 2},
             "stage3": {"enabled": True, "profiles": [name], "window_s": duration,
                        "seed": 37, "noise_scale": 0.25},
         })
@@ -168,6 +168,7 @@ class WebSensorOutputTest(unittest.TestCase):
         original = deepcopy(model)
         expected = original if expected_model is None else expected_model
         cfg = build_config({
+            "truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1},
             "duration_s": 4, "orbit_source": "elements",
             "stage3": {"enabled": True, "window_s": 4, "seed": 37,
                        "noise_scale": 0.25, "profiles": [name], "sensor_model": model},
@@ -254,7 +255,7 @@ class WebSensorOutputTest(unittest.TestCase):
                     model = deepcopy(base)
                     model["profiles"][name][kind]["use_temperature"] = invalid
                     with self.assertRaisesRegex(ValueError, "use_temperature"):
-                        build_config({"duration_s": 4, "orbit_source": "elements",
+                        build_config({"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 4, "orbit_source": "elements",
                                       "stage3": {"enabled": True, "profiles": [name], "window_s": 4,
                                                  "sensor_model": model}})
 
@@ -279,6 +280,6 @@ class WebSensorOutputTest(unittest.TestCase):
                 else:
                     del candidate["profiles"][second]
                 with self.assertRaises(ValueError):
-                    build_config({"duration_s": 4, "orbit_source": "elements",
+                    build_config({"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 4, "orbit_source": "elements",
                                   "stage3": {"enabled": True, "window_s": 4, "profiles": names,
                                              "sensor_model": candidate}})

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .data import _gyro_batch, acquisition_for_start, calibrated_acquisition, make_batch, start_offset
+from .data import _gyro_batch, acquisition_for_start, calibrated_acquisition, make_batch, observation_count, start_offset
 from .options import DIAGNOSTIC_SOURCES, RECORDED_STARTS
 
 if "." in __package__:
@@ -72,6 +72,14 @@ def losses_from_outputs(outputs, labels, *, keep_mag=None):
             increments = qmul(increments, sample)
     else:
         increments = compose(rotation_increments(outputs.gyro, pieces), pieces["mask"], normalize=False)
+    mag_hz = labels.get("mag_rate_hz", 1)
+    if mag_hz > 1:
+        grouped = increments.reshape(batch, -1, mag_hz, 4)
+        increments = grouped[:, :, 0]
+        for rotation in grouped[:, :, 1:].unbind(2):
+            increments = qmul(increments, rotation)
+        seconds = increments.shape[1]
+        q = q[:, ::mag_hz]
     lg = _increment_loss(qmul(qconj(q[:, :-1]), q[:, 1:]), increments)
     even_seconds = 2 * (seconds // 2)
     if even_seconds:
@@ -260,16 +268,17 @@ def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60", acquisitio
         if legacy:
             q0 = [calibrated_acquisition(w, ds.sigmas, sensor)["q60"] for w in windows]
         else:
-            inputs, _ = _gyro_batch(windows, [0] * len(windows), RAW60_SECONDS, sensor_only=True,
+            count = observation_count(ds, RAW60_SECONDS)
+            inputs, _ = _gyro_batch(windows, [0] * len(windows), count, sensor_only=True,
                                     dt_input=getattr(ds, "gyro_dt_input", None))
-            inputs["m"] = stack("mag_raw_uT", RAW60_SECONDS)
+            inputs["m"] = stack("mag_raw_uT", count)
             calibrated = sensor_outputs(sensor, inputs, return_hidden=False)
             gyro = calibrated.gyro.detach().cpu().numpy()
             mag = calibrated.mag.detach().cpu().numpy()
             q0 = []
             for i, (t, w) in enumerate(zip(timings, windows)):
-                first_row = t.gyro_slice_start(0, RAW60_SECONDS)
-                stop_row = t.counts[RAW60_SECONDS]
+                first_row = t.gyro_slice_start(0, count)
+                stop_row = t.counts[count]
                 prefix = gyro[i, :stop_row - first_row]
                 if first_row:
                     # 조각 순번은 과거 이력을 포함한 원본 파일 기준이다.
@@ -281,12 +290,14 @@ def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60", acquisitio
         q0 = [DEFAULT_INITIAL_Q_WXYZ] * len(ids)
     state = gain.initial_state(np.stack(q0))
 
+    first, end_s = observation_count(ds, first), observation_count(ds, end_s)
+    chunk = observation_count(ds, 30)
     gyro = stack("gyro_raw_rad_s", timings[0].counts[end_s]) if legacy else None
     mag, field = stack("mag_raw_uT", end_s), stack("B_I_uT", end_s)
     sources = gain.split.feature_sources
     parts = []
-    for start in range(first, end_s, 30):
-        stop = min(start + 30, end_s)
+    for start in range(first, end_s, chunk):
+        stop = min(start + chunk, end_s)
         if legacy:
             outputs = sensor_chunk(sensor, gyro, mag, start, stop, return_hidden="hidden" in sources,
                                    details=True, timing=timings[0])
@@ -408,11 +419,11 @@ def _fit_moments(net, sensor, ds, chosen, sources, offsets, mag_nn, priors=None,
             samples = _normalization_samples(other_sources, outputs, inputs, labels)
             if priors is not None:
                 if variable:
-                    starts = [offsets[j][k] - first_s[j] for j in ids]
-                    attitudes = torch.stack([priors[j][pos:pos + 10] for j, pos in zip(ids, starts)])
+                    starts = [observation_count(ds, offsets[j][k] - first_s[j]) for j in ids]
+                    attitudes = torch.stack([priors[j][pos:pos + observation_count(ds, 10)] for j, pos in zip(ids, starts)])
                 else:
-                    start = off - first_s
-                    attitudes = priors[i:i + 4, start:start + 10]
+                    start = observation_count(ds, off - first_s)
+                    attitudes = priors[i:i + 4, start:start + observation_count(ds, 10)]
                 checks = _normalization_samples(("mag_check",), outputs, inputs, None, attitudes=attitudes)
                 samples = chain(samples, checks)
             for key, active in samples:

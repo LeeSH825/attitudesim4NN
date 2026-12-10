@@ -244,11 +244,13 @@ def evaluate_window(window_dir, manifest, config, common_start_s, *, prepared=No
                           trusted_count=series.pop("trusted_count"))
         if native_start > common_start_s:
             raise ValueError("공통 시작 시각은 창별 추적 시작 이후여야 합니다.")
-    values = (x[native_start:] if trusted and k in ("q_est_wxyz", "attitude_error_deg") else x
+    mag_hz = int(manifest.get("mag_rate_hz", 1))
+    native_index = int(native_start * mag_hz)
+    values = (x[native_index:] if trusted and k in ("q_est_wxyz", "attitude_error_deg") else x
               for k, x in series.items())
     if not all(np.isfinite(x).all() for x in values):
         raise ValueError("창의 자세 추정 또는 오차에 유한하지 않은 값이 있습니다.")
-    if manifest.get("schema") == "bee-profile-data-v2":
+    if manifest.get("schema") == "bee-profile-data-v2" or "gyro_nominal_hz" in manifest:
         if prepared is not None:
             reference_times = prepared.inputs(window_dir, config)["mag_t_s"]
         else:
@@ -260,14 +262,15 @@ def evaluate_window(window_dir, manifest, config, common_start_s, *, prepared=No
         raise ValueError("참값과 자세 추정의 1 Hz 시간축이 일치하지 않습니다.")
     # 시작 규칙의 길이는 창 안의 자력계 표본 수다.
     seconds = np.arange(1, len(times) + 1)
-    common = errors[seconds > common_start_s]
-    native = errors[seconds > native_start]
+    common = errors[seconds > common_start_s * mag_hz]
+    native = errors[seconds > native_index]
     metrics = {
         "common_samples": int(common.size), "common_rmse_deg": _rms(common),
         "window_rmse_deg": _rms(native) if trusted else _rms(errors),
         "common_p95_deg": float(np.percentile(common, 95)) if common.size else None,
         "common_max_deg": float(np.max(common)) if common.size else None,
-        "error_at_60_deg": float(errors[RAW60_SECONDS - 1]) if not trusted and len(errors) >= RAW60_SECONDS else None,
+        "error_at_60_deg": float(errors[RAW60_SECONDS * mag_hz - 1])
+                           if not trusted and len(errors) >= RAW60_SECONDS * mag_hz else None,
         "final_error_deg": None if trusted and not native.size else float(errors[-1]),
         "native_samples": int(native.size), "native_rmse_deg": _rms(native),
         **(start_info if trusted else {}),

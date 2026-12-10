@@ -25,7 +25,7 @@ class LocalDisturbances(TestCase):
         settings = {"version": 1, "init_window": "clear", "manual": [
             {"kind": "bias_step", "sensor": "gyro", "profile": "*", "axis": "x", "unit": "deg/s",
              "start_s": 1, "duration_s": 5, "magnitude": 1}]}
-        doc = {"orbit_source": "elements", "duration_s": 120,
+        doc = {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "orbit_source": "elements", "duration_s": 120,
                "stage3": {"enabled": True, "window_s": 120, "disturbances": settings}}
         batch = {"base_config": doc, "count": 2, "replicas": 2, "duration_s": 120, "window_s": 120,
                  "ratios": {"TRAIN": 100, "VALID": 0, "TEST": 0}}
@@ -87,7 +87,8 @@ class LocalDisturbances(TestCase):
         settings = {"version": 1, "init_window": "allow", "manual": [
             dict(kind="bias_step", sensor="gyro", profile="*", axis="x", unit="deg/s",
                  start_s=1, duration_s=None, magnitude=3)]}
-        doc = dict(duration_s=120, orbit_source="elements", stage3=dict(enabled=True, window_s=60,
+        doc = dict(duration_s=120, orbit_source="elements", truth=dict(gyro_rate_hz=10, mag_rate_hz=1),
+                   stage3=dict(enabled=True, window_s=60,
                                                                         disturbances=settings))
         name = "센서 교란"
         target = str(uuid4())
@@ -121,7 +122,8 @@ class LocalDisturbances(TestCase):
         generator = dict(kind="bias_drift", sensor="gyro", profile="*", axis="random_direction", unit="deg/s/h",
                          duration_s=[1, 2], rate=[-1, 1], rate_per_hour=0.01, after="zero")
         settings = dict(version=1, init_window="allow", manual=[manual] * 1000, random=[generator] * 1000)
-        doc = dict(orbit_source="elements", duration_s=120, stage3=dict(enabled=True, window_s=60,
+        doc = dict(orbit_source="elements", duration_s=120, truth=dict(gyro_rate_hz=10, mag_rate_hz=1),
+                   stage3=dict(enabled=True, window_s=60,
                                                                         disturbances=settings))
         target = str(uuid4())
         spec = submitter._snapshot(SimpleNamespace(store=store), dict(kind="generate", target_node_id=target,

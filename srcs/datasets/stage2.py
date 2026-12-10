@@ -8,10 +8,12 @@ import numpy as np
 from .metadata import sha256_file
 
 if "." in __package__:
-    from ..configs.stage3 import (GYRO_HZ, MAG_HZ, NOISE_SCALE, RECEIPTS_PATH, SEED,
+    from ..configs.truth import LEGACY_RATES, SamplingRates
+    from ..configs.stage3 import (NOISE_SCALE, RECEIPTS_PATH, SEED,
                                   SENSOR_MODEL_PATH, WINDOW_S, validate_sensor_settings)
 else:
-    from configs.stage3 import (GYRO_HZ, MAG_HZ, NOISE_SCALE, RECEIPTS_PATH, SEED,
+    from configs.truth import LEGACY_RATES, SamplingRates
+    from configs.stage3 import (NOISE_SCALE, RECEIPTS_PATH, SEED,
                                 SENSOR_MODEL_PATH, WINDOW_S, validate_sensor_settings)
 
 
@@ -21,18 +23,23 @@ _TRUTH_KEYS = (
 )
 
 
-def _truth_chunks(root, first, last):
+def _truth_chunks(root, first, last, sampling):
     """참값 청크 파일을 저장 순서로 한 개씩 연다. 인접 경계의 자세는 창 판독기가 연결한다."""
+    from .windows import truth_rates
+
     for index in range(first, last + 1):
         with np.load(root / "truth" / f"chunk-{index:05d}.npz", allow_pickle=False) as data:
             chunk = {key: data[key] for key in _TRUTH_KEYS}
+        edges = chunk["t_gyro_edges_s"]
+        if len(edges) < 2 or truth_rates(chunk, int(edges[-1] - edges[0])) != sampling:
+            raise ValueError("저장된 참값 표본 수와 실행 설정의 주파수가 일치하지 않습니다.")
         yield chunk
         del chunk
 
 
 def write_stage2_dataset(source_dir, out_dir, *, window_s=WINDOW_S, seed=SEED, noise_scale=NOISE_SCALE,
                          profiles=SENSOR_MODEL_PATH, timestamps_path=RECEIPTS_PATH, sensor_profiles=None,
-                         window_policy="beacon", torquer_term=None):
+                         window_policy="beacon", torquer_term=None, disturbances=None):
     """데이터 생성 결과 ZIP을 푼 폴더 또는 웹 작업 폴더로부터 센서 창을 저장한다.
 
     source_dir 안의 manifest.json 및 environment/run.json에서 기간과 UTC epoch를
@@ -60,9 +67,14 @@ def write_stage2_dataset(source_dir, out_dir, *, window_s=WINDOW_S, seed=SEED, n
     config = run["config"]
     if type(duration) is not int or duration < 0 or config["duration_s"] != duration:
         raise ValueError("manifest.json과 environment/run.json의 duration_s가 일치해야 합니다.")
-    if (counts["gyro_samples"] != GYRO_HZ * duration or counts["mag_samples"] != MAG_HZ * duration
+    stored = config.get("truth", {})
+    if "gyro_rate_hz" in stored or "mag_rate_hz" in stored:
+        rates = SamplingRates.checked(stored.get("gyro_rate_hz"), stored.get("mag_rate_hz"))
+    else:
+        rates = LEGACY_RATES
+    if (counts["gyro_samples"] != rates.gyro * duration or counts["mag_samples"] != rates.mag * duration
             or counts["environment_samples"] != duration + 1):
-        raise ValueError(f"센서 데이터셋 설정과 일치하는 자이로 {GYRO_HZ} Hz, 자력계 {MAG_HZ} Hz, 환경 1 Hz 참값이 필요합니다.")
+        raise ValueError(f"센서 데이터셋 설정과 일치하는 자이로 {rates.gyro} Hz, 자력계 {rates.mag} Hz, 환경 1 Hz 참값이 필요합니다.")
     first, last = manifest["truth"]["first_index"], manifest["truth"]["last_index"]
     if (type(first) is not int or type(last) is not int or first < 1 or last < first
             or counts["truth_chunks"] != last - first + 1):
@@ -78,10 +90,17 @@ def write_stage2_dataset(source_dir, out_dir, *, window_s=WINDOW_S, seed=SEED, n
             or env["sun_I_m"].shape != (duration + 1, 3)):
         raise ValueError("환경 시각과 위치 배열의 크기가 실행 기간과 일치하지 않습니다.")
 
+    extra = {}
+    if disturbances is not None:
+        if "." in __package__:
+            from ..disturbances.dataset import write_dataset
+        else:
+            from disturbances.dataset import write_dataset
+        extra["disturbances"] = disturbances
     return write_dataset(
-        out_dir, _truth_chunks(root, first, last), duration, profiles=profiles,
+        out_dir, _truth_chunks(root, first, last, rates), duration, profiles=profiles,
         window_s=window_s, seed=seed, noise_scale=noise_scale, env=env, epoch_utc=config["epoch_utc_iso"],
         timestamps_path=timestamps_path, physical_parent_id=f"stage2-run-sha256:{sha256_file(run_path)}",
         source_manifest_sha256=sha256_file(manifest_path), sensor_profiles=sensor_profiles, window_policy=window_policy,
-        torquer_term=torquer_term,
+        torquer_term=torquer_term, **extra,
     )

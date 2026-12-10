@@ -11,7 +11,7 @@ import torch
 from torch.nn.functional import binary_cross_entropy_with_logits
 
 from .artifacts import log_record
-from .data import make_batch
+from .data import make_batch, observation_count
 from .gain import mag_gate_scales
 from .sensors import sensor_outputs
 
@@ -32,14 +32,18 @@ START_GATE = "start_gate_pretrained.pt"
 START_LOG = "start_gate_pretrain.jsonl"
 
 
-def _labels(size):
-    size = torch.as_tensor(size)[:, FIRST + 1:]
+def _labels(size, mag_hz=1):
+    size = torch.as_tensor(size)[:, FIRST * mag_hz + 1:]
     mask = (size == 0) | (size >= 2)
     labels = (size[mask] == 0).double()
     opened = int(labels.sum())
     closed = labels.numel() - opened
     validate_gate_classes(opened, closed)
-    return mask, labels, dict(windows=len(size), open_seconds=opened, closed_seconds=closed)
+    counts = dict(windows=len(size), open_seconds=opened, closed_seconds=closed)
+    if mag_hz != 1:
+        counts.update(open_samples=opened, closed_samples=closed,
+                      open_seconds=opened / mag_hz, closed_seconds=closed / mag_hz)
+    return mask, labels, counts
 
 
 def disturbance_sizes(ds):
@@ -47,7 +51,7 @@ def disturbance_sizes(ds):
     result = []
     for ids in (ds.ids("TRAIN"), ds.validation_ids):
         sizes = np.stack([ds.mag_disturbance_size(i) for i in ids])
-        _labels(sizes)
+        _labels(sizes, getattr(ds, "mag_rate_hz", 1))
         result.append(sizes)
     return result
 
@@ -56,14 +60,14 @@ def disturbance_sizes(ds):
 def sensor_stream(sensor, ds, ids, *, start_mode="raw60"):
     """60번 표본부터 보정 자기장, 기준장, 초별 자이로 회전을 30초씩 구한다."""
     sensor.eval()
-    mag = torch.zeros(len(ids), ds.window_s, 3, dtype=torch.float64)
+    mag = torch.zeros(len(ids), observation_count(ds, ds.window_s), 3, dtype=torch.float64)
     field = torch.zeros_like(mag)
-    turn = torch.zeros(len(ids), ds.window_s, 4, dtype=torch.float64)
+    turn = torch.zeros(len(ids), observation_count(ds, ds.window_s), 4, dtype=torch.float64)
     for start in range(FIRST, ds.window_s, 30):
         seconds = min(30, ds.window_s - start)
         inputs, _ = make_batch(ds, ids, start, seconds, include_qinit=False, start_mode=start_mode)
         outputs = sensor_outputs(sensor, inputs, return_hidden=False)
-        window = slice(start, start + seconds)
+        window = slice(observation_count(ds, start), observation_count(ds, start + seconds))
         mag[:, window] = outputs.mag
         field[:, window] = inputs["BI"]
         turn[:, window] = gyro_turn(outputs.gyro, inputs.get("pieces"))
@@ -71,15 +75,17 @@ def sensor_stream(sensor, ds, ids, *, start_mode="raw60"):
 
 
 class _LabeledStream:
-    def __init__(self, mag, field, turn, size):
-        observations = (torch.as_tensor(v, dtype=torch.float64).detach()[:, FIRST:].unbind(1)
+    def __init__(self, mag, field, turn, size, *, mag_hz=1):
+        first = FIRST * mag_hz
+        observations = (torch.as_tensor(v, dtype=torch.float64).detach()[:, first:].unbind(1)
                         for v in (mag, field, turn))
         self.samples = tuple(zip(*observations, strict=True))
         self.size_features = None
-        self.mask, self.labels, self.counts = _labels(size)
+        self.mask, self.labels, self.counts = _labels(size, mag_hz)
         ones = torch.ones_like(self.labels)
-        self.weights = torch.where(self.labels.bool(), 0.5 / self.counts["open_seconds"] * ones,
-                                   0.5 / self.counts["closed_seconds"] * ones)
+        unit = "samples" if mag_hz != 1 else "seconds"
+        self.weights = torch.where(self.labels.bool(), 0.5 / self.counts["open_" + unit] * ones,
+                                   0.5 / self.counts["closed_" + unit] * ones)
 
     @torch.no_grad()
     def features(self, gate):
@@ -119,9 +125,9 @@ class _LabeledStream:
         return total
 
 
-def fit_mag_gate(train, selection, *, form, seed, scales, on_cycle=None):
+def fit_mag_gate(train, selection, *, form, seed, scales, on_cycle=None, mag_hz=1):
     """각각 (자기장, 기준장, 회전, 교란 크기)인 두 창 묶음으로 배율을 선택한다."""
-    train, selection = _LabeledStream(*train), _LabeledStream(*selection)
+    train, selection = _LabeledStream(*train, mag_hz=mag_hz), _LabeledStream(*selection, mag_hz=mag_hz)
     history = []
     best_loss, best_cycle = math.inf, 0
     with torch.random.fork_rng(devices=[]):
@@ -146,7 +152,7 @@ def fit_mag_gate(train, selection, *, form, seed, scales, on_cycle=None):
                 break
         gate.load_state_dict(best_state)
     source = dict(method="B", form=gate.form, seed=seed, cycles=cycle, best_cycle=best_cycle,
-                  selection_loss=best_loss, first_index=FIRST, min_disturbance_uT=2,
+                  selection_loss=best_loss, first_index=FIRST * mag_hz, min_disturbance_uT=2,
                   training="TRAIN 각 부류에 절반의 가중치를 준 이진 교차 엔트로피",
                   selection="잠금 파일에서 고른 VAL 창을 매 주기 다시 추적",
                   train_counts=train.counts, selection_counts=selection.counts, steps_per_cycle=100, lr=1e-2)
@@ -160,9 +166,10 @@ def pretrain_gate(sensor, ds, out, sizes, *, form, seed, start, batch,
     selection = (*sensor_stream(sensor, ds, ds.validation_ids, start_mode=start), sizes[1])
     with (out / log_name).open("wb") as log:
         gate, source, _ = fit_mag_gate(train, selection, form=form, seed=seed, scales=scales,
-                                       on_cycle=lambda row: log_record(log, row))
+                                       on_cycle=lambda row: log_record(log, row), mag_hz=getattr(ds, "mag_rate_hz", 1))
     source["dataset"] = dict(profile=ds.profile, manifest_sha256=ds.manifest_sha256, split_sha256=ds.split_sha256)
     source["validation_windows"] = len(ds.validation_ids)
+    source.update(getattr(ds, "sample_rates", {}))
     path = out / filename
     temporary = None
     try:

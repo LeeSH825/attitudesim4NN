@@ -76,7 +76,7 @@ function sensorRate(kind) {
 
 function sensorRateField(kind) {
   if (!Object.hasOwn(state.sensorRates, kind)) return "";
-  return field(esc(kind), "샘플링 주파수 (Hz)", state.pendingSensorRates.has(kind) ? "" : state.sensorRates[kind], "number",
+  return field(esc(kind), "샘플링 주파수 (Hz)", state.sensorRates[kind], "number",
     'data-sensor-rate step="1" min="1" required');
 }
 
@@ -106,6 +106,14 @@ function readSensorRates() {
     }
     rates[kind + "_rate_hz"] = rate;
   }
+  return validateSensorRates(rates);
+}
+
+function validateSensorRates(rates) {
+  if (![rates?.gyro_rate_hz, rates?.mag_rate_hz].every(hz => Number.isSafeInteger(hz) && hz > 0))
+    throw new Error("자이로와 자력계에 양의 정수 Hz를 입력하세요.");
+  if (rates.gyro_rate_hz % rates.mag_rate_hz !== 0)
+    throw new Error("자이로 샘플링 주파수는 자력계 주파수의 정수배여야 합니다.");
   return rates;
 }
 
@@ -131,7 +139,7 @@ function sensorChannelEditor(type, rows) {
   return `<fieldset class="sensor-channel" data-sensor-channel="${kind}"><legend>${esc(type.label)}</legend>
     ${rows.map((row, index) => sensorProfileRow(type, row, index, rows.length)).join("")}
     ${sensorRateField(type.id)}
-    <p class="hint" data-gracefo-rate hidden>센서 데이터셋 생성은 자이로 10 Hz·자력계 1 Hz만 지원합니다. GRACE-FO 실측 자이로는 공칭 8 Hz이며 표본 간격이 불규칙해 이 시뮬레이션으로 같은 시각에 표본을 만들 수 없습니다.</p>
+    <p class="hint" data-gracefo-rate hidden>GRACE-FO 실측 자이로는 공칭 8 Hz이며 표본 간격이 불규칙합니다. 시나리오 표본은 입력한 주파수로 균일하게 생성합니다.</p>
     ${type.id === "mag" ? `<p class="hint" data-torquer-term hidden>${noTorquerTermText}</p>` : ""}
     <div class="sensor-channel-actions"><button type="button" class="mini-button" data-add-profile="${kind}"${full ? " disabled" : ""}
       aria-label="${esc(type.label)} 프로파일 추가">프로파일 추가</button>
@@ -141,15 +149,12 @@ function sensorChannelEditor(type, rows) {
 
 function renderSensorChannels(kinds) {
   const types = state.options.choices.stage3_sensor_types;
-  for (const kind of kinds) {
-    if (!state.sensorChannelProfiles[kind].some(isGracefoProfile)) state.pendingSensorRates.delete(kind);
-    else if (!get(kind)) state.pendingSensorRates.add(kind);
-  }
   get("stage3-profiles").innerHTML = types.filter(type => kinds.includes(type.id)).map(type =>
     sensorChannelEditor(type, state.sensorChannelProfiles[type.id].map(profile => ({
       profile, use_temperature: type.supports_temperature && state.sensorProfiles[profile][type.id].use_temperature,
     })))
-  ).join("");
+  ).join("") + Object.keys(state.sensorRates).filter(kind => !kinds.includes(kind)).map(kind =>
+    `<fieldset class="sensor-channel"><legend>${kind === "gyro" ? "자이로" : "자력계"} 참값</legend>${sensorRateField(kind)}</fieldset>`).join("");
   get("stage3-profiles").querySelectorAll("[data-sensor-channel]").forEach(syncSensorRateHints);
   get("stage3-no-sensors").hidden = kinds.length > 0;
 }
@@ -168,7 +173,6 @@ function addSensorProfile(button) {
   const next = type.profiles.find(profile => !used.includes(profile));
   if (!next) return;
   used.push(next);
-  if (isGracefoProfile(next)) state.pendingSensorRates.add(kind);
   renderSensorChannels(Object.keys(selectedSensorChannels()));
   [...get("stage3-profiles").querySelectorAll(`[data-sensor-channel="${CSS.escape(kind)}"] [data-channel-profile]`)].at(-1)?.focus();
 }
@@ -267,8 +271,6 @@ function resetSensorModel() {
     const entry = defaults[type.id] ?? type.default_selection;
     const choices = Array.isArray(entry) ? entry : [entry];
     state.sensorChannelProfiles[type.id] = choices.map(choice => choice.profile);
-    if (Object.hasOwn(defaults, type.id) && choices.some(choice => isGracefoProfile(choice.profile)))
-      state.pendingSensorRates.add(type.id);
     if (type.supports_temperature)
       for (const choice of choices)
         state.sensorProfiles[choice.profile][type.id].use_temperature = choice.use_temperature;

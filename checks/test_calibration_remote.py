@@ -72,6 +72,7 @@ class RemoteOptions(unittest.TestCase):
             params["start"] = "raw60"
             spec = deepcopy(spec)
             spec["params"]["training"].update(start="raw60", gyro_nn="legacy")
+            spec["params"]["source"].update(gyro_nominal_hz=10, mag_rate_hz=1)
             self.assertEqual(training_spec.snapshot(runtime, body), spec)
             defaults = {"injection": "film"} if spec["kind"] == "train_single" else {
                 "filter_variants": [{"injection": "film"}]}

@@ -68,10 +68,10 @@ def window_truth(store, experiment, dataset_id, window_id, *, full=False):
         path = verified_input_file(root / "windows" / f"{window_id:04d}" / "truth.npz", row.get("truth_sha256"))
         with np.load(path, allow_pickle=False) as saved:
             truth = saved["q_true_wxyz"]
-        if len(truth) != row["end_s"] - row["start_s"] + 1:
+        if len(truth) != (row["end_s"] - row["start_s"]) * manifest.get("mag_rate_hz", 1) + 1:
             raise ValueError("저장된 참 자세의 길이가 선택한 시간창과 다릅니다.")
         times = np.arange(len(truth))
-        if manifest.get("schema") == "bee-profile-data-v2":
+        if manifest.get("schema") == "bee-profile-data-v2" or "gyro_nominal_hz" in manifest:
             field_path = verified_input_file(path.with_name("field_reference.npz"), row["field_sha256"])
             with np.load(field_path, allow_pickle=False) as field:
                 times = np.r_[0., field["time_s"]]
@@ -133,11 +133,12 @@ def _window_sensor_data(store, experiment, dataset_id, window_id, kind, *, with_
         timing = None
         with np.load(path, allow_pickle=False) as sensor:
             raw = sensor[raw_key]
-            if manifest.get("schema") == "bee-profile-data-v2":
+            if "gyro_nominal_hz" in manifest:
                 field_path = verified_input_file(folder / "field_reference.npz", row["field_sha256"])
-                clocks = {k: sensor[k] for k in ("gyro_start_s", "gyro_t_s", "gyro_arrival_s", "mag_t_s")}
+                clocks = {k: sensor[k] for k in ("gyro_start_s", "gyro_t_s", "gyro_arrival_s", "mag_t_s") if k in sensor}
                 with np.load(field_path, allow_pickle=False) as field:
-                    timing = stored_window_timing(clocks, field["time_s"], row["start_s"], width, manifest["gyro_nominal_hz"])
+                    timing = stored_window_timing(clocks, field["time_s"], row["start_s"], width, manifest["gyro_nominal_hz"],
+                                                  manifest.get("mag_rate_hz", 1))
                 native_times = times = timing.end if kind == "gyro" else timing.mag
             else:
                 times = sensor[kind + "_t_s"] - row["start_s"]

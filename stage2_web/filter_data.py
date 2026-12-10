@@ -268,8 +268,9 @@ def _prepare_input_files(root, manifest, profile, mag_profile, row):
     saved_file(folder / "field_reference.npz")
     protocol_file = saved_file(root / "protocol.json")
     protocol = read_json(protocol_file) if protocol_file.is_file() else {}
-    if manifest.get("schema") == "bee-profile-data-v2":
-        gyro_hz, mag_hz = manifest["gyro_nominal_hz"], protocol.get("mag_rate_hz", 1)
+    if "gyro_nominal_hz" in manifest:
+        gyro_hz = manifest["gyro_nominal_hz"]
+        mag_hz = manifest.get("mag_rate_hz", protocol.get("mag_rate_hz", 1))
     elif "gyro_rate_hz" in protocol and "mag_rate_hz" in protocol:
         gyro_hz, mag_hz = protocol["gyro_rate_hz"], protocol["mag_rate_hz"]
     else:

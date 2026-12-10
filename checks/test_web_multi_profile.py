@@ -15,7 +15,7 @@ from stage2_web.stage9_sources import _profiles
 
 
 def _request(sensors, seed=37):
-    return {"duration_s": 4, "orbit_source": "elements", "truth": {"chunk_duration_s": 2},
+    return {"duration_s": 4, "orbit_source": "elements", "truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1, "chunk_duration_s": 2},
             "stage3": {"enabled": True, "include_in_zip": False, "window_s": 4, "seed": seed, "sensors": sensors}}
 
 

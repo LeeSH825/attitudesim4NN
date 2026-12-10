@@ -69,6 +69,7 @@ def generation_payload(sample=False):
     return {
         "orbit_source": "elements", "epoch_utc_iso": "2026-10-09T02:03:38Z",
         "duration_s": 600 if sample else 640,
+        "truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1},
         "stage3": {
             "enabled": True, "include_in_zip": False, "seed": 41,
             "window_s": 600 if sample else 80,

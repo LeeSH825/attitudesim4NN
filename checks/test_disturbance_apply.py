@@ -152,6 +152,7 @@ class SampleRules(unittest.TestCase):
         from checks.test_stage3_noise_only import truth_window
         from srcs.datasets.metadata import sha256_file
         from srcs.disturbances.dataset import write_dataset
+        from srcs.configs.truth import LEGACY_RATES
         from stage2_web.disturbance_views import _preview_counts
 
         safe_state(os.environ.get("ORBIT_STUDIO_STATE_DIR"))
@@ -174,7 +175,7 @@ class SampleRules(unittest.TestCase):
             self.assertEqual([e["saved_samples"]["p"] for e in history["disturbances"]], [6, 3])
             starts = [r["start_s"] for r in m["records"]]
             preview = realize(config, 7, 14, {"p": ["mag", "gyro"]}, saved_starts=starts, window_s=3, native=False)
-            _preview_counts(preview, starts, 3)
+            _preview_counts(preview, starts, 3, LEGACY_RATES)
             for predicted, actual in zip(preview["disturbances"], history["disturbances"], strict=True):
                 self.assertEqual(predicted["samples"], actual["samples"])
                 self.assertEqual(predicted["saved_samples"], actual["saved_samples"])

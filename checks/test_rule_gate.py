@@ -126,7 +126,7 @@ class RuleGateTests(unittest.TestCase):
         raw[:, :61] *= 20
         field = rng.normal(size=(n, seconds, 3))
         ids = list(range(n))
-        ds = Mock(window_s=seconds)
+        ds = Mock(window_s=seconds, gyro_nominal_hz=10, mag_rate_hz=1)
         ds.ids.return_value = ids
         ds.mag_disturbance_mask.return_value = np.zeros(seconds, dtype=bool)
         ds.window.side_effect = lambda i: dict(

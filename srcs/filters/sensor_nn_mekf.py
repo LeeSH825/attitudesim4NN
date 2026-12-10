@@ -71,11 +71,13 @@ def corrected_arrays(sensor, gyro, mag, chunk_s=30, *, start_s=RAW60_SECONDS, ti
     gyro_used, mag_used = gyro.copy(), mag.copy()
     raw_g = torch.from_numpy(gyro).unsqueeze(0)
     raw_m = torch.from_numpy(mag).unsqueeze(0)
-    chunks = range(start_s, len(mag), chunk_s)
+    start_s *= timing.mag_rate_hz
+    chunk_samples = chunk_s * timing.mag_rate_hz
+    chunks = range(start_s, len(mag), chunk_samples)
     if start_s == len(mag) and len(gyro) > timing.counts[start_s]:
         chunks = (start_s,)
     for chunk_start in chunks:
-        stop_s = min(chunk_start + chunk_s, len(mag))
+        stop_s = min(chunk_start + chunk_samples, len(mag))
         start = timing.counts[chunk_start]
         if timing.extended and chunk_start == start_s:
             # 직접 시작의 과거 유지값도 같은 CNN으로 보정한다.

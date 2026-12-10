@@ -83,8 +83,9 @@ def scenario_config(
         "environment_step_s": 1,
         "orbit_source": source,
         "attitude": _copy_options(resolve_attitude_config({"attitude": attitude or {}})),
-        "truth": resolve_truth_config({"truth": {} if truth is None else truth}),
     }
+    if truth is not None:
+        cfg["truth"] = resolve_truth_config({"truth": truth})
     if actuator is not None or cfg["attitude"]["model"] == "reaction_wheels":
         cfg["actuator"] = _copy_options(resolve_actuator_config(actuator))
     for key, value in (

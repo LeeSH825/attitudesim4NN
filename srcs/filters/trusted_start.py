@@ -34,12 +34,13 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
     if timing is None:
         timing = acquisition_timing(gyro, mag, gyro_t_s, mag_t_s, gyro_nominal_hz)
     rel = np.array([1., 0., 0., 0.])
-    m0 = np.empty((STOP_TIMES[-1], 3))
+    m0 = np.empty((STOP_TIMES[-1] * timing.mag_rate_hz, 3))
     fields = np.empty_like(m0)
     weights = np.empty(len(m0))
     age = 0.
     first = 0
-    for stop in STOP_TIMES:
+    for stop_s in STOP_TIMES:
+        stop = stop_s * timing.mag_rate_hz
         if min(len(timing.mag), len(mag), len(B_I)) < stop:
             raise ValueError(f"믿을 초 60개 시작에서 다음 확인 시점인 자력계 관측 {stop}개가 필요합니다.")
         left, right = timing.counts[first] if first else 0, timing.counts[stop]
@@ -72,7 +73,7 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
                 c, b, age = m0[j].copy(), fields[j].copy(), 0.
         keep = weights[:stop] >= 0.5
         trusted_count = int(keep.sum())
-        if trusted_count >= 60:
+        if trusted_count >= 60 * timing.mag_rate_hz:
             break
         first = stop
 
@@ -101,7 +102,7 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
     P_T = np.zeros((6, 6))
     P_T[:3, :3] = 0.5 * (cov + cov.T) + (gyro_variance / timing.nominal_hz * timing.mag[stop - 1]) * identity
     P_T[3:, 3:] = gyro_variance * identity
-    result = {"T": stop, "q_T": q_T, "P_T": P_T, "bias_T": np.zeros(3),
+    result = {"T": stop_s, "q_T": q_T, "P_T": P_T, "bias_T": np.zeros(3),
               "trusted_count": trusted_count, "fallback_all": fallback_all, "w": weights[:stop].copy()}
     if not timing.legacy:
         result["tracking_start_s"] = float(timing.mag[stop - 1])

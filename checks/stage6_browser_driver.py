@@ -325,7 +325,9 @@ class Driver:
         page.locator("label.radio-card").filter(has=page.locator("input[name=source][value=elements]")).click()
         expect(page.locator("input[name=source][value=elements]")).to_be_checked()
         page.locator("#duration-preset").select_option("600")
-        # Keep the public generation form's default name and sensor settings.
+        page.locator("#tab-truth").click()
+        page.locator("#gyro").fill("10")
+        page.locator("#mag").fill("1")
         target.select_option(self.cfg["node2"])
         submit.click()
         return self.confirm(page,"1","generation")
@@ -685,6 +687,9 @@ def off_forms(browser, config, *, observations=None):
             # Generation keeps its submit panel outside the editor form.
             observations.append((page.locator("#editor").evaluate("form => form.outerHTML"),
                                  page.locator("#run").evaluate("button => button.parentElement.outerHTML")))
+        page.locator("#tab-truth").click()
+        page.locator("#gyro").fill("10")
+        page.locator("#mag").fill("1")
         body = page.evaluate("payload()")
         page.locator("#run").click()
         expect(page.locator("#submit-error")).to_contain_text("로컬 제출")

@@ -15,7 +15,7 @@ import torch
 
 from .artifacts import (code_sha256, load_checkpoint, log_record, restore_log,
                         save_checkpoint, start_run, write_json)
-from .data import acquisition_for_start, fit_norm, make_batch, start_offset, with_dt_input
+from .data import acquisition_for_start, fit_norm, make_batch, observation_count, start_offset, with_dt_input
 from .gain import SEGMENT_SECONDS, mag_gate_scales, make_optimizers, train_round, training_schedule, trusted_round, validate
 from .options import (RECORDED_STARTS, SCALE_FIELDS, WEB_RECORDED, GyroTimeInputNeedsCNN, checkpoint_features, checkpoint_options, config_options,
                       initial_state_record, nondefault_options, recorded_scales, scale_usage, scale_values,
@@ -96,6 +96,7 @@ def _config(ds, threads, batch, options, *, features, record_web_options, sensor
         config.update(initial_state_record(options["start"], options["initial_state"], uses_covariance=sensor_only))
     if getattr(ds, "gyro_nominal_hz", LEGACY_GYRO_HZ) != LEGACY_GYRO_HZ:
         config["gyro_nominal_hz"] = ds.gyro_nominal_hz
+    config.update(getattr(ds, "sample_rates", {}))
     if "mag_check" in options["feature_sources"]:
         config["mag_check_normalization_attitude"] = f"{options['start']}_initial_filter_qprior"
     return config
@@ -470,9 +471,9 @@ def _run_schedule(ds, out, config, gain, sensor, saved, *, resuming=False):
                 if exclude_mag and index >= config["warmup"]:
                     if lane_mask is None:
                         lane_mask = torch.from_numpy(np.stack([ds.mag_disturbance_mask(i) for i in ids]))
-                        if lane_mask.shape != (len(ids), ds.window_s):
+                        if lane_mask.shape != (len(ids), observation_count(ds, ds.window_s)):
                             raise ValueError("자력계 교란 마스크의 길이는 창의 측정 초 수와 같아야 합니다.")
-                    mask = lane_mask[:, off:off + SEGMENT_SECONDS]
+                    mask = lane_mask[:, observation_count(ds, off):observation_count(ds, off + SEGMENT_SECONDS)]
                 state, phases = train_round(
                     gain, sensor, optimizers, inputs, labels, state,
                     index, config["joint"], config["warmup"], saved["scales"], mag_nn=options["mag_nn"],

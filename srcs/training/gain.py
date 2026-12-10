@@ -3,7 +3,7 @@
 import numpy as np
 import torch
 
-from .data import acquisition_for_start, make_batch, start_offset
+from .data import acquisition_for_start, make_batch, observation_count, start_offset
 from .options import validate_start_control
 from .sensors import (SensorOutputs, check_loss_scales, clip_gradients, direction_loss,
                       losses_from_outputs, mean_or_zero, sensor_outputs)
@@ -89,7 +89,7 @@ def mag_gate_scales(sensor, ds, *, start="raw60", batch=4):
     for pos in range(0, len(ids), batch):
         lane = ids[pos:pos + batch]
         mask = np.stack([ds.mag_disturbance_mask(i) for i in lane])
-        if mask.dtype != np.bool_ or mask.shape != (len(lane), ds.window_s):
+        if mask.dtype != np.bool_ or mask.shape != (len(lane), observation_count(ds, ds.window_s)):
             raise ValueError("자력계 교란 마스크에는 각 창의 측정 초별 불리언이 필요합니다.")
         state = None
         for off in range(first, ds.window_s, 30):
@@ -98,7 +98,7 @@ def mag_gate_scales(sensor, ds, *, start="raw60", batch=4):
             outputs = sensor_outputs(sensor, inputs, return_hidden=False)
             turns = gyro_turn(outputs.gyro, pieces=inputs.get("pieces"))
             d1, d3 = [], []
-            for j in range(seconds):
+            for j in range(observation_count(ds, seconds)):
                 mag = outputs.mag[:, j]
                 initial = torch.full((len(lane),), state is None, dtype=torch.bool)
                 if state is None:
@@ -107,7 +107,7 @@ def mag_gate_scales(sensor, ds, *, start="raw60", batch=4):
                     gate, mag, inputs["BI"][:, j], turns[:, j], state, initial, always_open=True)
                 d1.append(size)
                 d3.append(change)
-            clean = ~mask[:, off:off + seconds]
+            clean = ~mask[:, observation_count(ds, off):observation_count(ds, off + seconds)]
             if off == first:
                 clean[:, 0] = False
             samples1.append(torch.stack(d1, dim=1).numpy()[clean])
@@ -216,7 +216,8 @@ def train_round(gain, sensor, optimizers, inputs, labels, state, round_index, jo
         if len(scales) == 4:
             records[-1]["ld"] = ld.item()
         if mag_disturbance_mask is not None:
-            records[-1]["excluded_mag_seconds"] = excluded_mag_seconds
+            records[-1]["excluded_mag_seconds"] = (excluded_mag_seconds / labels["mag_rate_hz"]
+                                                 if "mag_rate_hz" in labels else excluded_mag_seconds)
         del outputs, sensor_graph
         with torch.no_grad():
             outputs = _sensor_outputs(gain, sensor, inputs)
@@ -270,7 +271,7 @@ def trusted_round(gain, sensor, optimizer, ds, ids, off, states, acquisition, ro
     att = _attitude_loss(posterior, torch.cat(truths, dim=0))
     objective = att / scale
     norm, coef = _step(optimizer, parameters, objective)
-    active_seconds = posterior.shape[0] * posterior.shape[1]
+    active_seconds = posterior.shape[0] * SEGMENT_SECONDS
     record = dict(phase="gain", branch=branch, active_seconds=active_seconds, included_seconds=active_seconds,
                   att=att.item(), objective=objective.item(), gradient_norm=norm, clip=coef)
     with torch.no_grad():
@@ -295,7 +296,7 @@ def lane_attitudes(gain, sensor, ds, lane, *, start, acquisition):
     state = None
     if first:
         prefix = np.stack([acquisition(i)["q_prefix"] for i in lane])
-        truth = np.stack([ds.window(i)["q_true_wxyz"][1:first + 1] for i in lane])
+        truth = np.stack([ds.window(i)["q_true_wxyz"][1:observation_count(ds, first) + 1] for i in lane])
         prefix = torch.as_tensor(prefix).to(gain.mag_scale_uT)
         state = gain.initial_state(prefix[:, -1])
         yield prefix, torch.as_tensor(truth).to(prefix)
@@ -328,7 +329,7 @@ def validate(gain, sensor, ds, ids=None, batch=128, *, start="raw60", acquisitio
         if start == "trusted60":
             for posterior, truth in lane_attitudes(gain, sensor, ds, lane, start=start, acquisition=acquisition):
                 for i, q, target in zip(lane, posterior.numpy(), truth.numpy(), strict=True):
-                    first = acquisition(i)["T"]
+                    first = observation_count(ds, acquisition(i)["T"])
                     if first >= len(q):
                         raise ValueError(f"창 {i}에 추적 시작 이후의 검증 초가 없습니다.")
                     error = np.rad2deg(qangle(q[first:], target[first:]))
@@ -337,7 +338,7 @@ def validate(gain, sensor, ds, ids=None, batch=128, *, start="raw60", acquisitio
         squared = gain.mag_scale_uT.new_zeros((len(lane),))
         for posterior, truth in lane_attitudes(gain, sensor, ds, lane, start=start, acquisition=acquisition):
             squared += _squared_angle_deg(posterior, truth).sum(dim=1)
-        scores.extend((squared / ds.window_s).sqrt().tolist())
+        scores.extend((squared / observation_count(ds, ds.window_s)).sqrt().tolist())
     value = float(np.mean(scores))
     if not np.isfinite(value):
         raise FloatingPointError("검증 자세 오차가 유한하지 않습니다.")

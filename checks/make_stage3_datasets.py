@@ -3,8 +3,8 @@ r"""28일 3단계 데이터셋 생성 실행기 (2026-11-25).
 사용자 코드(srcs.api)만 호출한다. 2단계 참값·환경을 메모리에서 만들고 write_dataset으로 저장한다.
 센서 설정은 srcs\configs\sensor_model.jsonc(기본값), 수신 시각은 data\beacon 스냅샷이다.
 
-    .venv\Scripts\python.exe -B checks\make_stage3_datasets.py              (600, 3600 둘 다)
-    .venv\Scripts\python.exe -B checks\make_stage3_datasets.py --window 600
+    .venv\Scripts\python.exe -B checks\make_stage3_datasets.py --gyro-rate-hz 10 --mag-rate-hz 1
+    .venv\Scripts\python.exe -B checks\make_stage3_datasets.py --gyro-rate-hz 8 --mag-rate-hz 1 --window 600
 """
 import argparse
 import hashlib
@@ -33,19 +33,22 @@ def sha(path):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('--gyro-rate-hz', type=int, required=True, help='자이로 주파수 [Hz]')
+    ap.add_argument('--mag-rate-hz', type=int, required=True, help='자력계 주파수 [Hz]')
     ap.add_argument('--window', type=int, action='append', choices=[600, 3600])
     ap.add_argument('--out-root', default=str(ME / 'data'))
     args = ap.parse_args()
     windows = args.window or [600, 3600]
     t0 = time.perf_counter()
-    cfg = scenario_config(duration_s=DURATION_S)
+    cfg = scenario_config(duration_s=DURATION_S, truth={"gyro_rate_hz": args.gyro_rate_hz,
+                                                      "mag_rate_hz": args.mag_rate_hz})
     env = propagate_environment(cfg)
     att = make_attitude(env, cfg)
     print(json.dumps(dict(stage='stage2', epoch=cfg['epoch_utc_iso'], seconds=round(time.perf_counter() - t0, 1))), flush=True)
     for W in windows:
         t1 = time.perf_counter()
         out = Path(args.out_root) / f'sensor_{W}s'
-        manifest = write_dataset(out, iter_truth_chunks(att, env), DURATION_S, window_s=W, epoch_utc=cfg['epoch_utc_iso'],
+        manifest = write_dataset(out, iter_truth_chunks(att, env, cfg=cfg), DURATION_S, window_s=W, epoch_utc=cfg['epoch_utc_iso'],
                                  env=env, timestamps_path=RECEIPTS)
         files = [p for p in out.rglob('*') if p.is_file()]
         print(json.dumps(dict(stage='dataset', window_s=W, out=str(out), seconds=round(time.perf_counter() - t1, 1),

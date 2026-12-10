@@ -100,8 +100,9 @@ def _increment_errors(gyro, truth, timing, prefix_hold=None):
     result = {}
     for duration in (1, 10, 60):
         error = np.full(len(seconds), np.nan)
-        start = np.arange(RAW60_SECONDS, len(seconds) - duration + 1)
-        end = start + duration
+        count = duration * timing.mag_rate_hz
+        start = np.arange(RAW60_SECONDS * timing.mag_rate_hz, len(seconds) - count + 1)
+        end = start + count
         if start.size:
             predicted = qmul(qconj(prefix[start]), prefix[end])
             reference = qmul(qconj(truth[start]), truth[end])
@@ -145,7 +146,8 @@ def _mean_attitude(ds, rows):
     moment = np.zeros((4, 4))
     for i in ds.ids("TRAIN"):
         if not rows[i]["intervals_s"]:
-            q = qnormalize(ds.window(i)["q_true_wxyz"][61::60])
+            step = 60 * getattr(ds, "mag_rate_hz", 1)
+            q = qnormalize(ds.window(i)["q_true_wxyz"][step + 1::step])
             moment += q.T @ q
     return np.linalg.eigh(moment)[1][:, -1] if moment.any() else None
 
@@ -282,7 +284,7 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
             data = _web_data(ds.window(i))
             truth = data["q_true_wxyz"][1:]
             initial = acquisition(i) if start in ("calibrated60", "trusted60") else start
-            first = initial["T"] if trusted else 0
+            first = initial["T"] * getattr(ds, "mag_rate_hz", 1) if trusted else 0
             if gain is not None:
                 if i in checked:
                     expected = run_split(data, ds.sigmas, gain, sensor, chunk_s=30, initial=initial, initial_state=initial_state,
@@ -330,7 +332,7 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     details = {}
     if trusted:
         starts = [acquisition(i) for i in ids]
-        start_indices = [s["T"] for s in starts]
+        start_indices = [s["T"] * getattr(ds, "mag_rate_hz", 1) for s in starts]
         times = [window_timing(ds.window(i)) for i in ids]
         details = dict(tracking_start_s=[k if t.legacy else float(t.mag[k - 1])
                                         for t, k in zip(times, start_indices)],
@@ -365,7 +367,7 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
         rms = float(np.mean(window_rms))
     else:
         rms = float(np.sqrt(np.square(primary).mean(axis=1)).mean())
-    summary = {}
+    summary = dict(getattr(ds, "sample_rates", {}))
     if compact:
         for name in ("split", "mekf"):
             key = f"{name}_err_deg"

@@ -63,7 +63,7 @@ def _timing_reason(manifest, path, label):
 
 
 def _sensor_nn_reason(manifest, path):
-    if manifest.get("schema") == "bee-profile-data-v2":
+    if "gyro_nominal_hz" in manifest:
         return _timing_reason(manifest, path, "센서 보정")
     if manifest["gyro_rate_hz"] != 10 or manifest["mag_rate_hz"] != 1:
         return "센서 보정 NN에는 10 Hz 자이로와 1 Hz 자력계 데이터가 필요합니다."
@@ -113,11 +113,11 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
     if not reason and manifest["window_s"] < start_s:
         label = "보정값 60초" if config.initial == "calibrated60" else "raw60"
         reason = f"{label} 초기화에는 60초 이상의 데이터 창이 필요합니다."
-    if not reason and mag_hz != 1:
+    if not reason and mag_hz != 1 and "gyro_nominal_hz" not in manifest:
         reason = "자세 필터에는 1 Hz 자력계 데이터가 필요합니다."
     split_checkpoint = None
     if not mekf:
-        if not reason and run is None and not measured and gyro_hz != 10:
+        if not reason and run is None and "gyro_nominal_hz" not in manifest and gyro_hz != 10:
             reason = "Split KalmanNet에는 10 Hz 자이로 데이터가 필요합니다."
         if run is not None:
             split_checkpoint = f"{run.id}/{run.filename}"
@@ -125,7 +125,7 @@ def filter_settings(manifest, profile=None, initial=None, method="raw_mekf", wei
             profile_filename(config.split_profile)
             path = _checkpoint_path(config.split_profile, config.split_weights_set, config.split_model)
             split_checkpoint = "/".join(path.parts[-3:])
-            reason = reason or (_timing_reason(manifest, path, "Split 이득") if measured else _weights_reason(path, "Split 이득"))
+            reason = reason or (_timing_reason(manifest, path, "Split 이득") if "gyro_nominal_hz" in manifest else _weights_reason(path, "Split 이득"))
     if legacy and not config.calibrated and reason:
         raise ValueError(reason)
     if run is None and not config.calibrated:
@@ -407,7 +407,7 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
         data = prepared.inputs(window_dir, config)
     times = data["mag_t_s"]
     timing = window_timing(data, settings["gyro_rate_hz"], manifest["window_s"])
-    if len(times) != manifest["window_s"] or (timing.legacy and len(timing.end) != len(times) * settings["gyro_rate_hz"]):
+    if len(times) != manifest["window_s"] * timing.mag_rate_hz or (timing.legacy and len(timing.end) != len(times) * settings["gyro_rate_hz"]):
         raise ValueError("창에 저장된 표본 수가 데이터셋에 기록된 길이 또는 주파수와 다릅니다.")
     try:
         options = {"gyro_diagnostics": True} if attitude_only and config.baseline == "mekf" else {}
@@ -427,7 +427,7 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
         settings.update(tracking_start_s=initial["T"], trusted_count=initial["trusted_count"],
                         fallback_all=initial["fallback_all"])
     if not timing.legacy:
-        count = settings["tracking_start_s"]
+        count = settings["tracking_start_s"] * timing.mag_rate_hz
         settings["tracking_start_time_s"] = float(times[count - 1]) if count else 0.
     if config.initial == "calibrated60":
         # 추적기는 61초부터 보정한다. 앞부분에는 같은 자세 초기화에 사용한 측정값을 표시한다.
@@ -459,7 +459,7 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
                     if expected.shape != raw.shape or not np.isfinite(expected).all():
                         raise ValueError("보정 분석에는 센서 표본과 같은 크기의 유한한 3축 참값이 필요합니다.")
                 if not metrics_only:
-                    count = settings["tracking_start_s"]
+                    count = settings["tracking_start_s"] * timing.mag_rate_hz
                     boundary = times[count - 1] if count else 0.
                     calibration = {
                         "gyro": _calibration_series(data["gyro_t_s"], data["gyro_raw_rad_s"],
@@ -469,7 +469,7 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
                     }
     q_est = run["qhat_wxyz"]
     if trusted:
-        start = settings["tracking_start_s"]
+        start = settings["tracking_start_s"] * timing.mag_rate_hz
         error_deg = np.full(len(times), np.nan)
         error_deg[start:] = np.rad2deg(qangle(q_est[start:], tracking_truth[start:]))
     else:
@@ -480,18 +480,18 @@ def analyze_window(window_dir, manifest, profile=None, initial=None, method="raw
         mag_used = run.get("mag_used_uT", data["mag_raw_uT"])
         first_corrected = len(times)
         if config.mag.model != "none":
-            first_corrected = RAW60_SECONDS if config.initial == "raw60" else 0
+            first_corrected = RAW60_SECONDS * timing.mag_rate_hz if config.initial == "raw60" else 0
             if trusted:
                 first_corrected = start
         return {"time_s": times, "q_est_wxyz": q_est, "q_true_wxyz": q_true, "attitude_error_deg": error_deg,
-                **({"tracking_start_s": start, "fallback_all": settings["fallback_all"],
+                **({"tracking_start_s": settings["tracking_start_s"], "fallback_all": settings["fallback_all"],
                     "trusted_count": settings["trusted_count"]} if trusted else {}),
                 "gyro_time_s": data["gyro_t_s"], "rate_est_rad_s": run["gyro_rate_rad_s" if mekf else "gyro_used_rad_s"],
                 "bias_time_s": run["trace_mag_t_s"] if mekf else np.empty(0),
                 "bias_est_rad_s": run["bias_post_rad_s"] if mekf else np.empty((0, 3)),
                 "mag_used_uT": mag_used, "correction_time_s": times[first_corrected:],
                 "mag_correction_uT": data["mag_raw_uT"][first_corrected:] - mag_used[first_corrected:]}
-    tracking_error = error_deg[settings["tracking_start_s"]:]
+    tracking_error = error_deg[settings["tracking_start_s"] * timing.mag_rate_hz:]
     trace = run["trace"]
     if config.baseline == "mekf":
         tracking_times = run["trace_mag_t_s"]

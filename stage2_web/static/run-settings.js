@@ -157,6 +157,8 @@ function showSavedSettings(body, snapshot) {
   const cfg = snapshot.configuration ?? snapshot.request;
   const { name, epoch_utc_iso, duration_s, orbit_source, spacecraft, spacecraft_profile, orbit, cartesian, tle, tle_lines, upload_id,
     dynamics, sampling, magnetic_field, ephemeris, attitude, ground_station_profile, actuator, environment_step_s, truth, stage3, ...extra } = cfg;
+  const savedTruth = truth && ("gyro_rate_hz" in truth || "mag_rate_hz" in truth)
+    ? truth : {gyro_rate_hz: 10, mag_rate_hz: 1, ...truth};
   const external = ["external", "external_states"].includes(orbit_source);
   const selectedTag = spacecraft_profile ?? snapshot.request?.spacecraft_profile;
   const vehicle = { ...spacecraft };
@@ -189,7 +191,7 @@ function showSavedSettings(body, snapshot) {
     settingsGroup("천체력", ephemeris ?? {}),
     settingsGroup("자세·지향", pointing),
     settingsGroup("자세 구동기", actuator ?? {}),
-    settingsGroup("참값·출력", { environment_step_s, ...truth }),
+    settingsGroup("참값·출력", { environment_step_s, ...savedTruth }),
     stage3 ? settingsGroup("센서 설정", {
       "로컬 센서 데이터 생성": stage3.enabled,
       "결과 ZIP에 센서 데이터셋 포함": stage3.include_in_zip ?? stage3.enabled,

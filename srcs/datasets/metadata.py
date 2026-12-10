@@ -8,6 +8,7 @@ from time import sleep
 
 import numpy as np
 
+from .generation_source import equivalent_grid_hash
 from .split import as_utc
 
 if "." in __package__:
@@ -28,8 +29,12 @@ def sensor_source_hashes(sensor_dir):
              for path in sorted(Path(sensor_dir).glob("*.py"), key=lambda path: path.name)}
     if not files:
         raise ValueError(f"센서 생성기의 Python 소스 파일을 찾을 수 없습니다: {sensor_dir}")
+    return _sensor_digest(files), files
+
+
+def _sensor_digest(files):
     inventory = "".join(f"{digest}  {name}\n" for name, digest in files.items())
-    return sha256(inventory.encode("utf-8")).hexdigest(), files
+    return sha256(inventory.encode("utf-8")).hexdigest()
 
 
 def _json_number_or_array(value):
@@ -130,7 +135,7 @@ def write_split_lock(root, split, *, epoch_utc, duration_s, window_s, receipt_ro
 
 def write_manifest(root, records, profile_sigmas, *, seed, window_s, duration_s,
                    sensor_dir, prepare_path, model, noise_scale, source_manifest_sha256=None, sensor_profiles=None,
-                   torquer_term=None):
+                   torquer_term=None, sampling):
     """분할·창 목록을 대조한 뒤 재현 설정과 READY manifest를 차례로 쓴다.
 
     profile_sigmas에는 실제 생성한 프로파일별 백색 잡음 표준편차(rad/s, µT)가 들어간다.
@@ -163,7 +168,7 @@ def write_manifest(root, records, profile_sigmas, *, seed, window_s, duration_s,
         "physical_parent_id": lock["physical_parent_id"],
         "duration_s": duration_s, "window_s": window_s,
         "seed": seed, "sensor_model": model, "noise_scale": noise_scale,
-        "gyro_rate_hz": stage3.GYRO_HZ, "mag_rate_hz": stage3.MAG_HZ,
+        "gyro_rate_hz": sampling.gyro, "mag_rate_hz": sampling.mag,
         "rng_rule": rng_rule,
     }
     if lock.get("window_policy") == "scenario_group":
@@ -178,6 +183,20 @@ def write_manifest(root, records, profile_sigmas, *, seed, window_s, duration_s,
         protocol["sensor_profiles"] = sensor_profiles
     write_json(root / "protocol.json", protocol)
     generator_sha, generator_files = sensor_source_hashes(sensor_dir)
+    configs = {f"srcs/configs/{p.name}": sha256_file(p) for p in (Path(stage3.__file__), Path(truth_config.__file__))}
+    prepare_path = Path(prepare_path)
+    prepare_name = f"srcs/{prepare_path.parent.name}/{prepare_path.name}"
+    prepare_sha = sha256_file(prepare_path)
+    if sampling == truth_config.LEGACY_RATES:
+        # 기존 격자의 수치 지문과 이번 생성에 사용한 실제 소스 이력을 함께 보관한다.
+        write_json(root / "generation_source.json", {
+            "gyro_rate_hz": sampling.gyro, "mag_rate_hz": sampling.mag,
+            "files_sha256": {**generator_files, **configs, prepare_name: prepare_sha},
+        })
+        generator_files = {k: equivalent_grid_hash(k, v) for k, v in generator_files.items()}
+        generator_sha = _sensor_digest(generator_files)
+        configs = {k: equivalent_grid_hash(k, v) for k, v in configs.items()}
+        prepare_sha = equivalent_grid_hash(prepare_name, prepare_sha)
     manifest = {
         "schema": "bee-profile-data-v1", "status": "READY",
         "duration_s": duration_s, "window_s": window_s, "seed": seed,
@@ -190,11 +209,12 @@ def write_manifest(root, records, profile_sigmas, *, seed, window_s, duration_s,
         "source_generator": "srcs/sensors/*.py", "generator_sha256": generator_sha,
         "generator_files_sha256": generator_files,
         "generator_hash_format": "SHA-256 of UTF-8 lines '<file_sha256>  <path>\\n', sorted by filename",
-        "config_files_sha256": {f"srcs/configs/{p.name}": sha256_file(p)
-                                for p in (Path(stage3.__file__), Path(truth_config.__file__))},
-        "source_prepare": Path(prepare_path).name, "prepare_sha256": sha256_file(prepare_path),
+        "config_files_sha256": configs,
+        "source_prepare": prepare_path.name, "prepare_sha256": prepare_sha,
         "profile_sigmas": profile_sigmas, "records": records,
     }
+    if sampling != truth_config.LEGACY_RATES:
+        manifest.update(gyro_nominal_hz=sampling.gyro, mag_rate_hz=sampling.mag)
     if lock.get("window_policy") == "scenario_group":
         manifest["window_policy"] = lock["window_policy"]
     if sensor_profiles is not None:

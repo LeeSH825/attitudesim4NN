@@ -30,7 +30,7 @@ from srcs.configs.spacecraft import (
     SPACECRAFT_CATALOG_PATH, DuplicateSpacecraftError, add_spacecraft_profile, get_spacecraft_profile,
     load_spacecraft_catalog,
 )
-from srcs.configs.truth import TRUTH_CONFIG
+from srcs.configs.truth import TRUTH_CONFIG, resolve_truth_config
 from srcs.dynamics.gravity import _BODY_BY_TARGET, spice_target_names
 from srcs.dynamics.inertia import inertia_tensor
 from srcs.recording.samples import integration_step_ns
@@ -220,8 +220,7 @@ def options(*, catalog_path=SPACECRAFT_CATALOG_PATH, ground_station_catalog_path
     selected_names = list(dict.fromkeys(choice["profile"] for _, choice in sensor_choices(selection)))
     defaults["stage3"] = {**_stage3_defaults(selected_names), "sensors": selection,
                           "enabled": bool(selection), "include_in_zip": bool(selection) and stage3.WEB_DATASET_ENABLED}
-    choices.update(stage3_profiles=profiles.copy(), stage3_sensor_types=types,
-                   stage3_truth={"gyro_rate_hz": stage3.GYRO_HZ, "mag_rate_hz": stage3.MAG_HZ})
+    choices.update(stage3_profiles=profiles.copy(), stage3_sensor_types=types)
     try:
         wheels = load_reaction_wheel_catalog()
     except ValueError as exc:
@@ -355,7 +354,7 @@ def _sensor_selection(value, types):
     return selection
 
 
-def _stage3_output(requested, cfg, requested_truth):
+def _stage3_output(requested, cfg):
     """센서 설정을 실행 기록에 고정하고, 출력을 요청한 경우 생성 조건도 확인한다."""
     defaults = _stage3_defaults([])
     output = {**defaults, **_fields(requested, {*defaults, "sensor_model", "sensors", "include_in_zip",
@@ -391,9 +390,6 @@ def _stage3_output(requested, cfg, requested_truth):
         raise ValueError("센서 데이터셋 백색 잡음 배율은 0 이상이어야 합니다.")
     if enabled:
         stage3.validate_sensor_settings()
-        truth = cfg["truth"]
-        if truth["gyro_rate_hz"] != stage3.GYRO_HZ or truth["mag_rate_hz"] != stage3.MAG_HZ:
-            raise ValueError(f"센서 데이터셋 출력에는 자이로 {stage3.GYRO_HZ} Hz, 자력계 {stage3.MAG_HZ} Hz가 필요합니다.")
 
     if (not enabled and requested.get("sensors") == {} and output["profiles"] == []
             and "sensor_model" not in requested and "torquer_term" not in requested):
@@ -418,8 +414,6 @@ def _stage3_output(requested, cfg, requested_truth):
         raise ValueError("센서 프로파일은 중복 없이 선택하세요.")
     if selection is not None and set(names) != set(selected_names):
         raise ValueError("stage3.profiles가 센서별로 선택한 프로파일 목록과 일치해야 합니다.")
-    if not GRACEFO_SATELLITES.keys().isdisjoint(names) and not {"gyro_rate_hz", "mag_rate_hz"} <= requested_truth.keys():
-        raise ValueError("GRACE-FO 프로파일에는 truth.gyro_rate_hz와 truth.mag_rate_hz를 모두 직접 입력하세요.")
     selected = _selected_sensor_model(model, names)
     if "sensor_model" in requested:
         selected = _edited_sensor_model(requested["sensor_model"], selected)
@@ -754,12 +748,13 @@ def _build_config(payload, catalog_path, ground_station_catalog_path, memory_cap
     end = epoch + timedelta(seconds=duration)
     initial, replacement = _select_orbit(payload, defaults, epoch)
     settings = {}
-    for name in ("spacecraft", "dynamics", "magnetic_field", "ephemeris", "sampling", "attitude", "truth"):
+    for name in ("spacecraft", "dynamics", "magnetic_field", "ephemeris", "sampling", "attitude"):
         preset = defaults[name]
         allowed = set(preset)
         if name == "magnetic_field":
             allowed.add("coefficients_nt")
         settings[name] = {**preset, **_fields(deepcopy(payload.get(name, {})), allowed, name)}
+    settings["truth"] = resolve_truth_config(payload)
     prescribed_orbit = (replacement.get("orbit_source") == "external"
                         or initial.get("tle", {}).get("selection") == "nearest_each_sample")
     _validate_environment(settings, epoch, end, prescribed_orbit=prescribed_orbit)
@@ -778,6 +773,6 @@ def _build_config(payload, catalog_path, ground_station_catalog_path, memory_cap
         # 창 목록을 펼치기 전에 같은 임무의 필수 배열이 메모리에 들어가는지 확인한다.
         _check_sample_sizes(cfg, memory_capacity)
     if "stage3" in payload:
-        cfg["stage3"] = _stage3_output(payload["stage3"], cfg, payload.get("truth", {}))
+        cfg["stage3"] = _stage3_output(payload["stage3"], cfg)
     _check_sample_sizes(cfg, memory_capacity)
     return cfg

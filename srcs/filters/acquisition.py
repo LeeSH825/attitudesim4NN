@@ -92,21 +92,22 @@ def _raw60_vectors(rows, count, name):
 
 
 def initialize_raw60(gyro, mag, B_I, sigmas, *, gyro_t_s=None, mag_t_s=None, gyro_nominal_hz=None, timing=None):
-    """처음 자력계 관측 60개로 시작 자세와 공분산을 구한다."""
+    """처음 60초의 자력계 관측으로 시작 자세와 공분산을 구한다."""
     gyro_variance, mag_variance = sensor_variances(sigmas)
     if timing is None:
         timing = acquisition_timing(gyro, mag, gyro_t_s, mag_t_s, gyro_nominal_hz)
-    if len(timing.mag) < RAW60_SECONDS:
-        raise ValueError("초기 자세를 구하려면 자력계 관측이 60개 이상 필요합니다.")
-    gyro = _raw60_vectors(gyro, timing.counts[RAW60_SECONDS], "자이로")
-    mag = _raw60_vectors(mag, RAW60_SECONDS, "mag")
-    fields = _raw60_vectors(B_I, RAW60_SECONDS, "B_I")
+    count = RAW60_SECONDS * timing.mag_rate_hz
+    if len(timing.mag) < count:
+        raise ValueError(f"초기 자세를 구하려면 자력계 관측이 {count}개 이상 필요합니다.")
+    gyro = _raw60_vectors(gyro, timing.counts[count], "자이로")
+    mag = _raw60_vectors(mag, count, "자력계")
+    fields = _raw60_vectors(B_I, count, "기준장")
 
     rel = np.array([1.0, 0.0, 0.0, 0.0])
     cross = np.zeros((3, 3))
     info = np.zeros((3, 3))
-    q_prefix = np.empty((RAW60_SECONDS, 4))
-    for j in range(RAW60_SECONDS):
+    q_prefix = np.empty((count, 4))
+    for j in range(count):
         rel, m0 = transport_pieces(rel, gyro, timing.groups[j], mag[j])
 
         field = fields[j]
@@ -120,7 +121,7 @@ def initialize_raw60(gyro, mag, B_I, sigmas, *, gyro_t_s=None, mag_t_s=None, gyr
             try:
                 q0 = Rotation.from_matrix(wahba(cross)).as_quat(scalar_first=True)
             except InsufficientGeometryError as exc:
-                if j == RAW60_SECONDS - 1:
+                if j == count - 1:
                     raise RuntimeError("서로 다른 자기장 방향이 부족해 초기 자세를 결정할 수 없습니다.") from exc
                 q0 = fallback
         q_prefix[j] = qnormalize(qmul(q0, rel))
@@ -131,10 +132,10 @@ def initialize_raw60(gyro, mag, B_I, sigmas, *, gyro_t_s=None, mag_t_s=None, gyr
     info_body = body_to_inertial.T @ info @ body_to_inertial
     attitude_cov = np.linalg.solve(info_body + identity / np.deg2rad(60.0)**2, identity)
     P60 = np.zeros((6, 6))
-    P60[:3, :3] = 0.5 * (attitude_cov + attitude_cov.T) + (gyro_variance / timing.nominal_hz * timing.mag[RAW60_SECONDS - 1]) * identity
+    P60[:3, :3] = 0.5 * (attitude_cov + attitude_cov.T) + (gyro_variance / timing.nominal_hz * timing.mag[count - 1]) * identity
     P60[3:, 3:] = gyro_variance * identity
     initial = {"q_prefix": q_prefix, "q60": q60, "P60": P60, "bias60": np.zeros(3)}
-    held = timing.prefix_hold(RAW60_SECONDS, gyro)
+    held = timing.prefix_hold(count, gyro)
     if held is not None:
         initial["gyro_prefix_hold"] = held
     return initial

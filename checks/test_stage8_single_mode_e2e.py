@@ -37,7 +37,7 @@ class SingleModeServer(unittest.TestCase):
                                                in ("open", "blocked") else None), 45)
 
     def local_job(self):
-        job = self.node.ok("/api/jobs", {"duration_s": 2, "orbit_source": "elements"})["id"]
+        job = self.node.ok("/api/jobs", {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 2, "orbit_source": "elements"})["id"]
         completed(self.node, "/api/jobs/" + job)
 
     def listen_ports(self):

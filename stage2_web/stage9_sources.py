@@ -51,6 +51,11 @@ def common_profile_sigmas(previous, incoming):
     return common
 
 
+def manifest_rates(manifest):
+    """기존 저장 자료는 자이로 10 Hz와 자력계 1 Hz 격자였다."""
+    return manifest.get("gyro_nominal_hz", 10), manifest.get("mag_rate_hz", 1)
+
+
 def observation_count(root, manifest, ids, *, member_split=None):
     """선택한 창의 기준장 시각으로 학습·검증 일정에 쓸 자력계 표본 수를 구한다."""
     rows = {r["id"]: r for r in manifest["records"]}
@@ -74,16 +79,16 @@ def observation_count(root, manifest, ids, *, member_split=None):
             counts.add(len(field["time_s"]))
         if len(counts) > 1:
             raise ValueError("같은 학습 일정에 쓰는 모든 창의 자력계 표본 수가 같아야 합니다.")
-    return counts.pop() if counts else manifest["window_s"]
+    return counts.pop() if counts else manifest["window_s"] * manifest_rates(manifest)[1]
 
 
-def _gate_classes(windows, profile, width):
+def _gate_classes(windows, profile, width, mag_hz):
     from srcs.datasets.mag_disturbance import mag_disturbance_size
 
     for split in windows:
         clean = disturbed = False
         for root, row in split:
-            sizes = mag_disturbance_size(row, root, profile, width)[61:]
+            sizes = mag_disturbance_size(row, root, profile, width)[60 * mag_hz + 1:]
             clean |= bool(np.any(sizes == 0))
             disturbed |= bool(np.any(sizes >= 2))
             if clean and disturbed:
@@ -91,14 +96,14 @@ def _gate_classes(windows, profile, width):
         yield clean, disturbed
 
 
-def _gate_class_check(windows, profile, width):
+def _gate_class_check(windows, profile, width, mag_hz):
     from srcs.datasets.mag_disturbance import validate_gate_classes
 
-    for clean, disturbed in _gate_classes(windows, profile, width):
+    for clean, disturbed in _gate_classes(windows, profile, width, mag_hz):
         validate_gate_classes(clean, disturbed)
 
 
-def gate_class_summary(windows, profiles, width):
+def gate_class_summary(windows, profiles, width, mag_hz=1):
     missing_closed, missing_open = [], []
     windows = list(windows)
     recorded = [recorded_disturbance_profiles(row for _, row in split) for split in windows]
@@ -106,7 +111,7 @@ def gate_class_summary(windows, profiles, width):
         if any(profile not in split for split in recorded):
             missing_closed.append(profile)
             continue
-        for clean, disturbed in _gate_classes(windows, profile, width):
+        for clean, disturbed in _gate_classes(windows, profile, width, mag_hz):
             if not disturbed or not clean:
                 (missing_open if disturbed else missing_closed).append(profile)
                 break
@@ -167,6 +172,7 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             test = len(lock["test"])
             train, valid = len(lock["train"]), len(selection)
             width = observation_count(root, manifest, [*lock["train"], *lock.get("valid", lock["validation_selection_ids"])])
+            gyro_hz, mag_hz = manifest_rates(manifest)
             start_manifests.append(manifest)
             profiles, label = _profiles(manifest, describe=describe), info["label"]
             if "gyro_nominal_hz" in manifest:
@@ -222,11 +228,14 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                 verify_member(collection, dataset, manifest, directory, split=member["split"])
                 if member["split"] == "VALID":
                     valid_members.append((manifest.get("schema") == "bee-profile-data-v2", len(member["windows"])))
-                frequencies.add(manifest.get("gyro_nominal_hz", 10))
+                gyro_hz, mag_hz = manifest_rates(manifest)
+                frequencies.add((gyro_hz, mag_hz))
                 if len(frequencies) > 1:
-                    raise ValueError("한 묶음의 TRAIN과 VALID에는 같은 공칭 자이로 주파수가 필요합니다.")
+                    raise ValueError("한 묶음의 TRAIN과 VALID에는 같은 공칭 자이로 주파수와 같은 자력계 주파수가 필요합니다.")
                 if "gyro_nominal_hz" in manifest:
                     timing_fields["gyro_nominal_hz"] = manifest["gyro_nominal_hz"]
+                if "mag_rate_hz" in manifest:
+                    timing_fields["mag_rate_hz"] = mag_hz
                 start_manifests.append(manifest)
                 current = _profiles(manifest, describe=describe)
                 sample_counts.add(observation_count(directory, manifest, (ref["id"] for ref in member["windows"]),
@@ -283,11 +292,11 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             raise ValueError("학습 데이터의 종류를 선택하세요.")
         if not train or not valid:
             raise ValueError("학습에는 TRAIN 창과 선택된 VALID 창이 각각 하나 이상 필요합니다.")
-        if width < 70 or (width - 60) % 10:
-            raise ValueError("학습에는 자력계 표본이 70개 이상이고 처음 60개 뒤에 10개씩 묶이는 창이 필요합니다.")
+        if width < 70 * mag_hz or (width - 60 * mag_hz) % (10 * mag_hz):
+            raise ValueError("학습에는 70초 이상이고 처음 60초 뒤에 10초씩 묶이는 자력계 자료가 필요합니다.")
         if not profiles:
             raise ValueError("TRAIN·VALID에 공통인 자이로·자력계 프로파일과 같은 표본 잡음 설정이 필요합니다.")
-        summary = dict(kind=kind, id=key, label=label, window_s=width, train_windows=train, validation_windows=valid,
+        summary = dict(kind=kind, id=key, label=label, window_s=width // mag_hz, train_windows=train, validation_windows=valid,
                        profiles=sorted(profiles), fingerprint=fingerprint(identity), test_windows=test)
         summary.update(recorded_start_metadata(start_manifests))
         summary.update(gracefo_metadata(start_manifests))
@@ -297,12 +306,11 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             summary["unavailable_reason"] = "이 실측 묶음의 필터 잡음(Q·R)이 아직 정해지지 않았습니다."
         if not test:
             summary["unavailable_reason"] = "이 데이터에는 TEST 창이 없어 최종 평가를 할 수 없습니다."
-        if timing_fields.get("gyro_nominal_hz", 10) != 10:
-            summary["gyro_nominal_hz"] = timing_fields["gyro_nominal_hz"]
+        summary.update(gyro_nominal_hz=gyro_hz, mag_rate_hz=mag_hz)
         if gate_profile in profiles:
-            _gate_class_check(gate_windows, gate_profile, width)
+            _gate_class_check(gate_windows, gate_profile, width, mag_hz)
         if gate_metadata:
-            summary.update(gate_class_summary(gate_windows, profiles, width))
+            summary.update(gate_class_summary(gate_windows, profiles, width, mag_hz))
         if isinstance(key, str) and key.startswith("asset:"):
             summary["asset_id"] = key[6:]
         if kind == "dataset":

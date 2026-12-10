@@ -91,7 +91,7 @@ class LinuxOwnership(unittest.TestCase):
         matrix = node.ok(f"/api/experiments/matrix?gyro_profile={profile}&mag_profile={profile}")["conditions"]
         condition = next(row for row in matrix if row["id"] == "mekf-direct-raw")
         requests = {
-            "/api/jobs": {"duration_s": 2, "orbit_source": "elements"},
+            "/api/jobs": {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 2, "orbit_source": "elements"},
             "/api/stage9/jobs": dict(start="raw60", source_kind="collection", source_id=collection, profile=profile, batch=1,
                                      passes=1, threads=1, cache_mib=16, rounds=1, validate_every=1,
                                      mode="raw", features=False),

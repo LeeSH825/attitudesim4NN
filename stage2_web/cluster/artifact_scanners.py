@@ -228,7 +228,7 @@ def _generation_withheld(ctx, directory, key):
 
 def _dataset(ctx, key):
     from ..filter_data import gracefo_metadata, recorded_sensor_profiles, recorded_start_metadata
-    from ..stage9_sources import gate_class_summary, observation_count, selection_identity
+    from ..stage9_sources import gate_class_summary, manifest_rates, observation_count, selection_identity
     from srcs.datasets.collection_split import fingerprint
 
     root, name, source = _dataset_location(ctx, key)
@@ -363,14 +363,16 @@ def _dataset(ctx, key):
     info.update(recorded_start_metadata([doc]))
     info.update(gracefo_metadata([doc]))
     channels = recorded_sensor_profiles(doc)
+    gyro_hz, mag_hz = manifest_rates(doc)
     width = doc.get("window_s")
     if "gyro_nominal_hz" in doc and (lock.get("train") or lock.get("valid")):
         width = observation_count(root, doc, [*lock.get("train", []), *lock.get("valid", [])])
-    if doc.get("gyro_nominal_hz", 10) != 10:
-        info["gyro_nominal_hz"] = doc["gyro_nominal_hz"]
+    elif width is not None:
+        width *= mag_hz
+    info.update(gyro_nominal_hz=gyro_hz, mag_rate_hz=mag_hz)
     profiles = sorted(set(channels.get("gyro", ())) & set(channels.get("mag", ())) & set(doc.get("profile_sigmas", ())))
     selected = len(selection)
-    info.update(window_s=width, train_windows=len(lock.get("train", [])),
+    info.update(window_s=width // mag_hz if width is not None else None, train_windows=len(lock.get("train", [])),
                 validation_windows=selected, test_windows=len(lock.get("test", [])),
                 profiles=profiles)
     if "scenario_group" in (lock.get("window_policy"), doc.get("window_policy")):
@@ -384,12 +386,12 @@ def _dataset(ctx, key):
         if not lock.get("test"):
             item["reason"] = "missing_test_windows"
         item["usable_for_training"] = bool(noise_ready and lock.get("train") and lock.get("test") and selection
-            and isinstance(width, (int, float)) and width >= 70 and (width - 60) % 10 == 0
+            and isinstance(width, (int, float)) and width >= 70 * mag_hz and (width - 60 * mag_hz) % (10 * mag_hz) == 0
             and profiles)
         if item["usable_for_training"]:
             rows = {r["id"]: r for r in doc["records"]}
             windows = [[(root, rows[i]) for i in ids if i in rows] for ids in (lock["train"], selection)]
-            info.update(gate_class_summary(windows, profiles, width))
+            info.update(gate_class_summary(windows, profiles, width, mag_hz))
     return item
 
 
@@ -422,7 +424,7 @@ def _collection(ctx, key):
     from srcs.datasets.split import archived_validation_indices, collection_validation_indices
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
-    from ..stage9_sources import _profiles, collection_identity, common_profile_sigmas, gate_class_summary, observation_count
+    from ..stage9_sources import _profiles, collection_identity, common_profile_sigmas, gate_class_summary, manifest_rates, observation_count
     from ..filter_data import gracefo_metadata, recorded_start_metadata
 
     _observe(layout_for(ctx.store).collections / key / "manifest.json")
@@ -478,7 +480,7 @@ def _collection(ctx, key):
                 start_manifests.append(raw)
                 if member["split"] == "VALID":
                     valid_members[-1] = (raw.get("schema") == "bee-profile-data-v2", len(member["windows"]))
-                frequencies.add(raw.get("gyro_nominal_hz", 10))
+                frequencies.add(manifest_rates(raw))
                 widths.add(observation_count(dataset_root, raw, (ref["id"] for ref in member["windows"]),
                                              member_split=member["split"]))
                 current_profiles = _profiles(raw)
@@ -508,8 +510,10 @@ def _collection(ctx, key):
         selected = collection_validation_indices(valid_members)
         gate_windows["VALID"] = [valid_rows[i] for i in selected if i in valid_rows]
         identity = collection_identity(dict(doc, id=key), selected)
+        rates = next(iter(frequencies)) if len(frequencies) == 1 else None
+        width = next(iter(widths)) if len(widths) == 1 else None
         item["summary"] = dict(fingerprint=fingerprint(identity),
-                               window_s=next(iter(widths)) if len(widths) == 1 else None,
+                               window_s=width // rates[1] if width is not None and rates else None,
                                train_windows=counts["TRAIN"],
                                validation_windows=len(selected), test_windows=test_count,
                                profiles=sorted(profiles or {}))
@@ -520,17 +524,17 @@ def _collection(ctx, key):
             item["summary"]["archived_selection_fingerprint"] = fingerprint(prior)
         item["summary"].update(recorded_start_metadata(start_manifests))
         item["summary"].update(gracefo_metadata(start_manifests))
-        if len(frequencies) == 1 and frequencies != {10}:
-            item["summary"]["gyro_nominal_hz"] = next(iter(frequencies))
+        if rates:
+            item["summary"].update(gyro_nominal_hz=rates[0], mag_rate_hz=rates[1])
         if not test_count:
             item["reason"] = "missing_test_windows"
         item["usable_for_training"] = bool(test_count and all(counts.values()) and len(widths) == len(durations) == len(frequencies) == 1 and profiles
-                                           and all(w >= 70 and (w - 60) % 10 == 0 for w in widths))
+                                           and width >= 70 * rates[1] and (width - 60 * rates[1]) % (10 * rates[1]) == 0)
         if noise_pending:
             item["reason"] = "filter_noise_pending"
             item["usable_for_training"] = False
         if item["usable_for_training"]:
-            item["summary"].update(gate_class_summary(gate_windows.values(), profiles, item["summary"]["window_s"]))
+            item["summary"].update(gate_class_summary(gate_windows.values(), profiles, width, rates[1]))
     return [*results, item]
 
 
@@ -629,6 +633,8 @@ def _history(ctx, key, job):
                 error=_public_error(job.get("error")), methods=job.get("methods"))
     options = params or job.get("options", {})
     data.update({k: options[k] for k in (*WEB_RECORDED, *SCALE_FIELDS, "initial_state") if k in options})
+    if "mag_rate_hz" in result:
+        data.update(mag_rate_hz=result["mag_rate_hz"], gyro_nominal_hz=result.get("gyro_nominal_hz", 10))
     if "scale_usage" in result and any(key in options for key in SCALE_FIELDS):
         data["scale_usage"] = result["scale_usage"]
     if "mode" in params:

@@ -44,6 +44,8 @@ def drive(port):
             origin = f"http://localhost:{port}/"
             page.goto(origin + "#workspace")
             page.locator("#tab-truth").click()
+            page.locator("#gyro").fill("10")
+            page.locator("#mag").fill("1")
             editor = page.locator("#dist-editor")
             expect(editor.locator("[data-enable]")).not_to_be_checked()
             editor.locator("[data-enable]").check()

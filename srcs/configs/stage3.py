@@ -9,7 +9,7 @@ from math import isfinite
 from numbers import Integral, Real
 from pathlib import Path
 
-from .truth import TRUTH_CONFIG
+from .truth import LEGACY_RATES
 
 
 # 입력과 출력. 둘 다 지정하면 python -m srcs.datasets 만으로 저장을 시작할 수 있다.
@@ -24,8 +24,7 @@ WEB_DEFAULT_SENSOR_TYPES = ("gyro", "mag")  # 처음 배치할 센서 종류. ()
 WINDOW_S = 600               # 한 창의 길이 [s]. 3600도 지원한다.
 SEED = 11                    # 임무 전체의 기준 시드
 NOISE_SCALE = 1.0
-GYRO_HZ = TRUTH_CONFIG["gyro_rate_hz"]  # 자이로 주파수는 참값 생성과 공유하므로 truth.py에서 변경한다.
-MAG_HZ = TRUTH_CONFIG["mag_rate_hz"]    # v1 데이터셋은 정수 초마다 자력계 1표본을 저장한다.
+GYRO_HZ, MAG_HZ = LEGACY_RATES  # 이전 격자용 공개 상수. 생성할 주기는 실행 입력에서 읽는다.
 
 # 센서 종류별 생성 화면과 저장 형식. 키는 sensor_model.jsonc의 장치별 계수 그룹 이름이다.
 # default_profile에 장치 이름을 적으면 웹에서 그 프로파일을 먼저 선택한다.
@@ -72,10 +71,6 @@ def sensor_types_for_model(*, native):
 
 def validate_sensor_settings():
     """센서 데이터셋 생성 전에 표본 격자, 물리량과 독립 난수열 번호를 확인한다."""
-    if isinstance(GYRO_HZ, bool) or not isinstance(GYRO_HZ, Integral) or GYRO_HZ < 1:
-        raise ValueError("자이로 주파수는 양의 정수 Hz여야 합니다.")
-    if isinstance(MAG_HZ, bool) or not isinstance(MAG_HZ, Integral) or MAG_HZ != 1:
-        raise ValueError("센서 데이터셋 v1 형식은 1 Hz 자력계 참값이 필요합니다. configs/truth.py를 확인하세요.")
     for name, value in (("EARTH_RADIUS_M", EARTH_RADIUS_M), ("NONLINEAR_REFERENCE_UT", NONLINEAR_REFERENCE_UT)):
         if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value <= 0:
             raise ValueError(f"{name}에는 유한한 양수를 지정해야 합니다.")

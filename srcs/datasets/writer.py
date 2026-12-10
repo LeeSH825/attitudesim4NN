@@ -10,7 +10,7 @@ import numpy as np
 
 from .metadata import sha256_file, write_json, write_manifest, write_receipt, write_split_lock
 from .split import as_utc, read_receipt_seconds, scenario_windows, split_windows
-from .windows import TruthWindowSource, profile_filename, window_arrays
+from .windows import TruthWindowSource, profile_filename, window_arrays, window_sensor_times
 
 if "." in __package__:
     from ..configs import stage3
@@ -24,7 +24,7 @@ else:
                                   profile_sigmas, validate_profiles)
 
 
-def _profile_settings(profiles, noise_scale):
+def _profile_settings(profiles, noise_scale, *, gyro_hz):
     """파일·메모리 설정에 같은 검사를 적용하고 저장할 파일명과 표본 잡음 크기를 정한다."""
     if isinstance(profiles, Mapping):
         profiles = validate_profiles(profiles)
@@ -40,7 +40,7 @@ def _profile_settings(profiles, noise_scale):
         if filename in filenames:
             raise ValueError(f"프로파일 출력 파일명이 중복됩니다: {name}")
         filenames.add(filename)
-        sg, sm = profile_sigmas(profile, noise_scale)
+        sg, sm = profile_sigmas(profile, noise_scale, gyro_hz=gyro_hz)
         active[name] = {"gyro_rad_s": float(sg), "mag_uT": float(sm)}
     if not active:
         raise ValueError("저장할 센서 프로파일을 하나 이상 활성화하세요.")
@@ -82,17 +82,25 @@ def _profile_channels(active, sensor_profiles, *, native):
     return by_profile
 
 
+def _window_source(source, duration, width):
+    if callable(source):
+        chunks = (source(left, min(duration, left + width)) for left in range(0, duration, width))
+    else:
+        chunks = source
+    return TruthWindowSource(chunks)
+
+
 def _write_windows(root, records, truth_window, profiles, channels, model, env, seed, width, noise_scale, torquer_term):
-    get_truth = truth_window if callable(truth_window) else TruthWindowSource(truth_window)
+    sampling = truth_window.rates
     streams = {}
     if model:
         streams = {name: simulation.SensorStream(env, name, config=profiles, seed=seed, window_s=width,
-                                                 noise_scale=noise_scale, channels=kinds, torquer_term=torquer_term)
+                                                 noise_scale=noise_scale, channels=kinds, torquer_term=torquer_term, sampling=sampling)
                    for name, kinds in channels.items()}
     receipts = []
     (root / "windows").mkdir()
     for row in records:
-        truth = get_truth(row["start_s"], row["end_s"])
+        truth = truth_window(row["start_s"], row["end_s"])
         # GUARD에도 같은 참값을 공급해야 다음 저장 창의 온도와 느린 바이어스가 이어진다.
         save_bias = row["split"] != "GUARD"
         raw = {name: stream.sample(truth, include_gyro_bias=save_bias, include_mag_bias=save_bias)
@@ -101,7 +109,7 @@ def _write_windows(root, records, truth_window, profiles, channels, model, env, 
             continue
         folder = root / "windows" / f"{row['id']:04d}"
         folder.mkdir()
-        truth_npz, field_npz = window_arrays(truth, row["start_s"], row["end_s"])
+        truth_npz, field_npz = window_arrays(truth, row["start_s"], row["end_s"], sampling)
         np.savez_compressed(folder / "truth.npz", **truth_npz)
         np.savez_compressed(folder / "field_reference.npz", **field_npz)
         for name, kinds in channels.items():
@@ -111,7 +119,8 @@ def _write_windows(root, records, truth_window, profiles, channels, model, env, 
                 # 잡음만 쓰는 프로파일은 각 창의 번호만으로 같은 난수열을 재생할 수 있다.
                 profile = profiles["profiles"][name]
                 rngs = measurements.sensor_rngs(seed, profile["rng_id"], row["id"])
-                arrays = measurements.sensor_output(truth, profile, *rngs, noise_scale, channels=kinds)
+                arrays = measurements.sensor_output(truth, profile, *rngs, noise_scale, channels=kinds, gyro_hz=sampling.gyro)
+            window_sensor_times(arrays, truth, row["start_s"], sampling)
             np.savez_compressed(folder / profile_filename(name), **arrays)
         receipts.append(write_receipt(root, row, channels))
     return receipts
@@ -169,7 +178,8 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
     if not split["records"]:
         raise ValueError("데이터셋 기간에 완전한 창이 한 개 이상 있어야 합니다.")
     duration, width, seed = int(duration_s), split["window_s"], int(seed)
-    config, model, available_sigmas = _profile_settings(profiles, noise_scale)
+    truth_window = _window_source(truth_window, duration, width)
+    config, model, available_sigmas = _profile_settings(profiles, noise_scale, gyro_hz=truth_window.rates.gyro)
     channels = _profile_channels(available_sigmas, sensor_profiles, native=model)
     if sensor_profiles is not None:
         config = {**config, "profiles": {name: config["profiles"][name] for name in channels}}
@@ -196,6 +206,7 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
             sensor_dir=Path(simulation.__file__).parent, prepare_path=__file__,
             model=SENSOR_MODEL_SCHEMA if model else "noise_only", noise_scale=noise_scale,
             source_manifest_sha256=source_manifest_sha256, sensor_profiles=sensor_profiles, torquer_term=torquer_term,
+            sampling=truth_window.rates,
         )
         if dest.is_dir():
             dest.rmdir()  # 비어 있는 기존 폴더만 교체할 수 있다.

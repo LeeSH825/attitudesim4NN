@@ -18,6 +18,14 @@ window.DatasetBatches = (function datasetBatches() {
   let view = {};
   let batchTab = "attitude";
   let workspaceTab = null;
+  let otherRates = {gyro: "", mag: ""};
+
+  function switchRateFields() {
+    [otherRates, state.sensorRates] = [state.sensorRates, otherRates];
+    for (const [kind, value] of Object.entries(state.sensorRates)) {
+      if (get(kind)) get(kind).value = value;
+    }
+  }
 
   function active() {
     return mounted && !get("batch-generation").hidden;
@@ -324,6 +332,7 @@ window.DatasetBatches = (function datasetBatches() {
     ++inspecting;
     if (workspaceTab !== null) {
       batchTab = state.tab;
+      switchRateFields();
       get("workspace-editor-slot").append(get("editor"));
       selectTab(workspaceTab);
       workspaceTab = null;
@@ -337,6 +346,7 @@ window.DatasetBatches = (function datasetBatches() {
     window.ClusterPlacement?.mount(el("create"), "generate_batch");
     if (workspaceTab === null) {
       workspaceTab = state.tab;
+      switchRateFields();
       el("editor-slot").append(get("editor"));
       selectTab(batchTab);
     }

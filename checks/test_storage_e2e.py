@@ -50,7 +50,7 @@ class StorageLifecycle(unittest.TestCase):
     def exercise(self, base, node):
         profile = "MTI2_COMMON_SPEC"
         api = LocalAPI(node.port)
-        single = node.ok("/api/jobs", {"duration_s": 2, "orbit_source": "elements", "name": "저장 위치 시험"})["id"]
+        single = node.ok("/api/jobs", {"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 2, "orbit_source": "elements", "name": "저장 위치 시험"})["id"]
         api.wait("/api/jobs/" + single)
         batch = node.ok("/api/batches", {"name": "학습 입력", "base_config": generation_payload(),
                         "duration_s": 80, "window_s": 80, "spacing_s": 86400, "count": 3, "replicas": 1,

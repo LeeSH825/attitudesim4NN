@@ -25,16 +25,16 @@ def _measure(clean, sigma, rng):
     return clean + rng.standard_normal(clean.shape) * sigma
 
 
-def _measurement_sigmas(profile, noise_scale):
+def _measurement_sigmas(profile, noise_scale, gyro_hz):
     """구형 모델의 생략 가능한 enabled를 해석하고 활성 센서의 측정 잡음만 구한다."""
     if not profile_enabled(profile, require_flag=False):
         raise ValueError("측정값을 만들려면 해당 프로파일의 enabled를 true로 지정해야 합니다.")
     if "mag" in profile:
         require_no_torquer_current(profile["mag"])
-    return profile_sigmas(profile, noise_scale)
+    return profile_sigmas(profile, noise_scale, gyro_hz=gyro_hz)
 
 
-def sensor_output(truth, profile, gyro_rng, mag_rng, noise_scale=stage3.NOISE_SCALE, *, channels=("gyro", "mag")):
+def sensor_output(truth, profile, gyro_rng, mag_rng, noise_scale=stage3.NOISE_SCALE, *, channels=("gyro", "mag"), gyro_hz=None):
     """참 각속도와 참 자기장에 백색 잡음을 더해 두 센서의 시각과 측정값을 반환한다.
 
     sg는 자이로 표본의 표준편차[rad/s], sm은 자력계 표본의 표준편차[µT]다.
@@ -43,8 +43,10 @@ def sensor_output(truth, profile, gyro_rng, mag_rng, noise_scale=stage3.NOISE_SC
     """
     if not channels or set(channels) - {"gyro", "mag"}:
         raise ValueError("백색 잡음 모델에서 생성할 채널을 확인하세요.")
-    sg, sm = _measurement_sigmas(profile, noise_scale)
     edges, rates, times, fields = truth_arrays(truth)
+    if gyro_hz is None:
+        gyro_hz = round(len(rates) / (edges[-1] - edges[0])) if len(rates) else stage3.GYRO_HZ
+    sg, sm = _measurement_sigmas(profile, noise_scale, gyro_hz)
     result = {}
     if "gyro" in channels:
         result.update(gyro_t_s=edges[1:].copy(), gyro_raw_rad_s=_measure(rates, sg, gyro_rng))
@@ -61,8 +63,9 @@ def affine_output(truth, profile, resolved, temperature_config, gyro_rng, mag_rn
     그 결과가 clean이고, 여기에 profile의 표준편차로 백색 잡음을 더하면 raw다.
     진단값에는 두 센서의 온도[°C], 온도를 계산한 시각[s], clean 출력이 들어간다.
     """
-    sg, sm = _measurement_sigmas(profile, noise_scale)
     edges, rates, times, fields = truth_arrays(truth)
+    hz = round(len(rates) / (edges[-1] - edges[0])) if len(rates) else stage3.GYRO_HZ
+    sg, sm = _measurement_sigmas(profile, noise_scale, hz)
     midpoints = (edges[:-1] + edges[1:]) / 2.0
     gyro_temp = temperature_at(midpoints, temperature_config)
     mag_temp = temperature_at(times, temperature_config)

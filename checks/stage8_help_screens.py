@@ -371,6 +371,8 @@ class Screens:
             expect(apply).to_be_visible()
             expect(apply).to_have_css("background-color", "rgba(0, 0, 0, 0)")
             page.locator("#sensor-list-cancel").click()
+            page.locator("#gyro").fill("10")
+            page.locator("#mag").fill("1")
             page.locator("#tab-orbit").click()
             target = page.locator("select[name=cluster_target]")
             target.select_option(self.cfg["target"])

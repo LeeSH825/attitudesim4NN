@@ -60,7 +60,8 @@ def _validate_data(source, root, roots, profile):
         expected = sha256_file(root / "manifest.json"), sha256_file(root / "split_lock.json")
     if (data.manifest_sha256, data.split_sha256) != expected:
         raise ClusterError("source_mismatch")
-    if data.gyro_nominal_hz != source.get("gyro_nominal_hz", 10):
+    if (data.gyro_nominal_hz != source.get("gyro_nominal_hz", 10)
+            or data.mag_rate_hz != source.get("mag_rate_hz", 1)):
         raise ClusterError("source_mismatch")
     train = data.ids("TRAIN")
     if not train or not data.validation_ids:
@@ -71,11 +72,7 @@ def _validate_data(source, root, roots, profile):
         if not path.is_file():
             continue
         protocol = read_json(path)
-        manifest = read_json(saved_file(directory / "manifest.json"))
-        # 공칭값을 기록한 창의 자이로 시각은 manifest와 실제 시각 배열에서 확인한다.
-        rates = {"mag_rate_hz": 1}
-        if "gyro_nominal_hz" not in manifest:
-            rates["gyro_rate_hz"] = 10
+        rates = {"mag_rate_hz": data.mag_rate_hz, "gyro_rate_hz": data.gyro_nominal_hz}
         for name, hz in rates.items():
             value = protocol.get(name)
             if value is not None and (type(value) not in (int, float) or value != hz):
@@ -161,6 +158,7 @@ def prepare(runtime, attempt):
                 runtime.store, pinned["kind"], payload["source_id"], stage=Path(stage)))
             if (any(source.get(k) != pinned[k] for k in ("fingerprint", "manifest_sha256", "split_sha256"))
                     or source.get("gyro_nominal_hz", 10) != pinned.get("gyro_nominal_hz", 10)
+                    or source.get("mag_rate_hz", 1) != pinned.get("mag_rate_hz", 1)
                     or bool(source.get("gracefo") or source.get("gracefo_measured")) != pinned.get("gracefo", False)):
                 raise ClusterError("source_mismatch")
             if group:
@@ -277,7 +275,7 @@ def publish(runtime, attempt):
                                           split_rms_deg=evaluation.get("split_rms_deg"), mekf_rms_deg=evaluation.get("mekf_rms_deg"))
             if "fallback_windows" in evaluation:
                 runs[-1]["evaluation"]["fallback_windows"] = evaluation["fallback_windows"]
-        for key in ("gyro_cnn_scale_deg_s", "attitude_scale_deg", "scale_usage", "gyro_dt_input", "gyro_nominal_hz", "initial_state", "initial_state_usage", "attitude_source"):
+        for key in ("gyro_cnn_scale_deg_s", "attitude_scale_deg", "scale_usage", "gyro_dt_input", "gyro_nominal_hz", "mag_rate_hz", "initial_state", "initial_state_usage", "attitude_source"):
             if key in outcome:
                 runs[-1][key] = outcome[key]
         request = child["request"]

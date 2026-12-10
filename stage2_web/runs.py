@@ -783,6 +783,12 @@ def _worker(directory):
         from .gracefo_jobs import run_replay
         summary = run_replay(directory, request, report)
     else:
+        from srcs.configs.truth import LEGACY_RATES, resolve_truth_config
+
+        truth = cfg.get("truth", {})
+        if isinstance(truth, dict) and {"gyro_rate_hz", "mag_rate_hz"}.isdisjoint(truth):
+            cfg["truth"] = dict(truth, gyro_rate_hz=LEGACY_RATES.gyro, mag_rate_hz=LEGACY_RATES.mag)
+        cfg["truth"] = resolve_truth_config(cfg)
         summary = run_job(directory, cfg, external_states, report)
     write_json(directory / "summary.json", summary)
 

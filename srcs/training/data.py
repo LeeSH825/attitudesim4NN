@@ -87,11 +87,18 @@ class TrainingData:
         if self.duration_s <= 0 or self.duration_s != lock["window_s"]:
             raise ValueError("manifest와 split_lock.json에 같은 양의 창 길이가 필요합니다.")
         self.sigmas = manifest["profile_sigmas"][profile]
+        self.mag_rate_hz = manifest.get("mag_rate_hz", 1)
+        if type(self.mag_rate_hz) is not int or self.mag_rate_hz < 1:
+            raise ValueError("자료에 양의 정수 자력계 주파수가 필요합니다.")
         self._declared_gyro_hz = manifest.get("gyro_nominal_hz")
         self.gyro_nominal_hz = manifest.get("gyro_nominal_hz", LEGACY_GYRO_HZ)
         if (type(self.gyro_nominal_hz) not in (int, float)
                 or not np.isfinite(self.gyro_nominal_hz) or self.gyro_nominal_hz <= 0):
             raise ValueError("자료에 양의 유한한 공칭 자이로 주파수가 필요합니다.")
+        self.sample_rates = {}
+        if ("mag_rate_hz" in manifest and self._declared_gyro_hz is not None
+                and (self.gyro_nominal_hz, self.mag_rate_hz) != (LEGACY_GYRO_HZ, 1)):
+            self.sample_rates = dict(gyro_nominal_hz=self.gyro_nominal_hz, mag_rate_hz=self.mag_rate_hz)
         sensor_variances(self.sigmas)
         self._records = {row["id"]: row for row in manifest["records"]}
         self._splits = {}
@@ -106,16 +113,16 @@ class TrainingData:
         self._mag_t = np.arange(1, self.duration_s + 1, dtype=np.float64)
         self._gyro_t = np.arange(1, LEGACY_GYRO_HZ * self.duration_s + 1) / LEGACY_GYRO_HZ
         self.window_s = self.duration_s
-        if self._declared_gyro_hz is not None and (lock["train"] or lock["valid"]):
+        if self.mag_rate_hz == 1 and self._declared_gyro_hz is not None and (lock["train"] or lock["valid"]):
             first = (lock["train"] or lock["valid"])[0]
             first_row, first_root = self._window_source(first)
             profile_file = first_row["profiles"][self.profile]
             times = _verified_arrays(first_root, profile_file["path"], profile_file["sha256"], ("mag_t_s",))
             self.window_s = len(times["mag_t_s"])
-        window_elements = (self.gyro_nominal_hz * 6 + 9) * self.window_s + 4 * (self.window_s + 1)
-        if self.gyro_nominal_hz != LEGACY_GYRO_HZ:
+        window_elements = self.gyro_nominal_hz * 6 * self.window_s + 9 * self.mag_samples + 4 * (self.mag_samples + 1)
+        if self.gyro_nominal_hz != LEGACY_GYRO_HZ or self.mag_rate_hz != 1:
             # 시각과 조각을 보관하는 창은 공칭 표본 수로 캐시 크기를 추정한다.
-            window_elements += (self.gyro_nominal_hz * 12 + 3) * self.window_s
+            window_elements += self.gyro_nominal_hz * 12 * self.window_s + 3 * self.mag_samples
         window_bytes = np.dtype(np.float64).itemsize * window_elements
         self.cache_mib = int(cache_mib)
         if self._measured_v2 and self.cache_mib and (lock["train"] or lock["valid"]):
@@ -126,6 +133,10 @@ class TrainingData:
                                  int((self.cache_mib * 1024**2) // window_bytes))
         self._cached_window = lru_cache(maxsize=self.cache_windows)(self._read_window)
         self._acquisitions = {}
+
+    @property
+    def mag_samples(self):
+        return self.window_s * self.mag_rate_hz
 
     def _measured_cache_bytes(self, window_id):
         from dataclasses import fields
@@ -200,12 +211,12 @@ class TrainingData:
             if reference.shape != (self.window_s + 1, 4):
                 raise ValueError("창의 기준 자세 배열에는 시작 자세와 각 자력계 시각의 자세가 필요합니다.")
             truth["q_reference_first_wxyz"] = reference[0].copy()
-        timing = stored_window_timing(raw, field["time_s"], row["start_s"], self.duration_s, hz)
-        if len(timing.mag) != self.window_s:
+        timing = stored_window_timing(raw, field["time_s"], row["start_s"], self.duration_s, hz, self.mag_rate_hz)
+        if len(timing.mag) != self.mag_samples:
             raise ValueError("같은 학습 일정에 쓰는 모든 창의 자력계 표본 수가 같아야 합니다.")
         arrays = {**truth, "gyro_raw_rad_s": raw["gyro_raw_rad_s"],
                   "mag_raw_uT": raw["mag_raw_uT"], "B_I_uT": field["B_I_uT"]}
-        g, m = len(timing.end), self.window_s
+        g, m = len(timing.end), self.mag_samples
         shapes = {"gyro_raw_rad_s": (g, 3), "gyro_true_rad_s": (g, 3), "q_true_wxyz": (m + 1, 4),
                   "mag_raw_uT": (m, 3), "B_I_uT": (m, 3), "mag_true_B_uT": (m, 3)}
         if self._measured_v2:
@@ -220,6 +231,8 @@ class TrainingData:
             if key in arrays and (arrays[key].shape != shape or not np.isfinite(arrays[key]).all()):
                 raise ValueError(f"창 {window_id}의 {key}에는 {shape} 모양의 유한한 배열이 필요합니다.")
         if not timing.legacy:
+            if self.mag_rate_hz != 1:
+                arrays["mag_rate_hz"] = self.mag_rate_hz
             arrays.update(gyro_t_s=timing.end, mag_t_s=timing.mag, gyro_start_s=timing.start,
                           gyro_arrival_s=timing.arrival, gyro_nominal_hz=timing.nominal_hz, _timing=timing)
         return arrays
@@ -247,18 +260,18 @@ class TrainingData:
         row, root = self._window_source(index(window_id))
         files = row["disturbance"]["files"] if "disturbance" in row else {}
         if self.profile not in files:
-            return np.zeros(self.window_s, dtype=bool)
+            return np.zeros(self.mag_samples, dtype=bool)
         entry = files[self.profile]
         key = "mag_disturbance_uT"
         delta = _verified_arrays(root, entry["path"], entry["sha256"], (key,))[key]
-        if delta.shape != (self.window_s, 3) or not np.isfinite(delta).all():
+        if delta.shape != (self.mag_samples, 3) or not np.isfinite(delta).all():
             raise ValueError(f"창 {window_id}의 자력계 교란은 매초 유한한 3축 성분이어야 합니다.")
         return np.any(delta != 0, axis=1)
 
     def mag_disturbance_size(self, window_id):
         """현재 프로파일에서 측정한 초별 자력계 교란 벡터의 크기(µT)를 반환한다."""
         row, root = self._window_source(index(window_id))
-        return mag_disturbance_size(row, root, self.profile, self.window_s)
+        return mag_disturbance_size(row, root, self.profile, self.mag_samples)
 
     def acquisition(self, window_id, *, measurements=None):
         """현재 프로파일의 원시 센서로 계산한 q_prefix, q60, P60, bias60을 반환한다."""
@@ -274,6 +287,11 @@ class TrainingData:
         return self._acquisitions[window_id]
 
 
+def observation_count(ds, seconds):
+    """창 안 경과 초를 그 자료의 자력계 관측 수로 바꾼다."""
+    return seconds * getattr(ds, "mag_rate_hz", 1)
+
+
 def start_offset(start):
     if start == "direct" or start in RECORDED_STARTS:
         return 0
@@ -285,11 +303,12 @@ def start_offset(start):
 def calibrated_acquisition(window, sigmas, sensor):
     """보정한 0~60초 관측만으로 초기 자세와 공분산을 구한다."""
     timing = window_timing(window)
-    samples = timing.counts[RAW60_SECONDS]
+    count = RAW60_SECONDS * timing.mag_rate_hz
+    samples = timing.counts[count]
     gyro, mag = corrected_arrays(sensor, window["gyro_raw_rad_s"][:samples],
-                                 window["mag_raw_uT"][:RAW60_SECONDS], start_s=0, timing=timing)
-    return initialize_raw60(gyro, mag, window["B_I_uT"][:RAW60_SECONDS], sigmas,
-                            gyro_t_s=timing.end[:samples], mag_t_s=timing.mag[:RAW60_SECONDS],
+                                 window["mag_raw_uT"][:count], start_s=0, timing=timing)
+    return initialize_raw60(gyro, mag, window["B_I_uT"][:count], sigmas,
+                            gyro_t_s=timing.end[:samples], mag_t_s=timing.mag[:count],
                             timing=timing)
 
 
@@ -376,7 +395,8 @@ def _padded_gyro_batch(windows, timings, offsets, length_s, *, sensor_only, raw_
     g = _pad_gyro([w["gyro_raw_rad_s"][cut] for w, cut in zip(windows, cuts)])
     prefix_holds = None
     if raw_prefix:
-        prefix_holds = [t.prefix_hold(RAW60_SECONDS, w["gyro_raw_rad_s"]) if off >= RAW60_SECONDS else None
+        prefix_holds = [t.prefix_hold(RAW60_SECONDS * t.mag_rate_hz, w["gyro_raw_rad_s"])
+                        if off >= RAW60_SECONDS * t.mag_rate_hz else None
                         for w, t, off in zip(windows, timings, offsets)]
     packed = pack_pieces(timings, offsets, length_s, gyro_starts=starts, prefix_holds=prefix_holds)
     pieces = {key: torch.from_numpy(value) for key, value in packed.items()}
@@ -405,6 +425,8 @@ def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=Tru
                                         for v in (length_s, *offsets)) or length_s < 1
             or any(off < 0 or off + length_s > ds.window_s for off in offsets)):
         raise ValueError("시작 표본과 길이는 창 범위 안의 정수이며 길이는 양수여야 합니다.")
+    offsets = [observation_count(ds, off) for off in offsets]
+    length_s = observation_count(ds, length_s)
     windows = [ds.window(i) for i in ids]
 
     def stack(key, extra=0):
@@ -415,13 +437,15 @@ def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=Tru
                                            dt_input=getattr(ds, "gyro_dt_input", None), raw_prefix=raw_prefix)
     inputs = {"g": gyro_inputs.pop("g"), "m": stack("mag_raw_uT"), **gyro_inputs}
     labels = {"q": stack("q_true_wxyz", 1), "mag": stack("mag_true_B_uT"), **gyro_labels}
+    if getattr(ds, "mag_rate_hz", 1) != 1:
+        labels["mag_rate_hz"] = ds.mag_rate_hz
     if not sensor_only:
         inputs["BI"] = stack("B_I_uT")
         if include_qinit and start_mode in RECORDED_STARTS:
             inputs["qinit"] = torch.from_numpy(np.stack([recorded_q0(w, start_mode) for w in windows]))
         elif include_qinit:
-            acquire = ds.acquisition if acquisition is None and max(offsets) >= RAW60_SECONDS else acquisition
-            initial = [acquire(i)["q60"] if off >= RAW60_SECONDS else DEFAULT_INITIAL_Q_WXYZ
+            acquire = ds.acquisition if acquisition is None and max(offsets) >= observation_count(ds, RAW60_SECONDS) else acquisition
+            initial = [acquire(i)["q60"] if off >= observation_count(ds, RAW60_SECONDS) else DEFAULT_INITIAL_Q_WXYZ
                        for i, off in zip(ids, offsets)]
             inputs["qinit"] = torch.from_numpy(np.stack(initial))
     return inputs, labels
@@ -573,7 +597,7 @@ def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None, filter_scales=None):
         x = np.column_stack((mag, np.ones(len(mag))))
         xx += x.T @ x
         xy += x.T @ window["mag_true_B_uT"]
-        field_norms.append(np.linalg.norm(window["B_I_uT"][::60], axis=1))
+        field_norms.append(np.linalg.norm(window["B_I_uT"][::observation_count(ds, 60)], axis=1))
     mean = sums / counts[:, None]
     std = np.sqrt(np.maximum(squares / counts[:, None] - mean**2, 1e-12))
     weights = np.linalg.lstsq(xx, xy, rcond=None)[0]
@@ -595,6 +619,7 @@ def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None, filter_scales=None):
         "ols_condition": float(np.linalg.cond(xx)),
     }
     norm.update(scales)
+    norm.update(getattr(ds, "sample_rates", {}))
     if affine_fit is not None:
         norm.update(affine_fit.result(gyro_nn))
     elif gyro_nn == "legacy_uncapped":

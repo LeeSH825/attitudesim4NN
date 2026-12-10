@@ -13,8 +13,10 @@ from .response import additive_bias, gyro_clean, mag_clean, require_no_torquer_c
 
 if "." in __package__:
     from ..configs import stage3
+    from ..configs.truth import SamplingRates
 else:
     from configs import stage3
+    from configs.truth import SamplingRates
 
 
 class SensorStream:
@@ -26,7 +28,7 @@ class SensorStream:
     """
 
     def __init__(self, env, profile_name, *, config, seed, window_s, noise_scale, channels=("gyro", "mag"),
-                 torquer_term=None):
+                 torquer_term=None, sampling=None):
         stage3.validate_sensor_settings()
         self.channels = tuple(channels)
         if not self.channels or set(self.channels) - {"gyro", "mag"}:
@@ -45,7 +47,8 @@ class SensorStream:
             raise ValueError("환경 t_s에는 위치 한 행마다 표본 시각 하나가 필요합니다.")
 
         profile = config["profiles"][profile_name]
-        self.si = resolve_sensor_profile(profile)
+        self.si = (resolve_sensor_profile(profile, gyro_hz=sampling.gyro)
+                   if sampling is not None and sampling.gyro != stage3.GYRO_HZ else resolve_sensor_profile(profile))
         if torquer_term == "none":
             # 계산용 계수에서만 C·I를 생략한다. 원본 프로파일과 저장할 스냅샷은 보존한다.
             self.si["mag"].pop("torquer_C_uT_per_mA", None)
@@ -53,7 +56,10 @@ class SensorStream:
             raise ValueError("토커 전류가 없는 시뮬레이션은 토커 항 없음(none)만 지원합니다.")
         elif "mag" in self.channels:
             require_no_torquer_current(self.si["mag"])
-        self.sigma_g, self.sigma_m = profile_sigmas(profile, noise_scale)
+        self.sampling = sampling
+        self.profile, self.noise_scale = profile, noise_scale
+        if sampling is not None:
+            self.sigma_g, self.sigma_m = profile_sigmas(profile, noise_scale, gyro_hz=sampling.gyro)
         self.temperature = config["temperature"]
         self.reference_C = config["reference_C"]
 
@@ -68,42 +74,65 @@ class SensorStream:
 
     def _chunk_seconds(self, edges, times):
         """자이로 경계·자력계 시각과 환경이 같은 구간을 덮는지 확인한다."""
-        right = self.left + len(times)  # 자력계와 환경은 1초 격자를 쓴다.
+        right = round(float(edges[-1]))
+        duration = right - self.left
+        if self.sampling is None and duration > 0:
+            gyro_hz, g_rem = divmod(len(edges) - 1, duration)
+            mag_hz, m_rem = divmod(len(times), duration)
+            if g_rem or m_rem:
+                raise ValueError("참값 구간의 초당 표본 수가 정수여야 합니다.")
+            self.sampling = SamplingRates.checked(gyro_hz, mag_hz)
+            self.sigma_g, self.sigma_m = profile_sigmas(self.profile, self.noise_scale, gyro_hz=gyro_hz)
+            self.si["sigma_gyro_rad_s"], _ = profile_sigmas(self.profile, gyro_hz=gyro_hz)
+        if duration == 0 and len(edges) == 1 and not len(times) and edges[0] == self.left:
+            return np.asarray([self.left])
+        if duration <= 0 or self.sampling is None:
+            raise ValueError("참값 표본 시각이 임무 시작부터 이어져야 합니다.")
         if right >= len(self.positions):
             raise ValueError("궤도·환경 이력에 요청한 참값 구간의 양 끝점이 필요합니다.")
         seconds = np.arange(self.left, right + 1, dtype=np.int64)
-        gyro_hz = stage3.GYRO_HZ
+        gyro_hz, mag_hz = self.sampling
         gyro_grid = np.arange(self.left * gyro_hz, right * gyro_hz + 1, dtype=np.int64) / gyro_hz
-        if not on_grid(edges, gyro_grid) or not on_grid(times, seconds[1:]):
-            raise ValueError(f"참값 입력은 {self.left}초부터 자이로 {gyro_hz} Hz·자력계 1 Hz 격자로 이어져야 합니다.")
+        mag_grid = np.arange(self.left * mag_hz + 1, right * mag_hz + 1, dtype=np.int64) / mag_hz
+        if not on_grid(edges, gyro_grid) or not on_grid(times, mag_grid):
+            raise ValueError(f"참값 입력은 {self.left}초부터 자이로 {gyro_hz} Hz·자력계 {mag_hz} Hz 격자로 이어져야 합니다.")
         if self.env_times is not None and not on_grid(self.env_times[self.left:right + 1], seconds):
             raise ValueError("환경 t_s의 k번째 행은 임무 시작 후 k초에 해당해야 합니다.")
         return seconds
 
-    def _clean_chunk(self, rates, fields, seconds, include_gyro_bias, include_mag_bias):
+    def _clean_chunk(self, rates, fields, seconds, mag_times, include_gyro_bias, include_mag_bias):
         """일조·온도·바이어스로 백색 잡음 직전의 자이로·자력계 측정값을 만든다."""
         rows = slice(self.left, int(seconds[-1]) + 1)
         flags = sunlit(self.positions[rows], self.sun_vectors[rows])
-        T_g, T_m = temperature_series(flags, self.temperature, previous=self.last_temp)
+        gyro_hz, mag_hz = self.sampling
+        T_g, T_m = temperature_series(flags, self.temperature, previous=self.last_temp,
+                                      gyro_hz=gyro_hz, mag_hz=mag_hz)
         self.last_temp = T_m[-1]
         clean = {}
         # 한 장치에서 선택한 채널만 생성한다. 각 채널의 난수열과 이전 바이어스는 독립이다.
         if "gyro" in self.channels:
-            b_g = slow_bias(len(rates), 1 / stage3.GYRO_HZ, self.si["gyro_slow_bias_sd_rad_s"],
+            b_g = slow_bias(len(rates), 1 / gyro_hz, self.si["gyro_slow_bias_sd_rad_s"],
                             self.si["gyro_slow_bias_tau_s"], self.gyro_bias_rng, previous=self.last_bg)
             clean["gyro"] = gyro_clean(rates, T_g, b_g, self.si, reference_C=self.reference_C)
             if include_gyro_bias:
                 clean["gyro_bias_true_rad_s"] = additive_bias(T_g, b_g, self.si["gyro"], self.reference_C)
             self.last_bg = b_g[-1].copy()
         if "mag" in self.channels:
-            m_p = platform_field(seconds[1:], flags, self.si, start_s=self.left)
-            b_m = slow_bias(len(fields), 1 / stage3.MAG_HZ, self.si["mag_slow_bias_sd_uT"],
+            m_p = platform_field(mag_times, flags, self.si, start_s=self.left)
+            b_m = slow_bias(len(fields), 1 / mag_hz, self.si["mag_slow_bias_sd_uT"],
                             self.si["mag_slow_bias_tau_s"], self.mag_bias_rng, previous=self.last_bm)
-            clean["mag"] = mag_clean(fields, T_m, b_m, m_p, self.si, reference_C=self.reference_C)
+            clean["mag"] = self._mag_response(fields, T_m, b_m, m_p, mag_times)
             if include_mag_bias:
                 clean["mag_bias_true_uT"] = additive_bias(T_m, b_m, self.si["mag"], self.reference_C)
             self.last_bm = b_m[-1].copy()
         return clean
+
+    def _mag_response(self, fields, temperature, bias, platform, times):
+        return mag_clean(fields, temperature, bias, platform, self.si, reference_C=self.reference_C)
+
+    def _add_mag_noise(self, clean, rows):
+        mag = clean["mag"][rows]
+        mag += self.mag_rng.standard_normal(mag.shape) * self.sigma_m
 
     def _add_white_noise(self, clean, right):
         """백색 잡음 창의 경계마다 생성기를 바꾸고 clean 배열에 σ·z를 더한다."""
@@ -116,11 +145,10 @@ class SensorStream:
             stop = right if self.window_end is None else min(right, self.window_end)
             start_row, end_row = cursor - self.left, stop - self.left
             if "gyro" in clean:
-                gyro_rows = clean["gyro"][stage3.GYRO_HZ * start_row:stage3.GYRO_HZ * end_row]
+                gyro_rows = clean["gyro"][self.sampling.gyro * start_row:self.sampling.gyro * end_row]
                 gyro_rows += self.gyro_rng.standard_normal(gyro_rows.shape) * self.sigma_g
             if "mag" in clean:
-                mag_rows = clean["mag"][start_row:end_row]
-                mag_rows += self.mag_rng.standard_normal(mag_rows.shape) * self.sigma_m
+                self._add_mag_noise(clean, slice(self.sampling.mag * start_row, self.sampling.mag * end_row))
             cursor = stop
 
     def sample(self, truth, *, include_gyro_bias=False, include_mag_bias=False):
@@ -129,7 +157,7 @@ class SensorStream:
         seconds = self._chunk_seconds(edges, times)
         if times.size:
             right = int(seconds[-1])
-            clean = self._clean_chunk(rates, fields, seconds, include_gyro_bias, include_mag_bias)
+            clean = self._clean_chunk(rates, fields, seconds, times, include_gyro_bias, include_mag_bias)
             self._add_white_noise(clean, right)
             self.left = right
         else:

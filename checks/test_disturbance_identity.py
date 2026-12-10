@@ -19,6 +19,7 @@ from srcs.sensors.profiles import load_sensor_config
 
 
 PROJECT = Path(__file__).resolve().parents[1]
+BASE_COPIES = Path(os.environ.get("ORBIT_STUDIO_TEST_BASES") or PROJECT / ".tmp")
 PROFILE = "MTI2_COMMON_SPEC"
 # 이 비교에서 빼는 출처 기록: 생성 코드 파일 목록, 자산 의존 목록과 크기, 모든 VALID 창을 쓰게 되며 없앤 상한 칸.
 PROVENANCE_KEYS = {"dependencies", "bytes", "validation_selection_limit"}
@@ -26,10 +27,10 @@ PROVENANCE_KEYS = {"dependencies", "bytes", "validation_selection_limit"}
 HASH_ONLY_FILES = {"identity.json"}
 
 HASHES = {
-    "srcs/datasets/writer.py": "afbf8c77f5d620e6537fec9c11d93655383a3be91afc0603294e99f438e2ce05",
-    "srcs/datasets/stage2.py": "7d0904de70a531b080c7547fd32bd05fc87d3e4ddc48496c661cf16effbde839",
-    "srcs/datasets/metadata.py": "6a5a2a8e8f646ad88718feaa8d872b034ea19dbefb6828964eaa6d23bdd7d247",
-    "srcs/sensors/simulation.py": "6bf808cd6267f2865984a0fb0906155f7bc02d7b9730d3f8c17faf7e052aae56",
+    "srcs/datasets/writer.py": "66f98928a8178553d13e3bfe6b3fd6f2fe40389ac650ffc83b5003bc2cf512d6",
+    "srcs/datasets/stage2.py": "4ecb78140b3b0b1dbbf6b2d0fd7e930ad384f35b65d06577e8679b3167ce27d5",
+    "srcs/datasets/metadata.py": "30de5bd44176cc5bfa49ed36ff8eed7b126086ce6d4587ad3816a0bdce076b67",
+    "srcs/sensors/simulation.py": "8fec2791d8a16ff8d69d723f818d4519f8c92041d2470f6969d7f209bbb09e24",
 }
 
 
@@ -77,7 +78,8 @@ def web_probe(output):
 
     assert Path(submitter.__file__).resolve() == Path.cwd() / "stage2_web/cluster/submitter.py"
     doc = generation_payload(sample=True)
-    doc.update(duration_s=8)
+    doc.update(duration_s=8, truth={"gyro_rate_hz": 10, "mag_rate_hz": 1})
+    doc = dict(sorted(doc.items()))
     doc["stage3"].update(window_s=4, include_in_zip=True)
     with closing(RunStore(RUNTIME_DIR)) as store:
         with serve(store) as api:
@@ -183,7 +185,7 @@ class WriterIdentity(unittest.TestCase):
     def compare_data_trees(self, old, new):
         # 코드 해시·파일 해시 같은 출처 기록과 없앤 VALID 상한 칸을 빼고 나머지 값과 배열 파일을 대조한다.
         def files(root):
-            return {p.relative_to(root) for p in root.rglob("*") if p.is_file()}
+            return {p.relative_to(root) for p in root.rglob("*") if p.is_file() and p.name != "generation_source.json"}
 
         def strip(value):
             if isinstance(value, dict):
@@ -207,7 +209,7 @@ class WriterIdentity(unittest.TestCase):
         current = None
         for commit in commits:
             with self.subTest(commit=commit):
-                base = PROJECT / ".tmp" / f"base-{commit}"
+                base = BASE_COPIES / f"base-{commit}"
                 if not (base / "srcs/datasets/writer.py").is_file():
                     self.skipTest(f"{commit} 기준 사본이 필요합니다.")
                 if current is None:
@@ -216,13 +218,13 @@ class WriterIdentity(unittest.TestCase):
                 compare(self.run_probe(base, target), current)
 
     def test_develop_writer(self):
-        self.compare_commits("both", "0e1f2d8", candidate=PROJECT / ".tmp/base-166a9d9")
+        self.compare_commits("both", "0e1f2d8", candidate=BASE_COPIES / "base-166a9d9")
 
     def test_earlier_writer(self):
-        self.compare_commits("native", "584ecf2", candidate=PROJECT / ".tmp/base-166a9d9")
+        self.compare_commits("native", "584ecf2", candidate=BASE_COPIES / "base-166a9d9")
 
     def test_web_generation_and_batch_token(self):
-        self.compare_commits("web", "0e1f2d8", "274c176", candidate=PROJECT / ".tmp/base-166a9d9")
+        self.compare_commits("web", "0e1f2d8", "274c176", candidate=BASE_COPIES / "base-166a9d9")
 
     def test_current_generation_against_integration(self):
         # Generator receipts include the sensor NN sources, which changed between the two releases.
@@ -245,7 +247,12 @@ class WriterIdentity(unittest.TestCase):
                         b = fixture(new, model, policy, kinds, settings)
                         self.assertEqual(b.pop("disturbances")["count"], 0)
                         self.assertEqual(b.pop("source_prepare"), "dataset.py")
-                        self.assertEqual(b.pop("prepare_sha256"), sha256((PROJECT / "srcs/disturbances/dataset.py").read_bytes()).hexdigest())
+                        from srcs.datasets.generation_source import equivalent_grid_hash
+                        prepare = "srcs/disturbances/dataset.py"
+                        actual = sha256((PROJECT / prepare).read_bytes()).hexdigest()
+                        self.assertEqual(b.pop("prepare_sha256"), equivalent_grid_hash(prepare, actual))
+                        record = json.loads((new / "generation_source.json").read_bytes())
+                        self.assertEqual(record["files_sha256"][prepare], actual)
                         for key in ("source_prepare", "prepare_sha256"):
                             a.pop(key)
                         for r in b["records"]:
@@ -259,5 +266,10 @@ class WriterIdentity(unittest.TestCase):
                                 receipt = json.loads((new / p).read_bytes())
                                 self.assertEqual(receipt.pop("disturbance"), {"ids": [], "files": {}})
                                 self.assertEqual(receipt, json.loads((old / p).read_bytes()))
+                            elif p.name == "generation_source.json":
+                                before = json.loads((old / p).read_bytes())
+                                before["files_sha256"].pop("srcs/datasets/writer.py")
+                                record["files_sha256"].pop(prepare)
+                                self.assertEqual(before, record)
                             elif p.name != "manifest.json":
                                 self.assertTrue((old / p).read_bytes() == (new / p).read_bytes(), str(p))

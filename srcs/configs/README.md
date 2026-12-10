@@ -246,13 +246,13 @@ phase = phase_ids([0, 10, 40, 80, 110], schedule)                    # [0, 1, 2,
 ```python
 from srcs.api import make_attitude, propagate_environment, scenario_config, truth_signals
 
-cfg = scenario_config(duration_s=600)
+cfg = scenario_config(duration_s=600, truth={"gyro_rate_hz": 10, "mag_rate_hz": 1})
 env = propagate_environment(cfg)
 att = make_attitude(env, cfg)
 truth = truth_signals(att, env, 0, 600, cfg=cfg)
 ```
 
-기본 설정에서 600초 구간의 자세는 0초와 600초를 포함해 6001개입니다. 본체 각속도는 각 0.1초 구간의 평균 6000개를, 자기장은 1초부터 600초까지의 순간값 600개를 얻습니다. 반작용휠 모드에서는 자세 유도에서 적분한 본체 자세와 각속도를 사용합니다.
+예제의 10/1 Hz 설정에서 600초 구간의 자세는 0초와 600초를 포함해 6001개입니다. 본체 각속도는 각 0.1초 구간의 평균 6000개를, 자기장은 1초부터 600초까지의 순간값 600개를 얻습니다. 반작용휠 모드에서는 자세 유도에서 적분한 본체 자세와 각속도를 사용합니다.
 
 | 반환 키 | 시각·좌표계·단위 |
 |---|---|
@@ -278,7 +278,7 @@ from srcs.api import (
     iter_truth_chunks, iter_sensor_chunks,
 )
 
-cfg = scenario_config(duration_s=600)
+cfg = scenario_config(duration_s=600, truth={"gyro_rate_hz": 10, "mag_rate_hz": 1})
 env = propagate_environment(cfg)                 # 궤도와 환경을 1초 간격으로 계산
 att = make_attitude(env, cfg)                    # 시각별 본체 자세와 각속도
 truth_chunks = iter_truth_chunks(att, env, cfg=cfg)  # 구간 평균 각속도와 본체 축 자기장
@@ -311,11 +311,11 @@ B_s = 본체 축 지구 자기장 + 일조 시 태양전지 자기장 + 히터 �
 | `b0_deg_s`, `b0_uT` / `kb_deg_s_per_C`, `kb_uT_per_C` | `b0`는 기준 온도의 영점 오차, `kb·ΔT`는 그 온도에서 벗어났을 때 더해지는 오차입니다. 자이로 계수는 °/s에서 rad/s로 환산합니다. |
 | `scale_percent`, `ks_percent_per_C` | 각각 100으로 나눈 `s`, `ks`가 축별 감도 `1 + s + ks·ΔT`를 정합니다. |
 | `cross_percent` 또는 `cross_deg` | 각각 100으로 나눈 값 또는 각도의 탄젠트로 `C[0,1], C[0,2], C[1,2]`를 채웁니다. 예를 들어 `C[0,1]`은 입력 y 성분이 출력 x에 섞이는 비율입니다. |
-| `sunlit_C`, `eclipse_C`, `temperature.tau_s` | 일조·그림자에 따른 목표 온도와 그 목표에 접근하는 시상수입니다. 자이로는 한 표본 구간(기본 0.1초)의 중점 온도 `T_g`, 자력계는 관측 순간 온도 `T_m`를 씁니다. |
+| `sunlit_C`, `eclipse_C`, `temperature.tau_s` | 일조·그림자에 따른 목표 온도와 그 목표에 접근하는 시상수입니다. 자이로는 한 표본 구간의 중점 온도 `T_g`, 자력계는 관측 순간 온도 `T_m`를 씁니다. |
 | `slow_bias_sd_deg_s`, `slow_bias_sd_uT`, `slow_bias_tau_s` | 각 축의 느린 바이어스가 갖는 표준편차와 상관시간입니다. 이전 값에 곱하는 비율은 `exp(−Δt / slow_bias_tau_s)`입니다. |
 | `platform_sunlit_uT`, `platform_heater_uT`, `heater_period_s`, `heater_duty`, `heater_phase_s` | 앞의 두 벡터가 해당 조건에서 `B_s`에 더해집니다. 히터는 `(t − phase) mod period < duty × period`인 동안 켜집니다. |
 | `nonlinear_a2_uT_at_50uT`, `nonlinear_a3_uT_at_50uT` | 기준 자기장 `NONLINEAR_REFERENCE_UT`의 제곱·세제곱으로 나누어 `a2`, `a3`를 구합니다. 기본 50 µT 기준에서 x축 설정이 둘 다 5 µT이고 `B_s,x = +25 µT`이면 x축 비선형 오차는 `5 × (25/50)² + 5 × (25/50)³ = 1.875 µT`입니다. |
-| `noise_asd_deg_s_sqrt_hz`, `noise_rms_uT` | 자이로는 잡음밀도를 rad/s/√Hz로 환산해 `√(GYRO_HZ / 2)`(기본 10 Hz에서 `√5`)를 곱하고, 자력계는 RMS 값을 그대로 씁니다. 여기에 `NOISE_SCALE`을 곱한 `σ_g`, `σ_m`로 표준정규 난수 `z`의 크기를 정합니다. |
+| `noise_asd_deg_s_sqrt_hz`, `noise_rms_uT` | 자이로는 잡음밀도를 rad/s/√Hz로 환산해 `√(gyro_rate_hz / 2)`(10 Hz에서 `√5`)를 곱하고, 자력계는 RMS 값을 그대로 씁니다. 여기에 `NOISE_SCALE`을 곱한 `σ_g`, `σ_m`로 표준정규 난수 `z`의 크기를 정합니다. |
 
 ### 센서 데이터셋 생성
 
@@ -331,7 +331,7 @@ B_s = 본체 축 지구 자기장 + 일조 시 태양전지 자기장 + 히터 �
 | `WINDOW_S`, `SEED`, `NOISE_SCALE` | 한 창은 기본 600초입니다. 기본 시드는 11이고 백색 잡음 표준편차 배율은 1.0입니다. |
 | `GUARD_WINDOWS`, `TRAIN_FRACTION`, `GUARD_TRAIN_VAL_BOUNDARY` | TEST 창 양쪽에서 기본 1개씩 제외합니다. 남은 창 중 시간순으로 앞 80%를 TRAIN, 나머지를 VAL로 둡니다. 경계 보호가 켜져 있고 두 집합이 모두 있으면 마지막 TRAIN 창 하나를 GUARD로 옮깁니다. |
 | `TAIL_POLICY` | 모델 선택은 VALID 전체 창을 사용합니다. v1에서 지원하는 꼬리 정책은 `"discard"`로, 마지막 불완전 창을 제외합니다. |
-| `GYRO_HZ`, `MAG_HZ` | [truth.py](truth.py)의 `TRUTH_CONFIG`를 공유합니다. 센서 데이터셋 생성에는 설정과 같은 자이로 격자(기본 10 Hz, 양의 정수)와 정수 초마다 한 표본인 1 Hz 자력계·환경 격자가 필요합니다. |
+| `gyro_rate_hz`, `mag_rate_hz` | 두 센서의 주파수를 실행마다 직접 지정합니다. 양의 정수 Hz이며, 자이로 주파수는 자력계 주파수의 정수배입니다. 궤도 환경은 1 Hz입니다. |
 | `EARTH_RADIUS_M`, `NONLINEAR_REFERENCE_UT`, `REFERENCE_C` | 원통 그림자의 지구 반경, 비선형 계수의 기준 자기장(기본 50 µT), 독립 V5 함수의 기준 온도입니다. 확장 센서 모델의 기준 온도는 JSONC의 `reference_C`입니다. |
 | `V5_TEMPERATURE_CONFIGS` | 독립 V5 검산용 상수·사인파 온도 설정입니다. `affine_output`의 `temperature_config`에 `V5_TEMPERATURE_CONFIGS["constant"]` 또는 `["sinusoid"]`를 넘깁니다. 직접 작성하는 경우 기준 온도 `reference_C`와 사인파의 `phase_rad`까지 명시합니다. |
 | `GYRO_WHITE_ID`, `MAG_WHITE_ID`, `GYRO_BIAS_ID`, `MAG_BIAS_ID` | 각 난수열에 부여한 고유 번호입니다. 백색 잡음은 창마다, 느린 바이어스는 임무 전체에서 각 센서의 난수열을 사용합니다. |

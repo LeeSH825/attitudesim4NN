@@ -3,7 +3,7 @@
 import numpy as np
 import torch
 
-from .data import make_batch, with_dt_input
+from .data import make_batch, observation_count, with_dt_input
 from .gain import _sensor_outputs
 
 if "." in __package__:
@@ -72,15 +72,15 @@ def sensor_stream(gain, sensor, ds, ids, *, first=FIRST):
     """필터가 쓰는 보정 센서로 30초씩 자기장과 초별 회전을 구한다."""
     if getattr(getattr(sensor, "gyro", None), "gyro_dt_input", None) == "normalized":
         ds = with_dt_input(ds, "normalized")
-    mag = torch.zeros(len(ids), ds.window_s, 3, dtype=torch.float64)
+    mag = torch.zeros(len(ids), observation_count(ds, ds.window_s), 3, dtype=torch.float64)
     field = torch.zeros_like(mag)
-    turn = torch.zeros(len(ids), ds.window_s, 4, dtype=torch.float64)
+    turn = torch.zeros(len(ids), observation_count(ds, ds.window_s), 4, dtype=torch.float64)
     mode = getattr(gain.split, "start_mode", "raw60") if first == FIRST else None
     for start in range(first, ds.window_s, 30):
         length = min(30, ds.window_s - start)
         inputs, _ = make_batch(ds, ids, start, length, include_qinit=False, start_mode=mode)
         outputs = _sensor_outputs(gain, sensor, inputs)
-        window = slice(start, start + length)
+        window = slice(observation_count(ds, start), observation_count(ds, start + length))
         mag[:, window] = outputs.mag
         field[:, window] = inputs["BI"]
         turn[:, window] = gyro_turn(outputs.gyro, inputs.get("pieces"))
@@ -106,7 +106,8 @@ def fit_rule(gain, sensor, ds):
     count, stride, ids = select_clean_windows(ds)
     if ds.window_s <= FIRST + 1:
         raise ValueError("규칙 배율: 추적 시작 다음 표본이 없어 임계값을 구할 수 없습니다.")
-    record = checks(*sensor_stream(gain, sensor, ds, ids))
-    d1, d3 = (float(np.quantile(record[key][:, FIRST + 1:].numpy(), QUANTILE)) for key in ("d1", "d3"))
+    first = observation_count(ds, FIRST)
+    record = checks(*sensor_stream(gain, sensor, ds, ids), first=first)
+    d1, d3 = (float(np.quantile(record[key][:, first + 1:].numpy(), QUANTILE)) for key in ("d1", "d3"))
     return dict(d1_uT=d1, d3_uT=d3, HOLD=HOLD, GROW=GROW, MAX_CLOSED=MAX_CLOSED,
                 ALPHA=ALPHA, N=count, k=stride, window_ids=ids, quantile=QUANTILE, FIRST=FIRST)

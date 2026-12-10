@@ -24,7 +24,7 @@ class SensorSelectionTest(unittest.TestCase):
         for kind, raw_key in (("gyro", "gyro_raw_rad_s"), ("mag", "mag_raw_uT")):
             with self.subTest(kind=kind), TemporaryDirectory() as temp:
                 selections = {kind: {"profile": name, "use_temperature": False}}
-                cfg = build_config({"duration_s": 4, "orbit_source": "elements",
+                cfg = build_config({"truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}, "duration_s": 4, "orbit_source": "elements",
                                     "stage3": {"enabled": True, "include_in_zip": True, "window_s": 4, "sensors": selections}})
                 if kind == "gyro":
                     gyro = cfg["stage3"]["sensor_model"]["profiles"][name]["gyro"]
@@ -60,7 +60,7 @@ class SensorSelectionTest(unittest.TestCase):
         selected = {"gyro": {"profile": gyro, "use_temperature": False},
                     "mag": {"profile": mag, "use_temperature": True}}
         channels = {"gyro": [gyro], "mag": [mag]}
-        request = {"duration_s": 4, "orbit_source": "elements", "truth": {"chunk_duration_s": 2},
+        request = {"duration_s": 4, "orbit_source": "elements", "truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1, "chunk_duration_s": 2},
                    "stage3": {"enabled": True, "include_in_zip": False, "window_s": 4, "seed": 37,
                               "sensors": selected}}
         cfg = build_config(request)
