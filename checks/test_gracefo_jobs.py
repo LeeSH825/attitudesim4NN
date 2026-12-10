@@ -27,7 +27,7 @@ def measured_fixture(layout):
 
 
 def inputs(key):
-    return dict(source_id=key, profile=PROFILE, seed=17, realizations=2, no_temperature_terms=False)
+    return dict(source_id=key, profile=PROFILE, seed=17, realizations=2, no_temperature_terms=False, disturbances="none")
 
 
 def wait_batch(store, key):

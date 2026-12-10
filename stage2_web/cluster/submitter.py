@@ -52,8 +52,12 @@ def references(document):
     from srcs.configs.orbit import BEE1012_TLE_PATH
     from srcs.configs.reaction_wheels import REACTION_WHEEL_CATALOG_PATH
     from srcs.configs.stage3 import RECEIPTS_PATH, SENSOR_MODEL_PATH
+    from srcs.sensors.profiles import GRACEFO_SENSOR_MODEL_PATH
+    from ..configuration import _selects_gracefo
 
     paths = {BEE1012_TLE_PATH, RECEIPTS_PATH, SENSOR_MODEL_PATH}
+    if _selects_gracefo(document.get("stage3", {})):
+        paths.add(GRACEFO_SENSOR_MODEL_PATH)
     if "actuator" in document:
         paths.add(REACTION_WHEEL_CATALOG_PATH)
     result = {}

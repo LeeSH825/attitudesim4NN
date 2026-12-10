@@ -154,7 +154,7 @@ def register(work, env, root):
 def replay(client, source, satellite, row, *, cancel):
     path = "/api/batches/"
     payload = dict(source_id=source, profile=f"GRACE-FO {satellite[-1]} (Astrix 120 · TFM100SH)",
-                   seed=11, realizations=1, no_temperature_terms=False)
+                   seed=11, realizations=1, no_temperature_terms=False, disturbances="none")
     batch = client.post(path + "gracefo-replay", payload)
     endpoint = path + batch["id"]
     row.update(batch_id=batch["id"], request=payload)

@@ -8,6 +8,7 @@ import numpy as np
 from ..configs import stage3
 from ..filters.acquisition import RAW60_SECONDS
 from ..sensors.common import make_rng
+from .sample_times import SampleTimeline
 from .settings import MAX_EVENTS, VALUE_KEYS, canonical
 
 
@@ -115,7 +116,7 @@ def _intervals(first, last, hz, starts, mask_width):
     return [{"start_s": a / hz, "end_s": b / hz} for a, b in intervals if a <= b]
 
 
-def _event(row, source, source_index, event_index, start, duration, channels, rng, starts, mask_width):
+def _event(row, source, source_index, event_index, start, duration, channels, rng, starts, mask_width, timeline):
     kind, sensor = row["kind"], row["sensor"]
     random = source == "random"
     profiles = sorted(p for p, kinds in channels.items() if sensor in kinds and row["profile"] in (p, "*"))
@@ -123,9 +124,6 @@ def _event(row, source, source_index, event_index, start, duration, channels, rn
                  event_index=event_index, start_s=float(start), until_end=False, clipped=False,
                  samples=dict.fromkeys(profiles, 0), saved_samples=dict.fromkeys(profiles, 0),
                  affected=dict.fromkeys(profiles, 0))
-    hz = stage3.GYRO_HZ if sensor == "gyro" else stage3.MAG_HZ
-    max_tick = int(duration * hz)
-    first = _first_tick(start, hz)
     if kind != "spike":
         length = _sample_value(row["duration_s"], rng) if random else row["duration_s"]
         end = duration if length is None else start + length
@@ -151,38 +149,59 @@ def _event(row, source, source_index, event_index, start, duration, channels, rn
         event["axis"] = _sample_axis(row["axis"], rng)
     if kind == "spike":
         n = _sample_length(row["length_samples"], rng) if random else row["length_samples"]
+        event.update(time_s=float(start), length_samples=n)
+    if kind == "bias_drift":
+        event["after"] = row["after"]
+        event["ramp_end_s"] = event["end_s"]
+        if row["after"] == "hold" and not (event["clipped"] or event["until_end"]):
+            event.update(hold_start_s=event["end_s"], hold_end_s=duration, end_s=duration)
+    include_end = event["clipped"] or event["until_end"] or "hold_end_s" in event
+    if timeline is not None:
+        timeline.apply(event, include_end, duration)
+        return event
+
+    hz = stage3.GYRO_HZ if sensor == "gyro" else stage3.MAG_HZ
+    max_tick = int(duration * hz)
+    first = _first_tick(start, hz)
+    if kind == "spike":
         last = first + n - 1
         if last > max_tick and not random:
             raise ValueError("스파이크 길이에 필요한 표본이 임무 끝까지 남아 있지 않습니다.")
-        event.update(time_s=float(start), length_samples=n, clipped=last > max_tick, end_s=min(last, max_tick)/hz)
+        event.update(clipped=last > max_tick, end_s=min(last, max_tick)/hz)
         last = min(last, max_tick)
     else:
-        last = max_tick if event["clipped"] or event["until_end"] else _first_tick(event["end_s"], hz) - 1
-        if kind == "bias_drift":
-            event["after"] = row["after"]
-            event["ramp_end_s"] = event["end_s"]
-            if row["after"] == "hold" and event["end_s"] <= duration and not (event["clipped"] or event["until_end"]):
-                event.update(hold_start_s=event["end_s"], hold_end_s=duration, end_s=duration)
-                last = max_tick
+        last = max_tick if include_end else _first_tick(event["end_s"], hz) - 1
     applied = event["applied_intervals"] = _intervals(first, last, hz, starts, mask_width)
     actual = sum(round((r["end_s"] - r["start_s"]) * hz) + 1 for r in applied)
     event["masked_samples"] = max(0, last - first + 1) - actual
     return event
 
 
-def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, native):
-    """검증과 실현을 함께 수행한다. 저장 창 시작은 실제 분할에서 GUARD를 제외한 값이다."""
+def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, native,
+            sample_times=None, history_times=None, realization=None):
+    """저장 창과 표본 시각에 맞춰 실현한다. 여러 실현에서 같은 SampleTimeline을 재사용할 수 있다."""
     cfg = canonical(settings, duration_s, channels, native)
     clear = cfg["init_window"] == "clear"
-    starts = sorted(saved_starts) if clear else []
-    allowed = _allowed_ranges(duration_s, starts, window_s) if clear else None
+    saved_starts = sorted(saved_starts)
+    starts = saved_starts if clear else []
+    mask_width = min(RAW60_SECONDS, window_s) if sample_times is None else RAW60_SECONDS
+    allowed = _allowed_ranges(duration_s, starts, mask_width) if clear else None
     events = []
-    mask_width = min(RAW60_SECONDS, window_s)
+    timeline = None
+    if isinstance(sample_times, SampleTimeline):
+        geometry = (tuple(saved_starts), window_s, duration_s, cfg["init_window"])
+        if history_times is not None or sample_times.geometry != geometry:
+            raise ValueError("준비한 표본 시각의 이력·창 배치·초기화 정책을 확인하세요.")
+        timeline = sample_times
+    elif sample_times is not None:
+        timeline = SampleTimeline(sample_times, history_times, saved_starts=saved_starts, window_s=window_s,
+                                  duration_s=duration_s, init_window=cfg["init_window"])
+    entropy_suffix = () if realization is None else (realization,)
     for i, row in enumerate(cfg.get("manual", [])):
         start = row["time_s" if row["kind"] == "spike" else "start_s"]
-        events.append(_event(row, "manual", i, 0, start, duration_s, channels, None, starts, mask_width))
+        events.append(_event(row, "manual", i, 0, start, duration_s, channels, None, starts, mask_width, timeline))
     for i, row in enumerate(cfg.get("random", [])):
-        rng = make_rng(seed, DISTURBANCE_EVENT_ID, i)
+        rng = make_rng(seed, DISTURBANCE_EVENT_ID, i, *entropy_suffix)
         try:
             count = int(rng.poisson(row["rate_per_hour"] * (duration_s / 3600)))
         except ValueError:
@@ -190,7 +209,7 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
         if count + len(events) > MAX_EVENTS:
             raise ValueError("교란 수가 너무 많습니다.")
         for j, start in enumerate(_random_starts(rng, count, duration_s, allowed)):
-            events.append(_event(row, "random", i, j, float(start), duration_s, channels, rng, starts, mask_width))
+            events.append(_event(row, "random", i, j, float(start), duration_s, channels, rng, starts, mask_width, timeline))
     events.sort(key=lambda e: tuple(e[k] for k in ("start_s", "sensor", "kind", "source", "source_index", "event_index")))
     warnings = []
     for i, event in enumerate(events, 1):
@@ -212,6 +231,20 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
                   rng_rule=RNG_RULE, order=order, overlap_rule="Overlaps allowed. Add in ID order, then stuck, then saturation in ID order.",
                   ids_encoding=IDS_ENCODING, units={"gyro": "rad/s", "mag": "uT", "time": "s"},
                   disturbances=events, windows={}, warnings=warnings)
+    if timeline is not None:
+        record.update(
+            initialization_rule=f"Every window start: start_s < t <= start_s + {RAW60_SECONDS}s, including history.",
+            time_rule="Mission seconds from split_lock.epoch_utc. Window start plus sensor sample time, including gyro history.",
+            spike_rule="Count consecutive (start_s, end_s] samples across stored windows. Apply history by recorded intervals.",
+            counts_rule=("samples and saved_samples count stored rows including gyro history after masking. "
+                         "affected counts those with a nonzero total output change."),
+            noise_sigma_rule=("Gyro white sigma per sample: ASD[rad/s/sqrt(Hz)] * sqrt(1/(2*dt_i)); "
+                              "magnetometer white sigma: profile noise_rms_uT."),
+        )
+    if realization is not None:
+        record["realization"] = realization
+        record["rng_rule"] = RNG_RULE.replace("generator_index]", "generator_index,realization]").replace(
+            "window_id]", "window_id,realization]")
     if "field_injection" in cfg:
         record["field_injection"] = cfg["field_injection"]
         if cfg["field_injection"] == "before_response":

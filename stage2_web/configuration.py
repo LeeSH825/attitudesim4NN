@@ -38,7 +38,8 @@ from srcs.scenario import scenario_config
 from srcs.scenario.tle import _element_epoch, _tle_pairs
 from srcs.scenario.tle_catalog import load_tle_histories
 from srcs.sensors.profiles import (
-    GRACEFO_SENSOR_MODEL_PATH, SENSOR_MODEL_SCHEMA, load_sensor_config, profile_enabled, resolve_sensor_profile, validate_profiles,
+    GRACEFO_SATELLITES, GRACEFO_SENSOR_MODEL_PATH, SENSOR_MODEL_SCHEMA, load_sensor_config, profile_enabled,
+    resolve_sensor_profile, validate_profiles,
 )
 
 
@@ -84,9 +85,16 @@ def _parsed(loader, path):
 
 def _sensor_model():
     try:
-        return _parsed(load_sensor_config, stage3.SENSOR_MODEL_PATH)
+        bee = _parsed(load_sensor_config, stage3.SENSOR_MODEL_PATH)
+        gracefo = _parsed(load_sensor_config, GRACEFO_SENSOR_MODEL_PATH)
     except (OSError, ValueError) as exc:
-        raise ValueError(f"센서 설정 파일을 확인하세요. {stage3.SENSOR_MODEL_PATH} ({exc})") from exc
+        raise ValueError(f"센서 설정 파일을 확인하세요. ({exc})") from exc
+    for key in ("schema", "reference_C", "temperature"):
+        if bee.get(key) != gracefo.get(key):
+            raise ValueError(f"센서 설정 파일의 {key} 값이 서로 다릅니다.")
+    if bee["profiles"].keys() & gracefo["profiles"].keys():
+        raise ValueError("센서 설정 파일에 같은 프로파일 이름이 있습니다.")
+    return validate_profiles({**bee, "profiles": {**bee["profiles"], **gracefo["profiles"]}})
 
 
 def _available_profiles(sensor_model):
@@ -278,6 +286,10 @@ def _edited_sensor_model(submitted, original):
     profile_fields.update(types if native else (entry["legacy_field"] for entry in types.values()))
     for name, template in original["profiles"].items():
         _check_model_section(profiles[name], template, profile_fields, f"sensor_model.profiles.{name}")
+        if name in GRACEFO_SATELLITES:
+            for key in ("matrix_A", "torquer_C_uT_per_mA"):
+                if profiles[name]["mag"].get(key) != template["mag"].get(key):
+                    raise ValueError(f"{name}의 {key}는 센서 설정 파일에서 정한 값이어야 합니다.")
 
     # 제출된 모델은 완전한 스냅샷이다. 이전 스냅샷의 생략된 온도 선택은 당시 동작(적용)으로 복원한다.
     return validate_profiles(deepcopy(_selected_sensor_model(submitted, original["profiles"])))
@@ -291,6 +303,16 @@ def sensor_choices(selection):
     for kind, entry in selection.items():
         for choice in entry if isinstance(entry, list) else (entry,):
             yield kind, choice
+
+
+def _selects_gracefo(settings):
+    names = settings.get("profiles", [])
+    if isinstance(names, list) and any(isinstance(name, str) and name in GRACEFO_SATELLITES for name in names):
+        return True
+    sensors = settings.get("sensors", {})
+    return isinstance(sensors, dict) and any(
+        isinstance(choice, dict) and isinstance(choice.get("profile"), str) and choice["profile"] in GRACEFO_SATELLITES
+        for _, choice in sensor_choices(sensors))
 
 
 def _sensor_choice(value, sensor, path):
@@ -333,11 +355,11 @@ def _sensor_selection(value, types):
     return selection
 
 
-def _stage3_output(requested, cfg):
+def _stage3_output(requested, cfg, requested_truth):
     """센서 설정을 실행 기록에 고정하고, 출력을 요청한 경우 생성 조건도 확인한다."""
     defaults = _stage3_defaults([])
     output = {**defaults, **_fields(requested, {*defaults, "sensor_model", "sensors", "include_in_zip",
-                                              "window_policy", "disturbances"}, "센서 데이터셋 출력")}
+                                              "window_policy", "disturbances", "torquer_term"}, "센서 데이터셋 출력")}
     if output.get("window_policy", "beacon") not in ("beacon", "scenario_group"):
         raise ValueError("센서 창 배정 방식은 beacon 또는 scenario_group이어야 합니다.")
     enabled = output["enabled"]
@@ -352,10 +374,11 @@ def _stage3_output(requested, cfg):
     if include_in_zip and not enabled:
         raise ValueError("결과 ZIP에 센서 데이터셋을 포함하려면 로컬에서 센서 데이터를 생성해야 합니다.")
     output["include_in_zip"] = include_in_zip
-    if not enabled and "include_in_zip" not in requested and "sensor_model" not in requested:
+    if (not enabled and "include_in_zip" not in requested and "sensor_model" not in requested
+            and "torquer_term" not in requested and not _selects_gracefo(requested)):
         # 이전 웹 폼은 생성을 꺼도 당시 기본 프로파일 목록을 보냈다. 이 요청은 계수 파일 없이 실행한다.
         return {"enabled": False}
-    if not enabled and requested.keys().isdisjoint({"sensors", "profiles", "sensor_model"}):
+    if not enabled and requested.keys().isdisjoint({"sensors", "profiles", "sensor_model", "torquer_term"}):
         return {"enabled": False, "include_in_zip": False}
 
     if type(output["window_s"]) is not int or output["window_s"] < 1:
@@ -372,7 +395,8 @@ def _stage3_output(requested, cfg):
         if truth["gyro_rate_hz"] != stage3.GYRO_HZ or truth["mag_rate_hz"] != stage3.MAG_HZ:
             raise ValueError(f"센서 데이터셋 출력에는 자이로 {stage3.GYRO_HZ} Hz, 자력계 {stage3.MAG_HZ} Hz가 필요합니다.")
 
-    if not enabled and requested.get("sensors") == {} and output["profiles"] == [] and "sensor_model" not in requested:
+    if (not enabled and requested.get("sensors") == {} and output["profiles"] == []
+            and "sensor_model" not in requested and "torquer_term" not in requested):
         # 센서를 모두 제거하고 계수 스냅샷도 생략한 참값 전용 요청.
         return output
     model = _sensor_model()
@@ -385,7 +409,7 @@ def _stage3_output(requested, cfg):
         selected_names = list(dict.fromkeys(choice["profile"] for _, choice in sensor_choices(selection)))
     else:
         # 종전 여러 장치 일괄 생성 요청은 장치별로 모든 센서를 생성한다.
-        selected_names = available
+        selected_names = [name for name in available if name not in GRACEFO_SATELLITES]
     names = requested.get("profiles", selected_names)
     if (not isinstance(names, list) or (enabled and not names)
             or any(not isinstance(name, str) or name not in available for name in names)):
@@ -394,9 +418,18 @@ def _stage3_output(requested, cfg):
         raise ValueError("센서 프로파일은 중복 없이 선택하세요.")
     if selection is not None and set(names) != set(selected_names):
         raise ValueError("stage3.profiles가 센서별로 선택한 프로파일 목록과 일치해야 합니다.")
+    if not GRACEFO_SATELLITES.keys().isdisjoint(names) and not {"gyro_rate_hz", "mag_rate_hz"} <= requested_truth.keys():
+        raise ValueError("GRACE-FO 프로파일에는 truth.gyro_rate_hz와 truth.mag_rate_hz를 모두 직접 입력하세요.")
     selected = _selected_sensor_model(model, names)
     if "sensor_model" in requested:
         selected = _edited_sensor_model(requested["sensor_model"], selected)
+    mag_names = names if selection is None else [c["profile"] for k, c in sensor_choices(selection) if k == "mag"]
+    uses_torquer = any(np.any(selected["profiles"][name].get("mag", {}).get("torquer_C_uT_per_mA", 0))
+                       for name in mag_names)
+    if uses_torquer and requested.get("torquer_term") != "none":
+        raise ValueError("토커 전류가 없으므로 stage3.torquer_term에 토커 항 없음(none)을 지정하세요.")
+    if not uses_torquer and "torquer_term" in requested:
+        raise ValueError("토커 계수가 있는 자력계를 고른 경우에만 stage3.torquer_term을 지정할 수 있습니다.")
     if selected.get("schema") == SENSOR_MODEL_SCHEMA:
         if selection is not None:
             selected = deepcopy(selected)
@@ -745,6 +778,6 @@ def _build_config(payload, catalog_path, ground_station_catalog_path, memory_cap
         # 창 목록을 펼치기 전에 같은 임무의 필수 배열이 메모리에 들어가는지 확인한다.
         _check_sample_sizes(cfg, memory_capacity)
     if "stage3" in payload:
-        cfg["stage3"] = _stage3_output(payload["stage3"], cfg)
+        cfg["stage3"] = _stage3_output(payload["stage3"], cfg, payload.get("truth", {}))
     _check_sample_sizes(cfg, memory_capacity)
     return cfg

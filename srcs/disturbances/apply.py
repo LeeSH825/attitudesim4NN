@@ -128,7 +128,9 @@ class WindowState:
             kind = event["kind"]
             rng = None
             if kind == "noise_burst":
-                rng = make_rng(self.record["seed"], DISTURBANCE_NOISE_ID, event["id"], rng_id, sensor_id, window_id)
+                realization = (self.record["realization"],) if "realization" in self.record else ()
+                rng = make_rng(self.record["seed"], DISTURBANCE_NOISE_ID, event["id"], rng_id,
+                               sensor_id, window_id, *realization)
             for a, b, start in ranges:
                 occupancy[a] += 1
                 occupancy[b] -= 1
@@ -137,7 +139,10 @@ class WindowState:
                 elif kind == "saturation":
                     saturations.append((a, b, event))
                 else:
-                    self._additive(event, rows[a:b], times[a:b], rng, sigma)
+                    active_sigma = sigma
+                    if kind == "noise_burst" and np.ndim(sigma) == 2:
+                        active_sigma = sigma[a:b]
+                    self._additive(event, rows[a:b], times[a:b], rng, active_sigma)
         self._stuck(key, rows, stuck)
         self.previous[key] = rows[-1].copy()
         for a, b, event in saturations:
@@ -159,7 +164,7 @@ class WindowState:
         return [event["id"] for event, _ in active], component, ids
 
     def apply(self, name, rng_id, window_id, arrays, sigmas, *, baseline_mag=None, saved=True):
-        """원시 측정 배열만 갱신하고 활성 교란의 ID와 창별 압축 파일에 넣을 배열을 반환한다."""
+        """원시 배열에 교란을 적용한다. 표본별 σ는 (N, 1) 열 배열로 전달한다."""
         window_ids = set()
         components = {}
         for sensor, unit in (("gyro", "rad_s"), ("mag", "uT")):

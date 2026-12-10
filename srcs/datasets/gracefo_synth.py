@@ -12,15 +12,16 @@ import numpy as np
 from .collection_split import fingerprint
 from .gracefo_import import FIELD_KEYS, GYRO_NOMINAL_HZ, ROW_KEYS, SPLIT_KEYS, TRUTH_KEYS, check_window_arrays, preparation_item
 from .metadata import sensor_source_hashes, sha256_file, write_json, write_receipt
+from .windows import profile_filename
 from .writer import _publish
 
 if "." in __package__:
     from ..filters.mekf import sensor_variances
-    from ..sensors.gracefo_replay import replay_window, temperature_terms_status
+    from ..sensors.gracefo_replay import gyro_white_sigma, replay_window, temperature_terms_status
     from ..sensors.profiles import GRACEFO_SATELLITES, GRACEFO_SENSOR_MODEL_PATH, load_sensor_config
 else:
     from filters.mekf import sensor_variances
-    from sensors.gracefo_replay import replay_window, temperature_terms_status
+    from sensors.gracefo_replay import gyro_white_sigma, replay_window, temperature_terms_status
     from sensors.profiles import GRACEFO_SATELLITES, GRACEFO_SENSOR_MODEL_PATH, load_sensor_config
 
 
@@ -88,7 +89,45 @@ def _replay_arrays(row, archive, keys):
     return values
 
 
-def _write_window(source, output, row, measured_profile, name, profile, seed, realization, no_temperature_terms):
+def replay_sample_times(source, rows, measured_profile, parent, init_window, *, check_cancelled=None):
+    """창에 속한 표본과 초기 자이로 이력을 분리하여 임무 시각으로 모은다."""
+    from srcs.disturbances import SampleTimeline
+
+    samples = {"gyro": [], "mag": []}
+    histories = []
+    for row in sorted(rows, key=lambda item: item["start_s"]):
+        if check_cancelled is not None:
+            check_cancelled()
+        entry = row["profiles"][measured_profile]
+        with preparation_item(row, "센서 표본 시각"):
+            payload = _checked_bytes(source, entry["path"], entry["sha256"])
+            with np.load(BytesIO(payload), allow_pickle=False) as archive:
+                times = _replay_arrays(row, archive, ("gyro_t_s", "mag_t_s"))
+            for kind in samples:
+                local = times[kind + "_t_s"]
+                if local.ndim != 1 or not np.isfinite(local).all() or np.any(np.diff(local) <= 0):
+                    raise ValueError("창 안의 센서 시각은 증가하는 유한한 수여야 합니다.")
+                mission = row["start_s"] + local
+                samples[kind].append(mission[(local > 0) & (mission <= row["end_s"])])
+                if kind == "gyro":
+                    histories.append(mission[local <= 0])
+    return SampleTimeline({k: np.concatenate(v) for k, v in samples.items()}, {"gyro": np.concatenate(histories)},
+                          saved_starts=[r["start_s"] for r in rows], window_s=parent["window_s"],
+                          duration_s=parent["duration_s"], init_window=init_window)
+
+
+def replay_disturbance_record(settings, seed, realization, name, parent, rows, timeline):
+    from srcs.disturbances import realize
+
+    record = realize(settings, seed, parent["duration_s"], {name: ["gyro", "mag"]},
+                     saved_starts=[row["start_s"] for row in rows], window_s=parent["window_s"],
+                     native=True, sample_times=timeline, realization=realization)
+    record["window_starts_s"] = {str(row["id"]): row["start_s"] for row in rows}
+    return record
+
+
+def _write_window(source, output, row, measured_profile, name, profile, seed, realization, no_temperature_terms,
+                  state=None):
     reference = _checked_bytes(source, row["field"], row["field_sha256"])
     truth = _checked_bytes(source, row["truth"], row["truth_sha256"])
     entry = row["profiles"][measured_profile]
@@ -104,8 +143,19 @@ def _write_window(source, output, row, measured_profile, name, profile, seed, re
         fields = _replay_arrays(row, field, FIELD_KEYS)
         if not np.array_equal(field["time_s"], times["mag_t_s"]):
             raise ValueError("자력계 시각과 기준장 시각이 다릅니다.")
+        delta = None
+        if state is not None:
+            mission = {k: row["start_s"] + times[k] for k in ("gyro_t_s", "mag_t_s")}
+            if state.record.get("field_injection") == "before_response":
+                delta = state.field_vector(name, mission["mag_t_s"])
         raw = replay_window(profile, times, references, fields, seed=seed, window_id=row["id"],
-                            realization=realization, no_temperature_terms=no_temperature_terms)
+                            realization=realization, no_temperature_terms=no_temperature_terms, field_delta_uT=delta)
+        if state is not None:
+            dt = times["gyro_t_s"] - times["gyro_start_s"]
+            sigmas = {"gyro_rad_s": gyro_white_sigma(profile, dt)[:, None], "mag_uT": profile["mag"]["noise_rms_uT"]}
+            baseline = raw.pop("mag_baseline_uT", None)
+            ids, components = state.apply(name, profile["rng_id"], row["id"], {**raw, **mission}, sigmas,
+                                          baseline_mag=baseline)
         check_window_arrays({**times, **raw, **references, **fields}, row["end_s"] - row["start_s"], row["id"])
     folder = output / "windows" / f"{row['id']:04d}"
     folder.mkdir()
@@ -114,10 +164,19 @@ def _write_window(source, output, row, measured_profile, name, profile, seed, re
     np.savez_compressed(folder / f"{name}.npz", **times, **raw)
     metadata = {key: row[key] for key in ROW_KEYS}
     metadata.update(gyro_samples=len(times["gyro_t_s"]), extraction_record_sha256=row["extraction_record_sha256"])
+    if state is not None:
+        files = {}
+        if ids:
+            path = folder / ("disturbance_" + profile_filename(name))
+            np.savez_compressed(path, **components)
+            files[name] = {"path": path.relative_to(output).as_posix(), "sha256": sha256_file(path)}
+        metadata["disturbance"] = {"ids": ids, "files": files}
+        state.record["windows"][str(row["id"])] = ids
     return write_receipt(output, metadata, [name])
 
 
-def synthesize_gracefo(source, destination, *, profile, seed, realization, no_temperature_terms, progress=None):
+def synthesize_gracefo(source, destination, *, profile, seed, realization, no_temperature_terms, progress=None,
+                       disturbances=None, check_cancelled=None):
     """선택한 실현의 전체 창을 임시 폴더에 만든 뒤 완성된 v2 묶음을 발행한다."""
     if any(type(n) is not int or n < 0 for n in (seed, realization)):
         raise ValueError("시드와 실현 번호에는 0 이상의 정수를 입력하세요.")
@@ -140,6 +199,16 @@ def synthesize_gracefo(source, destination, *, profile, seed, realization, no_te
     protocol = json.loads(_checked_bytes(source, "protocol.json", parent["protocol_sha256"]))
     channels = {"gyro": [profile], "mag": [profile]}
     protocol["sensor_profiles"] = channels
+    state = None
+    if disturbances is not None and disturbances != "none":
+        from srcs.disturbances import WindowState
+        from srcs.disturbances.settings import canonical
+
+        choice = canonical(disturbances, parent["duration_s"], {profile: ["gyro", "mag"]}, native=True)
+        timeline = replay_sample_times(source, rows, measured_profile, parent, choice["init_window"],
+                                       check_cancelled=check_cancelled)
+        state = WindowState(replay_disturbance_record(choice, seed, realization, profile, parent, rows, timeline))
+        del timeline
     dest.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".gracefo-", dir=dest.parent) as temporary:
         root = Path(temporary) / "dataset"
@@ -148,7 +217,7 @@ def synthesize_gracefo(source, destination, *, profile, seed, realization, no_te
         for row in rows:
             with preparation_item(row, "합성 센서 배열"):
                 records.append(_write_window(source, root, row, measured_profile, profile, sensor, seed, realization,
-                                             no_temperature_terms))
+                                             no_temperature_terms, state))
             if progress is not None:
                 progress(len(records), len(rows))
         (root / "split_lock.json").write_bytes(locked)
@@ -169,6 +238,12 @@ def synthesize_gracefo(source, destination, *, profile, seed, realization, no_te
                         generator_files_sha256=generator_files,
                         protocol_sha256=sha256_file(root / "protocol.json"),
                         source_prepare=Path(__file__).name, prepare_sha256=sha256_file(__file__))
+        if disturbances is not None:
+            manifest["disturbance_selection"] = state.record["settings"] if state else "none"
+        if state is not None:
+            from srcs.disturbances.dataset import write_history
+
+            manifest["disturbances"] = write_history(root, state.record)
         write_json(root / "manifest.json", manifest)
         _publish(root, dest)
     return manifest

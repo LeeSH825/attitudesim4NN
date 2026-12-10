@@ -1,5 +1,7 @@
 "use strict";
 
+const noTorquerTermText = "토커 항 없음 (이 시뮬레이션에는 토커 전류가 없음)";
+
 // 설정 파일의 원래 단위로 표시한다. 교차축 계수만 입력 순서가 XY, XZ, YZ다.
 const sensorModelLabels = {
   rng_id: "프로파일 공통 난수 ID",
@@ -35,6 +37,7 @@ const modelScalarKeys = new Set([
 ]);
 
 function sensorModelField(key, value) {
+  if (key === "matrix_A" || key === "torquer_C_uT_per_mA") return sensorMatrix(key, value);
   const nonlinear = /^nonlinear_a([23])_uT_at_(.+)uT$/.exec(key);
   const knownTitle = nonlinear ? `${nonlinear[2]} µT에서 ${nonlinear[1]}차 비선형 오차 (µT)` : sensorModelLabels[key];
   // 새 센서가 등록한 숫자 계수도 표시한다. 단위·축 이름이 정해지면 위 표에서 지정한다.
@@ -73,8 +76,23 @@ function sensorRate(kind) {
 
 function sensorRateField(kind) {
   if (!Object.hasOwn(state.sensorRates, kind)) return "";
-  return field(esc(kind), "샘플링 주파수 (Hz)", state.sensorRates[kind], "number",
+  return field(esc(kind), "샘플링 주파수 (Hz)", state.pendingSensorRates.has(kind) ? "" : state.sensorRates[kind], "number",
     'data-sensor-rate step="1" min="1" required');
+}
+
+function isGracefoProfile(name) {
+  return Object.hasOwn(state.options.choices.gracefo_sensor_profiles ?? {}, name);
+}
+
+function hasTorquerCoefficients(profile) {
+  return profile?.mag?.torquer_C_uT_per_mA?.some(row => row.some(value => value !== 0));
+}
+
+function syncSensorRateHints(channel) {
+  const names = [...channel.querySelectorAll("[data-channel-profile]")].map(select => select.value);
+  channel.querySelector("[data-gracefo-rate]").hidden = !names.some(isGracefoProfile);
+  const notice = channel.querySelector("[data-torquer-term]");
+  if (notice) notice.hidden = !names.some(name => hasTorquerCoefficients(state.sensorProfiles[name]));
 }
 
 function readSensorRates() {
@@ -113,6 +131,8 @@ function sensorChannelEditor(type, rows) {
   return `<fieldset class="sensor-channel" data-sensor-channel="${kind}"><legend>${esc(type.label)}</legend>
     ${rows.map((row, index) => sensorProfileRow(type, row, index, rows.length)).join("")}
     ${sensorRateField(type.id)}
+    <p class="hint" data-gracefo-rate hidden>센서 데이터셋 생성은 자이로 10 Hz·자력계 1 Hz만 지원합니다. GRACE-FO 실측 자이로는 공칭 8 Hz이며 표본 간격이 불규칙해 이 시뮬레이션으로 같은 시각에 표본을 만들 수 없습니다.</p>
+    ${type.id === "mag" ? `<p class="hint" data-torquer-term hidden>${noTorquerTermText}</p>` : ""}
     <div class="sensor-channel-actions"><button type="button" class="mini-button" data-add-profile="${kind}"${full ? " disabled" : ""}
       aria-label="${esc(type.label)} 프로파일 추가">프로파일 추가</button>
       <button type="button" class="mini-button" data-remove-sensor="${kind}" aria-label="${esc(type.label)} 제거">제거</button>
@@ -121,11 +141,16 @@ function sensorChannelEditor(type, rows) {
 
 function renderSensorChannels(kinds) {
   const types = state.options.choices.stage3_sensor_types;
+  for (const kind of kinds) {
+    if (!state.sensorChannelProfiles[kind].some(isGracefoProfile)) state.pendingSensorRates.delete(kind);
+    else if (!get(kind)) state.pendingSensorRates.add(kind);
+  }
   get("stage3-profiles").innerHTML = types.filter(type => kinds.includes(type.id)).map(type =>
     sensorChannelEditor(type, state.sensorChannelProfiles[type.id].map(profile => ({
       profile, use_temperature: type.supports_temperature && state.sensorProfiles[profile][type.id].use_temperature,
     })))
   ).join("");
+  get("stage3-profiles").querySelectorAll("[data-sensor-channel]").forEach(syncSensorRateHints);
   get("stage3-no-sensors").hidden = kinds.length > 0;
 }
 
@@ -143,6 +168,7 @@ function addSensorProfile(button) {
   const next = type.profiles.find(profile => !used.includes(profile));
   if (!next) return;
   used.push(next);
+  if (isGracefoProfile(next)) state.pendingSensorRates.add(kind);
   renderSensorChannels(Object.keys(selectedSensorChannels()));
   [...get("stage3-profiles").querySelectorAll(`[data-sensor-channel="${CSS.escape(kind)}"] [data-channel-profile]`)].at(-1)?.focus();
 }
@@ -202,16 +228,19 @@ function channelProfileNames(channels) {
   return [...new Set(sensorChannelChoices(channels).map(([, choice]) => choice?.profile))];
 }
 
+function sensorMatrix(key, values) {
+  const torquer = key === "torquer_C_uT_per_mA";
+  const title = torquer ? "기록된 토커 전류 계수 (µT/mA)" : "자력계 전체 응답 행렬 (무차원)";
+  const columns = torquer ? ["1A", "2A", "3A", "1B", "2B", "3B"] : ["x", "y", "z"];
+  return `<table class="wide"><caption>${title}</caption><thead><tr><th>출력축</th>${columns.map(c =>
+    `<th scope="col">${c}</th>`).join("")}</tr></thead><tbody>` + values.map((row, i) =>
+    `<tr><th scope="row">${"xyz"[i]}</th>${row.map(v => `<td>${esc(String(v))}</td>`).join("")}</tr>`).join("") + "</tbody></table>";
+}
+
 function gracefoProfileTables(profiles) {
-  function matrix(title, columns, values) {
-    return `<table><caption>${title}</caption><thead><tr><th>출력축</th>${columns.map(c =>
-      `<th scope="col">${c}</th>`).join("")}</tr></thead><tbody>` + values.map((row, i) =>
-      `<tr><th scope="row">${"xyz"[i]}</th>${row.map(v => `<td>${esc(String(v))}</td>`).join("")}</tr>`).join("") + "</tbody></table>";
-  }
   return Object.entries(profiles || {}).map(([name, {mag}]) =>
     `<details class="run-settings gracefo-profile"><summary>${esc(name)}</summary>` +
-    matrix("자력계 전체 응답 행렬 (무차원)", ["x", "y", "z"], mag.matrix_A) +
-    matrix("기록된 토커 전류 계수 (µT/mA)", ["1A", "2A", "3A", "1B", "2B", "3B"], mag.torquer_C_uT_per_mA) +
+    sensorMatrix("matrix_A", mag.matrix_A) + sensorMatrix("torquer_C_uT_per_mA", mag.torquer_C_uT_per_mA) +
     "</details>").join("");
 }
 
@@ -238,6 +267,8 @@ function resetSensorModel() {
     const entry = defaults[type.id] ?? type.default_selection;
     const choices = Array.isArray(entry) ? entry : [entry];
     state.sensorChannelProfiles[type.id] = choices.map(choice => choice.profile);
+    if (Object.hasOwn(defaults, type.id) && choices.some(choice => isGracefoProfile(choice.profile)))
+      state.pendingSensorRates.add(type.id);
     if (type.supports_temperature)
       for (const choice of choices)
         state.sensorProfiles[choice.profile][type.id].use_temperature = choice.use_temperature;

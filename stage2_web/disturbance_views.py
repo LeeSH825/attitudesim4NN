@@ -74,6 +74,9 @@ def _preview_counts(record, starts, width):
 
 
 def preview(store, body, catalog_path, ground_station_catalog_path):
+    if set(body) == {"replay"} and isinstance(body["replay"], dict):
+        from .gracefo_jobs import replay_plan
+        return replay_plan(store, body["replay"], preview=True)
     if set(body) == {"config"} and isinstance(body["config"], dict):
         from .submissions import generation_configuration
         _, cfg = generation_configuration(store, body["config"], catalog_path, ground_station_catalog_path)
@@ -136,7 +139,7 @@ def overlays_for_row(records, row, profiles):
         if profile not in event["profiles"]:
             continue
         # Sensor windows own samples in (start, stop], including the last sample.
-        first = start + 1 / (stage3.GYRO_HZ if sensor == "gyro" else stage3.MAG_HZ)
+        first = start if "t0_gps" in row else start + 1 / (stage3.GYRO_HZ if sensor == "gyro" else stage3.MAG_HZ)
         magnitude = next((event[k] for k in ("vector", "magnitude", "rate", "factor", "limit") if k in event), None)
         unit = UNITS.get(event.get("unit"), "")
         size = f"{_values(magnitude)} {unit}".strip() if magnitude is not None else "직전 출력 유지"
@@ -207,7 +210,7 @@ def _plot_indices(raw, component):
 
 
 def sensor_window(root, query):
-    from .filter_data import saved_file
+    from .filter_data import require_analysis_window, saved_file
 
     params = parse_qs(query, keep_blank_values=True, max_num_fields=2)
     if set(params) != {"window", "profile"} or any(len(v) != 1 for v in params.values()):
@@ -220,6 +223,7 @@ def sensor_window(root, query):
     entry = next((row for row in manifest["records"] if row["id"] == window_id), None)
     if entry is None or profile not in entry["profiles"]:
         raise ValueError("이 실행에 저장된 창과 프로파일을 고르세요.")
+    require_analysis_window(manifest, entry)
     folder = root / "windows" / f"{window_id:04d}"
     filename = profile_filename(profile)
     channels = {}
@@ -232,6 +236,8 @@ def sensor_window(root, query):
             if sensor + "_t_s" not in file:
                 continue
             t = file[sensor + "_t_s"]
+            if manifest.get("schema") == "bee-profile-data-v2":
+                t = entry["start_s"] + t
             raw = file[f"{sensor}_raw_{unit}"]
             component = delta.get(f"{sensor}_disturbance_{unit}")
             if component is None:

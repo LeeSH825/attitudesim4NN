@@ -20,6 +20,7 @@ window.DatasetCollections = (() => {
   let previewing = false;
   let saving = false;
   let replayRequest = null;
+  let replayEditor;
   let submittingReplay = false;
 
   function mount() {
@@ -38,13 +39,14 @@ window.DatasetCollections = (() => {
         <div class="section-bar"><h2>같은 구간 합성</h2></div>
         <label class="field"><span>원본 실측 묶음</span><select id="dc-replay-source"></select></label>
         <button type="button" id="dc-replay-open" class="button secondary" disabled>같은 구간 합성 만들기</button>
-        <form id="dc-replay-form" hidden>
+        <form id="dc-replay-form" hidden novalidate>
           <label class="field"><span>센서 프로파일</span><select id="dc-replay-profile" required></select></label>
           <label class="field"><span>난수 시드</span><input id="dc-replay-seed" type="number" min="0" step="1" required></label>
           <label class="field"><span>실현 수</span><input id="dc-replay-count" type="number" min="1" step="1" required></label>
           <p class="hint">명세 제안: 창마다 1개</p>
           <label id="dc-replay-off-field" hidden><input type="checkbox" id="dc-replay-off"> 온도·태양전지·히터 항 끔(기준 온도로 고정)</label>
           <p class="hint" id="dc-replay-no-terms" hidden>해당 항 없음</p>
+          <div id="dc-replay-disturbances"></div>
           <button type="submit" id="dc-replay-submit" class="run" disabled>합성 생성 등록</button>
         </form>
         <p id="dc-replay-status" role="status"></p>
@@ -91,11 +93,15 @@ window.DatasetCollections = (() => {
     el("replay-source").addEventListener("change", resetReplay);
     el("replay-open").addEventListener("click", () => {
       el("replay-form").hidden = false;
+      syncReplay();
       el("replay-profile").focus();
     });
     el("replay-form").addEventListener("input", (event) => {
-      replayRequest = null;
-      if (event.target === el("replay-profile")) el("replay-off").checked = false;
+      if (event.target === el("replay-profile")) {
+        el("replay-off").checked = false;
+        replayEditor.refreshProfiles();
+      }
+      replayEditor.invalidate();
       syncReplay();
     });
     el("replay-form").addEventListener("submit", submitReplay);
@@ -195,6 +201,12 @@ window.DatasetCollections = (() => {
         ${source.window_s != null ? `<small>창당 ${esc(durationText(source.window_s))}</small>` : ""}</span></label>`;
   }
 
+  function replayContext() {
+    return {source:sources.find(s => s.id === el("replay-source").value), profile:el("replay-profile").value,
+      seed:el("replay-seed").valueAsNumber, realizations:el("replay-count").valueAsNumber,
+      no_temperature_terms:!el("replay-off-field").hidden && el("replay-off").checked};
+  }
+
   function resetReplay() {
     const source = sources.find(s => s.id === el("replay-source").value);
     el("replay-form").reset();
@@ -203,6 +215,7 @@ window.DatasetCollections = (() => {
     el("replay-profile").innerHTML = '<option value="">프로파일 선택</option>' + (source?.replay_profiles || [])
       .map(p => `<option value="${esc(p.name)}">${esc(p.label)}</option>`).join("");
     replayRequest = null;
+    replayEditor = Disturbances.mountReplay(el("replay-disturbances"),replayContext);
     syncReplay();
   }
 
@@ -213,7 +226,8 @@ window.DatasetCollections = (() => {
     el("replay-off-field").hidden = !off;
     el("replay-no-terms").hidden = !profile || off;
     let reason = "";
-    if (!profile) reason = "센서 프로파일을 선택하세요.";
+    if (!replayEditor.choice()) reason = "센서 교란 넣기에서 넣지 않음 또는 넣음을 고르세요";
+    else if (!profile) reason = "센서 프로파일을 선택하세요.";
     else if (!el("replay-seed").validity.valid || !Number.isSafeInteger(el("replay-seed").valueAsNumber)
         || !el("replay-count").validity.valid || !Number.isSafeInteger(el("replay-count").valueAsNumber))
       reason = "시드는 0 이상의 정수, 실현 수는 1 이상의 정수로 입력하세요.";
@@ -225,20 +239,25 @@ window.DatasetCollections = (() => {
   async function submitReplay(event) {
     event.preventDefault();
     if (el("replay-submit").disabled) return;
-    replayRequest ||= crypto.randomUUID().replaceAll("-", "");
-    const payload = {request_id: replayRequest, source_id: el("replay-source").value, profile: el("replay-profile").value,
-      seed: el("replay-seed").valueAsNumber, realizations: el("replay-count").valueAsNumber,
-      no_temperature_terms: !el("replay-off-field").hidden && el("replay-off").checked};
     submittingReplay = true;
     syncReplay();
+    let message = "";
     try {
-      const record = await post("/api/batches/gracefo-replay", payload);
+      const body = replayEditor.request();
+      const content = JSON.stringify(body.replay);
+      if (!await replayEditor.confirmRequest(body)) return;
+      if (content !== JSON.stringify(replayEditor.request().replay))
+        throw new Error("설정이 바뀌었습니다. 교란 설정을 다시 확인하세요.");
+      if (replayRequest?.content !== content)
+        replayRequest = {content, id:crypto.randomUUID().replaceAll("-", "")};
+      const record = await post("/api/batches/gracefo-replay", {request_id:replayRequest.id,...body.replay});
       window.location.hash = BatchRecords.managementLink(record.id);
     } catch (error) {
-      el("replay-status").textContent = error.message;
+      message = error.message;
     } finally {
       submittingReplay = false;
-      el("replay-submit").disabled = false;
+      syncReplay();
+      if (message) el("replay-status").textContent = message;
     }
   }
 

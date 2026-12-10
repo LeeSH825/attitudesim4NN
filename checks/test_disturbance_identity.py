@@ -20,11 +20,16 @@ from srcs.sensors.profiles import load_sensor_config
 
 PROJECT = Path(__file__).resolve().parents[1]
 PROFILE = "MTI2_COMMON_SPEC"
+# 이 비교에서 빼는 출처 기록: 생성 코드 파일 목록, 자산 의존 목록과 크기, 모든 VALID 창을 쓰게 되며 없앤 상한 칸.
+PROVENANCE_KEYS = {"dependencies", "bytes", "validation_selection_limit"}
+# 다른 파일들의 해시만 담은 파일.
+HASH_ONLY_FILES = {"identity.json"}
+
 HASHES = {
-    "srcs/datasets/writer.py": "5131af5376ee54abd4cdd52a9bdbcc078e9032b36406ef8bf68d5e62dd345a5e",
-    "srcs/datasets/stage2.py": "1cbf2f630050aa4e6784426908dfeefb2e6c602a30fb1f287ce9a689a55744cf",
-    "srcs/datasets/metadata.py": "952069e604431fad4468aab46db2b318688471854ee169d1a4f415bb6dab506e",
-    "srcs/sensors/simulation.py": "f3012ea3439e3bf9b1eb90afbc17b23f3a3cfd226ce45ef9d73a2b784ed315e8",
+    "srcs/datasets/writer.py": "afbf8c77f5d620e6537fec9c11d93655383a3be91afc0603294e99f438e2ce05",
+    "srcs/datasets/stage2.py": "7d0904de70a531b080c7547fd32bd05fc87d3e4ddc48496c661cf16effbde839",
+    "srcs/datasets/metadata.py": "6a5a2a8e8f646ad88718feaa8d872b034ea19dbefb6828964eaa6d23bdd7d247",
+    "srcs/sensors/simulation.py": "6bf808cd6267f2865984a0fb0906155f7bc02d7b9730d3f8c17faf7e052aae56",
 }
 
 
@@ -175,7 +180,30 @@ class WriterIdentity(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-3500:])
         return output
 
-    def compare_commits(self, target, *commits, candidate=PROJECT):
+    def compare_data_trees(self, old, new):
+        # 코드 해시·파일 해시 같은 출처 기록과 없앤 VALID 상한 칸을 빼고 나머지 값과 배열 파일을 대조한다.
+        def files(root):
+            return {p.relative_to(root) for p in root.rglob("*") if p.is_file()}
+
+        def strip(value):
+            if isinstance(value, dict):
+                return {k: strip(v) for k, v in value.items()
+                        if "sha256" not in k and k not in PROVENANCE_KEYS}
+            if isinstance(value, list):
+                return [strip(v) for v in value]
+            return value
+
+        self.assertEqual(files(old), files(new))
+        for key in sorted(files(old)):
+            if key.name in HASH_ONLY_FILES:
+                continue
+            a, b = (old / key).read_bytes(), (new / key).read_bytes()
+            if key.suffix == ".json":
+                self.assertEqual(strip(json.loads(a)), strip(json.loads(b)), str(key))
+            else:
+                self.assertTrue(a == b, str(key))
+
+    def compare_commits(self, target, *commits, candidate=PROJECT, data_only=False):
         current = None
         for commit in commits:
             with self.subTest(commit=commit):
@@ -184,7 +212,8 @@ class WriterIdentity(unittest.TestCase):
                     self.skipTest(f"{commit} 기준 사본이 필요합니다.")
                 if current is None:
                     current = self.run_probe(candidate, target)
-                self.compare_trees(self.run_probe(base, target), current)
+                compare = self.compare_data_trees if data_only else self.compare_trees
+                compare(self.run_probe(base, target), current)
 
     def test_develop_writer(self):
         self.compare_commits("both", "0e1f2d8", candidate=PROJECT / ".tmp/base-166a9d9")
@@ -199,7 +228,7 @@ class WriterIdentity(unittest.TestCase):
         # Generator receipts include the sensor NN sources, which changed between the two releases.
         for target in ("both", "web"):
             with self.subTest(target=target):
-                self.compare_commits(target, "d21b47d")
+                self.compare_commits(target, "d21b47d", data_only=True)
 
     def test_enabled_empty_realization(self):
         for model in (True, False):

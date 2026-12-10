@@ -2,5 +2,6 @@
 
 from .apply import WindowState
 from .events import DISTURBANCE_EVENT_ID, DISTURBANCE_NOISE_ID, normalize, realize
+from .sample_times import SampleTimeline
 
-__all__ = ["DISTURBANCE_EVENT_ID", "DISTURBANCE_NOISE_ID", "WindowState", "normalize", "realize"]
+__all__ = ["DISTURBANCE_EVENT_ID", "DISTURBANCE_NOISE_ID", "SampleTimeline", "WindowState", "normalize", "realize"]

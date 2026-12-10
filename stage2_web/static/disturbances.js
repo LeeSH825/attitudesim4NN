@@ -1,6 +1,6 @@
 "use strict";
 
-window.Disturbances = (function disturbanceControls() {
+window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist") {
   const kinds = {bias_step:"바이어스 계단", bias_drift:"바이어스 드리프트", external_field:"외부 자기장",
     spike:"스파이크", noise_burst:"잡음 증가", stuck:"출력 고착", saturation:"포화"};
   const sensors = {gyro:"자이로", mag:"자력계"};
@@ -10,8 +10,9 @@ window.Disturbances = (function disturbanceControls() {
   const magnitudeKeys = {bias_step:"magnitude", bias_drift:"rate", spike:"magnitude", noise_burst:"factor", saturation:"limit"};
   const magnitudeNames = {magnitude:"크기", rate:"증가율", factor:"잡음 배율", limit:"포화 한계", magnitude_uT:"자기장 크기"};
   const factorMax = 100;
-  const root = () => document.getElementById("dist-editor");
-  const enabled = () => Boolean(root()?.querySelector("[data-enable]").checked);
+  const root = replay ? () => replay.host.firstElementChild : () => document.getElementById("dist-editor");
+  const replayChoice = () => root()?.querySelector("[data-replay-choice]:checked")?.value;
+  const enabled = () => replay ? replayChoice() === "include" : Boolean(root()?.querySelector("[data-enable]").checked);
   const list = (host, selector) => [...host.querySelectorAll(selector)];
   const val = (host, key) => host.querySelector(`[data-key="${key}"]`)?.value || "";
   const displayUnit = unit => ({"deg/s":"°/s", "deg/s/h":"°/s/h", uT:"µT", "uT/h":"µT/h", ratio:"배"})[unit] ?? "";
@@ -36,17 +37,20 @@ window.Disturbances = (function disturbanceControls() {
   }
   function radio(name, title, opts, help) {
     return `<fieldset data-policy="${name}"><legend>${title}</legend>${Object.entries(opts).map(([k,v]) =>
-      `<label><input type="radio" name="dist-${name}" value="${k}"> ${v}</label>`).join("")}<p class="hint">${help}</p></fieldset>`;
+      `<label><input type="radio" name="${radioGroup}-${name}" value="${k}"> ${v}</label>`).join("")}<p class="hint">${help}</p></fieldset>`;
   }
   function policy(name) {
-    return root().querySelector(`[name="dist-${name}"]:checked`)?.value;
+    return root().querySelector(`[data-policy="${name}"] input:checked`)?.value;
   }
   function html() {
     const group = (key, title, action) => `<section><div class="section-bar"><h4>${title}</h4>
       <button type="button" class="mini-button" data-add="${key}">${action}</button></div>
       <table class="dist-edit-table"><tbody data-group="${key}"></tbody></table></section>`;
-    return `<section class="form-section dist" id="dist-editor"><h3>센서 교란</h3>
-      <label><input type="checkbox" data-enable> 센서 교란 넣기</label><div data-content hidden>
+    const choice = replay ? `<fieldset><legend>센서 교란 넣기</legend>
+      <label><input type="radio" name="${radioGroup}-choice" value="none" data-replay-choice> 넣지 않음</label>
+      <label><input type="radio" name="${radioGroup}-choice" value="include" data-replay-choice> 넣음</label></fieldset>` :
+      '<h3>센서 교란</h3><label><input type="checkbox" data-enable> 센서 교란 넣기</label>';
+    return `<section class="form-section dist"${replay ? "" : ' id="dist-editor"'}>${choice}<div data-content hidden>
       ${radio("init_window", "창의 초기화 구간", init, "허용하면 저장 창의 첫 60초에도 적용합니다. 비움은 필터가 초기화에 사용하는 표본을 보존합니다.")}
       <div data-injection hidden>${radio("field_injection","외부 자기장 주입 위치", inject, "센서 응답 앞에서는 본체 교란 자기장이 축별 보정·온도·비선형 응답을 거칩니다.")}</div>
       ${group("manual","직접 지정","교란 행 추가")}${group("random","무작위","생성기 추가")}
@@ -54,6 +58,10 @@ window.Disturbances = (function disturbanceControls() {
       <p role="alert" data-error class="error"></p><div data-preview-area></div></div></section>`;
   }
   function profiles(sensor) {
+    if (replay) {
+      const {profile} = replay.context();
+      return profile ? {[profile]:profile} : {};
+    }
     const names = sensorChannelChoices(selectedSensorChannels()).filter(([s]) => s === sensor).map(([,choice]) => choice.profile);
     return names.length ? Object.fromEntries([["*","이 센서의 모든 프로파일"], ...names.map(n => [n,n])]) : {};
   }
@@ -110,7 +118,7 @@ window.Disturbances = (function disturbanceControls() {
   function refreshPolicies() {
     const field = list(root(),'[data-key="kind"]').some(el => el.value === "external_field");
     root().querySelector("[data-injection]").hidden = !field;
-    if (!field) list(root(),'[name="dist-field_injection"]').forEach(r => { r.checked = false; });
+    if (!field) list(root(),'[data-policy="field_injection"] input').forEach(r => { r.checked = false; });
   }
   function notice(message) {
     if (!enabled()) return;
@@ -202,33 +210,53 @@ window.Disturbances = (function disturbanceControls() {
     if (kind === "bias_drift") result.after = choose("after");
     return result;
   }
+  function settingsFor(duration, stage) {
+    notice("");
+    const settings = {version:1,init_window:policy("init_window")};
+    if (!settings.init_window) reject(root().querySelector('[data-policy="init_window"] input'),"초기화 구간 정책을 고르세요");
+    if (!root().querySelector("[data-injection]").hidden) {
+      settings.field_injection = policy("field_injection");
+      if (!settings.field_injection) reject(root().querySelector('[data-policy="field_injection"] input'),"외부 자기장 주입 위치를 고르세요");
+    }
+    for (const source of ["manual","random"]) {
+      settings[source] = list(root(),`[data-group="${source}"] tr`).map(row => readRow(row,duration,stage));
+    }
+    if (!settings.manual.length && !settings.random.length)
+      reject(root().querySelector("[data-add]"),"교란을 하나 이상 넣거나 센서 교란을 끄세요");
+    return settings;
+  }
   function attach(cfg) {
     if (!enabled()) {
       if (cfg.stage3) delete cfg.stage3.disturbances;
       return;
     }
-    notice("");
     if (!cfg.stage3?.enabled) reject(root().querySelector("[data-enable]"),"교란을 넣으려면 생성할 센서를 선택하세요.");
-    const settings = {version:1,init_window:policy("init_window")};
-    if (!settings.init_window) reject(root().querySelector('[name="dist-init_window"]'),"초기화 구간 정책을 고르세요");
-    if (!root().querySelector("[data-injection]").hidden) {
-      settings.field_injection = policy("field_injection");
-      if (!settings.field_injection) reject(root().querySelector('[name="dist-field_injection"]'),"외부 자기장 주입 위치를 고르세요");
-    }
-    for (const source of ["manual","random"]) {
-      settings[source] = list(root(),`[data-group="${source}"] tr`).map(row => readRow(row,cfg.duration_s,cfg.stage3));
-    }
-    if (!settings.manual.length && !settings.random.length)
-      reject(root().querySelector("[data-add]"),"교란을 하나 이상 넣거나 센서 교란을 끄세요");
-    cfg.stage3.disturbances = settings;
+    cfg.stage3.disturbances = settingsFor(cfg.duration_s,cfg.stage3);
+  }
+  function replayValue() {
+    if (replayChoice() === "none") return "none";
+    if (!enabled()) reject(root().querySelector("[data-replay-choice]"),"센서 교란 넣기에서 넣지 않음 또는 넣음을 고르세요");
+    const {profile,source} = replay.context();
+    if (!profile || !Number.isFinite(source?.duration_s)) reject(null,"원본 실측 묶음과 재생 프로파일을 선택하세요.");
+    return settingsFor(source.duration_s,{profiles:[profile]});
   }
   function currentRequest() {
+    if (replay) {
+      const {source,...fields} = replay.context();
+      return {replay:{source_id:source?.id,...fields,disturbances:replayValue()}};
+    }
     return DatasetBatches.active() ? {batch:DatasetBatches.specification()} : {config:payload()};
   }
   function addRow(source,data={}) {
     const row = root().querySelector(`[data-group="${source}"]`).insertRow();
     drawRow(row,data);
     return row;
+  }
+  function updateProfileSelect(el) {
+    const old = el.value;
+    const names = profiles(val(el.closest("tr"),"sensor"));
+    el.replaceChildren(new Option("선택하세요",""), ...Object.entries(names).map(([k,v]) => new Option(v,k)));
+    el.value = Object.hasOwn(names,old) ? old : "";
   }
   function loadSettings(settings) {
     if (!settings) return;
@@ -251,7 +279,7 @@ window.Disturbances = (function disturbanceControls() {
     }
     refreshPolicies();
     for (const key of ["init_window","field_injection"]) {
-      const choice = list(box,`[name="dist-${key}"]`).find(el => el.value === settings[key]);
+      const choice = list(box,`[data-policy="${key}"] input`).find(el => el.value === settings[key]);
       if (choice) choice.checked = true;
     }
   }
@@ -261,8 +289,8 @@ window.Disturbances = (function disturbanceControls() {
     loadSettings(settings);
     box.addEventListener("change", event => {
       const el = event.target;
-      if (el.matches("[data-enable]")) {
-        box.querySelector("[data-content]").hidden = !el.checked;
+      if (el.matches("[data-enable], [data-replay-choice]")) {
+        box.querySelector("[data-content]").hidden = !enabled();
       }
       const key = el.dataset.key;
       if (["kind","sensor","axis","end_mode","field_mode","direction","pulse"].includes(key)) {
@@ -276,9 +304,7 @@ window.Disturbances = (function disturbanceControls() {
     });
     box.addEventListener("focusin", event => {
       if (event.target.dataset.key !== "profile") return;
-      const el = event.target, old = el.value;
-      el.replaceChildren(new Option("선택하세요",""), ...Object.entries(profiles(val(el.closest("tr"),"sensor"))).map(([k,v]) => new Option(v,k)));
-      el.value = old;
+      updateProfileSelect(event.target);
     });
     box.addEventListener("click", async event => {
       const button = event.target.closest("button");
@@ -301,15 +327,18 @@ window.Disturbances = (function disturbanceControls() {
       }
     });
   }
-  document.addEventListener("input", event => {
-    if (!enabled() || !event.target.closest("#editor, #batch-form")) return;
+  function invalidate() {
+    if (!enabled()) return;
     notice("");
     root().querySelector("[data-preview-area]").replaceChildren();
+  }
+  if (!replay) document.addEventListener("input", event => {
+    if (event.target.closest("#editor, #batch-form")) invalidate();
   });
   const preview = async (host,body) => renderPreview(host, await post(body));
   async function confirmRequest(body) {
-    const settings = (body.config || body.batch?.base_config)?.stage3?.disturbances;
-    if (!settings) return true;
+    const settings = body.replay?.disturbances ?? (body.config || body.batch?.base_config)?.stage3?.disturbances;
+    if (!settings || settings === "none") return true;
     const data = await post(body);
     if (JSON.stringify(currentRequest()) !== JSON.stringify(body)) throw new Error("설정이 바뀌었습니다. 교란 설정을 다시 확인하세요.");
     const count = data.disturbance_counts?.reduce((a,b) => a+b,0) ?? data.runs[0].disturbances.length;
@@ -385,6 +414,7 @@ window.Disturbances = (function disturbanceControls() {
     }
   }
   const color=e=>palette[Object.keys(kinds).indexOf(e.kind)];
+  const windowStart = (record,id,width) => record.window_starts_s?.[id] ?? id*width;
   function timeline(host,record,width,onSelect) {
     const lanes=new Map(), end=record.mission_duration_s;
     for (const e of record.disturbances) for (const p of e.profiles) {
@@ -409,9 +439,10 @@ window.Disturbances = (function disturbanceControls() {
     function unsaved(a,b) {
       if (a<b) shape(g,"rect",{x:x(a),y:5,width:x(b)-x(a),height:bottom-5,class:"dist-unsaved"});
     }
-    for (const id of Object.keys(record.windows).map(Number).sort((a,b)=>a-b)) {
-      unsaved(cursor,id*width);
-      cursor=(id+1)*width;
+    const starts = Object.keys(record.windows).map(id => windowStart(record,id,width)).sort((a,b) => a-b);
+    for (const start of starts) {
+      unsaved(cursor,start);
+      cursor=start+width;
     }
     unsaved(cursor,end);
     let y=15;
@@ -503,7 +534,10 @@ window.Disturbances = (function disturbanceControls() {
         <h4>교란 타임라인</h4><p class="hint">막대와 스파이크 표식을 선택하면 상세를 봅니다. 회색은 저장하지 않은 구간입니다.</p>
         <div data-timeline class="dist-timeline"></div><div data-detail aria-live="polite"></div><h4>교란 표</h4>${table(record)}
         <h4>센서 그래프</h4><div class="dist-tools">
-        <label class="field"><span>저장 창</span><select data-window>${winIds.map(w=>`<option value="${w}">${w} · ${numberText(w*summary.window_s)} ~ ${numberText((w+1)*summary.window_s)} s</option>`).join("")}</select></label>
+        <label class="field"><span>저장 창</span><select data-window>${winIds.map(w=>{
+          const start = windowStart(record,w,summary.window_s);
+          return `<option value="${w}">${w} · ${numberText(start)} ~ ${numberText(start+summary.window_s)} s</option>`;
+        }).join("")}</select></label>
         <label class="field"><span>프로파일</span><select data-profile>${profileNames.map(p=>`<option>${esc(p)}</option>`).join("")}</select></label>
         <label><input type="checkbox" data-component-toggle> 교란 성분</label></div>
         <div class="dist-legend"><span>X</span><span>Y</span><span>Z</span> · 실선 측정값 · 점선 교란 성분</div><div data-plots aria-live="polite"></div>`;
@@ -574,5 +608,14 @@ window.Disturbances = (function disturbanceControls() {
   function badge(count) {
     return Number.isInteger(count) ? ` · 교란 포함 (교란 창 ${count}개)` : "";
   }
-  return {html,mount,attach,notice,confirmRequest,preview,result,assetResult,badge};
+  if (replay) {
+    replay.host.innerHTML = html();
+    mount();
+    return {choice:replayChoice, value:replayValue, request:currentRequest, confirmRequest, invalidate,
+      refreshProfiles:() => list(root(),'[data-key="profile"]').forEach(updateProfileSelect)};
+  }
+  // context() supplies the current source (id, duration_s), profile, seed, realizations and temperature choice.
+  let replayEditors = 0;
+  const mountReplay = (host, context) => disturbanceControls({host,context}, "dist-replay-" + ++replayEditors);
+  return {html,mount,attach,notice,confirmRequest,preview,result,assetResult,badge,mountReplay};
 })();
