@@ -48,7 +48,7 @@ class ExperimentHttpTest(unittest.TestCase):
         with TemporaryDirectory() as directory, closing(RunStore(Path(directory))) as store:
             collection = create_collection(store, {
                 "name": "예제", "dataset_ids": ["sample-600s"],
-                "ratios": {"TRAIN": 0, "VALID": 100, "TEST": 0},
+                "ratios": {"TRAIN": 0, "VALID": 0, "TEST": 100},
             })
             with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, store=store)) as server:
                 thread = Thread(target=server.serve_forever, daemon=True)
@@ -76,7 +76,8 @@ class ExperimentHttpTest(unittest.TestCase):
         matrix = options["conditions"]
         self.assertEqual(len(matrix), 25)
         raw = [item for item in matrix if item["id"] in ("mekf-direct-raw", "mekf-raw60-raw")]
-        spec = {"name": "HTTP 비교", "collection_id": collection["id"], "split": "VALID",
+        spec = {"name": "HTTP 비교", "collection_id": collection["id"], "split": "TEST",
+                "raw_noise": {k: {"mode": "dataset"} for k in ("gyro", "mag")},
                 "conditions": raw, "reference_id": raw[0]["id"]}
         preview = request("/preview", spec)
         calibrated = next(c for c in matrix if c["id"] == "mekf-calibrated60-both")

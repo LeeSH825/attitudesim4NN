@@ -48,7 +48,8 @@ def run(directory):
     output.mkdir(parents=True)
     config = dict(dataset=dict(profile=request["profile"], manifest_sha256=data.manifest_sha256,
                                split_sha256=data.split_sha256), training_source=doc["source"],
-                  window_s=data.window_s, selected_step=None if mode == "raw" else 1,
+                  window_s=data.window_s, selected_validation_windows=len(data.validation_ids),
+                  selected_step=None if mode == "raw" else 1,
                   pretrain_updates=request.get("pretrain_updates") or 0)
     result = dict(name=request["name"], selected_step=config["selected_step"], pretrain_updates=config["pretrain_updates"])
     if doc.get("pretrained_path"):

@@ -55,7 +55,7 @@
     "dataset": {
       "gyro_rate_hz": 10,
       "mag_rate_hz": 1,
-      "manifest_sha256": "54ea1411c16061d2ce4b69d54e91de6b161c83431f8af18ce6b9401efc346996",
+      "manifest_sha256": "b4e45c861f79aa17165fc45b841afd5fb7cc7e3d03020834d3c62a170da388c3",
       "receipts_sha256": "0eab5665859bb0a42522b521a9d03f5ce271a6d2ebea3b1b82b830ba62bea085",
       "saved_windows": [
         0,
@@ -64,14 +64,18 @@
         3,
         4,
         6,
-        7
+        7,
+        9
       ],
-      "split_sha256": "ee8809f62a531cac11294993539acbc489374b2f4d42113338468926718411ba",
+      "split_sha256": "0fe469a89976475c53861aee08bd1885b29f638fa477ad83492d315585115dbe",
       "splits": {
         "guard": [
-          5
+          5,
+          8
         ],
-        "test": [],
+        "test": [
+          9
+        ],
         "train": [
           0,
           1,
@@ -110,7 +114,7 @@
             0.0
           ]
         },
-        "duration_s": 640,
+        "duration_s": 800,
         "dynamics": {
           "atmospheric_drag": null,
           "earth_gravity": "j2",
@@ -123,7 +127,7 @@
           "record_positions": [],
           "targets": []
         },
-        "epoch_utc_iso": "2026-10-09T02:03:38Z",
+        "epoch_utc_iso": "2026-10-07T04:48:52Z",
         "magnetic_field": {
           "model": "wmm2025"
         },
@@ -288,8 +292,8 @@
         }
       },
       "request": {
-        "duration_s": 640,
-        "epoch_utc_iso": "2026-10-09T02:03:38Z",
+        "duration_s": 800,
+        "epoch_utc_iso": "2026-10-07T04:48:52Z",
         "orbit_source": "elements",
         "stage3": {
           "enabled": true,
@@ -307,6 +311,10 @@
           },
           "window_policy": "beacon",
           "window_s": 80
+        },
+        "truth": {
+          "gyro_rate_hz": 10,
+          "mag_rate_hz": 1
         }
       },
       "submitted": {
@@ -319,7 +327,7 @@
         "profiles": [
           "MTI2_COMMON_SPEC"
         ],
-        "saved_windows": 7,
+        "saved_windows": 8,
         "sensors": {
           "gyro": {
             "profile": "MTI2_COMMON_SPEC",
@@ -353,8 +361,8 @@
     },
     "requests": {
       "generate": {
-        "duration_s": 640,
-        "epoch_utc_iso": "2026-10-09T02:03:38Z",
+        "duration_s": 800,
+        "epoch_utc_iso": "2026-10-07T04:48:52Z",
         "orbit_source": "elements",
         "stage3": {
           "enabled": true,
@@ -372,6 +380,10 @@
           },
           "window_policy": "beacon",
           "window_s": 80
+        },
+        "truth": {
+          "gyro_rate_hz": 10,
+          "mag_rate_hz": 1
         }
       },
       "group": {
@@ -389,6 +401,7 @@
         "rounds": 1,
         "source_id": "<dataset>",
         "source_kind": "dataset",
+        "start": "raw60",
         "threads": 1,
         "validate_every": 1
       },
@@ -403,20 +416,24 @@
         "rounds": 1,
         "source_id": "<dataset>",
         "source_kind": "dataset",
+        "start": "raw60",
         "threads": 1,
         "validate_every": 1
       }
     },
     "source": {
-      "fingerprint": "79732aebe09ebee122112d8587dd1ee97f060759d4cb9ba830e8d49b8edec5a6",
+      "fingerprint": "99e928e726741e062f3a5eda6bf4c2d33591da2b8fce53ef00d3fdb8b558c2bd",
+      "gyro_nominal_hz": 10,
       "id": "<dataset>",
       "kind": "dataset",
       "label": "BEE1012",
-      "manifest_sha256": "54ea1411c16061d2ce4b69d54e91de6b161c83431f8af18ce6b9401efc346996",
+      "mag_rate_hz": 1,
+      "manifest_sha256": "b4e45c861f79aa17165fc45b841afd5fb7cc7e3d03020834d3c62a170da388c3",
       "profiles": [
         "MTI2_COMMON_SPEC"
       ],
-      "split_sha256": "ee8809f62a531cac11294993539acbc489374b2f4d42113338468926718411ba",
+      "split_sha256": "0fe469a89976475c53861aee08bd1885b29f638fa477ad83492d315585115dbe",
+      "test_windows": 1,
       "train_windows": 5,
       "validation_windows": 2,
       "window_s": 80
@@ -426,9 +443,11 @@
         "config": {
           "batch": 1,
           "cache_mib": 16,
+          "gyro_nn": "legacy",
           "pretrain_updates": 1,
           "seed": 11,
           "selected_step": 1,
+          "start": "raw60",
           "threads": 1
         },
         "dependency_only": true,
@@ -440,26 +459,40 @@
           "batch": 1,
           "cache_mib": 16,
           "features": false,
+          "gyro_nn": "legacy",
           "mode": "sensor",
           "name": "공통 센서 · C2 · 센서 NN + MEKF",
           "pretrain_updates": 1,
           "profile": "MTI2_COMMON_SPEC",
           "source_id": "<dataset>",
           "source_kind": "dataset",
+          "start": "raw60",
           "threads": 1
         },
         "run_id": "web_stage9/<c2>",
         "selected_weight": {
           "filename": "pretrain_selected.pt",
-          "sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4"
+          "sha256": "2323bed13ac003ef2694707216461a0b1c97795eda5ba3a920afba105ab1c8b9"
         },
         "status": "done",
         "web_result": {
           "content": {
-            "checkpoint_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+            "checkpoint_sha256": "2323bed13ac003ef2694707216461a0b1c97795eda5ba3a920afba105ab1c8b9",
+            "gyro_nn": "legacy",
             "name": "공통 센서 · C2 · 센서 NN + MEKF",
             "pretrain_updates": 1,
-            "selected_step": 1
+            "run_settings": {
+              "gyro_rad_s": 0.00011708024551734545,
+              "gyro_source": "데이터셋 profile_sigmas",
+              "mag_nn": "legacy",
+              "mag_source": "데이터셋 profile_sigmas",
+              "mag_uT": 0.05,
+              "seed": 11,
+              "test_windows": 1,
+              "validation_windows": 2
+            },
+            "selected_step": 1,
+            "start": "raw60"
           },
           "exists": true
         }
@@ -469,14 +502,16 @@
           "batch": 1,
           "cache_mib": 16,
           "features": false,
+          "gyro_nn": "legacy",
           "joint": false,
           "passes": 1,
           "pretrain_updates": 1,
-          "pretrained_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+          "pretrained_sha256": "2323bed13ac003ef2694707216461a0b1c97795eda5ba3a920afba105ab1c8b9",
           "rounds": 1,
           "seed": 11,
           "selected_step": 1,
           "sensor_nn": true,
+          "start": "raw60",
           "threads": 1,
           "validate_every": 1,
           "warmup": 0
@@ -490,16 +525,18 @@
           "batch": 1,
           "cache_mib": 16,
           "features": false,
+          "gyro_nn": "legacy",
           "mode": "frozen",
           "name": "공통 센서 · C4 · 센서 고정 + Split",
           "passes": 1,
           "pretrain_updates": null,
           "pretrained": "web_stage9/<c2>",
-          "pretrained_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+          "pretrained_sha256": "2323bed13ac003ef2694707216461a0b1c97795eda5ba3a920afba105ab1c8b9",
           "profile": "MTI2_COMMON_SPEC",
           "rounds": 1,
           "source_id": "<dataset>",
           "source_kind": "dataset",
+          "start": "raw60",
           "threads": 1,
           "validate_every": 1,
           "warmup": 0
@@ -507,18 +544,30 @@
         "run_id": "web_stage9/<c4>",
         "selected_weight": {
           "filename": "best.pt",
-          "sha256": "5e30d6738f0259b2dbb58b7620a23c7fc0ceb25550dd2e6abf3ed4528c956c81"
+          "sha256": "8110367a67179be11f204477af2f12c187c5e90e185e380bab42e1b4cfccddcd"
         },
         "status": "done",
         "web_result": {
           "content": {
-            "best_rms_deg": 14.575958470192028,
+            "best_rms_deg": 10.918199352939007,
             "best_round": 1,
-            "checkpoint_sha256": "5e30d6738f0259b2dbb58b7620a23c7fc0ceb25550dd2e6abf3ed4528c956c81",
+            "checkpoint_sha256": "8110367a67179be11f204477af2f12c187c5e90e185e380bab42e1b4cfccddcd",
+            "gyro_nn": "legacy",
             "name": "공통 센서 · C4 · 센서 고정 + Split",
             "pretrain_updates": 1,
             "rounds": 1,
-            "selected_step": 1
+            "run_settings": {
+              "gyro_rad_s": 0.00011708024551734545,
+              "gyro_source": "데이터셋 profile_sigmas",
+              "mag_nn": "legacy",
+              "mag_source": "데이터셋 profile_sigmas",
+              "mag_uT": 0.05,
+              "seed": 11,
+              "test_windows": 1,
+              "validation_windows": 2
+            },
+            "selected_step": 1,
+            "start": "raw60"
           },
           "exists": true
         }
@@ -528,14 +577,16 @@
           "batch": 1,
           "cache_mib": 16,
           "features": true,
+          "gyro_nn": "legacy",
           "joint": false,
           "passes": 1,
           "pretrain_updates": 1,
-          "pretrained_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+          "pretrained_sha256": "2323bed13ac003ef2694707216461a0b1c97795eda5ba3a920afba105ab1c8b9",
           "rounds": 1,
           "seed": 11,
           "selected_step": 1,
           "sensor_nn": true,
+          "start": "raw60",
           "threads": 1,
           "validate_every": 1,
           "warmup": 0
@@ -549,16 +600,18 @@
           "batch": 1,
           "cache_mib": 16,
           "features": true,
+          "gyro_nn": "legacy",
           "mode": "frozen",
           "name": "공통 센서 · C5 · 센서 고정 + Split FiLM",
           "passes": 1,
           "pretrain_updates": null,
           "pretrained": "web_stage9/<c2>",
-          "pretrained_sha256": "99a106dc99fb6d205dd5ae855e650ed49dce801247b9007c4bc9e55a5436d3c4",
+          "pretrained_sha256": "2323bed13ac003ef2694707216461a0b1c97795eda5ba3a920afba105ab1c8b9",
           "profile": "MTI2_COMMON_SPEC",
           "rounds": 1,
           "source_id": "<dataset>",
           "source_kind": "dataset",
+          "start": "raw60",
           "threads": 1,
           "validate_every": 1,
           "warmup": 0
@@ -566,18 +619,30 @@
         "run_id": "web_stage9/<c5>",
         "selected_weight": {
           "filename": "best.pt",
-          "sha256": "965e6be7bc978be774f3d984e78feb1080ee736a861e8cb1b85653324b903313"
+          "sha256": "512183d9f324facdaf1e598dcd806407fec908780d1509332da9dccf06f31622"
         },
         "status": "done",
         "web_result": {
           "content": {
-            "best_rms_deg": 14.575958470192028,
+            "best_rms_deg": 10.918199352939007,
             "best_round": 1,
-            "checkpoint_sha256": "965e6be7bc978be774f3d984e78feb1080ee736a861e8cb1b85653324b903313",
+            "checkpoint_sha256": "512183d9f324facdaf1e598dcd806407fec908780d1509332da9dccf06f31622",
+            "gyro_nn": "legacy",
             "name": "공통 센서 · C5 · 센서 고정 + Split FiLM",
             "pretrain_updates": 1,
             "rounds": 1,
-            "selected_step": 1
+            "run_settings": {
+              "gyro_rad_s": 0.00011708024551734545,
+              "gyro_source": "데이터셋 profile_sigmas",
+              "mag_nn": "legacy",
+              "mag_source": "데이터셋 profile_sigmas",
+              "mag_uT": 0.05,
+              "seed": 11,
+              "test_windows": 1,
+              "validation_windows": 2
+            },
+            "selected_step": 1,
+            "start": "raw60"
           },
           "exists": true
         }
@@ -587,6 +652,7 @@
           "batch": 1,
           "cache_mib": 16,
           "features": false,
+          "gyro_nn": "legacy",
           "joint": false,
           "passes": 1,
           "pretrain_updates": 0,
@@ -594,6 +660,7 @@
           "seed": 11,
           "selected_step": null,
           "sensor_nn": false,
+          "start": "raw60",
           "threads": 1,
           "validate_every": 1,
           "warmup": 0
@@ -603,6 +670,7 @@
           "batch": 1,
           "cache_mib": 16,
           "features": false,
+          "gyro_nn": "legacy",
           "mode": "raw",
           "name": "단일 학습",
           "passes": 1,
@@ -611,6 +679,7 @@
           "rounds": 1,
           "source_id": "<dataset>",
           "source_kind": "dataset",
+          "start": "raw60",
           "threads": 1,
           "validate_every": 1,
           "warmup": 0
@@ -618,17 +687,29 @@
         "run_id": "web_stage9/<single>",
         "selected_weight": {
           "filename": "best.pt",
-          "sha256": "607b76ef15ad0739a83102103388c9f557c9b089b482f2cedee46708f631c653"
+          "sha256": "b60297f9621e255506b8265e4af805e2518fd062fe1614bbaee1282a983f66a8"
         },
         "status": "done",
         "web_result": {
           "content": {
-            "best_rms_deg": 14.67816702119685,
+            "best_rms_deg": 11.130330868751564,
             "best_round": 1,
+            "gyro_nn": "legacy",
             "name": "단일 학습",
             "pretrain_updates": 0,
             "rounds": 1,
-            "selected_step": null
+            "run_settings": {
+              "gyro_rad_s": 0.00011708024551734545,
+              "gyro_source": "데이터셋 profile_sigmas",
+              "mag_nn": "none",
+              "mag_source": "데이터셋 profile_sigmas",
+              "mag_uT": 0.05,
+              "seed": 11,
+              "test_windows": 1,
+              "validation_windows": 2
+            },
+            "selected_step": null,
+            "start": "raw60"
           },
           "exists": true
         }

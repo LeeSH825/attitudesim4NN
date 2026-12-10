@@ -10,14 +10,14 @@ import re
 from time import monotonic
 from zipfile import ZipFile
 
-from .stage0_runtime import generation_payload, live_server, new_state, safe_state
+from .stage0_runtime import live_server, new_state, safe_state, training_generation_payload
 
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "checks" / "fixtures" / "stage0_local_baseline.json"
 PROFILE = "MTI2_COMMON_SPEC"
 REQUEST_ID = "041c4c5a" * 4
-SPLITS = dict(train=list(range(5)), guard=[5], valid=[6, 7], validation_selection_ids=[6, 7], test=[])
+SPLITS = dict(train=list(range(5)), guard=[5, 8], valid=[6, 7], validation_selection_ids=[6, 7], test=[9])
 
 
 def equal(label, actual, expected):
@@ -83,7 +83,7 @@ def dataset_record(directory):
             equal(field + " SHA", row[field + "_sha256"], digest(root / row[field]))
         sensor = row["profiles"][PROFILE]
         equal("센서 SHA", sensor["sha256"], digest(root / sensor["path"]))
-    equal("실제 창 ID", ids, SPLITS["train"] + SPLITS["valid"])
+    equal("실제 창 ID", ids, SPLITS["train"] + SPLITS["valid"] + SPLITS["test"])
     equal("gyro 표본율", protocol["gyro_rate_hz"], 10)
     equal("mag 표본율", protocol["mag_rate_hz"], 1)
     return dict(manifest_sha256=digest(root / "manifest.json"), split_sha256=split_sha,
@@ -136,7 +136,7 @@ def capture():
             equal(label + " HTTP", code, expected)
             return result
 
-        generate = generation_payload()
+        generate = training_generation_payload()
         accepted = submit("generate", "/api/jobs", generate)
         dataset_id = accepted["id"]
         generation = api.wait("/api/jobs/" + dataset_id)

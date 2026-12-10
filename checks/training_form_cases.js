@@ -928,7 +928,7 @@ async function main() {
       assert.deepEqual(comparable, previous);
     }
     const frozen = path.join(bases, "base-7636ac0/stage2_web/static");
-    if (!process.argv[4]) {
+    if (!process.argv[4] && require("node:fs").existsSync(path.join(frozen, "stage9-training.js"))) {
       const historical = await browser.newPage();
       historical.setDefaultTimeout(8000);
       await test(historical, process.argv[3] === "evaluation" ? "on" : "options", frozen);

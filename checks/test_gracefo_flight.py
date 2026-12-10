@@ -332,7 +332,11 @@ class FlightWorkflowTests(unittest.TestCase):
             current = record["stages"][stage]
             if current["status"] == expected:
                 return current
-            self.assertIn(current["status"], ("running", "queued"), current)
+            if current["status"] not in ("running", "queued"):
+                log = getattr(self, "log_dir", None)
+                log = log / f"{stage}.log" if log else None
+                tail = log.read_bytes()[-4000:].decode("utf-8", "replace") if log and log.is_file() else "없음"
+                self.fail(f"{stage} 상태 {current} · {stage}.log 마지막 부분:\n{tail}")
             sleep(.03)
         self.fail(f"{stage}가 {expected} 상태에 도달하지 못했습니다.")
 
@@ -390,6 +394,7 @@ if mode == 'wait':
             self.post(API, {"name": ""}, [400])
             prep = self.post(API, {"name": "작은 실측 준비"})
             self.route = f"{API}/{prep['id']}"
+            self.log_dir = layout.flight / prep["id"]
             self.assertEqual(prep["inputs"], {})
             self.assertIn(prep["id"], [row["id"] for row in self.api.request("GET", API)[1]["preparations"]])
             self.post(self.route + "/verify", {}, [400])

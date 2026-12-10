@@ -147,7 +147,22 @@ def run_group(name, command, base, report):
     result = invoke(command, env)
     save_output(output, result)
     group.update(unittest_result(result.stderr), returncode=result.returncode, seconds=time.monotonic() - started)
+    if result.returncode:
+        print_failures(name, result.stderr)
     return group
+
+
+def print_failures(name, output, lines=15):
+    """실패한 묶음의 시험 이름과 트레이스백 마지막 줄들을 CI 로그에 남긴다."""
+    blocks = re.split(r"^={20,}$", output, flags=re.M)
+    for block in blocks:
+        block = re.split(r"^-{20,}\nRan \d+ tests? in ", block.strip("\n"), maxsplit=1, flags=re.M)[0]
+        head = _FAILURE.match(block)
+        if not head:
+            continue
+        body = block.rstrip("\n").split("\n")
+        tail = [line for line in body[1:] if not re.fullmatch(r"-{20,}", line)][-lines:]
+        print(f"[{name}] {head[1]}: {head[3]}", *("    " + line for line in tail), sep="\n", flush=True)
 
 
 def main(argv=None):
