@@ -158,6 +158,8 @@ def extract(args):
     with TemporaryDirectory(dir=args.output.parent) as temp:
         dest = Path(temp) / "extraction"
         for sat, name in (("C", "GF1"), ("D", "GF2")):
+            if getattr(args, "satellite", None) not in (None, sat):
+                continue
             directory = dest / name
             directory.mkdir(parents=True)
             tables = DailyTables(args.source, args.gnv)
@@ -206,6 +208,7 @@ def main():
                             ("output", "새 추출 폴더")):
         parser.add_argument("--" + name, type=Path, required=True, help=help_text)
     parser.add_argument("--train-windows", type=int, help="시간순으로 앞에서부터 추출할 TRAIN 창 수")
+    parser.add_argument("--satellite", choices=("C", "D"), help="위성별 창 목록에서 추출할 위성")
     args = parser.parse_args()
     if extract(args):
         parser.exit(1, "거절한 창이 있습니다. extraction.json에서 이유를 확인하세요.\n")

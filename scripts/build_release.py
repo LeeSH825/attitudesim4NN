@@ -45,7 +45,9 @@ def app_files():
     for pattern in ("*.md", "*.cmd", "*.ps1", "requirements.txt", "config/*.json",
                     "stage2_web/*.py", "stage2_web/cluster/*.py", "stage2_web/*.md", "stage2_web/static/**/*",
                     "env_check/*.py", "checks/*.py", "scripts/*.py", "scripts/*.ps1", "scripts/*.md",
-                    "scripts/*.cmd", "orbit_update/**/*.py", "srcs/**/*.py",
+                    "scripts/*.cmd", "scripts/gracefo/*.py", "scripts/gracefo/tools/*.py",
+                    "scripts/gracefo/config/analysis.json", "scripts/gracefo/filter_noise_GF*.json",
+                    "orbit_update/**/*.py", "srcs/**/*.py",
                     "srcs/**/*.md", "srcs/**/*.jsonc", "srcs/**/*.json"):
         files.update(path for path in ROOT.glob(pattern) if path.is_file())
     required = {"requirements.txt", "stage2_web/__main__.py", "stage2_web/static/index.html",

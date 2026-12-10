@@ -12,6 +12,7 @@
     <link rel="stylesheet" href="/static/visuals.css" />
     <link rel="stylesheet" href="/static/filter-workbench.css" />
     <link rel="stylesheet" href="/static/dataset-collections.css" />
+    <link rel="stylesheet" href="/static/gracefo-flight.css" />
     <link rel="stylesheet" href="/static/filter-experiments.css" />
     <link rel="stylesheet" href="/static/stage9-training.css" />
     <link rel="stylesheet" href="/static/training-curves.css" />
@@ -43,6 +44,7 @@
     <script src="/static/batch-records.js" defer></script>
     <script src="/static/dataset-batches.js" defer></script>
     <script src="/static/dataset-collections.js" defer></script>
+    <script src="/static/gracefo-flight.js" defer></script>
     <script src="/static/cluster-placement.js" defer></script>
     <script src="/static/cluster-operations.js" defer></script>
     <script src="/static/cluster-results.js" defer></script>
@@ -119,6 +121,7 @@
         <nav class="generation-modes" aria-label="데이터 생성 방식">
           <a id="single-mode-link" href="#workspace" aria-controls="single-generation" aria-current="page">단일 생성</a>
           <a id="batch-mode-link" href="#workspace/batch" aria-controls="batch-generation">일괄 생성</a>
+          <a id="flight-mode-link" href="#workspace/flight" aria-controls="flight-generation">비행 데이터 사용</a>
         </nav>
         <div id="single-generation">
           <div class="workspace-cols">
@@ -245,6 +248,7 @@
           </div>
         </div>
         <div id="batch-generation" hidden></div>
+        <div id="flight-generation" hidden></div>
       </div>
       <section id="history" hidden aria-labelledby="history-title">
         <div class="history-header">

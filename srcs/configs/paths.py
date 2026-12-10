@@ -34,6 +34,10 @@ class StorageLayout:
         return (self.generation or self.runtime) / "batches"
 
     @property
+    def flight(self):
+        return (self.generation or self.runtime) / "flight"
+
+    @property
     def collections(self):
         return (self.generation or self.runtime) / "collections"
 

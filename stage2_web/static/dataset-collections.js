@@ -510,5 +510,18 @@ window.DatasetCollections = (() => {
     }
   }
 
-  return {open};
+  async function openReplay(id) {
+    await open();
+    if (location.hash !== "#collections/replay/" + id) return;
+    el("replay-source").value = id;
+    resetReplay();
+    if (!el("replay-source").value) {
+      notice("선택한 실측 묶음을 찾을 수 없습니다.", true);
+      return;
+    }
+    el("replay-open").click();
+    el("replay-card").scrollIntoView({block: "start"});
+  }
+
+  return {open, openReplay};
 })();

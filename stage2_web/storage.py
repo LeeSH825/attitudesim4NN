@@ -109,7 +109,7 @@ def display_root(layout, kind):
 
 
 def managed(layout):
-    return dict(generation=(layout.jobs, layout.uploads, layout.batches, layout.collections),
+    return dict(generation=(layout.jobs, layout.uploads, layout.batches, layout.collections, layout.flight),
                 training=(layout.training_jobs, layout.runs),
                 analysis=(layout.experiments, layout.experiments.parent / "internals"))
 

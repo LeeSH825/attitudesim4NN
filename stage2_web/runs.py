@@ -195,6 +195,7 @@ def inventory_changed_many(store, items):
 class RunStore:
     def __init__(self, folder, *, start=True, resources=None, layout=None):
         from .batches import BatchManager
+        from .gracefo_flight_queue import FlightManager
         from .experiments import ExperimentManager
         from .stage9_jobs import TrainingJobs
         self.folder = Path(folder).resolve()
@@ -244,6 +245,7 @@ class RunStore:
                 self._recover_record(record)
         self._thread = Thread(target=self._consume, name="stage2-jobs", daemon=True)
         self.batches = BatchManager(self)
+        self.flight = FlightManager(self)
         from .batch_delete import load_markers
         load_markers(self)
         if start:
@@ -361,6 +363,8 @@ class RunStore:
                 busy.append("일괄 생성 데이터 삭제")
             if ready and any(batch["status"] in active for batch in self.batches.records.values()):
                 busy.append("일괄 생성")
+        if self.flight.busy(wait=wait):
+            busy.append("비행 데이터 준비")
         with inspect(self.training.lock, "학습") as ready:
             if ready and (self.training.active or any(job["status"] in active and not job.get("group_id")
                                                       for job in self.training.records.values())):
@@ -380,7 +384,7 @@ class RunStore:
             busy = any(key not in self._withheld and row["status"] in ("queued", "running")
                        for key, row in self._records.items())
         # Checked outside the run lock: a batch takes its own lock before reading run states.
-        return busy or self.batches.busy()
+        return busy or self.batches.busy() or self.flight.busy()
 
     def _complete(self, key):
         directory = self.jobs / key
@@ -440,6 +444,7 @@ class RunStore:
         self.experiments.start()
 
     def close(self):
+        self.flight.close()
         if self.resources is not None:
             self.resources.close()
         self.training.close()
@@ -684,6 +689,13 @@ class RunStore:
             job_id = self._queue.get()
             if job_id is None:
                 return
+            if isinstance(job_id, tuple):
+                try:
+                    self.flight.consume(*job_id)
+                finally:
+                    self._queue.task_done()
+                    self.jobs_changed.set()
+                continue
             directory = self.jobs / job_id
             try:
                 with ExitStack() as resources:
