@@ -21,6 +21,10 @@ DEFAULT_RECEIPTS_PATH = RECEIPTS_PATH
 
 
 def collection_validation_indices(members):
+    return list(range(sum(count for _, count in members)))
+
+
+def archived_validation_indices(members):
     """원래 순서를 유지하며 v2의 VALID 전부와 기존 자료의 균등 선택 창을 합친다."""
     full, limited = [], []
     offset = 0
@@ -95,9 +99,8 @@ def split_windows(receipt_s, duration_s, window_s=WINDOW_S):
     if (isinstance(TRAIN_FRACTION, bool) or not isinstance(TRAIN_FRACTION, Real)
             or not 0 <= TRAIN_FRACTION <= 1):
         raise ValueError("TRAIN_FRACTION은 0 이상 1 이하의 수여야 합니다.")
-    for name, value in (("GUARD_WINDOWS", GUARD_WINDOWS), ("VALIDATION_SELECTION_LIMIT", VALIDATION_SELECTION_LIMIT)):
-        if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
-            raise ValueError(f"{name}은 0 이상의 정수여야 합니다.")
+    if type(GUARD_WINDOWS) is bool or not isinstance(GUARD_WINDOWS, Integral) or GUARD_WINDOWS < 0:
+        raise ValueError("GUARD_WINDOWS는 0 이상의 정수여야 합니다.")
     if not isinstance(GUARD_TRAIN_VAL_BOUNDARY, bool):
         raise ValueError("GUARD_TRAIN_VAL_BOUNDARY에는 True 또는 False를 지정해야 합니다.")
     count, discarded = divmod(duration, width)
@@ -128,7 +131,7 @@ def split_windows(receipt_s, duration_s, window_s=WINDOW_S):
         # TRAIN과 VAL이 모두 있을 때 두 집합 사이의 마지막 TRAIN 창을 완충 구간으로 둔다.
         guard.add(train.pop())
     # 한도보다 VAL이 많으면 시간순으로 등간격인 인덱스를 고른다.
-    selected = [valid[j] for j in np.linspace(0, len(valid) - 1, min(VALIDATION_SELECTION_LIMIT, len(valid)), dtype=int)]
+    selected = list(valid)
 
     labels = ["VAL"] * count
     for group, label in ((test, "TEST"), (guard, "GUARD"), (train, "TRAIN")):
@@ -141,7 +144,6 @@ def split_windows(receipt_s, duration_s, window_s=WINDOW_S):
     return {
         "window_s": width,
         "train_fraction": TRAIN_FRACTION,
-        "validation_selection_limit": VALIDATION_SELECTION_LIMIT,
         "guard_windows": GUARD_WINDOWS,
         "guard_train_val_boundary": GUARD_TRAIN_VAL_BOUNDARY,
         "receipt_rows": receipt_rows,

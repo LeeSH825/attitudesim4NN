@@ -66,6 +66,10 @@ def _config(ds, threads, batch, options, *, features, record_web_options, sensor
         raise ValueError("배치는 양의 정수여야 합니다.")
     if not len(ds.ids("TRAIN")) or not len(ds.validation_ids):
         raise ValueError("TRAIN 창과 잠금 파일에서 선택한 VAL 창이 모두 필요합니다.")
+    source = getattr(ds, "training_source", {})
+    test_count = source.get("test_windows", 0) if source.get("kind") == "collection" else len(ds.ids("TEST"))
+    if not test_count:
+        raise ValueError("이 데이터에는 TEST 창이 없어 최종 평가를 할 수 없습니다.")
     if ds.window_s < RAW60_SECONDS + SEGMENT_SECONDS:
         if start_offset(options["start"]) == 0:
             raise ValueError("센서 손실 척도와 특징 정규화에는 70초 이상의 창이 필요합니다.")
@@ -74,6 +78,11 @@ def _config(ds, threads, batch, options, *, features, record_web_options, sensor
     config = dict(dataset=_dataset_key(ds), seed=options["seed"], threads=threads, batch=batch,
                   window_s=ds.window_s, train_windows=len(ds.ids("TRAIN")),
                   selected_validation_windows=len(ds.validation_ids), **source, **_runtime(ds))
+    config["run_settings"] = dict(mag_nn=options["mag_nn"] if sensor_nn else "none",
+                                  seed=options["seed"], validation_windows=len(ds.validation_ids), test_windows=test_count,
+                                  gyro_rad_s=ds.sigmas["gyro_rad_s"], mag_uT=ds.sigmas["mag_uT"],
+                                  gyro_source=ds.sigmas.get("gyro_source") or ds.sigmas.get("source") or "데이터셋 profile_sigmas",
+                                  mag_source=ds.sigmas.get("mag_source") or ds.sigmas.get("source") or "데이터셋 profile_sigmas")
     if options["feature_control"] == "batch_roll":
         if (batch < 2 or len(ds.ids("TRAIN")) % batch == 1 or len(ds.validation_ids) < 2
                 or len(ds.validation_ids) % batch == 1):
@@ -132,7 +141,7 @@ def pretrain(ds, out_dir, *, pretrain_updates=DEFAULT_PRETRAIN_UPDATES, batch=12
              on_pretrain_record=None, options=None, record_web_options=False):
     """프로파일의 센서를 한 번 학습하고, 다른 실행에 전달할 체크포인트 경로를 반환한다."""
     options = validate_feature_options(options, features=False, joint=False)
-    if options["start"] != "raw60" and options["start"] not in RECORDED_STARTS:
+    if options["start"] not in ("raw60", "calibrated60", *RECORDED_STARTS):
         raise ValueError("필터 시작 방식은 센서를 고정하는 Split 학습에서만 변경할 수 있습니다.")
     _setup(threads, seed=options["seed"])
     config = _config(ds, threads, batch, options, features=False, record_web_options=record_web_options, sensor_only=True)
@@ -186,6 +195,9 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
     ds = with_dt_input(ds, options.get("gyro_dt_input"))
     if mag_gate_file is not None:
         gate_module, gate_source = read_mag_gate(mag_gate_file, gate["mag_gate"], mag_gate_sha256)
+        if (not isinstance(gate_source, dict) or gate_source.get("dataset") != config["dataset"]
+                or gate_source.get("validation_windows") != len(ds.validation_ids)):
+            raise ValueError("같은 자료의 TRAIN으로 학습하고 전체 VALID로 선택한 자력계 배율이 필요합니다.")
     if pretrain_updates is not None and (type(pretrain_updates) is not int or pretrain_updates < 0):
         raise ValueError("사전학습 횟수는 0 이상의 정수여야 합니다.")
     if type(passes) is not int or passes < 1 or type(validate_every) is not int or validate_every < 1:
@@ -226,6 +238,8 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
         if saved.get("kind") != "stage9_pretrained_sensor" or saved["config"]["dataset"] != config["dataset"]:
             raise ValueError("같은 데이터셋·프로파일에서 선택한 사전학습 체크포인트가 필요합니다.")
         source = saved["config"]
+        if source.get("selected_validation_windows") != len(ds.validation_ids):
+            raise ValueError("전체 VALID 창으로 선택한 사전학습 센서가 필요합니다.")
         step = saved["selected_step"]
         if (step is None and source["pretrain_updates"] != 0) or (
                 step is not None and (type(step) is not int or not 1 <= step <= source["pretrain_updates"])):
@@ -325,6 +339,12 @@ def resume_training(ds, out_dir):
         ds = with_dt_input(ds, options.get("gyro_dt_input"))
         if config["dataset"] != _dataset_key(ds):
             raise ValueError("체크포인트와 현재 데이터셋·프로파일이 다릅니다.")
+        if config.get("selected_validation_windows") != len(ds.validation_ids):
+            raise ValueError("이전 학습의 검증 창 선택이 다릅니다. 전체 VALID로 새 학습을 시작하세요.")
+        source = getattr(ds, "training_source", {}) or config.get("training_source", {})
+        test_count = source.get("test_windows", 0) if source.get("kind") == "collection" else len(ds.ids("TEST"))
+        if not test_count:
+            raise ValueError("이 데이터에는 TEST 창이 없어 최종 평가를 할 수 없습니다.")
         config_path = out / "config.json"
         if config_path.exists():
             written = json.loads(config_path.read_bytes())

@@ -73,7 +73,7 @@ window.FilterTrainingGroups = (() => {
         const [methods, {sources}] = await Promise.all([catalog(), api("/api/stage9/sources")]);
         if (v !== visit) return;
         notice("");
-        await builder(v, methods, sources, mode, id);
+        await builder(v, methods.filter(m => ["c2","c3","c4"].includes(m.id)), sources, mode, id);
       }
     } catch (error) {
       if (v === visit) notice(error.status === 404 ? "일괄 학습 API를 찾을 수 없습니다. 서버를 다시 시작한 후 새로고침하세요." : error.message, true);
@@ -84,10 +84,10 @@ window.FilterTrainingGroups = (() => {
     const {calibration, startChoices, startNote, uncappedNote, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
       sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, magGateHints,
       batchRollError, calibrationDefaults, disturbanceHint, trustedRollNote} = window.Stage9Training;
-    const calibrationFields = Object.entries(calibration).map(([key, spec]) =>
+    const calibrationFields = Object.entries(calibration).filter(([, spec]) => !spec.jointOnly).map(([key, spec]) =>
       `<fieldset id="ft-${key}" class="ft-calibration"><legend>${spec.label}</legend>
-        ${Object.entries(spec.choices).map(([value, label]) => `<label class="exp-choice">
-          <input type="checkbox" name="${key}" value="${value}" ${value === calibrationDefaults[key] ? "checked" : ""}><span>${label}</span></label>`).join("")}</fieldset>`).join("");
+        ${Object.entries(spec.choices).filter(([value]) => value === (key === "gyro_nn" ? "legacy_uncapped" : "legacy")).map(([value, label]) => `<label class="exp-choice">
+          <input type="checkbox" name="${key}" value="${value}" checked disabled><span>${label}</span></label>`).join("")}</fieldset>`).join("");
     el("content").innerHTML = `<form id="ft-form"><section class="card dc-card exp-section">
       <h2>공통 학습 설정</h2><div class="exp-fields">
         <label class="field"><span>학습 데이터 · 고정 분할</span><select id="ft-source" required></select></label>
@@ -104,22 +104,8 @@ window.FilterTrainingGroups = (() => {
           aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
       <p class="hint" id="ft-uncapped-note" hidden>${uncappedNote}</p>
       <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에서도 이득망 자세 단위 D를 사용합니다.</p>
-      <p class="hint">${disturbanceHint} 묶음에서는 연계 기법(C6, C7)에만 적용합니다.</p>
       <div class="exp-fields">${window.Stage9Training.gateFields()}</div>
-      <p class="hint">자력계 배율은 보정 NN을 고정하는 C4, C5에만 적용합니다.</p>
-      <h3>필터 조합</h3>
-      <p class="hint">전달 특징·대조군·정규화·전달 방식은 같은 묶음 안의 FiLM 기법(C5, C7) 학습으로 들어가며 공통 센서를 함께 씁니다.</p>
-      <div id="ft-feature-rows"></div>
-      <button class="button secondary" type="button" id="ft-feature-add">조합 추가</button>
-      <div class="exp-fields">${Object.entries(featureSettings).map(([key, spec]) =>
-        `<fieldset id="ft-${key}" class="ft-calibration"><legend>${spec.label}</legend>
-          ${Object.entries(spec.choices).map(([value, [label]]) => `<label class="exp-choice">
-            <input type="checkbox" name="${key}" value="${value}" ${value === featureDefaults[key] ? "checked" : ""}>
-            <span>${label}</span></label>`).join("")}</fieldset>`).join("")}</div>
-      <p id="ft-trusted-roll-note" class="hint" hidden>${trustedRollNote}</p>
-      <p id="ft-affine-note" class="hint" hidden>${affineNote}</p>
-      ${magGateHints}
-      <p id="ft-diagnostic-note" class="hint" hidden>${diagnosticNote}</p></section>
+      <p class="hint">센서 고정 Split에서 자력계 배율을 고르면 같은 자료의 교란 기록으로 먼저 학습하고 고정합니다.</p></section>
       <section class="card dc-card exp-section"><div class="section-bar"><h2>학습할 기법</h2>
         <div class="dc-actions"><button class="button secondary" type="button" id="ft-all">전체 선택</button>
         <button class="button secondary" type="button" id="ft-none">선택 해제</button></div></div>
@@ -131,59 +117,19 @@ window.FilterTrainingGroups = (() => {
         ${numberField("passes","TRAIN 반복 횟수",1,1)}${numberField("rounds","기법당 실행 라운드","",1,"전체 일정")}
         ${numberField("warmup","연계 학습 warmup 라운드","",0,"자동 (최대 100)")}${numberField("validate_every","검증 간격 (라운드)",200,1)}
         ${numberField("threads","CPU 스레드",1,1)}${numberField("cache_mib","창 캐시 상한 (MiB)",1024,0)}</div></details>
-      <label class="exp-choice"><input type="checkbox" name="evaluate_valid" id="ft-evaluate" checked>학습이 끝나면 VALID 전체 평가</label>
+      <p class="hint">모델 선택을 마치면 TEST 전체를 평가합니다.</p>
       <p id="ft-plan" class="hint" role="status"></p><button class="button primary" type="submit" id="ft-start" disabled>선택한 필터 일괄 학습</button>
       <p class="history-notice error" id="ft-create-error" role="status"></p></section></form>`;
     let info, sourceRequest = 0, sending = false, lastSubmission;
     const choices = () => Array.from(el("methods").querySelectorAll(":checked"), node => node.value);
     const val = key => el(key).value === "" ? null : el(key).valueAsNumber;
     const setEnabled = (key, enabled) => { el(key).disabled = !enabled; };
-    function addRow(first = false) {
-      const row = document.createElement("fieldset");
-      row.className = "ft-calibration ft-feature-row";
-      row.dataset.role = "feature-row";
-      row.innerHTML = `<legend>전달 특징</legend>${sourceChecks(first)}
-        <button class="button secondary" type="button" data-action="remove-variant">삭제</button>`;
-      el("feature-rows").append(row);
-      row.querySelector("button").onclick = () => {
-        row.remove();
-        update();
-      };
-      return row;
-    }
-    addRow(true);
-    el("feature-add").onclick = () => {
-      addRow().querySelector("input").focus();
-      update();
-    };
-    function filterCombinations(chosen) {
-      const rows = Array.from(el("feature-rows").children, row => checked(row));
-      const controls = checked(el("feature_control")), norms = checked(el("feature_norm"));
-      const injections = checked(el("injection"));
-      const variants = [];
-      for (const sources of rows) for (const control of controls) for (const norm of norms) {
-        for (const injection of injections) variants.push(sparseVariant(sources, control, norm, injection));
-      }
-      const counts = filterCounts(chosen, variants), total = Object.values(counts).reduce((a, b) => a + b, 0);
-      const breakdown = Object.entries(counts).map(([method, count]) => method.toUpperCase() + " " + count).join(" + ");
-      const label = `묶음마다 필터 학습 ${total}개` + (breakdown ? " = " + breakdown : "");
-      const nondefault = variants.some(variant => Object.keys(variant).length);
-      let error = "";
-      if (!rows.length || rows.some(s => !s.length)) error = "각 줄에서 전달 특징을 하나 이상 선택하세요.";
-      else if (new Set(rows.map(s => s.join("+"))).size !== rows.length) error = "같은 전달 특징 조합이 중복되었습니다.";
-      else if (!controls.length || !norms.length) error = "대조군과 특징 정규화를 각각 하나 이상 선택하세요.";
-      else if (!injections.length) error = "전달 방식을 하나 이상 선택하세요.";
-      else if (nondefault && !chosen.some(filmMethod)) error = "필터 조합을 적용하려면 FiLM 기법(C5, C7)을 선택하세요.";
-      else if (total > 32) error = "묶음마다 필터 학습은 최대 32개입니다.";
-      else if (controls.includes("batch_roll")) error = batchRollError(info, val("batch"));
-      return {error, label, variants, nondefault};
-    }
     function combination(chosen) {
       const sensor = chosen.some(key => key !== "c3");
       const selected = {};
       for (const [key, spec] of Object.entries(calibration)) {
         const enabled = spec.jointOnly ? chosen.includes("c6") || chosen.includes("c7") : sensor;
-        el(key).disabled = !enabled;
+        if (el(key)) el(key).disabled = !enabled;
         selected[key] = enabled ? checked(el(key)) : [calibrationDefaults[key]];
       }
       const tokens = el("seed").value.split(",").map(value => value.trim());
@@ -192,17 +138,14 @@ window.FilterTrainingGroups = (() => {
       const frozen = chosen.some(method => method === "c4" || method === "c5");
       selected.start = checked(el("start-options"));
       const trusted = selected.start.includes("trusted60");
-      const roll = el("feature_control").querySelector('[value="batch_roll"]');
-      roll.disabled = trusted && !roll.checked;
-      el("trusted-roll-note").hidden = !trusted;
-      const reason = roll.checked ? trustedRollNote : window.Stage9Training.trustedReason(frozen, info, el("profile").value);
+      const reason = window.Stage9Training.trustedReason(frozen, info, el("profile").value);
       const startForm = window.Stage9Training;
       el("start-note").textContent = [startNote, reason, startForm.missingStartNote(info)].filter(Boolean).join(" ");
       for (const box of el("start-options").querySelectorAll("input")) {
         if (startForm.recordedStart(box.value)) {
           box.disabled = !info?.recorded_starts?.includes(box.value);
           if (box.disabled) box.checked = false;
-        } else box.disabled = (box.value === "trusted60" ? Boolean(reason) : !frozen && box.value !== "raw60") && !box.checked;
+        } else box.disabled = (box.value === "trusted60" ? Boolean(reason) : !frozen && box.value !== "raw60" && !(sensor && box.value === "calibrated60")) && !box.checked;
       }
       selected.start = checked(el("start-options"));
       const stateFields = el("form").querySelector("[data-initial-fields]");
@@ -215,8 +158,9 @@ window.FilterTrainingGroups = (() => {
       else if (!selected.mag_disturbance_loss.length) error = "자력계 교란 초 처리 방식을 하나 이상 선택하세요.";
       else if (!selected.start.length) error = "초기화 방식을 하나 이상 선택하세요.";
       else if (selected.start.includes("trusted60") && reason) error = reason;
-      else if (!frozen && selected.start.some(start => start !== "raw60" && !startForm.recordedStart(start)))
-        error = "선택한 초기화 방식을 쓰려면 센서 고정 Split(C4, C5)을 선택하세요. 다른 기법만 실행하려면 원시 60초 초기화 (기존 방식)나 자료에 저장한 시작 자세를 선택하세요.";
+      else if (chosen.includes("c3") && selected.start.includes("calibrated60")) error = "보정값 60초 초기화에는 보정 NN이 필요합니다. 원시 입력 Split은 사용할 초기화를 골라 별도로 실행하세요.";
+      else if (!frozen && selected.start.some(start => start !== "raw60" && !(sensor && start === "calibrated60") && !startForm.recordedStart(start)))
+        error = "선택한 초기화 방식을 쓰려면 센서 고정 Split(C4)을 선택하세요. 다른 기법만 실행하려면 원시 60초 초기화 (기존 방식)나 자료에 저장한 시작 자세를 선택하세요.";
       else if (!count) error = "자이로와 자력계 보정 NN을 하나 이상 선택하세요.";
       else if (count > 64) error = "한 번에 만들 수 있는 묶음은 최대 64개입니다.";
       const usesCNN = sensor && selected.gyro_nn.some(mode => mode !== "affine");
@@ -231,19 +175,11 @@ window.FilterTrainingGroups = (() => {
         if (values.length > 1) options[key] = values;
         else if (key === "start" || values[0] !== (key === "seed" ? defaultSeed : calibrationDefaults[key])) options[key] = values[0];
       }
-      const filters = filterCombinations(chosen);
-      const gate = window.Stage9Training.gateState(el("form"), frozen,
-        chosen.includes("c5") && filters.variants.some(v => v.injection === "gain_sigmoid"), info, el("profile").value);
+      const gate = window.Stage9Training.gateState(el("form"), frozen, false, info, el("profile").value);
       Object.assign(options, gate.options);
-      if (filters.nondefault) options.filter_variants = filters.variants;
-      const uncapped = selected.gyro_nn.includes("legacy_uncapped");
-      el("uncapped-note").hidden = !uncapped;
-      if (uncapped && filters.variants.some(variant => variant.feature_sources?.includes("calibrator"))) error = uncappedNote;
-      el("affine-note").hidden = !(selected.gyro_nn.includes("affine") && chosen.some(filmMethod));
-      el("diagnostic-note").hidden = !filters.variants.some(diagnostic);
-      const lossCount = selected.mag_disturbance_loss.length > 1 ? ` × 교란 초 처리 ${selected.mag_disturbance_loss.length}` : "";
-      const label = `묶음 ${count}개 = 자이로 ${selected.gyro_nn.length} × 자력계 ${selected.mag_nn.length} × 시드 ${seeds.length} × 초기화 ${selected.start.length}${lossCount}`;
-      return {count, error:info?.unavailable_reason || error || stateError || scales.error || filters.error || gate.error, options, label:label + " · " + filters.label};
+      el("uncapped-note").hidden = !sensor;
+      const label = `묶음 ${count}개 · 기법 ${chosen.length}개`;
+      return {count, error:info?.unavailable_reason || error || stateError || scales.error || gate.error, options, label};
     }
     function update() {
       const chosen = choices(), combos = combination(chosen);
@@ -272,7 +208,7 @@ window.FilterTrainingGroups = (() => {
       if (invalid) parts.push(rounds > total ? "전체 일정 이하로 라운드를 설정하세요." : "warmup을 실행 라운드보다 작게 설정하세요.");
       if (combos.error) parts.push(combos.error);
       el("plan").textContent = parts.join(" · ");
-      el("start").disabled = sending || !info || !chosen.length || !el("profile").value || invalid || Boolean(combos.error);
+      el("start").disabled = sending || !info || Boolean(info.unavailable_reason) || !chosen.length || !el("profile").value || invalid || Boolean(combos.error);
       el("start").textContent = sending ? "학습 등록 중…" : "선택한 필터 일괄 학습";
     }
     async function loadSource() {
@@ -290,6 +226,9 @@ window.FilterTrainingGroups = (() => {
         const row = source.asset_id ? source : await api("/api/stage9/source?" + params);
         if (v !== visit || ticket !== sourceRequest) return;
         info = row;
+        for (const box of el("start-options").querySelectorAll("input")) {
+          box.checked = box.value === (row.gracefo ? "nominal" : "calibrated60");
+        }
         window.Stage9Training.configureScales(el("form").querySelector("[data-scales]"), row);
         el("gracefo-info").innerHTML = window.GracefoData?.markup(row.gracefo) || "";
         el("profile").replaceChildren(...row.profiles.map(p => new Option(p, p)));
@@ -326,7 +265,6 @@ window.FilterTrainingGroups = (() => {
       if ((combos.count > 1 || payload.filter_variants) && !payload.name && info.asset_id) payload.name = (info.alias?.display_name || info.label).slice(0, 100);
       for (const key of ["batch","threads","cache_mib","pretrain_updates","passes","rounds","warmup","validate_every"])
         if (!el(key).disabled) payload[key] = val(key);
-      if (el("evaluate").checked) payload.evaluate_valid = true;
       const signature = JSON.stringify([payload, placement.target?.value || ""]);
       if (lastSubmission?.signature !== signature) lastSubmission = {signature, id:Array.from(
         crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2,"0")).join("")};
@@ -402,7 +340,6 @@ window.FilterTrainingGroups = (() => {
       clearTimeout(timer);
       try {
         const group = await api(endpoint);
-        if (group.jobs.some(j => j.evaluation?.node_id)) await window.ModelEvaluation.loadNodeNames();
         if (v !== visit || n !== ticket) return;
         notice("");
         sourceLinks(group.source);
@@ -424,11 +361,9 @@ window.FilterTrainingGroups = (() => {
           else if (p.pretrain_step != null) notes.push(`사전학습 ${p.pretrain_step}/${job.request.pretrain_updates}회`);
           if (r.best_round != null) notes.push(`선택 라운드 ${r.best_round}`);
           if (r.selected_step != null) notes.push(`센서 선택 step ${r.selected_step}`);
-          const rms = r.best_rms_deg ?? p.val_rms;
-          if (Number.isFinite(rms)) notes.push(`VALID RMS ${rms.toFixed(4)}°`);
-          const evaluating = ["queued","running"].includes(job.evaluation?.state);
-          const state = evaluating ? window.Stage9Training.evaluationText(job) : statusLabel[job.status] || job.status;
-          if (job.evaluation && !evaluating) notes.push(window.Stage9Training.evaluationText(job));
+          if (job.status === "done") notes.push(window.ModelEvaluation.settingsText(job));
+          const evaluating = ["queued","running"].includes(job.test_evaluation?.state);
+          const state = evaluating ? "TEST 평가 중" : statusLabel[job.status] || job.status;
           if (job.error) notes.push(window.Stage9Training.errorText(job.error));
           if (job.worker_log) notes.push("작업 기록 파일 · " + job.worker_log);
           const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";
@@ -456,7 +391,7 @@ window.FilterTrainingGroups = (() => {
         el("cancel").disabled = cancelling;
         await refreshCurves();
         if (v !== visit || n !== ticket) return;
-        if ((pending || jobs.some(j => ["queued","running"].includes(j.evaluation?.state))) && !cancelling) timer = setTimeout(refresh, 2000);
+        if ((pending || jobs.some(j => ["queued","running"].includes(j.test_evaluation?.state))) && !cancelling) timer = setTimeout(refresh, 2000);
       } catch (error) {
         if (v !== visit || n !== ticket) return;
         notice(error.message, true);

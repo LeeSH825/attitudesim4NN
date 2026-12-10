@@ -152,6 +152,11 @@ def imported_curve_runs(store):
             model = inspect_checkpoint(directory, identifier=identifier, web=web)
             outcome = _web_result(directory, web) or {}
             result = dict(id=identifier, name=model.label, asset_id=assets.get(identifier))
+            config = json.loads(_file(directory, "config.json").read_bytes())
+            if config.get("run_settings") is not None:
+                result["run_settings"] = config["run_settings"]
+            elif config.get("selected_validation_windows") == 16:
+                result["legacy_selection"] = "16창 선택"
             if outcome.get("gracefo") is True or (model.training_source or {}).get("gracefo"):
                 count = model.validation_window_count
                 if type(count) is int and count > 0:

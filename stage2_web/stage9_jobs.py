@@ -59,11 +59,11 @@ def require_web_start(payload):
         raise ValueError("초기화 방식을 선택하세요.")
 
 
-def _validate_training_options(options, *, features, frozen, joint, raw_only):
+def _validate_training_options(options, *, features, frozen, joint, raw_only, sensor_only=False):
     values = validate_feature_options(options, features=features, joint=joint)
     if not frozen and values["start"] == "trusted60":
         raise ValueError("믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.")
-    if not frozen and values["start"] not in ("raw60", *RECORDED_STARTS):
+    if not frozen and values["start"] not in ("raw60", *RECORDED_STARTS) and not (sensor_only and values["start"] == "calibrated60"):
         raise ValueError("초기화 방식은 센서 고정 Split(C4, C5)에서만 변경할 수 있습니다.")
     if raw_only and "gyro_dt_input" in values:
         raise GyroTimeInputNeedsCNN()
@@ -73,7 +73,7 @@ def _validate_training_options(options, *, features, frozen, joint, raw_only):
 
 def validate_mode_options(options, *, mode, features):
     _validate_training_options(options, features=features, frozen=mode == "frozen", joint=mode == "joint",
-                               raw_only=mode == "raw")
+                               raw_only=mode == "raw", sensor_only=mode == "sensor")
 
 
 def validate_group_options(options, methods):
@@ -81,7 +81,7 @@ def validate_group_options(options, methods):
     raw_only = bool(methods) and all(method == "c3" for method in methods)
     frozen = not methods or any(m in ("c4", "c5") for m in methods)
     _validate_training_options(options, features=features, frozen=frozen, joint=bool({"c6", "c7"}.intersection(methods)),
-                               raw_only=raw_only)
+                               raw_only=raw_only, sensor_only=tuple(methods) == ("c2",))
 
 
 def _web_options(options, *, features, mode="frozen"):
@@ -147,6 +147,8 @@ def _evaluate_valid(payload):
 
 
 def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
+    if not source.get("test_windows"):
+        raise ValueError("이 데이터에는 TEST 창이 없어 최종 평가를 할 수 없습니다.")
     name = payload.get("name", "")
     if not isinstance(name, str) or len(name) > 100:
         raise ValueError("학습 이름은 100자 이내로 지정하세요.")
@@ -206,8 +208,7 @@ def _settings(payload, source, *, auto_warmup=False, pretrained_asset=None):
                 matched = (source["manifest_sha256"], source["split_sha256"]) == (run.manifest_sha256, run.split_sha256)
             else:
                 matched = (metadata.get("training_source") or {}).get("fingerprint") == source["fingerprint"]
-            if source.get("gracefo"):
-                matched = matched and run.validation_window_count == source["validation_windows"]
+            matched = matched and run.validation_window_count == source["validation_windows"]
             if not matched:
                 raise ValueError("같은 데이터와 고정 분할에서 사전학습한 센서를 선택하세요.")
         params.update(pretrained=pretrained, pretrained_sha256=expected)
@@ -412,7 +413,7 @@ def _group_plan(payload, source):
             applied.pop("mag_disturbance_loss", None)
         if options.get("start") in RECORDED_STARTS:
             applied.update(start=options["start"], initial_state=options["initial_state"])
-        elif "start" in options and mode != "frozen":
+        elif "start" in options and mode != "frozen" and not (mode == "sensor" and options["start"] == "calibrated60"):
             applied["start"] = "raw60"
         if mode == "frozen":
             applied.update(gate)
@@ -437,7 +438,7 @@ def _group_plan(payload, source):
                 parent = job["id"]
     options.update(gate)
     source = _recorded_source(source)
-    identity = [name, source, methods, [job["request"] for job in jobs]]
+    identity = [name, {k: v for k, v in source.items() if k != "test_windows"}, methods, [job["request"] for job in jobs]]
     if options:
         identity.append(options)
     extra = {}
@@ -674,7 +675,11 @@ class TrainingJobs:
             if self.pool is not None:
                 return
             self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage9")
+            from .heldout_evaluation import resume_imports
+            resume_imports(self)
             for job in sorted(self.records.values(), key=self._queue_order):
+                if job.get("test_evaluation", {}).get("state") in ("queued", "running"):
+                    self.pool.submit(self._final_test, job["id"])
                 if self._waiting(job):
                     owner = job.get("group_id") or job["id"]
                     if cluster_ids is not None and "cluster" in job and owner not in cluster_ids:
@@ -693,6 +698,14 @@ class TrainingJobs:
     def _update(self, key, **changes):
         with self.lock:
             record = {**self.records[key], **changes}
+            final_test = (changes.get("status") == "done" and "result" in record
+                          and record.get("kind") != "evaluate_model"
+                          and record.get("source", {}).get("test_windows", 0) > 0
+                          and "test_evaluation" not in record)
+            if final_test:
+                record["test_evaluation"] = dict(state="queued", split="TEST")
+                if self.pool is not None and not self.closing:
+                    self.pool.submit(self._final_test, key)
             if "group_id" not in record:
                 write_json(self.folder / key / "job.json", record)
                 self.records[key] = record
@@ -708,6 +721,19 @@ class TrainingJobs:
                     job = dict(job, status=record["status"], error="공통 센서 사전학습이 완료되지 않았습니다.")
                 jobs.append(job)
             self._save_group(dict(group, jobs=jobs))
+
+    def _final_test(self, key):
+        from .heldout_evaluation import evaluate_run
+        with self.lock:
+            job = self.records[key]
+            if self.closing or job["status"] != "done":
+                return
+            self._update(key, test_evaluation=dict(state="running", split="TEST"))
+        try:
+            checked = evaluate_run(self, job["run_id"], job["result"].get("checkpoint_sha256"), automatic=True)
+        except Exception as exc:
+            checked = dict(state="failed", split="TEST", error=str(exc))
+        self._update(key, test_evaluation=checked)
 
     def _save_group(self, group):
         # 한 파일을 교체해야 묶음 전체가 등록된다. 복구 시에도 같은 작업 순서와 의존 관계를 읽는다.
@@ -911,6 +937,10 @@ class TrainingJobs:
                 latest = self.model_evaluations.get(record.get("run_id"))
                 if latest:
                     record.update(evaluation=self.get(latest)["evaluation"], evaluation_job_id=latest)
+        if record["status"] == "done" and record.get("kind") != "evaluate_model":
+            record["run_settings"] = (record.get("result") or {}).get("run_settings")
+            if record["run_settings"] is None and (record.get("source") or {}).get("validation_windows") == 16:
+                record["legacy_selection"] = "16창 선택"
         if record["status"] == "running":
             if record.get("evaluation", {}).get("state") == "running":
                 try:

@@ -12,7 +12,7 @@ window.FilterExperiments = (() => {
   const ruleLabel = "규칙 배율 (크기·변화 검사)";
   let visit = 0, scopeRequest = 0, matrixRequest = 0, previewRequest = 0;
   let timer, snapshot, matrix = [], current, busy = false, lastCreate, savedSelection, trainingGroup;
-  let scaleDescriptions = {};
+  let scaleDescriptions = {}, rawNoise, noiseQuery;
   function notice(message, error = false) {
     el("notice").textContent = message;
     el("notice").classList.toggle("error", error);
@@ -30,7 +30,7 @@ window.FilterExperiments = (() => {
   function layout(isRun, mode, id) {
     get("filter-experiments").innerHTML = `
       <div class="history-header"><div><h1 id="exp-title">실험 비교</h1>
-        <p class="fw-lede">같은 센서 측정값에서 필터 초기화, 센서 보정, FiLM과 연계 학습의 효과를 비교합니다.</p></div>
+        <p class="fw-lede">같은 TEST 창에서 필터의 자세 오차를 비교합니다.</p></div>
         ${isRun ? '<a class="button secondary" href="#experiments">새 실험</a>' : ""}</div>
       <nav class="generation-modes" aria-label="필터 분석 방식"><a id="exp-single" href="#filter">단일 필터</a>
         <a id="exp-groups" href="#filters">여러 필터</a>
@@ -143,13 +143,10 @@ window.FilterExperiments = (() => {
       if (v !== visit || !status.enabled || !status.network) return;
       box.hidden = false;
       if (!status.session) {
-        box.innerHTML = '<p class="hint">다른 노드의 묶음·모델을 가져오려면 <a href="#cluster">노드 네트워크에 로그인</a>하세요.</p>';
+        box.innerHTML = '<p class="hint">다른 노드의 학습 모델을 가져오려면 <a href="#cluster">노드 네트워크에 로그인</a>하세요.</p>';
         return;
       }
-      const [collections, models, evaluations, {imports}] = await Promise.all([
-        sharedAssets("collection"), sharedAssets("training_result"),
-        status.evaluation_version === 1 ? sharedAssets("evaluation_result") : {found:[], nodes:new Map()},
-        clusterApi("imports")]);
+      const [models, {imports}] = await Promise.all([sharedAssets("training_result"), clusterApi("imports")]);
       if (v !== visit) return;
       const done = new Map(imports.filter(i => i.local_id).map(i => [i.asset_id, i]));
       const row = (asset, kind, nodes) => {
@@ -157,9 +154,7 @@ window.FilterExperiments = (() => {
         if (!alias) return "";
         const node = nodes.get(alias.origin_node_id);
         const place = node ? `${node.label} · ${node.display_no}번` : "다른 노드";
-        const action = done.has(asset.asset_id)
-          ? '<span class="hint">가져옴</span>' + (kind === "collection"
-            ? ` <button type="button" class="mini-button" data-remove-import="${esc(asset.asset_id)}">목록에서 빼기</button>` : "")
+        const action = done.has(asset.asset_id) ? '<span class="hint">가져옴</span>'
           : `<button type="button" class="mini-button" data-import="${esc(asset.asset_id)}" data-kind="${kind}">가져오기</button>`;
         return `<li><span>${esc(alias.display_name || asset.asset_id.slice(0, 12))} · ${esc(place)} · ${esc(bytes(asset.bytes))}</span>${action}</li>`;
       };
@@ -167,9 +162,8 @@ window.FilterExperiments = (() => {
         const rows = found.map(a => row(a, kind, nodes)).filter(Boolean);
         return rows.length ? `<h3>${title}</h3><ul class="dc-list">${rows.join("")}</ul>` : "";
       };
-      const body = list("데이터셋 묶음", collections, "collection") + list("학습된 모델", models, "training_result")
-        + list("학습 뒤 평가 결과", evaluations, "evaluation_result");
-      box.innerHTML = `<details class="dc-groups"><summary>다른 노드의 묶음·모델 가져오기</summary>
+      const body = list("학습된 모델", models, "training_result");
+      box.innerHTML = `<details class="dc-groups"><summary>다른 노드의 학습 모델 가져오기</summary>
         <p class="hint">실험은 이 PC에서 실행합니다. 가져오기를 누르면 검증된 파일을 받아 이 화면의 묶음 버전과 학습된 모델 목록에 추가합니다.</p>
         ${body || '<p class="hint">가져올 수 있는 다른 노드의 묶음이나 모델이 없습니다.</p>'}<p class="hint" id="exp-import-note" role="status"></p></details>`;
       box.onclick = event => {
@@ -215,11 +209,8 @@ window.FilterExperiments = (() => {
           if (v !== visit) return;
           continue;
         }
-        const messages = {collection:"묶음 버전을 가져왔습니다.", training_result:"학습된 모델을 가져왔습니다.",
-          evaluation_result:"학습 뒤 평가 결과를 가져왔습니다."};
-        note.textContent = messages[result.kind];
-        if (result.kind === "collection") location.hash = "#experiments/collection/" + encodeURIComponent(result.local_id);
-        else open("collection", el("collection")?.value);
+        note.textContent = "학습된 모델을 가져왔습니다.";
+        open("collection", el("collection")?.value);
         return;
       }
     } catch (error) {
@@ -230,20 +221,20 @@ window.FilterExperiments = (() => {
     el("content").innerHTML = `<section class="card dc-card exp-section"><h2>평가 데이터</h2>
       <div class="exp-fields">${field("collection", "묶음 버전")}${field("split", "분할")}
         ${field("gyro", "Gyro 평가 프로파일")}${field("mag", "Mag 평가 프로파일")}
-        <label class="field" id="exp-noise-field" hidden><span>비교에 쓸 필터 잡음 σ</span><select id="exp-noise-mode">
-          <option value="">선택하세요</option><option value="common">공통값</option><option value="bundle">묶음 값</option></select></label>
+        <div id="exp-noise-field" hidden></div>
         <label class="field"><span>기본 제공 가중치의 학습 창</span><select id="exp-weights">
           <option value="600s">600초 가중치</option><option value="3600s">3600초 가중치</option></select></label>
         <label class="field"><span>동시 평가 프로세스</span><select id="exp-workers" disabled></select></label>
-        <label class="field"><span>실험 이름</span><input id="exp-name" maxlength="100" placeholder="예: FiLM 전달 효과"></label>
+        <label class="field"><span>실험 이름</span><input id="exp-name" maxlength="100" placeholder="예: 자세 필터 비교"></label>
       </div><div id="exp-imports" class="exp-imports" hidden></div></section><div id="exp-training"></div>
       <section class="card dc-card exp-section"><h2>비교할 기법</h2>
       <div class="exp-presets" id="exp-presets" aria-label="비교 조합 선택">
-        ${[["all","전체 조합"],["baseline","기준 필터"],["initial","초기화"],["sensor","센서 보정"],["film","FiLM 전달"],["stage9","학습된 모델 비교"]].map(([id,title]) =>
+        ${[["all","전체 조합"],["baseline","기준 필터"],["initial","초기화"],["stage9","학습된 모델 비교"]].map(([id,title]) =>
           `<button type="button" class="button secondary" data-preset="${id}">${title}</button>`).join("")}</div>
       <p class="hint" id="exp-stage9-note"></p>
       <p class="hint" id="exp-initial-note">보정값 60초 초기화는 처음 60초의 측정값에 센서 보정을 적용합니다. 자이로나 자력계에 보정 NN을 쓰는 조건에서 선택할 수 있습니다.</p>
       <div id="exp-matrix" class="exp-matrix" aria-describedby="exp-initial-note"></div>
+      <div id="exp-raw-start">${window.Stage9Training.initialStateFields()}</div>
       <p id="exp-rule-status" class="hint" role="status" hidden></p>
       <div class="exp-fields">${field("reference", "차이를 계산할 기준 기법")}</div>
       <p class="hint" id="exp-plan" role="status"></p><ul id="exp-warnings" class="dc-warnings" hidden></ul>
@@ -251,9 +242,13 @@ window.FilterExperiments = (() => {
         <button type="button" class="button" disabled id="exp-start">실험 시작</button></div></section>`;
     el("collection").onchange = loadCollection;
     el("split").onchange = splitChanged;
-    el("noise-mode").onchange = loadMatrix;
+    rawNoise = window.EvaluationNoise.mount(el("noise-field"), {onChange: () => {
+      invalidate();
+      if (rawNoise.manual()) loadNoiseHints();
+    }});
     for (const key of ["gyro","mag","weights"]) el(key).onchange = loadMatrix;
     el("matrix").onchange = syncSelection;
+    el("raw-start").oninput = invalidate;
     el("reference").onchange = invalidate;
     el("workers").onchange = invalidate;
     el("presets").onclick = event => {
@@ -335,7 +330,7 @@ window.FilterExperiments = (() => {
       const data = await api("/api/collections/" + encodeURIComponent(id));
       if (ticket !== scopeRequest) return;
       snapshot = data;
-      const splitOrder = trainingGroup ? ["TEST","VALID","TRAIN"] : ["VALID","TEST","TRAIN"];
+      const splitOrder = ["TEST"];
       const splits = splitOrder.map(split => [split,
         data.members.filter(m => m.split === split).reduce((sum,m) => sum + m.windows.length, 0)]);
       el("split").replaceChildren(...splits.filter(([,count]) => count).map(([s,n]) =>
@@ -350,8 +345,7 @@ window.FilterExperiments = (() => {
   }
   function splitChanged() {
     const subset = members();
-    el("noise-field").hidden = !subset.some(m => m.gracefo);
-    el("noise-mode").value = "";
+    el("noise-field").hidden = true;
     for (const key of ["gyro","mag"]) {
       const profiles = [...new Set(subset.flatMap(m => m.sensor_profiles[key] || []))];
       const previous = el(key).value;
@@ -367,10 +361,8 @@ window.FilterExperiments = (() => {
   async function loadMatrix() {
     resetMatrix();
     const ticket = matrixRequest;
-    if (!el("noise-field").hidden && !el("noise-mode").value) {
-      notice("GRACE-FO 비교에는 필터 잡음의 공통값 또는 묶음 값을 선택하세요.");
-      return;
-    }
+    rawNoise.reset(); noiseQuery = null;
+    if (!members().length) { notice("이 묶음에는 비교할 TEST 창이 없습니다."); return; }
     if (!el("gyro").value || !el("mag").value) {
       notice("이 분할에는 비교에 필요한 Gyro·Mag 입력 프로파일이 없습니다.");
       return;
@@ -378,12 +370,20 @@ window.FilterExperiments = (() => {
     try {
       const params = new URLSearchParams({gyro_profile:el("gyro").value, mag_profile:el("mag").value,
         weights_set:el("weights").value, include_stage9:"true", include_rule_gate:"false"});
-      if (!el("noise-field").hidden) params.set("sigma_mode", el("noise-mode").value);
+      params.set("split", "TEST");
+      if (members().some(m => m.gracefo)) params.set("sigma_mode", "bundle");
       if (trainingGroup) params.set("group_id", trainingGroup.id);
       const data = await api(root + "/matrix?" + params);
       if (ticket !== matrixRequest) return;
       scaleDescriptions = data.scale_descriptions || {};
       matrix = data.conditions.map(c => c.stage9 && !c.initial_state ? {...c, label:window.Stage9Training.methodLabel(c.stage9, true, false)} : c);
+      if (members().every(member => member.gracefo)) {
+        for (const [initial, label] of Object.entries(window.Stage9Training.recordedLabels)) {
+          matrix.push({id:"mekf-" + initial + "-input", label:"원시 입력 MEKF · " + label,
+            inputState:true, config:{baseline:"mekf", initial,
+              gyro_profile:el("gyro").value, mag_profile:el("mag").value}});
+        }
+      }
       const workers = el("workers");
       const previous = Number(workers.value);
       const limits = data.worker_limits;
@@ -406,9 +406,7 @@ window.FilterExperiments = (() => {
       }
       const hasStage9 = trained.size > 0;
       el("presets").querySelector('[data-preset="stage9"]').disabled = !hasStage9;
-      const noise = data.comparison_sigmas;
-      const commonNoise = noise ? ` 공통 필터 잡음은 Gyro ${noise.gyro_rad_s} rad/s, Mag ${noise.mag_uT} µT입니다. 초기화 방식과 관계없이 모든 조건에 같은 잡음을 씁니다.`
-        : params.get("sigma_mode") === "bundle" ? " 각 입력 묶음의 프로파일에 기록된 필터 잡음을 씁니다." : "";
+      const commonNoise = "";
       const gyro = el("gyro").value, mag = el("mag").value;
       const crossProfiles = [...new Set(Array.from(trained.values(), items => items[0].stage9.profile))].filter(p => p !== gyro || p !== mag);
       const transfer = crossProfiles.length ? ` ${crossProfiles.join(", ")}에서 학습한 가중치도 같은 평가 입력에 적용합니다.` : "";
@@ -422,7 +420,7 @@ window.FilterExperiments = (() => {
       const builtins = ["direct", "raw60", "calibrated60", ...Object.keys(window.Stage9Training.recordedLabels)].map(initial => {
         const group = matrix.filter(item => !item.stage9 && item.config.initial === initial);
         return group.length ? `<fieldset class="fw-model-group"><legend>${window.Stage9Training.startLabel(initial)}</legend>
-          ${group.map(item => startChoice(item, item.label, initial !== "calibrated60")).join("")}</fieldset>` : "";
+          ${group.map(item => startChoice(item, item.label, !item.inputState && initial !== "calibrated60")).join("")}</fieldset>` : "";
       });
       const models = Array.from(trained.values(), items => {
         const {stage9:run, label} = items[0], digest = run.checkpoint_sha256;
@@ -512,6 +510,10 @@ window.FilterExperiments = (() => {
       perStart.set(key, (perStart.get(key) || 0) + 1);
     });
     return items.map((c, i) => {
+      if (c.inputState) {
+        const initial_state = window.Stage9Training.initialStateValues(el("raw-start"));
+        return {id:c.id, label:c.label, config:{...c.config, initial_state}};
+      }
       if (!c.stage9 || c.initial_state) return c;
       const name = names[i];
       let label = name + " · 평가 " + window.Stage9Training.startLabel(c.config.initial);
@@ -531,19 +533,37 @@ window.FilterExperiments = (() => {
     const selected = conditions(), previous = el("reference").value;
     el("reference").replaceChildren(...namedConditions(selected).map(item => option(item.label,item.id)));
     if (selected.some(item => item.id === previous)) el("reference").value = previous;
+    el("noise-field").hidden = !conditions().some(item => !item.stage9 && item.config.baseline === "mekf");
     invalidate();
+  }
+  async function loadNoiseHints() {
+    const params = new URLSearchParams({source_kind:"collection", source_id:snapshot.id,
+      gyro_profile:el("gyro").value, mag_profile:el("mag").value});
+    const key = params.toString();
+    if (noiseQuery === key) return;
+    noiseQuery = key;
+    try {
+      const data = await api(root + "/train-noise-reference?" + key);
+      if (noiseQuery === key) rawNoise.hints(data);
+    } catch (error) {
+      if (noiseQuery === key) { noiseQuery = null; notice(error.message, true); }
+    }
   }
   function invalidate() {
     ++previewRequest;
-    const n = conditions().length;
+    const selected = conditions();
+    const n = selected.length;
+    const modes = selected.filter(item => item.inputState).map(item => item.config.initial);
+    const stateError = window.Stage9Training.updateInitialFields(el("raw-start").firstElementChild, modes,
+      {gracefo:{members:members().map(member => member.gracefo)}}, false);
     const windows = members().reduce((sum,m) => sum + m.windows.length, 0);
     el("plan").textContent = `${n}개 설정 × ${windows.toLocaleString()}창 · 총 ${(n * windows).toLocaleString()}건`;
     el("warnings").hidden = true;
-    el("preview").disabled = el("start").disabled = busy || !n || !windows;
+    el("preview").disabled = el("start").disabled = busy || !n || !windows || Boolean(stateError) || (!el("noise-field").hidden && !rawNoise.valid());
   }
   function payload() {
     return {collection_id: snapshot.id, split: el("split").value,
-      ...(el("noise-field").hidden ? {} : {sigma_mode:el("noise-mode").value}),
+      ...(el("noise-field").hidden ? {} : {raw_noise:rawNoise.read()}),
       name: el("name").value.trim() || `${snapshot.name} · ${el("split").value} 비교`,
       ...(el("workers").disabled ? {} : {workers:Number(el("workers").value)}),
       conditions: namedConditions(conditions()), reference_id: el("reference").value};
@@ -669,9 +689,9 @@ window.FilterExperiments = (() => {
       el("action").disabled = false;
       el("delete").disabled = false;
       el("action").textContent = active ? "일시 정지" : record.status === "paused" ? "남은 평가 재개" : "실패한 평가 재시도";
-      el("results").disabled = !record.completed;
+      el("results").disabled = !record.completed || record.split !== "TEST";
       notice("");
-      if ((initial && record.completed) || finished) window.ExperimentReport.open(record);
+      if (record.split === "TEST" && ((initial && record.completed) || finished)) window.ExperimentReport.open(record);
       if (active) timer = setTimeout(() => showRun(id, v), 2500);
     } catch (error) {
       if (v === visit) {

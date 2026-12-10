@@ -157,8 +157,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(400, "UTF-8 JSON 형식으로 설정을 입력하세요.") from None
         if not isinstance(document, dict):
             raise ClientError(400, "설정은 JSON 객체여야 합니다.")
-        if "confirm_test" in document and urlsplit(self.path).path != "/api/stage9/test-evaluations":
-            raise ClientError(400, "TEST 개봉 확인은 TEST 평가에서만 보낼 수 있습니다.")
+        if "confirm_test" in document:
+            raise ClientError(400, "TEST 평가는 선정된 체크포인트로 실행합니다. 개봉 확인 칸은 사용하지 않습니다.")
         return document
 
     def _submit(self):
@@ -511,6 +511,9 @@ class Handler(BaseHTTPRequestHandler):
                 with self.store.registration():
                     experiment = manager.create(payload)
                 return self._json(202, experiment)
+        if read and path == "/api/experiments/train-noise-reference":
+            from .evaluation_noise import noise_reference
+            return self._json(200, noise_reference(self.store, params))
         if read and path == "/api/experiments/matrix":
             group = self.store.training.get_group(params["group_id"]) if "group_id" in params else None
             matrix = matrix_response(params, training_group=group, rule_plans=manager.rule_plans)
@@ -520,7 +523,7 @@ class Handler(BaseHTTPRequestHandler):
         if read and path in ("/api/experiments/gracefo-pairs", "/api/experiments/gracefo-pairs.csv"):
             from .gracefo_pairs import compare_pairs, pair_choices, write_pairs_csv
             if path.endswith(".csv"):
-                return self._csv("gracefo-valid-pairs.csv", write_pairs_csv, compare_pairs(self.store, params))
+                return self._csv("gracefo-test-pairs.csv", write_pairs_csv, compare_pairs(self.store, params))
             return self._json(200, compare_pairs(self.store, params) if params else pair_choices(self.store))
         if self.command == "POST" and path == "/api/experiments/preview":
             return self._json(200, manager.preview(self._json_object()))
@@ -610,16 +613,28 @@ class Handler(BaseHTTPRequestHandler):
     def _stage9_request(self, path, query):
         manager = self.store.training
         read = self.command in ("GET", "HEAD")
+        if path.startswith("/api/stage9/runs/") and path.endswith("/test-evaluation"):
+            from .heldout_evaluation import evaluate_run, latest
+            identifier = path[len("/api/stage9/runs/"):-len("/test-evaluation")]
+            if read:
+                return self._json(200, latest(manager, identifier))
+            if self.command == "POST":
+                body = self._json_object()
+                if set(body) != {"checkpoint_sha256"} or not isinstance(body["checkpoint_sha256"], str):
+                    raise ValueError("TEST 평가에 사용할 선택 체크포인트의 SHA-256을 지정하세요.")
+                return self._json(200, evaluate_run(manager, identifier, body["checkpoint_sha256"]))
         if read and path.startswith("/api/stage9/test-evaluations/"):
             from .heldout_evaluation import saved_result
             return self._json(200, saved_result(self.store, path.removeprefix("/api/stage9/test-evaluations/")))
         if path == "/api/stage9/test-evaluations":
             from .heldout_evaluation import evaluate, preview
             if read:
-                params = parse_qs(query, keep_blank_values=True, max_num_fields=1)
-                if set(params) != {"dataset_id"} or len(params["dataset_id"]) != 1:
-                    raise ValueError("TEST 평가에 쓸 묶음을 선택하세요.")
-                return self._json(200, preview(manager, params["dataset_id"][0]))
+                params = parse_qs(query, keep_blank_values=True, max_num_fields=2)
+                if set(params) == {"dataset_id"} and len(params["dataset_id"]) == 1:
+                    return self._json(200, preview(manager, params["dataset_id"][0]))
+                if set(params) == {"source_kind", "source_id"} and all(len(v) == 1 for v in params.values()):
+                    return self._json(200, preview(manager, params["source_id"][0], params["source_kind"][0]))
+                raise ValueError("TEST 평가에 쓸 묶음을 선택하세요.")
             if self.command == "POST":
                 return self._json(200, evaluate(manager, self._json_object()))
         if read and path.startswith("/api/stage9/runs/") and path.endswith("/evaluation-window"):

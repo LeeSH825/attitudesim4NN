@@ -49,7 +49,8 @@ def _source(runtime, evidence, preferred):
                     continue
                 for alias in asset["aliases"]:
                     summary = alias.get("summary") or {}
-                    accepted = (summary.get("fingerprint"), summary.get("previous_selection_fingerprint"))
+                    accepted = (summary.get("fingerprint"), summary.get("previous_selection_fingerprint"),
+                                summary.get("archived_selection_fingerprint"))
                     if not alias.get("usable_for_training") or evidence["fingerprint"] not in accepted:
                         continue
                     if any(evidence.get(k) and summary.get(k) != evidence[k] for k in HASHES[1:]

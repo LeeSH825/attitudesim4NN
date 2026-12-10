@@ -44,12 +44,12 @@ window.Stage9Training = (() => {
   }
   function gateFields() {
     const choices = values => Object.entries(values).map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
-    return select("mag_gate", "자력계 배율 (크기·변화 검사)", choices(gateForms)) +
-      select("mag_gate_training", "배율 학습 방법", '<option value="">방법을 선택하세요.</option>' + choices(gateMethods)) +
+    return select("mag_gate", "자력계 배율 (크기·변화 검사)", choices({none:gateForms.none, mlp:gateForms.mlp, log_linear:gateForms.log_linear})) +
+      select("mag_gate_training", "배율 학습 방법", '<option value="">방법을 선택하세요.</option>' + choices({frozen:gateMethods.frozen})) +
       '<p class="hint" data-role="gate-note" role="status"></p>';
   }
   function gateDataReason(info, profile) {
-    if (info?.mag_gate_no_disturbance_profiles?.includes(profile)) return "이 데이터에는 2 µT 이상 교란 초가 없어 방법 B·C를 쓸 수 없습니다.";
+    if (info?.gracefo?.data_kind === "실측" || info?.mag_gate_no_disturbance_profiles?.includes(profile)) return "이 데이터에는 2 µT 이상 교란 초가 없어 방법 B·C를 쓸 수 없습니다.";
     if (info?.mag_gate_no_clean_profiles?.includes(profile)) return "이 데이터에는 교란 없는 초가 없어 방법 B·C를 쓸 수 없습니다.";
     return "";
   }
@@ -66,13 +66,13 @@ window.Stage9Training = (() => {
     const selected = gate.value !== "none";
     const noDisturbance = gateDataReason(info, profile);
     for (const option of method.options) option.disabled = Boolean(noDisturbance && ["frozen", "finetune"].includes(option.value));
-    if (!selected || method.selectedOptions[0]?.disabled) method.value = "";
+    method.value = selected && !noDisturbance ? "frozen" : "";
     method.closest("label").hidden = !selected;
-    method.disabled = !selected;
+    method.disabled = true;
     method.required = selected;
-    const error = selected && !method.value ? "배율 학습 방법 A, B, C 중 하나를 선택하세요." : "";
+    const error = selected && !method.value ? (noDisturbance || "교란 기록 사전학습을 사용할 수 없습니다.") : "";
     const note = form.querySelector('[data-role="gate-note"]');
-    note.textContent = [reason, selected && noDisturbance, error].filter(Boolean).join(" ");
+    note.textContent = [reason, noDisturbance, error !== noDisturbance && error].filter(Boolean).join(" ");
     note.hidden = !note.textContent;
     return {error, options:selected && method.value ? {mag_gate:gate.value, mag_gate_training:method.value} : {}};
   }
@@ -345,27 +345,13 @@ window.Stage9Training = (() => {
     if (!withOptions) return [name, gateLabel(options), diagnostic(options) && "진단용"].filter(Boolean).join(" · ");
     return [name, optionLabel(run, false, run.kind === "sensor" || run.sensor_nn, includeScales)].filter(Boolean).join(" · ");
   }
-  function evaluationText(record, node) {
-    const evaluation = record.evaluation;
-    if (!evaluation) return record.evaluation_done == null ? "" :
-      `평가 중 · VALID ${record.evaluation_done}/${record.evaluation_total}창`;
-    if (evaluation.state === "queued") return "평가 대기";
-    if (evaluation.state === "running") return `평가 중 · VALID ${evaluation.done}/${evaluation.total}창`;
-    if (evaluation.state === "skipped") return "평가 건너뜀";
-    if (evaluation.state === "failed") return "평가 실패: " + evaluation.error;
-    const parts = ["평가 완료"];
-    for (const [key, label] of [["split_rms_deg","Split RMS 평균"], ["mekf_rms_deg","보정 MEKF RMS 평균"]]) {
-      if (Number.isFinite(evaluation[key])) parts.push(`${label} ${evaluation[key].toFixed(4)}°`);
-    }
-    if (evaluation.windows != null) parts.push(`창 ${evaluation.windows}개`);
-    if (Number.isInteger(evaluation.fallback_windows)) parts.push(`모든 초로 시작한 창 ${evaluation.fallback_windows}개`);
-    parts.push("평가한 노드 " + window.ModelEvaluation.nodeName(evaluation.node_id || node));
-    return parts.join(" · ");
+  function evaluationText(record) {
+    return record.evaluation?.split === "TEST" ? "TEST 평가" : "";
   }
 
   function jobLabel(job) {
     const variant = !job.method && job.request?.features ? variantLabel(job.request, false) : "";
-    const state = ["queued","running"].includes(job.evaluation?.state) ? evaluationText(job) : names[job.status] || job.status;
+    const state = names[job.status] || job.status;
     return [job.name, !job.method && disturbanceLabel(job.request), variant, !job.method && gateLabel(job.request),
       sensorStartLabel(job.request, job.request?.mode !== "raw"), state].filter(Boolean).join(" · ");
   }
@@ -385,17 +371,17 @@ window.Stage9Training = (() => {
         <button type="button" class="button secondary" data-action="follow">현재 평가 데이터 사용</button>
         <p class="hint" data-role="source"></p><div data-role="gracefo-info"></div>
         <div class="field-grid">
-          ${select("mode","학습 방식",'<option value="joint">연계 학습 · 센서와 이득망</option><option value="frozen">센서 고정 · 이득망 학습</option><option value="raw">원시 센서 · 이득망 학습</option><option value="sensor">센서 사전학습만</option>')}
+          ${select("mode","학습 방식",'<option value="frozen">센서 고정 · 이득망 학습</option><option value="raw">원시 센서 · 이득망 학습</option><option value="sensor">센서 사전학습만</option>')}
           ${field("start", "초기화 방식", `<select name="start" required aria-describedby="${host.id}-start-note ${host.id}-start-error">
             <option value="">초기화 방식을 선택하세요.</option>${Object.entries(startChoices).map(([value, label]) =>
               `<option value="${value}">${label}</option>`).join("")}</select><small id="${host.id}-start-note">${startNote}</small>`)}
           ${initialStateFields()}${scaleFields()}
           <label class="field"><span>시간 간격 입력</span><input type="checkbox" name="gyro_dt_input"></label>
-          ${select("features","센서 특징 전달",'<option value="on">FiLM 켬</option><option value="off">FiLM 끔</option>')}
+          ${select("features","센서 특징 전달",'<option value="off">FiLM 끔</option>')}
           ${select("pretrained","사전학습 센서")}
           ${gateFields()}
           ${Object.entries(calibration).map(([key, spec]) => select(key, spec.label,
-            Object.entries(spec.choices).map(([value, label]) => `<option value="${value}">${label}</option>`).join(""))).join("")}
+            Object.entries(spec.choices).filter(([value]) => !["gyro_nn","mag_nn"].includes(key) || value === (key === "gyro_nn" ? "legacy_uncapped" : "legacy")).map(([value, label]) => `<option value="${value}">${label}</option>`).join(""))).join("")}
           ${num("seed","난수 시드",defaultSeed,0)}
           ${field("name","학습 이름",'<input name="name" maxlength="100" placeholder="선택 입력">')}
         </div>
@@ -414,7 +400,6 @@ window.Stage9Training = (() => {
           <p class="hint" data-role="diagnostic-note" hidden>${diagnosticNote}</p>
           <p class="hint" data-role="feature-error" role="status" hidden></p>
         </fieldset>
-        <p class="hint" data-role="mag-gate-unavailable" hidden>자력계 검사값과 이득 배율 0–1을 사용하려면 센서 고정 또는 연계 학습에서 FiLM을 켜세요.</p>
         <p class="hint" data-role="feature-note" hidden>${affineNote}</p>
         <p class="hint" data-role="mode"></p>
         <details class="s9-budget" open><summary>학습 예산</summary><div class="field-grid">
@@ -423,7 +408,7 @@ window.Stage9Training = (() => {
           ${num("warmup","이득만 학습할 라운드 (warmup)",100,0)}${num("validate_every","검증 간격 (라운드)",200,1)}
           ${num("threads","CPU 스레드",1,1)}${num("cache_mib","창 캐시 상한 (MiB)",1024,0)}
         </div></details>
-        <label class="exp-choice"><input type="checkbox" name="evaluate_valid" checked>학습이 끝나면 VALID 전체 평가</label>
+        <p class="hint">학습 중에는 VALID 전체로 모델을 선택하고, 선택이 끝나면 이 PC에서 TEST 전체를 평가합니다.</p>
         <p class="hint" data-role="plan"></p>
         <button type="submit" class="button primary" disabled>학습 시작</button>
         <p class="history-notice" role="status" data-role="notice"></p>
@@ -433,18 +418,7 @@ window.Stage9Training = (() => {
         <div class="dc-actions"><button type="button" class="button secondary" data-action="refresh">목록 새로고침</button>
         <button type="button" class="button secondary" data-action="cancel" hidden>학습 중단</button></div>
         <p role="status" class="hint" data-role="progress"></p><div class="dc-actions" data-role="evaluation-actions"></div>
-        <section data-role="valid-window" hidden>
-          <h4>VALID 평가 결과</h4>
-          <label>창 선택 <select data-role="valid-select"></select></label>
-          <p class="hint" data-role="valid-note"></p>
-          <div class="curve-panels"><figure class="chart-box"><figcaption>추정 자세 · 쿼터니언</figcaption>
-            <div class="curve-legend">${["w", "x", "y", "z"].map((key, i) =>
-              `<span><i style="color:var(--plot-${["green", "blue", "orange", "violet"][i]})"></i>${key}</span>`).join("")}</div>
-            <canvas data-role="valid-q" aria-label="추정 자세"></canvas></figure>
-          <figure class="chart-box"><figcaption>자세 오차 (°)</figcaption>
-            <canvas data-role="valid-error" aria-label="자세 오차"></canvas></figure>
-          <p class="curve-axis">창 시작부터 경과 시간 (초)</p></div>
-        </section>
+
         <div data-role="curve"></div><button type="button" class="button secondary" data-action="import-curve" hidden>곡선만 가져오기</button>
       </div></details>`;
     const q = selector => host.querySelector(selector);
@@ -481,14 +455,14 @@ window.Stage9Training = (() => {
       document.getElementById(host.id + "-start-note").textContent = [startNote, reason, missingStartNote(info)].filter(Boolean).join(" ");
       for (const option of input("start").options) {
         option.disabled = recordedStart(option.value) ? !info?.recorded_starts?.includes(option.value)
-          : option.value === "trusted60" ? Boolean(reason) : Boolean(option.value && option.value !== "raw60" && mode !== "frozen");
+          : option.value === "trusted60" ? Boolean(reason) : Boolean(option.value && option.value !== "raw60" && mode !== "frozen" && !(mode === "sensor" && option.value === "calibrated60"));
       }
       const invalidStart = input("start").selectedOptions[0]?.disabled;
       const stateError = updateInitialFields(q("[data-initial-fields]"), [input("start").value], info, true);
       input("start").setAttribute("aria-invalid", String(Boolean(invalidStart)));
       role("start-error").hidden = !invalidStart || (trusted && roll) || recordedStart(input("start").value);
       const reuse = both && Boolean(input("pretrained").value);
-      setField("features", both); setField("pretrained", both); setField("pretrain_updates", sensor && !reuse);
+      setField("features", false); setField("pretrained", false); setField("pretrain_updates", sensor && !reuse);
       const saved = reuse && info?.pretrained?.find(run => run.id === input("pretrained").value);
       for (const [key, spec] of Object.entries(calibration)) {
         if (spec.jointOnly) {
@@ -508,7 +482,7 @@ window.Stage9Training = (() => {
       role("disturbance-hint").hidden = mode !== "joint";
       role("feature-settings").disabled = !film;
       role("feature-settings").hidden = !film;
-      role("mag-gate-unavailable").hidden = film;
+
       role("feature-note").hidden = !(both && input("gyro_nn").value === "affine");
       role("diagnostic-note").hidden = !film || !diagnostic(variant);
       const uncapped = sensor && input("gyro_nn").value === "legacy_uncapped";
@@ -567,6 +541,7 @@ window.Stage9Training = (() => {
         const row = src.asset_id ? src : await api("/api/stage9/source?" + new URLSearchParams({kind:src.kind, id:src.id}));
         if (seq !== generation || stopped) return;
         info = row;
+        if (!keep) input("start").value = row.gracefo ? "nominal" : input("mode").value === "raw" ? "" : "calibrated60";
         configureScales(q("[data-scales]"), row, keep);
         role("gracefo-info").innerHTML = window.GracefoData?.markup(row.gracefo) || "";
         input("profile").replaceChildren(...row.profiles.map(p => new Option(p,p)));
@@ -594,40 +569,6 @@ window.Stage9Training = (() => {
           host.textContent = pending && error.status === 404 ? "첫 학습 기록을 기다립니다." : error.message;
       }
     }
-    let validRequest = 0;
-    async function showValidWindow(id, seq, index = 0) {
-      const request = ++validRequest;
-      const section = role("valid-window"), select = role("valid-select");
-      try {
-        const data = await api("/api/stage9/runs/" + encodeURIComponent(id) + "/evaluation-window?index=" + index);
-        if (stopped || seq !== jobRequest || request !== validRequest) return;
-        select.replaceChildren(...data.windows.map((w, i) => new Option(
-          `창 ${w.id} · 시작 ${w.start_s}초${w.fallback_all ? " · 모든 초로 시작" : ""}`, i)));
-        select.value = String(index);
-        select.onchange = () => showValidWindow(id, seq, Number(select.value));
-        section.hidden = false;
-        const first = data.windows[index].start_s;
-        role("valid-note").textContent = `시작 전 0~${first}초 · 모든 초로 시작한 창 ${data.fallback_windows}개`;
-        const times = data.error_deg.map((_, i) => i + 1);
-        const clock = {shadeUntil:first, shadeLabel:"시작 전", xRange:[0, times.at(-1)]};
-        const trace = {t_s:times}, colors = ["green", "blue", "orange", "violet"];
-        const series = ["w", "x", "y", "z"].map((key, axis) => {
-          trace[key] = data.q_wxyz.map(q => q?.[axis] ?? null);
-          return {key, color:"--plot-" + colors[axis]};
-        });
-        drawTrace(role("valid-q"), trace, series, clock);
-        drawTrace(role("valid-error"), {t_s:times, error:data.error_deg}, "error", clock);
-      } catch (error) {
-        if (!stopped && seq === jobRequest && request === validRequest) {
-          section.hidden = false;
-          select.replaceChildren();
-          for (const canvas of section.querySelectorAll("canvas")) {
-            canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-          }
-          role("valid-note").textContent = error.message;
-        }
-      }
-    }
     async function inspect(notify = false) {
       clearTimeout(timer);
       const seq = ++jobRequest, id = input("job").value;
@@ -638,7 +579,6 @@ window.Stage9Training = (() => {
         curveRun = null;
         role("curve").replaceChildren();
       }
-      role("valid-window").hidden = true;
       role("evaluation-actions").replaceChildren();
       if (!id) { role("progress").textContent = "저장된 학습 기록이 없습니다."; return; }
       const importedRun = imported.find(run => run.id === id);
@@ -647,15 +587,15 @@ window.Stage9Training = (() => {
         role("progress").textContent = "노드에서 가져온 학습 실행" +
           (Number.isInteger(count) ? ` · 모델 선택 VALID ${count}창` : "");
         await showCurve(id, seq);
-        if (importedRun.trusted_evaluation) await showValidWindow(id, seq);
+        role("progress").textContent += " · " + window.ModelEvaluation.settingsText(importedRun);
+        window.ModelEvaluation.actions(role("evaluation-actions"), [{run:id, label:importedRun.name}]);
         return;
       }
       try {
         const job = await api("/api/stage9/jobs/" + encodeURIComponent(id));
-        if (job.evaluation?.node_id) await window.ModelEvaluation.loadNodeNames();
         if (stopped || seq !== jobRequest) return;
-        const evaluating = ["queued","running"].includes(job.evaluation?.state);
-        const parts = [evaluating ? evaluationText(job) : names[job.status] || job.status], p = job.progress || {}, r = job.result || {};
+        const evaluating = ["queued","running"].includes(job.test_evaluation?.state);
+        const parts = [evaluating ? "TEST 평가 중" : names[job.status] || job.status], p = job.progress || {}, r = job.result || {};
         if (p.round != null) parts.push(`이득 학습 ${p.round}/${job.request.rounds}라운드`);
         else if (p.pretrain_step != null) parts.push(`센서 사전학습 ${p.pretrain_step}/${job.request.pretrain_updates}회`);
         else if (job.status === "running" && !job.evaluation) parts.push("입력 준비·TRAIN 정규화");
@@ -663,22 +603,18 @@ window.Stage9Training = (() => {
           parts.push(`모델 선택 VALID ${job.source.validation_windows}창`);
         if (r.best_round != null) parts.push(`선택 라운드 ${r.best_round}`);
         if (r.selected_step != null) parts.push(`사전학습 선택 step ${r.selected_step}`);
-        if (r.best_rms_deg != null || p.val_rms != null) parts.push(`VALID RMS ${(r.best_rms_deg ?? p.val_rms).toFixed(4)}°`);
+        if (job.status === "done") parts.push(window.ModelEvaluation.settingsText(job));
         const options = optionLabel(job.request, false, job.request.mode !== "raw");
         if (options) parts.push(options);
-        if (job.evaluation && !evaluating) parts.push(evaluationText(job));
         if (job.error) parts.push(errorText(job.error));
         if (job.worker_log) parts.push("작업 기록 파일 · " + job.worker_log);
         role("progress").textContent = parts.join(" · ");
         input("job").selectedOptions[0].textContent = jobLabel(job);
         window.ModelEvaluation.actions(role("evaluation-actions"), [window.ModelEvaluation.forJob(job)], {refresh:() => inspect()});
         const pending = ["queued","running"].includes(job.status) || evaluating;
-        button("cancel").hidden = !pending;
+        button("cancel").hidden = !["queued","running"].includes(job.status);
         button("cancel").dataset.job = evaluating && job.evaluation_job_id || job.id;
         button("cancel").textContent = evaluating ? "평가 중단" : "학습 중단";
-        if (job.run_id && job.evaluation?.state === "complete" && Number.isInteger(job.evaluation.fallback_windows)) {
-          await showValidWindow(job.run_id, seq);
-        }
         if (job.run_id && job.kind !== "evaluate_model") await showCurve(job.run_id, seq, pending);
         if (stopped || seq !== jobRequest) return;
         if (pending && active()) timer = setTimeout(() => inspect(true), 1800);
@@ -764,7 +700,6 @@ window.Stage9Training = (() => {
       if (!input("pretrained").disabled && selected) {
         payload.pretrained = selected.id; payload.pretrained_sha256 = selected.checkpoint_sha256;
       }
-      if (input("evaluate_valid").checked) payload.evaluate_valid = true;
       sending = true; state(); notice("");
       try {
         const remote = window.ClusterPlacement.intercept(submit, payload, info);

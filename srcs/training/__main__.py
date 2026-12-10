@@ -59,7 +59,7 @@ def main():
         sub.add_argument("--mag-nn", choices=MAG_MODES, default=FIELDS["mag_nn"][0], help="자력계 손실 방식")
         sub.add_argument("--mag-disturbance-loss", choices=MAG_DISTURBANCE_LOSSES, default=argparse.SUPPRESS,
                          help="연계 학습의 보정 NN 손실에서 자력계 교란 초를 포함하거나 제외")
-        sub.add_argument("--start", choices=START_MODES if name == "train" else RECORDED_STARTS,
+        sub.add_argument("--start", choices=START_MODES if name == "train" else ("raw60", "calibrated60", *RECORDED_STARTS),
                          default=argparse.SUPPRESS, help="필터 시작 방식")
         sub.add_argument("--initial-state", type=_parse_initial_state, default=argparse.SUPPRESS,
                          help="새 시작의 자세 표준편차(도), 바이어스(rad/s), 바이어스 표준편차(rad/s), "
@@ -99,6 +99,7 @@ def main():
     for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[key] = str(threads)
 
+    from stage2_web.heldout_evaluation import evaluate_standalone
     from .data import DEFAULT_CACHE_MIB, TrainingData
     from .runner import DEFAULT_PRETRAIN_UPDATES, pretrain, resume_training, train
 
@@ -120,7 +121,10 @@ def main():
         common = dict(threads=threads, batch=args.batch, options=option_fields(vars(args)),
                       on_pretrain_record=partial(_print_pretrain_record, updates))
         if args.command == "pretrain":
-            print(pretrain(ds, args.out, **common, pretrain_updates=updates), flush=True)
+            selected = pretrain(ds, args.out, **common, pretrain_updates=updates)
+            evaluation = evaluate_standalone(args.dataset, args.out)
+            print(selected, flush=True)
+            print(json.dumps(evaluation, ensure_ascii=False), flush=True)
             return
         result = train(ds, args.out, args.sensor_nn, args.features, args.joint, **common,
                        pretrained=args.pretrained, pretrain_updates=args.pretrain_updates,
@@ -128,6 +132,9 @@ def main():
                        validate_every=args.validate_every)
     if result["best_round"] is None:
         print("warmup 이후 선택 가능한 VAL round가 없어 best.pt를 생성하지 않았습니다.", file=sys.stderr, flush=True)
+    else:
+        evaluation = evaluate_standalone(args.dataset, args.out)
+        print(json.dumps(evaluation, ensure_ascii=False), flush=True)
     print(json.dumps({k: result[k] for k in ("rounds", "best_round", "best_rms_deg")}), flush=True)
 
 

@@ -91,10 +91,8 @@ class GracefoTestEvaluation(unittest.TestCase):
             with closing(RunStore(layout.runtime, start=False, layout=layout)) as store, serve(store) as service:
                 with watch_opens(root / "windows/0004") as opens:
                     request = dict(**run, dataset_id=replay, manifest_sha256=sha256_file(root / "manifest.json"))
-                    status, _ = service.request("POST", ENDPOINT, request)
-                    self.assertEqual(status, 400)
                     self.assertFalse(opens)
-                    code, result = service.request("POST", ENDPOINT, dict(request, confirm_test=True))
+                    code, result = service.request("POST", ENDPOINT, request)
                     self.assertEqual(code, 200, result)
                     self.assertTrue(opens)
                 self.assertEqual(result["profile"], profile)
@@ -131,16 +129,15 @@ class GracefoTestEvaluation(unittest.TestCase):
                     self.assertEqual(status, 200, before)
                     self.assertEqual(before["openings"], [])
                     request = dict(**run, dataset_id=dataset, manifest_sha256=before["manifest_sha256"])
-                    for value in ({}, {"confirm_test": False}, {"confirm_test": 1}):
+                    for value in ({"confirm_test": False}, {"confirm_test": True}):
                         code, error = service.request("POST", ENDPOINT, {**request, **value})
                         self.assertEqual(code, 400)
-                        self.assertIn("TEST 창을 엽니다", error["error"])
+                        self.assertIn("개봉 확인", error["error"])
                     for path in ("/api/stage9/evaluations", "/api/stage9/jobs", "/api/filter/run"):
                         code, error = service.request("POST", path, dict(confirm_test=True))
                         self.assertEqual(code, 400)
-                        self.assertIn("TEST 평가에서만", error["error"])
+                        self.assertIn("개봉 확인", error["error"])
                     self.assertFalse(opened)
-                    request["confirm_test"] = True
                     for key in ("checkpoint_sha256", "manifest_sha256"):
                         code, _ = service.request("POST", ENDPOINT, {**request, key: "e" * 64})
                         self.assertEqual(code, 400)

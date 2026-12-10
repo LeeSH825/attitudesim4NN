@@ -40,7 +40,7 @@ class TrustedWindowTrainingTest(unittest.TestCase):
         temp = TemporaryDirectory(dir=tmp)
         cls.addClassCleanup(temp.cleanup)
         directory = Path(temp.name) / "data"
-        _dataset(directory, 110, ["TRAIN"] * 3 + ["VAL"] * 3, True)
+        _dataset(directory, 110, ["TRAIN"] * 3 + ["VAL"] * 3 + ["TEST"], True)
         cls.norm = fit_norm(TrainingData(directory, PROFILE))
         manifest = json.loads((directory / "manifest.json").read_bytes())
         for row in manifest["records"]:

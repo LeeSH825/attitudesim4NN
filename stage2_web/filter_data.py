@@ -257,6 +257,10 @@ def prepare_window(root, manifest, profile, window_id=None, *, mag_profile=None)
         if row is None:
             raise ValueError("선택한 창이 데이터셋에 없습니다.")
     require_analysis_window(manifest, row)
+    return _prepare_input_files(root, manifest, profile, mag_profile, row)
+
+
+def _prepare_input_files(root, manifest, profile, mag_profile, row):
     folder = root / "windows" / f"{row['id']:04d}"
     gyro_file = saved_file(folder / profile_filename(profile))
     mag_file = saved_file(folder / profile_filename(mag_profile))

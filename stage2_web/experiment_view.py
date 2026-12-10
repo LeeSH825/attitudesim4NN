@@ -13,6 +13,7 @@ from srcs.sensors.timing import stored_window_timing, window_timing
 from srcs.training.options import FIELDS, MAG_GATE_FIELDS, options_for_record, resolve_options
 from .attitude_preview import attitude_rpy_deg
 from .collections import get_collection, verified_input_file, verify_member
+from .experiment_test import open_test_window
 from .filter_data import open_dataset
 from .gyro_euler import euler_rates_at_attitude
 from .mag_frame import magnetic_frames
@@ -53,11 +54,17 @@ def attitude_curves(trace, *, full=False):
     return result
 
 
+def _view_row(store, experiment, collection, dataset_id, root, manifest, window_id):
+    if experiment["split"] == "TEST":
+        return open_test_window(store, experiment, collection, dataset_id, root, manifest, window_id)
+    member = verify_member(collection, dataset_id, manifest, root, window_id, experiment["split"])
+    return member, next(r for r in manifest["records"] if r["id"] == window_id)
+
+
 def window_truth(store, experiment, dataset_id, window_id, *, full=False):
     collection = get_collection(store, experiment["collection_id"])
     with open_dataset(store, dataset_id) as (root, manifest, _):
-        member = verify_member(collection, dataset_id, manifest, root, window_id, experiment["split"])
-        row = next(r for r in manifest["records"] if r["id"] == window_id)
+        member, row = _view_row(store, experiment, collection, dataset_id, root, manifest, window_id)
         path = verified_input_file(root / "windows" / f"{window_id:04d}" / "truth.npz", row.get("truth_sha256"))
         with np.load(path, allow_pickle=False) as saved:
             truth = saved["q_true_wxyz"]
@@ -119,8 +126,7 @@ def _window_sensor_data(store, experiment, dataset_id, window_id, kind, *, with_
     raw_key, true_key = (("gyro_raw_rad_s", "gyro_true_rad_s") if kind == "gyro" else
                          ("mag_raw_uT", "mag_true_B_uT"))
     with open_dataset(store, dataset_id) as (root, manifest, _):
-        verify_member(collection, dataset_id, manifest, root, window_id, experiment["split"])
-        row = next(r for r in manifest["records"] if r["id"] == window_id)
+        _, row = _view_row(store, experiment, collection, dataset_id, root, manifest, window_id)
         folder = root / "windows" / f"{window_id:04d}"
         path = verified_input_file(folder / profile_filename(profile), row["profiles"][profile]["sha256"])
         width = row["end_s"] - row["start_s"]

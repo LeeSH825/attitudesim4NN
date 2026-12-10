@@ -31,7 +31,7 @@ def drive():
                     pretrain=[dict(step=n, objective=n, lg=n/2, lm=n/3, ld=n/5, gradient_norm=12, clip=10/12)
                               for n in range(1, 4)]
                              + [dict(step=1, validation=0.5)],
-                    training=[dict(round=n, phases=[dict(phase="gain", branch=n % 2, objective=n,
+                    training=[dict(round=n, loss=n / 2, phases=[dict(phase="gain", branch=n % 2, objective=n,
                             gradient_norm=n, clip=.5), dict(phase="sensor", objective=n/2, ld=n/5,
                             gradient_norm=2*n, clip=1)]) for n in range(1, count+1)],
                     validation=[dict(round=n, mean_rms_deg=n, window_rms_deg=[n/2, n*1.5])
@@ -64,6 +64,8 @@ def drive():
             result = dict(groups=[], methods=[dict(id="c4", label="센서 고정"), dict(id="c6", label="연계 학습")])
         elif path == "/api/stage9/groups/g":
             result = dict(id="g", name="비교", methods=["c4","c6"], source=source, profile="p", jobs=jobs)
+        elif path.endswith("/test-evaluation"):
+            result = dict(state="complete", windows=3, rms_deg=.0123, checkpoint_sha256=asset)
         elif path == f"/api/stage9/runs/{imported_id}/curve":
             result = dict(node_data() if backfills else {}, source="imported", curve_available=bool(backfills))
         elif path.endswith("/curve") and path.startswith("/api/stage9/runs/web_stage9/"):
@@ -99,12 +101,11 @@ def drive():
               window.esc = String;
               window.get = id => document.getElementById(id);
               window.ClusterPlacement = {mount:()=>({}), sources:(p, rows)=>rows};
-              window.ModelEvaluation = {actions:()=>{}, forJob:()=>null};
               window.ClusterHelp = {mark:n=>n, reading:()=>false, refreshContents:(n,c)=>n.replaceChildren(c)};
             }""")
             for css in ("visuals", "training-curves"):
                 page.add_style_tag(path=static / f"{css}.css")
-            for script in ("visuals", "training-curves", "stage9-training", "filter-training-groups", "cluster-results"):
+            for script in ("visuals", "model-evaluation", "training-curves", "stage9-training", "filter-training-groups", "cluster-results"):
                 page.add_script_tag(path=static / f"{script}.js")
             page.evaluate("""() => {
                 const original = drawTrace;
@@ -119,13 +120,13 @@ def drive():
             }""")
             form = page.locator("#fw-training")
             charts = form.locator(".curve-panel")
-            expect(charts).to_have_count(3)
-            expect(charts.nth(2).locator("canvas")).to_have_attribute("data-fill", "true")
-            expect(charts.nth(2)).to_contain_text("선택 라운드 1")
+            expect(charts).to_have_count(2)
+            expect(charts.locator("h4")).to_have_text(["사전학습", "Split 학습"])
+            expect(charts.nth(1)).to_contain_text("선택 라운드 1")
             for label in ("센서 기울기 크기", "센서 기울기 잘림", "자기장 방향 손실 (rad²)"):
                 expect(charts.first).to_contain_text(label)
             live_count = 6
-            expect(charts.nth(2)).to_contain_text("선택 라운드 6", timeout=10000)
+            expect(charts.nth(1)).to_contain_text("선택 라운드 6", timeout=10000)
             for label in ("가지 0", "가지 1", "이득 기울기 잘림", "센서 목적함수"):
                 expect(charts.nth(1)).to_contain_text(label)
             form.get_by_label("로그 축", exact=False).check()
@@ -140,7 +141,6 @@ def drive():
             page.mouse.up()
             view = plot.get_attribute("data-range")
             assert view != "[1,6]"
-            expect(charts.nth(2).locator("canvas")).to_have_attribute("data-range", view)
             assert plot.get_attribute("data-cursor") != "undefined"
             form.get_by_role("button", name="전체 범위").click()
             expect(plot).to_have_attribute("data-range", "[1,6]")
@@ -148,12 +148,13 @@ def drive():
             jobs[0]["status"] = "done"
             live_count = 7
             expect(form.locator('[data-role="progress"]')).to_contain_text("완료", timeout=10000)
-            expect(charts.nth(2)).to_contain_text("선택 라운드 7")
+            expect(charts.nth(1)).to_contain_text("선택 라운드 7")
+            expect(form.locator('[data-role="evaluation-actions"]')).to_contain_text("TEST 전체 3창 · 자세 오차 RMS 0.0123°")
             hold_second = True
             with page.expect_request(lambda req: unquote(req.url).endswith("/web_stage9/second/curve")):
                 form.locator("[name=job]").select_option("second")
             form.locator("[name=job]").select_option(imported_id)
-            expect(form.locator('[data-role="progress"]')).to_have_text("노드에서 가져온 학습 실행 · 모델 선택 VALID 19창")
+            expect(form.locator('[data-role="progress"]')).to_have_text("노드에서 가져온 학습 실행 · 모델 선택 VALID 19창 · 실행 설정 · 기록 없음")
             expect(form.get_by_role("button", name="곡선만 가져오기")).to_be_visible()
             assert len(deferred) == 1
             with page.expect_event("requestfinished", predicate=lambda req: unquote(req.url).endswith("/web_stage9/second/curve")):
@@ -163,10 +164,9 @@ def drive():
             form.get_by_role("button", name="곡선만 가져오기").click()
             expect(form.locator(".curve-note")).to_contain_text("노드에서 가져온 실행에는 없음")
             start_gate = charts.filter(has_text="시작용 배율")
-            expect(start_gate.locator(".curve-legend span")).to_have_text(["TRAIN 손실", "선택 VAL 손실", "선택 주기 1"])
+            expect(start_gate.locator(".curve-legend span")).to_have_text(["TRAIN 손실"])
             gate = charts.filter(has_text="자력계 배율 사전학습")
-            expect(gate.locator(".curve-legend span")).to_have_text(["TRAIN 손실", "선택 VAL 손실", "선택 주기 2"])
-            expect(gate.locator("canvas")).to_have_attribute("data-selected", "2")
+            expect(gate.locator(".curve-legend span")).to_have_text(["TRAIN 손실"])
             expect(gate.locator("canvas")).to_have_attribute("data-range", "[1,3]")
             assert backfills == [(dict(kind="training_result", asset_id=asset, curve_only=True), "fixture")]
 
@@ -176,11 +176,11 @@ def drive():
             expect(legends).to_have_text(["센서 고정", "연계 학습"])
             assert len(set(legends.locator("i").evaluate_all("ns => ns.map(n=>getComputedStyle(n).color)"))) == 2
             page.locator("#ft-curve-run").select_option(jobs[1]["run_id"])
-            expect(page.locator("#ft-curve-detail .curve-panel")).to_have_count(3)
+            expect(page.locator("#ft-curve-detail .curve-panel")).to_have_count(2)
 
             page.evaluate("() => ClusterResults.open(get('node-result'), 'node', new AbortController().signal)")
-            page.get_by_role("button", name="VALID 곡선").click()
-            expect(page.locator("#node-result .curve-panel")).to_have_count(5)
+            page.locator("#node-result").get_by_role("button", name="학습 곡선").click()
+            expect(page.locator("#node-result .curve-panel")).to_have_count(4)
             expect(page.locator("#node-result .curve-note")).to_contain_text("노드에서 가져온 실행에는 없음")
             assert not errors, errors
         finally:

@@ -280,6 +280,8 @@ def catalog_training_source(runtime, ref):
     asset = _asset(runtime, ref["kind"], ref["asset_id"])
     alias = next((a for a in asset["aliases"] if a["usable_for_training"] and a["kind"] == ref["kind"]), None)
     if not asset["usable_for_training"] or not alias:
+        if any(a.get("reason") == "missing_test_windows" for a in asset["aliases"]):
+            raise ValueError("이 데이터에는 TEST 창이 없어 최종 평가를 할 수 없습니다.")
         if any(a.get("reason") == "filter_noise_pending" for a in asset["aliases"]):
             raise ValueError("이 실측 묶음의 필터 잡음(Q·R)이 아직 정해지지 않았습니다.")
         if any(a.get("reason") == "collection_only" for a in asset["aliases"]):

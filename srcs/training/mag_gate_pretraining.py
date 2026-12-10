@@ -161,6 +161,8 @@ def pretrain_gate(sensor, ds, out, sizes, *, form, seed, start, batch,
     with (out / log_name).open("wb") as log:
         gate, source, _ = fit_mag_gate(train, selection, form=form, seed=seed, scales=scales,
                                        on_cycle=lambda row: log_record(log, row))
+    source["dataset"] = dict(profile=ds.profile, manifest_sha256=ds.manifest_sha256, split_sha256=ds.split_sha256)
+    source["validation_windows"] = len(ds.validation_ids)
     path = out / filename
     temporary = None
     try:

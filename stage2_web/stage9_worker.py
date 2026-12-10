@@ -58,6 +58,8 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
         result = {key: stats[key] for key in ("rounds", "best_round", "best_rms_deg")}
     config = json.loads((dest / "config.json").read_bytes())
     result.update(name=request["name"], selected_step=config["selected_step"], pretrain_updates=config["pretrain_updates"])
+    if "run_settings" in config:
+        result["run_settings"] = config["run_settings"]
     if getattr(ds, "requires_filter_scales", False) is True:
         result.update(gracefo=True, selected_validation_windows=config["selected_validation_windows"])
     if "start" in request:

@@ -7,7 +7,7 @@ window.ClusterResults = (() => {
   const states = {queued:"배정 대기",preparing:"준비 중",running:"실행 중",publishing:"결과 게시 중",
     succeeded:"완료",done:"완료",cancelled:"취소",failed:"실패",unknown:"미확정"};
   const parts = {settings:["settings", "생성 설정"], summary:["graph", "생성 그래프"], download:["zip", "생성 ZIP 다운로드"],
-    model:["model", "모델 다운로드"], config:["config", "학습 설정"], curve:["curve", "VALID 곡선"]};
+    model:["model", "모델 다운로드"], config:["config", "학습 설정"], curve:["curve", "학습 곡선"]};
   const kinds = {generation_result:"생성 결과",training_result:"선택 모델",evaluation_result:"평가 결과",training_curve:"학습 곡선",collection:"데이터셋 묶음"};
   function el(tag, text) {
     const node = document.createElement(tag);
@@ -49,19 +49,17 @@ window.ClusterResults = (() => {
     const table = el("table"), head = table.createTHead().insertRow(), body = table.createTBody();
     const columns = [
       ["method", "방법"], ["run-id", "로컬 ID"], ["job-state", "상태"],
-      ["pick-step", "선택 스텝"], ["pick-round", "선택 라운드"], ["rms", "VALID RMS (도)"],
+      ["pick-step", "선택 스텝"], ["pick-round", "선택 라운드"],
       ["result-sha", "가중치 SHA-256"], ["result-id", "결과 자산 ID"], ["result-step", "최근 스텝 / 라운드"],
     ];
-    if (job.spec?.params?.training?.evaluate_valid || job.kind === "evaluate_model") columns.push(["last-progress", "VALID 전체 평가"]);
     for (const [key, title] of columns) head.append(window.ClusterHelp.mark(el("th", title), key));
     const settings = job.spec?.params?.training || {};
     const titles = window.Stage9Training.trainingRowLabels(rows, settings, row => row.method?.toUpperCase() || settings.mode);
     for (const [index, row] of rows.entries()) {
       const tr = body.insertRow();
       for (const text of [titles[index],row.local_id || latest?.local_id,
-        states[row.status || job.status],row.selected_step,row.selected_round,row.best_rms_deg ?? row.val_rms_deg,
+        states[row.status || job.status],row.selected_step,row.selected_round,
         row.checkpoint_sha256,row.result_asset_id,row.round ?? row.pretrain_step ?? row.rounds]) tr.insertCell().textContent = text ?? "—";
-      if (settings.evaluate_valid || job.kind === "evaluate_model") tr.insertCell().textContent = window.Stage9Training.evaluationText(row, result.node_id) || "—";
     }
     card.append(table);
     return card;
@@ -138,7 +136,6 @@ window.ClusterResults = (() => {
           (job.spec?.params?.origin_node_id || job.target_node_id) : job.target_node_id,
           label:alias || asset.asset_id.slice(0, 12), state:evaluation ? "complete" : null,
           threads:job.spec?.params?.training?.threads};
-        if (evaluation?.summary) block.append(el("p", window.Stage9Training.evaluationText({evaluation:{...evaluation.summary, state:"complete"}})));
         window.ModelEvaluation.actions(block, [model]);
         models.push(model);
       }
@@ -160,8 +157,6 @@ window.ClusterResults = (() => {
     async function refresh() {
       try {
         const data = await fetchPart(base,signal);
-        if (data.job.kind === "evaluate_model" || data.job.spec?.params?.training?.evaluate_valid ||
-            data.assets.some(a => a.kind === "evaluation_result")) await window.ModelEvaluation.loadNodeNames();
         if (signal.aborted) return;
         window.ClusterHelp.refreshContents(summary, central(data.job,data.stale,data.saved_at));
         window.ClusterHelp.refreshContents(availability, supply(data.assets));

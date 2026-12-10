@@ -23,16 +23,13 @@ window.TrainingCurves = (() => {
     return {label, color, times, values, ...options};
   }
   function panels(curve) {
-    const {pretrain = [], training = [], validation = []} = curve;
+    const {pretrain = [], training = []} = curve;
     function gatePanel(rows, title) {
       if (!rows) return [];
-      const best = rows.reduce((chosen, row) => finite(row.cycle) && finite(row.selection_loss) &&
-        (!chosen || row.selection_loss < chosen.selection_loss) ? row : chosen, null);
-      return [{title, x:"cycle", y:"교차 엔트로피 손실", selected:best?.cycle,
-        lines:[line(rows, "cycle", field("train_loss"), "TRAIN 손실", colors[0]),
-               line(rows, "cycle", field("selection_loss"), "선택 VAL 손실", colors[1])]}];
+      return [{title, x:"cycle", y:"교차 엔트로피 손실",
+        lines:[line(rows, "cycle", field("train_loss"), "TRAIN 손실", colors[0])]}];
     }
-    const pre = [["objective","목적함수"], ["lg","자이로 손실"], ["lm","자기장 손실"], ["validation","검증 값"]]
+    const pre = [["objective","목적함수"], ["lg","자이로 손실"], ["lm","자기장 손실"]]
       .map(([key, label], i) => line(pretrain, "step", field(key), label, colors[i]));
     pre.push(line(pretrain, "step", field("ld"), "자기장 방향 손실 (rad²)", "--curve-direction"));
     function gradients(rows, x, read, label, color) {
@@ -60,18 +57,11 @@ window.TrainingCurves = (() => {
     for (const [kind, label, color] of [["gain","이득",colors[1]],["sensor","센서",colors[2]]]) {
       split.push(...gradients(training, "round", row => phase(row, kind), label, color));
     }
-    const bounded = validation.filter(row => row.window_rms_deg?.length && row.window_rms_deg.every(finite));
-    const valid = [
-      line(bounded, "round", row => Math.min(...row.window_rms_deg), "", colors[0]),
-      line(bounded, "round", row => Math.max(...row.window_rms_deg), "창별 최솟값–최댓값", colors[0], {fillTo:"v0"}),
-      line(validation, "round", field("mean_rms_deg"), "VALID 선택 창 평균 RMS", colors[1])
-    ];
     return [
       {title:"사전학습", x:"step", y:"목적함수·손실", lines:pre, selected:curve.selected_step},
       ...gatePanel(curve.mag_gate_pretrain, "자력계 배율 사전학습"),
       ...gatePanel(curve.start_gate_pretrain, "시작용 배율"),
-      {title:"Split 학습", x:"round", y:"목적함수", lines:split, selected:curve.selected_round},
-      {title:"검증", x:"round", y:"VALID RMS (°)", lines:valid, selected:curve.selected_round}
+      {title:"Split 학습", x:"round", y:"목적함수", lines:split, selected:curve.selected_round}
     ];
   }
   function smooth(values) {
@@ -207,7 +197,7 @@ window.TrainingCurves = (() => {
     view.set(panels(data));
     view.note.textContent = data.curve_available === false ? "이 실행의 학습 곡선을 가져오지 않았습니다." :
       data.source === "imported" || key === "node" ?
-        "노드에서 가져온 실행에는 없음 · 기울기 크기와 잘림, 이득 가지 번호, 자기장 방향 손실, 창별 RMS 범위" : "";
+        "노드에서 가져온 실행에는 없음 · 기울기 크기와 잘림, 이득 가지 번호, 자기장 방향 손실" : "";
   }
   function load(id) { return api(endpoint(id)); }
   function overlay(host, rows) {
@@ -215,10 +205,10 @@ window.TrainingCurves = (() => {
     const lines = rows.map(({data, label}, i) => {
       const color = colors[i] || "--curve-run-" + i;
       if (!colors[i]) host.style.setProperty(color, "hsl(" + (i * 137.508 % 360) + " 62% var(--curve-lightness))");
-      return line(data.validation || [], "round", field("mean_rms_deg"), label, color);
+      return line(data.training || [], "round", field("loss"), label, color);
     });
     const view = mount(host, "overlay");
-    view.set([{title:"검증 곡선 겹쳐 보기", x:"round", y:"VALID RMS (°)", lines}]);
+    view.set([{title:"TRAIN 학습 곡선", x:"round", y:"손실", lines}]);
     view.note.textContent = rows.filter(row => row.error).map(row => row.label + " · " + row.error).join(" / ");
   }
   window.addEventListener("resize", () => {

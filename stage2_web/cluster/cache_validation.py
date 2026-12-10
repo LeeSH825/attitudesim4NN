@@ -73,6 +73,8 @@ def model_origin(manifest, origin):
     if web:
         expected.add("web_result.json")
     if selected == "best.pt":
+        if not web and "validation.jsonl" in files:
+            expected.add("validation.jsonl")
         for bundle in GATE_BUNDLES:
             if bundle[0] in files:
                 expected.update(bundle)
@@ -265,12 +267,22 @@ def _dataset(root, doc, hashes, schema):
                         ("source_profiles_sha256", "profiles.json")):
         if doc.get(field) is not None and doc[field] != hashes.get(name):
             raise CacheValidationError("split_mismatch" if name == "split_lock.json" else "source_mismatch")
+    lock = json.loads((root / "split_lock.json").read_bytes()) if "split_lock.json" in hashes else {}
+    locked_test = set(lock.get("test", []))
+    if any((r["id"] in locked_test) != (r["split"] == "TEST") for r in doc["records"]):
+        raise CacheValidationError("split_mismatch")
     seen = set()
     for record in doc["records"]:
         check_running()
         idx = record["id"]
         if type(idx) is not int or idx < 0:
             raise CacheValidationError("protocol_error")
+        if record["split"] == "TEST":
+            withheld = {path for path, _ in _entries(record, True, disturbed)}
+            withheld.add(record.get("receipt", f"windows/{idx:04d}/receipt.json"))
+            if withheld.intersection(hashes) or any(path.startswith(f"windows/{idx:04d}/") for path in hashes):
+                raise CacheValidationError("source_mismatch")
+            continue
         guard = record["split"] == "GUARD"
         names = _check_entries(record, hashes, optional=guard, disturbed=disturbed)
         if (not guard and set(record["profiles"]) != set(doc["profile_sigmas"])) or names.intersection(seen):
@@ -373,6 +385,8 @@ def verify_tree(root, manifest, lease):
                 if selected != "best.pt" or digest != hashes.get(bundle[0]):
                     raise CacheValidationError("hash_mismatch")
                 expected.update(bundle)
+            if selected == "best.pt" and "validation.jsonl" in hashes and "web_result.json" not in hashes:
+                expected.add("validation.jsonl")
             if set(hashes) not in (expected, expected | {"web_result.json"}):
                 raise CacheValidationError("protocol_error")
             for name in hashes:
@@ -388,7 +402,7 @@ def verify_tree(root, manifest, lease):
         elif manifest["kind"] == "dataset" and not deps:
             restriction = _dataset(root, json.loads((root / "manifest.json").read_bytes()), hashes, manifest["schema"])
         elif manifest["kind"] == "collection":
-            members = collection_document(root)["members"]
+            members = [m for m in collection_document(root)["members"] if m["split"] != "TEST"]
             if not deps or len(members) != len(deps) or {m["id"] for m in members} != deps.keys():
                 raise CacheValidationError("missing_dependency")
             for member in members:

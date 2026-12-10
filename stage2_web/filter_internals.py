@@ -15,9 +15,10 @@ import numpy as np
 from srcs.configs.paths import current_layout, layout_for
 from srcs.datasets.collection_split import fingerprint
 from .cluster.resources import REPLAY_CPU, REPLAY_MEMORY_MIB, REPLAY_TIMEOUT_S
-from .collections import CollectionConflictError, get_collection, verify_member, verify_window_inputs
+from .collections import CollectionConflictError, get_collection
+from .experiment_test import experiment_inputs
 from .experiments import _weights
-from .filter_data import open_dataset, prepare_window
+from .filter_data import open_dataset
 from .filter_options import parse_filter_config
 from .runs import IDENTIFIER
 
@@ -159,12 +160,9 @@ def experiment_internals(manager, identifier, dataset_id, window_id, condition_i
 
             collection = get_collection(manager.store, spec["collection_id"])
             with open_dataset(manager.store, dataset_id) as (root, manifest, _):
-                verify_member(collection, dataset_id, manifest, root, window_id, spec["split"])
-                gyro, mag = config.gyro.profile, config.mag.profile
-                verify_window_inputs(root, manifest, window_id, gyro, mag)
-                folder, manifest = prepare_window(root, manifest, gyro, window_id, mag_profile=mag)
-                if manifest.get("schema") == "bee-profile-data-v2":
-                    config = parse_filter_config(condition["config"], manifest["window_s"], manifest=manifest)
+                folder, manifest = experiment_inputs(manager.store, spec, collection, dataset_id, root, manifest, window_id)
+                config = parse_filter_config({**condition["config"], **result.get("filter_sigmas", {})},
+                                             manifest["window_s"], manifest=manifest)
                 arrays = _replay(folder, manifest, config, hidden, layout_for(manager.store))
             difference = _verify_attitude(arrays, saved, config.initial == "trusted60")
             if "bias_deg_h" in arrays and "bias_est_rad_s" in saved and "bias_time_s" in saved:

@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
-from srcs.datasets.split import collection_validation_indices
+from srcs.datasets.split import archived_validation_indices, collection_validation_indices
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.filters.mekf import sensor_variances
@@ -53,15 +53,15 @@ def common_profile_sigmas(previous, incoming):
 
 def observation_count(root, manifest, ids, *, member_split=None):
     """선택한 창의 기준장 시각으로 학습·검증 일정에 쓸 자력계 표본 수를 구한다."""
+    rows = {r["id"]: r for r in manifest["records"]}
+    ids = tuple(ids)
+    if any(rows[i]["split"] in ("TEST", "GUARD") for i in ids):
+        raise PermissionError("학습 중 고정 TEST 또는 GUARD 창을 읽을 수 없습니다.")
     if "gyro_nominal_hz" not in manifest:
         return manifest["window_s"]
-    rows = {r["id"]: r for r in manifest["records"]}
     if manifest.get("schema") == "bee-profile-data-v2":
-        ids = tuple(ids)
         expected = member_split
         for i in ids:
-            if rows[i]["split"] == "TEST":
-                raise PermissionError("학습 중 실측 TEST 창을 읽을 수 없습니다.")
             role = "VALID" if rows[i]["split"] == "VAL" else rows[i]["split"]
             if expected is not None and role != expected:
                 raise ValueError("실측 창의 고정 분할을 다른 묶음에서 바꿀 수 없습니다.")
@@ -144,7 +144,8 @@ def matches_collection_fingerprint(store, collection, expected):
                 sizes.append((manifest.get("schema") == "bee-profile-data-v2", len(member["windows"])))
     except (FileNotFoundError, KeyError):
         return False
-    return fingerprint(collection_identity(collection, collection_validation_indices(sizes))) == expected
+    return any(fingerprint(collection_identity(collection, indices(sizes))) == expected
+               for indices in (collection_validation_indices, archived_validation_indices))
 
 
 @contextmanager
@@ -162,7 +163,8 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             lock = read_json(lock_path)
             if lock.get("window_policy") == "scenario_group":
                 raise ValueError("이 데이터는 데이터셋 관리에서 TRAIN·VALID로 분할한 묶음 버전을 선택하세요.")
-            selection = lock["valid"] if manifest.get("schema") == "bee-profile-data-v2" else lock["validation_selection_ids"]
+            selection = lock["valid"]
+            test = len(lock["test"])
             train, valid = len(lock["train"]), len(selection)
             width = observation_count(root, manifest, [*lock["train"], *lock.get("valid", lock["validation_selection_ids"])])
             start_manifests.append(manifest)
@@ -190,7 +192,7 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                     info["id"] if info["source"] == "cluster_origin" else None)
                 collection = collection_document(directory, local_id)
                 for member in collection["members"]:
-                    if member.get("split_sha256") is not None:
+                    if member["split"] in ("TRAIN", "VALID") and member.get("split_sha256") is not None:
                         directory, _, _ = stack.enter_context(resolver.lease(dependencies[member["id"]], "dataset"))
                         lock_path = saved_file(directory / "split_lock.json")
                         if not lock_path.is_file() or sha256_file(lock_path) != member["split_sha256"]:
@@ -199,6 +201,7 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
                 collection = stack.enter_context(read_collection(store, key))
             label = f"{collection['name']} · v{collection['version']}"
             members = [m for m in collection["members"] if m["split"] in ("TRAIN", "VALID")]
+            test = sum(len(m["windows"]) for m in collection["members"] if m["split"] == "TEST")
             if member_epochs is not None:
                 member_epochs.update({m["id"]: m["epoch_utc"] for m in members})
             widths = {m["window_s"] for m in members}
@@ -254,8 +257,13 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             identity = collection_identity(collection, selection)
             if len(identity) > 2 and evaluation_fingerprint == fingerprint(identity[:2]):
                 # 이 모델을 선택했던 분할 파일을 복원한다. 독립 평가는 lock의 valid 전체를 읽는다.
-                selection = collection_validation_indices([(False, sum(count for _, count in valid_members))])
+                selection = archived_validation_indices([(False, sum(count for _, count in valid_members))])
                 identity = identity[:2]
+            elif evaluation_fingerprint and evaluation_fingerprint != fingerprint(identity):
+                archived = archived_validation_indices(valid_members)
+                earlier = collection_identity(collection, archived)
+                if evaluation_fingerprint == fingerprint(earlier):
+                    selection, identity = archived, earlier
             valid = len(selection)
             if gate_windows is not None:
                 gate_windows[1] = [gate_windows[1][i] for i in selection]
@@ -280,13 +288,15 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
         if not profiles:
             raise ValueError("TRAIN·VALID에 공통인 자이로·자력계 프로파일과 같은 표본 잡음 설정이 필요합니다.")
         summary = dict(kind=kind, id=key, label=label, window_s=width, train_windows=train, validation_windows=valid,
-                       profiles=sorted(profiles), fingerprint=fingerprint(identity))
+                       profiles=sorted(profiles), fingerprint=fingerprint(identity), test_windows=test)
         summary.update(recorded_start_metadata(start_manifests))
         summary.update(gracefo_metadata(start_manifests))
         if describe and any(m.get("schema") == "bee-profile-data-v2" and
                             any(v["gyro_rad_s"] is None or v["mag_uT"] is None for v in m["profile_sigmas"].values())
                             for m in start_manifests):
             summary["unavailable_reason"] = "이 실측 묶음의 필터 잡음(Q·R)이 아직 정해지지 않았습니다."
+        if not test:
+            summary["unavailable_reason"] = "이 데이터에는 TEST 창이 없어 최종 평가를 할 수 없습니다."
         if timing_fields.get("gyro_nominal_hz", 10) != 10:
             summary["gyro_nominal_hz"] = timing_fields["gyro_nominal_hz"]
         if gate_profile in profiles:

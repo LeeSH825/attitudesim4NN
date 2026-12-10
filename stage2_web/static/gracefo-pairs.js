@@ -4,11 +4,11 @@ window.GracefoPairs = (() => {
   const endpoint = "/api/experiments/gracefo-pairs";
   const number = new Intl.NumberFormat("ko-KR", {maximumSignificantDigits: 9});
   function mount(host) {
-    host.innerHTML = '<h2>실측·합성 짝 비교</h2><button class="button secondary" type="button" data-open>VALID 결과 선택</button><div data-body></div>';
+    host.innerHTML = '<h2>실측·합성 짝 비교</h2><button class="button secondary" type="button" data-open>TEST 결과 선택</button><div data-body></div>';
     const open = host.querySelector("[data-open]"), body = host.querySelector("[data-body]");
     open.onclick = async () => {
       open.disabled = true;
-      body.textContent = "저장된 VALID 결과를 읽는 중…";
+      body.textContent = "저장된 TEST 결과를 읽는 중…";
       try {
         const data = await api(endpoint);
         if (!host.isConnected) return;
@@ -37,7 +37,7 @@ window.GracefoPairs = (() => {
         result.setAttribute("aria-live", "polite");
         form.append(submit); body.append(form, result);
         if (!data.choices.some(c => c.kind === "실측") || !data.choices.some(c => c.kind === "합성")) {
-          result.textContent = "실측과 같은 구간 합성의 저장된 VALID 결과가 각각 필요합니다.";
+          result.textContent = "실측과 같은 구간 합성의 저장된 TEST 결과가 각각 필요합니다.";
         }
         open.hidden = true;
         let revision = 0;
@@ -58,7 +58,7 @@ window.GracefoPairs = (() => {
   function render(host, result, query) {
     const table = document.createElement("table");
     table.className = "dc-counts exp-table";
-    table.createCaption().textContent = result.metric_label + " (°) · VALID " + result.rows.length + "창";
+    table.createCaption().textContent = result.metric_label + " (°) · TEST " + result.rows.length + "창";
     const header = table.createTHead().insertRow();
     for (const name of ["창 번호", "이름", "실측 (°)", "합성 (°)", "실측 − 합성 (°)", "짝 차이 평균의 95 % 구간 (°)"]) {
       const cell = document.createElement("th"); cell.scope = "col"; cell.textContent = name; header.append(cell);
@@ -74,7 +74,7 @@ window.GracefoPairs = (() => {
     addRow(foot, "", "중앙값", result.median, "");
     const scroll = document.createElement("div"); scroll.className = "exp-table-scroll"; scroll.append(table);
     const link = document.createElement("a");
-    link.textContent = "CSV 내려받기"; link.href = endpoint + ".csv?" + query; link.download = "gracefo-valid-pairs.csv";
+    link.textContent = "CSV 내려받기"; link.href = endpoint + ".csv?" + query; link.download = "gracefo-test-pairs.csv";
     host.replaceChildren(link, scroll);
   }
   return {mount};

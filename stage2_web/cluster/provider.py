@@ -119,6 +119,15 @@ def _rescan(inventory, item):
 
 
 def _file_path(inventory, root, item, row):
+    from .artifact_scanners import _generation_withheld, _heldout_path, _heldout_policy
+
+    if item["kind"] == "dataset":
+        whole, ids, paths = _heldout_policy(inventory, root, item["local_id"])
+        if whole or _heldout_path(row["path"], ids, paths):
+            raise ClusterError("asset_changed", 409)
+    if item["kind"] == "generation" and row["path"] == "results.zip":
+        if _generation_withheld(inventory, root, item["local_id"]):
+            raise ClusterError("asset_changed", 409)
     path = root / row["path"]
     if item["kind"] == "trajectory":
         if row["path"] != "trajectory.npy":

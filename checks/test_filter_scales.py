@@ -88,7 +88,7 @@ class FilterScales(unittest.TestCase):
 
         with TemporaryDirectory(dir=os.environ["TEMP"]) as temporary:
             root = Path(temporary)
-            _dataset(root / "data", 80, ["TRAIN", "VAL"], rotating=True)
+            _dataset(root / "data", 80, ["TRAIN", "VAL", "TEST"], rotating=True)
             ds = TrainingData(root / "data", PROFILE)
             gyro = {"gyro_cnn_scale_deg_s": LEGACY_SCALES["gyro_cnn_scale_deg_s"]}
             sensor = pretrain(ds, root / "sensor", pretrain_updates=0, batch=1, threads=1, options=gyro)

@@ -1,6 +1,7 @@
 """브라우저에서 실측 묶음 설명, 실행별 잡음 참고값, 읽기 전용 프로파일 표를 확인한다."""
 
 from contextlib import closing
+from pathlib import Path
 import subprocess
 import sys
 import unittest
@@ -50,14 +51,27 @@ def drive(port, collection):
         expect(page.locator("#fw-recorded-state [data-gracefo-hint]").first).to_contain_text("GF2 추천: 축별 0.0600 / 0.0240 / 0.0096")
         expect(page.locator("#fw-noise-reference")).to_contain_text("0.0379 / 0.0462 / 0.0156")
         page.goto(f"http://localhost:{port}/#experiments/collection/{collection}")
-        mode = page.get_by_label("비교에 쓸 필터 잡음 σ")
-        expect(mode).to_have_value("")
+        expect(page.locator("#exp-split")).to_have_value("TEST")
+        gyro = page.get_by_label("원시 입력 MEKF · 자이로 잡음 (rad/s)", exact=True)
+        mag = page.get_by_label("원시 입력 MEKF · 자력계 잡음 (µT)", exact=True)
+        expect(gyro).to_have_value("")
+        expect(mag).to_have_value("")
         expect(page.locator("#exp-preview")).to_be_disabled()
-        expect(page.locator("#exp-notice")).to_contain_text("공통값 또는 묶음 값")
-        for choice in ("common", "bundle"):
-            with page.expect_response(lambda r: "/matrix?" in r.url and "sigma_mode=" + choice in r.url):
-                mode.select_option(choice)
-            expect(page.locator("[data-condition]").first).to_be_visible()
+        gyro.select_option("dataset")
+        mag.select_option("manual")
+        expect(page.locator("#exp-noise-field")).to_contain_text("보정 전 TRAIN RMS: GF1 0.1000")
+        page.get_by_label("자력계 표준편차 (µT)", exact=True).fill("0.2")
+        expect(page.locator("#exp-preview")).to_be_enabled()
+        page.locator('input[value="mekf-nominal-input"]').check()
+        expect(page.locator("#exp-preview")).to_be_disabled()
+        fields = page.locator("#exp-raw-start [data-initial-key]")
+        for field in fields.all():
+            field.fill("0")
+        expect(page.locator("#exp-preview")).to_be_enabled()
+        with page.expect_request(lambda req: req.url.endswith("/api/experiments/preview")) as sent:
+            page.locator("#exp-preview").click()
+        condition = next(c for c in sent.value.post_data_json["conditions"] if c["id"] == "mekf-nominal-input")
+        assert condition["config"]["initial_state"]["attitude_std_deg"] == [0, 0, 0]
         assert not errors, errors
 
 
@@ -73,7 +87,7 @@ class GracefoWebBrowser(unittest.TestCase):
         with isolated_layout() as layout:
             job(layout, V2)
             source = layout.runtime.parent / "recorded"
-            fixed_extract(source)
+            fixed_extract(source, splits=("TRAIN", "TEST"))
             _write_bundle(_source_records(source, "GF1"), layout.jobs / V2 / "data/stage3", "GF1", TEST_FILTER_NOISE)
             job(layout, REPLAY)
             second = layout.runtime.parent / "recorded-gf2"
@@ -85,9 +99,9 @@ class GracefoWebBrowser(unittest.TestCase):
             registered = register_measured(layout.jobs / V2 / "data/stage3", layout)
             with closing(RunStore(layout.runtime, start=False, layout=layout)) as store, serve(store) as service:
                 collection = create_collection(store, dict(name="실측 잡음 비교", dataset_ids=[registered],
-                                                           ratios={"TRAIN": 0, "VALID": 100, "TEST": 0}))
+                                                           ratios={"TRAIN": 0, "VALID": 0, "TEST": 100}))
                 result = subprocess.run([str(browser_python()), "-B", "-m", __name__, str(service.port), collection["id"]],
-                                        cwd=layout.runtime.parent, env=browser_environment(), capture_output=True,
+                                        cwd=Path(__file__).resolve().parents[1], env=browser_environment(), capture_output=True,
                                         encoding="utf8", errors="replace", timeout=90)
                 self.assertEqual(result.returncode, 0, result.stderr[-4000:])
 

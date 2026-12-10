@@ -34,7 +34,7 @@ TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped ch
                            "checks.test_arrival_timing checks.test_gyro_history checks.test_gracefo_import checks.test_gracefo_extraction",
                            "checks.test_recorded_start_filters checks.test_recorded_start_training checks.test_recorded_start_web checks.test_recorded_start_comparison",
                            "checks.test_gracefo_noise checks.test_gracefo_profiles checks.test_gracefo_replay checks.test_gracefo_synth",
-                           "checks.test_filter_scales checks.test_gracefo_jobs checks.test_gracefo_pairs checks.test_gracefo_web checks.test_gracefo_test_evaluation")
+                           "checks.test_filter_scales checks.test_gracefo_jobs checks.test_gracefo_pairs checks.test_gracefo_web checks.test_gracefo_test_evaluation checks.test_final_evaluation checks.test_training_partitions")
 
 
 def check_workflow():

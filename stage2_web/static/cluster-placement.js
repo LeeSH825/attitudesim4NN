@@ -303,7 +303,7 @@ window.ClusterPlacement = (() => {
       if (methods && !methods.includes("C2") && methods.some(m => !["C2","C3"].includes(m))) methods.push("의존 C2");
       dialog.append(info("confirm-method","p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
         info("confirm-budget","p","학습 예산 · " + Object.keys(budgets).filter(k => k in params).map(k => budgets[k] + " " + (params[k] ?? "자동")).join(" · ")));
-      if (params.evaluate_valid) dialog.append(element("p","학습이 끝나면 VALID 전체 평가"));
+      if (params.mode || params.methods) dialog.append(element("p","확정된 모델의 TEST 평가는 원본 자료가 있는 PC에서 실행합니다."));
       const options = info("confirm-options", "section");
       trainingOptions(options, params, params.methods ? plans.map(plan => plan.preview) : null);
       dialog.append(options);

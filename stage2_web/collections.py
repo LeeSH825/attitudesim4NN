@@ -231,6 +231,9 @@ def _preview(store, payload, stack, disturbance_counts=None):
         if member["id"] in fixed:
             member["windows"] = [w for w in member["windows"] if _split_role(w["source_split"]) == member["split"]]
             member["window_count"] = len(member["windows"])
+        elif member["split"] in ("TRAIN", "VALID"):
+            member["windows"] = [w for w in member["windows"] if w["source_split"] != "TEST"]
+            member["window_count"] = len(member["windows"])
         tally = counts[member["split"]]
         tally["datasets"] += 1
         tally["windows"] += member["window_count"]
@@ -439,7 +442,11 @@ def verify_window_inputs(root, manifest, window_id, gyro_profile, mag_profile):
     if row is None or row["split"] == "GUARD":
         raise ValueError("이 창에는 저장된 평가 데이터가 없습니다.")
     require_analysis_window(manifest, row)
-    folder = root / "windows" / f"{window_id:04d}"
+    _verify_input_files(root, manifest, row, gyro_profile, mag_profile)
+
+
+def _verify_input_files(root, manifest, row, gyro_profile, mag_profile):
+    folder = root / "windows" / f"{row['id']:04d}"
     files = {folder / "truth.npz": row.get("truth_sha256"),
              folder / "field_reference.npz": row.get("field_sha256")}
     for name in (gyro_profile, mag_profile):

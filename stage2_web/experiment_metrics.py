@@ -135,12 +135,15 @@ def condition_scale_description(condition):
 def matrix_response(options, *, training_group=None, rule_plans=None):
     """선택한 센서 입력에서 비교할 학습 체크포인트와 초기화 조합을 덧붙인다."""
     conditions = build_matrix(options)
+    test = options.get("split") == "TEST"
+    if test:
+        conditions = [c for c in conditions if c["id"] in ("mekf-direct-raw", "mekf-raw60-raw")]
     mode = options.get("sigma_mode")
     if mode is not None and mode not in ("common", "bundle"):
         raise ValueError("필터 잡음에 공통값 또는 묶음 값을 선택하세요.")
     comparison_sigmas = {} if mode == "bundle" else {
         "gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
-    if mode == "common":
+    if mode == "common" and not test:
         for condition in conditions:
             condition["config"].update(comparison_sigmas)
     if training_group is not None:
@@ -154,6 +157,15 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
     reasons = {}
     pending = False
     for run in runs:
+        trained = run.get("options", {})
+        if test:
+            if run.get("features") or run.get("joint"):
+                continue
+            if run.get("sensor_nn") and (trained.get("gyro_nn") != "legacy_uncapped" or trained.get("mag_nn", "legacy") != "legacy"):
+                continue
+            if trained.get("mag_gate", "none") != "none" and (
+                    trained["mag_gate"] not in ("log_linear", "mlp") or trained.get("mag_gate_training") != "frozen"):
+                continue
         start_digest = run.get("start_gate_sha256")
         run = {key: value for key, value in run.items() if key != "start_gate_sha256"}
         config = {"stage9_run": run["id"], "stage9_sha256": run["checkpoint_sha256"],
@@ -175,11 +187,17 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
                              "label": f"{run['label']} · 학습 {run['profile']}",
                              "config": {**config, "initial": initial, "initial_state": trained.get("initial_state")}}
                 conditions.append(describe_recorded_condition(condition, run["kind"] != "split"))
+                if test and not any(c["config"].get("baseline") == "mekf" and c["config"]["initial"] == initial
+                                    and c["config"].get("initial_state") == trained.get("initial_state") for c in conditions):
+                    raw = {"id": f"mekf-{initial}-raw-{run['id']}", "label": "원시 입력 MEKF",
+                           "config": {"initial": initial, "baseline": "mekf", "initial_state": trained["initial_state"],
+                                      "gyro_profile": options["gyro_profile"], "mag_profile": options["mag_profile"]}}
+                    conditions.append(describe_recorded_condition(raw, True))
         if start_digest and run["kind"] == "split" and run["sensor_nn"] and not run["joint"]:
             conditions.append({"id": f"stage9-trusted60-{run['id']}", "stage9": run,
                                "label": f"{run['label']} · 평가 믿을 초 60개 시작",
                                "config": {**config, "initial": "trusted60", "start_gate_sha256": start_digest}})
-        if rule_plans is None or not rule_eligible(run):
+        if test or rule_plans is None or not rule_eligible(run):
             continue
         if options.get("include_rule_gate") == "false":
             pending = True

@@ -48,7 +48,8 @@ def _dataset(root, duration, splits, rotating, first=0):
         records.append(write_receipt(root, dict(id=i, split=split, start_s=i * duration,
                                                 end_s=(i + 1) * duration), [PROFILE]))
     valid = [i for i, sp in enumerate(splits) if sp == "VAL"]
-    lock = dict(train=[i for i, sp in enumerate(splits) if sp == "TRAIN"], valid=valid, test=[], guard=[],
+    lock = dict(train=[i for i, sp in enumerate(splits) if sp == "TRAIN"], valid=valid,
+                test=[i for i, sp in enumerate(splits) if sp == "TEST"], guard=[],
                 validation_selection_ids=valid, epoch_utc=epoch.isoformat(), window_s=duration)
     write_json(root / "split_lock.json", lock)
     manifest = dict(schema="bee-profile-data-v1", status="READY", window_s=duration, records=records,
@@ -59,17 +60,17 @@ def _dataset(root, duration, splits, rotating, first=0):
 
 
 def make_dataset(root, *, rotating=True, duration=120):
-    """알려진 자이로 오차가 있는 TRAIN 네 창과 VALID 두 창을 만든다."""
-    _dataset(root, duration, ["TRAIN"] * 4 + ["VAL"] * 2, rotating)
+    """알려진 자이로 오차가 있는 TRAIN 네 창, VALID 두 창, TEST 한 창을 만든다."""
+    _dataset(root, duration, ["TRAIN"] * 4 + ["VAL"] * 2 + ["TEST"], rotating)
     return Path(root)
 
 
 def make_runtime(root, *, duration=120):
-    """묶음의 TEST 멤버에는 실제 작업 파일을 만들지 않는다."""
+    """서로 독립된 세 시나리오를 TRAIN·VALID·TEST에 한 번씩 배정한다."""
     root = Path(root)
     members, groups = [], []
-    for i, (split, count) in enumerate((("TRAIN", 3), ("VALID", 2))):
-        key = f"{i + 1:032x}"
+    for i, (split, count) in enumerate((("TRAIN", 3), ("VALID", 2), ("TEST", 1))):
+        key = "f" * 32 if split == "TEST" else f"{i + 1:032x}"
         job = root / "jobs" / key
         directory = job / "data" / "stage3"
         epoch, rows = _dataset(directory, duration, ["UNASSIGNED"] * count, True, i * 3)
@@ -82,7 +83,6 @@ def make_runtime(root, *, duration=120):
         members.append(dict(id=key, split=split, windows=refs, window_s=duration, epoch_utc=epoch,
                             manifest_sha256=sha256_file(directory / "manifest.json")))
         groups.append(dict(id=f"group-{i}", split=split, dataset_ids=[key]))
-    members.append(dict(id="f" * 32, split="TEST"))
     preview = dict(name="합성 묶음", preview_token="a" * 64, members=members, groups=groups)
     return publish_version(root, preview)["id"]
 

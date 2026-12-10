@@ -483,7 +483,9 @@ window.DatasetCollections = (() => {
     groups.clear();
     if (sourceResult.status === "fulfilled") {
       sources = sourceResult.value.sources;
-      GracefoTestEvaluation.mount(el("test-evaluation"), sources.filter(s => s.gracefo), renderSources);
+      const collections = versionResult.status === "fulfilled" ? versionResult.value.collections : [];
+      GracefoTestEvaluation.mount(el("test-evaluation"), [...sources,
+        ...collections.map(c => ({kind:"collection", id:c.id, label:c.name}))], renderSources);
       const measured = sources.filter(s => s.replay_profiles?.length);
       el("replay-source").innerHTML = '<option value="">실측 묶음 선택</option>' + measured.map(s =>
         `<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("");

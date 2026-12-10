@@ -1,11 +1,13 @@
 """Read selected local records and publish content-addressed metadata under cluster/exports."""
 from contextvars import ContextVar
+from functools import lru_cache
 from hashlib import sha256
 import json
 from pathlib import Path
 import math
 import re
 from tempfile import NamedTemporaryFile
+from zipfile import BadZipFile, ZipFile
 
 from srcs.configs.paths import layout_for, storage_layout
 from srcs.training.options import SCALE_FIELDS, WEB_RECORDED
@@ -154,6 +156,76 @@ def _arrays(row, disturbed=False):
         yield from disturbance_files.window_entries(row)
 
 
+@lru_cache(maxsize=128)
+def _heldout_source(manifest, signature, lock_signature):
+    raw = _plain(manifest).read_bytes()
+    doc = json.loads(raw)
+    lock = _json(manifest.with_name("split_lock.json")) if lock_signature else {}
+    ids = set(lock.get("test", []))
+    paths = set()
+    for row in doc["records"]:
+        if row["id"] in ids or row["split"] == "TEST":
+            ids.add(row["id"])
+            paths.update(path.casefold() for path, _ in _arrays(row, "disturbances" in doc))
+            paths.add(row.get("receipt", f"windows/{row['id']:04d}/receipt.json").casefold())
+    return sha256(raw).hexdigest(), frozenset(ids), frozenset(paths)
+
+
+@lru_cache(maxsize=128)
+def _collection_heldout_members(path, signature):
+    members = [member for member in _json(path)["members"] if member["split"] == "TEST"]
+    return {member["id"] for member in members}, {member["manifest_sha256"] for member in members}
+
+
+def _heldout_policy(ctx, root, key):
+    manifest = root / "manifest.json"
+    digest, ids, paths = _heldout_source(manifest, _observe(manifest), _observe(root / "split_lock.json"))
+    folder = layout_for(ctx.store).collections
+    if _exists(folder):
+        for directory in folder.iterdir():
+            if not re.fullmatch("[0-9a-f]{32}", directory.name):
+                continue
+            path = directory / "manifest.json"
+            signature = _observe(path)
+            if signature:
+                sources, digests = _collection_heldout_members(path, signature)
+                if key in sources or digest in digests:
+                    return True, ids, paths
+    return False, ids, paths
+
+
+def _heldout_path(name, ids, paths):
+    parts = name.casefold().replace("\\", "/").split("/")
+    if any("/".join(parts[offset:]) in paths for offset in range(len(parts))):
+        return True
+    return any(part == "windows" and child.isdecimal() and int(child) in ids
+               for part, child in zip(parts, parts[1:]))
+
+
+@lru_cache(maxsize=32)
+def _archive_has_heldout(path, signature, ids, paths):
+    try:
+        with ZipFile(_plain(path)) as archive:
+            for name in archive.namelist():
+                if _heldout_path(name, ids, paths):
+                    return True
+    except BadZipFile:
+        return True
+    return False
+
+
+def _generation_withheld(ctx, directory, key):
+    root = directory / "data/stage3"
+    if not _exists(root / "manifest.json"):
+        return False
+    whole, ids, paths = _heldout_policy(ctx, root, key)
+    if whole or not ids:
+        return whole
+    archive = directory / "results.zip"
+    signature = _observe(archive)
+    return bool(signature and _archive_has_heldout(archive, signature, ids, paths))
+
+
 def _dataset(ctx, key):
     from ..filter_data import gracefo_metadata, recorded_sensor_profiles, recorded_start_metadata
     from ..stage9_sources import gate_class_summary, observation_count, selection_identity
@@ -164,6 +236,9 @@ def _dataset(ctx, key):
     item = _item("dataset", key, name, doc.get("status", "unknown"))
     if doc.get("status") != "READY" or doc.get("schema") not in SCHEMAS["dataset"]:
         return dict(item, reason="not_ready")
+    whole, heldout_ids, heldout_paths = _heldout_policy(ctx, root, key)
+    if whole:
+        return dict(item, reason="heldout_files")
     if source == "workbench" and _json(root.parent.parent / "job.json").get("status") != "done":
         return dict(item, reason="not_ready")
     # An expected digest makes its target mandatory, even when the file would otherwise be optional.
@@ -189,8 +264,12 @@ def _dataset(ctx, key):
             window_entries = {entry.name.lower() for entry in windows.iterdir()} if _exists(windows) else set()
         except OSError:
             pass  # Individual paths may still be readable without directory listing rights.
+        lock = _json(root / "split_lock.json") if "split_lock.json" in expected else {}
+        locked_test = set(lock.get("test", []))
+        if any((row["id"] in locked_test) != (row["split"] == "TEST") for row in doc["records"]):
+            return dict(item, reason="split_mismatch")
         for row in doc["records"]:
-            if row["split"] == "GUARD":
+            if row["split"] in ("GUARD", "TEST"):
                 continue
             idx = row["id"]
             if type(idx) is not int or idx < 0:
@@ -199,6 +278,8 @@ def _dataset(ctx, key):
             entries = list(_arrays(row, disturbed))
             paths = dict(entries)
             all_names = [path.lower() for path, _ in entries]
+            if any(_heldout_path(path, heldout_ids, heldout_paths) for path in all_names):
+                return dict(item, reason="heldout_files")
             if len(set(all_names)) != len(entries):
                 raise UnsupportedPath("unsupported_path")
             if seen_paths.intersection(all_names) or any(p.startswith("orbit_export/") for p in all_names):
@@ -245,7 +326,6 @@ def _dataset(ctx, key):
             return dict(item, reason="missing_input", files=missing)
         if mismatches:
             return dict(item, reason="source_mismatch", files=sorted(mismatches))
-        lock = _json(root / "split_lock.json") if "split_lock.json" in files else {}
         if source == "workbench":
             for ancillary in (root.parent / "attitude.npz", root.parent / "environment/run.json",
                               *(root.parent.parent / k for k in ("configuration.json", "request.json", "results.zip"))):
@@ -270,9 +350,9 @@ def _dataset(ctx, key):
         return dict(item, reason="source_mismatch", files=[str(exc)])
     verification = "partial" if unverified else "verified"
     splits = files.get("split_lock.json", {}).get("sha256")
-    selection = lock.get("valid" if doc["schema"] == "bee-profile-data-v2" else "validation_selection_ids", [])
+    selection = lock.get("valid", [])
     identity = selection_identity([files["manifest.json"]["sha256"], splits], selection,
-                                  changed=doc["schema"] == "bee-profile-data-v2" and selection != lock.get("validation_selection_ids"))
+                                  changed=bool(selection) and selection != lock.get("validation_selection_ids"))
     info = dict(manifest_sha256=files["manifest.json"]["sha256"], split_sha256=splits,
                 protocol_sha256=files.get("protocol.json", {}).get("sha256"),
                 fingerprint=fingerprint(identity) if splits else None)
@@ -288,11 +368,10 @@ def _dataset(ctx, key):
         width = observation_count(root, doc, [*lock.get("train", []), *lock.get("valid", [])])
     if doc.get("gyro_nominal_hz", 10) != 10:
         info["gyro_nominal_hz"] = doc["gyro_nominal_hz"]
-    from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
     profiles = sorted(set(channels.get("gyro", ())) & set(channels.get("mag", ())) & set(doc.get("profile_sigmas", ())))
     selected = len(selection)
     info.update(window_s=width, train_windows=len(lock.get("train", [])),
-                validation_windows=selected if doc["schema"] == "bee-profile-data-v2" else min(VALIDATION_SELECTION_LIMIT, selected),
+                validation_windows=selected, test_windows=len(lock.get("test", [])),
                 profiles=profiles)
     if "scenario_group" in (lock.get("window_policy"), doc.get("window_policy")):
         item["reason"] = "collection_only"
@@ -302,7 +381,9 @@ def _dataset(ctx, key):
                            for key in ("gyro_rad_s", "mag_uT")))
         if not noise_ready:
             item["reason"] = "filter_noise_pending"
-        item["usable_for_training"] = bool(noise_ready and lock.get("train") and selection
+        if not lock.get("test"):
+            item["reason"] = "missing_test_windows"
+        item["usable_for_training"] = bool(noise_ready and lock.get("train") and lock.get("test") and selection
             and isinstance(width, (int, float)) and width >= 70 and (width - 60) % 10 == 0
             and profiles)
         if item["usable_for_training"]:
@@ -338,7 +419,7 @@ def _dataset_observation(ctx, key):
 
 
 def _collection(ctx, key):
-    from srcs.datasets.split import collection_validation_indices
+    from srcs.datasets.split import archived_validation_indices, collection_validation_indices
     from srcs.datasets.collection_split import fingerprint
     from ..collections import get_collection
     from ..stage9_sources import _profiles, collection_identity, common_profile_sigmas, gate_class_summary, observation_count
@@ -353,18 +434,21 @@ def _collection(ctx, key):
     start_manifests = []
     gate_windows = {"TRAIN": [], "VALID": []}
     noise_pending = False
+    test_count = sum(len(m["windows"]) for m in doc["members"] if m["split"] == "TEST")
     valid_members = []
     valid_rows = {}
     member_ids = set()
     for member in doc["members"]:
         local_id = member["id"]
+        if local_id in member_ids:
+            raise ValueError("duplicate_member")
+        member_ids.add(local_id)
+        if member["split"] == "TEST":
+            continue
         try:
             _dataset_path(ctx, local_id)
         except (UnsupportedPath, TypeError):
             return [dict(item, reason="unsupported_path")]
-        if local_id in member_ids:
-            raise ValueError("duplicate_member")
-        member_ids.add(local_id)
         current = _dataset_observation(ctx, local_id)
         results.append(dict(current, via="collection"))
         asset, info = current.get("asset"), current.get("summary", {})
@@ -410,7 +494,7 @@ def _collection(ctx, key):
             except (FileNotFoundError, ValueError, KeyError, OSError):
                 profiles = {}
     item["members"] = details
-    if len(deps) != len(doc["members"]) or not deps:
+    if len(deps) != sum(m["split"] != "TEST" for m in doc["members"]) or not deps:
         item["reason"] = "missing_dependency"
         if details and all(m["status"] == "read_failed" or m["local_id"] in deps for m in details):
             previous = ctx.lookup_item("collection", key)
@@ -427,15 +511,20 @@ def _collection(ctx, key):
         item["summary"] = dict(fingerprint=fingerprint(identity),
                                window_s=next(iter(widths)) if len(widths) == 1 else None,
                                train_windows=counts["TRAIN"],
-                               validation_windows=len(selected),
+                               validation_windows=len(selected), test_windows=test_count,
                                profiles=sorted(profiles or {}))
         if len(identity) > 2:
             item["summary"]["previous_selection_fingerprint"] = fingerprint(identity[:2])
+        prior = collection_identity(dict(doc, id=key), archived_validation_indices(valid_members))
+        if prior != identity and len(prior) > 2:
+            item["summary"]["archived_selection_fingerprint"] = fingerprint(prior)
         item["summary"].update(recorded_start_metadata(start_manifests))
         item["summary"].update(gracefo_metadata(start_manifests))
         if len(frequencies) == 1 and frequencies != {10}:
             item["summary"]["gyro_nominal_hz"] = next(iter(frequencies))
-        item["usable_for_training"] = bool(all(counts.values()) and len(widths) == len(durations) == len(frequencies) == 1 and profiles
+        if not test_count:
+            item["reason"] = "missing_test_windows"
+        item["usable_for_training"] = bool(test_count and all(counts.values()) and len(widths) == len(durations) == len(frequencies) == 1 and profiles
                                            and all(w >= 70 and (w - 60) % 10 == 0 for w in widths))
         if noise_pending:
             item["reason"] = "filter_noise_pending"
@@ -488,6 +577,8 @@ def _generation(ctx, key):
                 else:
                     deps["trajectory"] = trajectory["asset"]["asset_id"]
                     extras.append(trajectory)
+        if _generation_withheld(ctx, directory, key):
+            item["reason"] = "heldout_files"
         if not item["reason"]:
             _simple_files(ctx, item, "generation_result", "orbit-studio-generation/1", directory,
                           ["request.json", "configuration.json", "summary.json", "results.zip"], deps)
@@ -617,6 +708,14 @@ def _model(ctx, identifier, directory, item):
         item["reason"] = "source_mismatch"
         return
     kind = record["kind"]
+    if kind == "split" and record.get("best_round") and not web and _exists(directory / "validation.jsonl"):
+        from ..heldout_evaluation import _require_final_selection
+        try:
+            _require_final_selection(directory, record["best_round"])
+        except ValueError:
+            pass
+        else:
+            files.append(_file(ctx, "validation.jsonl", directory / "validation.jsonl"))
     hashes = {row["path"]: row["sha256"] for row in files}
     if any(hashes[bundle[0]] != digest for bundle, digest in gates.items()):
         item["reason"] = "source_mismatch"

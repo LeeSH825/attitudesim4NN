@@ -34,7 +34,7 @@ class RecordedStartTraining(unittest.TestCase):
         temporary = TemporaryDirectory(dir=os.environ["TEMP"])
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        fixed_extract(self.root)
+        fixed_extract(self.root, splits=("TRAIN", "VAL", "VAL", "TEST"))
         directory = self.root / "GF1"
         # 두 VALID 창을 갖는 기존 평가 절차에서 서로 다른 창별 시작 자세를 대조한다.
         for i in (1, 2, 3):

@@ -102,8 +102,7 @@ def _check_model(run, source, data, profile, training):
         matches = (run.manifest_sha256, run.split_sha256) == (data.manifest_sha256, data.split_sha256)
         if source["kind"] == "collection":
             matches = matches and recorded.get("fingerprint") == source["fingerprint"]
-    if source.get("gracefo"):
-        matches = matches and run.validation_window_count == source["validation_windows"]
+    matches = matches and run.validation_window_count == source["validation_windows"]
     if not matches:
         raise ClusterError("pretrained_mismatch")
 

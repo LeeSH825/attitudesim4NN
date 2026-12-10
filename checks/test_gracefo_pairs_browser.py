@@ -1,4 +1,4 @@
-"""브라우저의 실측·합성 VALID 표 전체와 내려받은 CSV를 대조한다."""
+"""브라우저의 실측·합성 TEST 표 전체와 내려받은 CSV를 대조한다."""
 
 from contextlib import closing
 import csv
@@ -19,7 +19,7 @@ def drive(port):
         page.goto(f"http://localhost:{port}/#experiments")
         host = page.locator("#exp-gracefo-pairs")
         with page.expect_response(lambda r: r.url.endswith("/api/experiments/gracefo-pairs")) as choices:
-            host.get_by_role("button", name="VALID 결과 선택").click()
+            host.get_by_role("button", name="TEST 결과 선택").click()
         assert choices.value.ok, choices.value.text()
         host.get_by_label("실측 실행 조건", exact=True).select_option(index=1)
         synthetic = host.get_by_label("합성 실현과 실행 조건", exact=True)
@@ -42,7 +42,7 @@ def drive(port):
 
 
 class GracefoPairsBrowser(unittest.TestCase):
-    def test_saved_valid_rows_and_download(self):
+    def test_saved_test_rows_and_download(self):
         from checks.batch_fixtures import isolated_layout, serve
         from checks.test_gracefo_pairs import saved_results
         from stage2_web.runs import RunStore

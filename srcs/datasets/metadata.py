@@ -121,7 +121,7 @@ def write_split_lock(root, split, *, epoch_utc, duration_s, window_s, receipt_ro
         "timestamp_file_sha256": timestamp_file_sha256,
         "receipt_rows": receipt_rows,
     }
-    for key in ("train_fraction", "guard_windows", "guard_train_val_boundary", "validation_selection_limit",
+    for key in ("train_fraction", "guard_windows", "guard_train_val_boundary",
                 "test", "train", "valid", "guard", "validation_selection_ids", "tail_policy", "records"):
         lock[key] = split[key]
     write_json(Path(root) / "split_lock.json", lock)

@@ -330,7 +330,7 @@ B_s = 본체 축 지구 자기장 + 일조 시 태양전지 자기장 + 히터 �
 | `WEB_DEFAULT_SENSOR_TYPES` | 웹 생성 화면을 처음 열 때 배치할 센서 종류입니다. 기본값은 `("gyro", "mag")`이고, 실행마다 **센서 추가·제거**에서 바꿀 수 있습니다. |
 | `WINDOW_S`, `SEED`, `NOISE_SCALE` | 한 창은 기본 600초입니다. 기본 시드는 11이고 백색 잡음 표준편차 배율은 1.0입니다. |
 | `GUARD_WINDOWS`, `TRAIN_FRACTION`, `GUARD_TRAIN_VAL_BOUNDARY` | TEST 창 양쪽에서 기본 1개씩 제외합니다. 남은 창 중 시간순으로 앞 80%를 TRAIN, 나머지를 VAL로 둡니다. 경계 보호가 켜져 있고 두 집합이 모두 있으면 마지막 TRAIN 창 하나를 GUARD로 옮깁니다. |
-| `VALIDATION_SELECTION_LIMIT`, `TAIL_POLICY` | VAL에서 시간순으로 고르게 최대 16개를 선택합니다. v1에서 지원하는 꼬리 정책은 `"discard"`로, 마지막 불완전 창을 제외합니다. |
+| `TAIL_POLICY` | 모델 선택은 VALID 전체 창을 사용합니다. v1에서 지원하는 꼬리 정책은 `"discard"`로, 마지막 불완전 창을 제외합니다. |
 | `GYRO_HZ`, `MAG_HZ` | [truth.py](truth.py)의 `TRUTH_CONFIG`를 공유합니다. 센서 데이터셋 생성에는 설정과 같은 자이로 격자(기본 10 Hz, 양의 정수)와 정수 초마다 한 표본인 1 Hz 자력계·환경 격자가 필요합니다. |
 | `EARTH_RADIUS_M`, `NONLINEAR_REFERENCE_UT`, `REFERENCE_C` | 원통 그림자의 지구 반경, 비선형 계수의 기준 자기장(기본 50 µT), 독립 V5 함수의 기준 온도입니다. 확장 센서 모델의 기준 온도는 JSONC의 `reference_C`입니다. |
 | `V5_TEMPERATURE_CONFIGS` | 독립 V5 검산용 상수·사인파 온도 설정입니다. `affine_output`의 `temperature_config`에 `V5_TEMPERATURE_CONFIGS["constant"]` 또는 `["sinusoid"]`를 넘깁니다. 직접 작성하는 경우 기준 온도 `reference_C`와 사인파의 `phase_rad`까지 명시합니다. |

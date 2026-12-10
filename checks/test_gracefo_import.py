@@ -27,10 +27,10 @@ TEST_FILTER_NOISE = {"gyro_rad_s": 0.0001, "mag_uT": 0.2, "gyro_source": "자이
 INITIAL = {"q0": np.array([1., 0., 0., 0.]), "b0": np.zeros(3), "P0": np.eye(6) * 1e-6}
 
 
-def fixed_extract(root, *, width=70, satellite="GF1"):
+def fixed_extract(root, *, width=70, satellite="GF1", splits=("TRAIN", "VAL")):
     folder = root / satellite
     folder.mkdir(parents=True)
-    for i, split in enumerate(("TRAIN", "VAL"), 1):
+    for i, split in enumerate(splits, 1):
         end = np.arange(-511, 8 * width + 1, dtype=float) / 8
         mag_t = np.arange(width) + .598
         starts = np.r_[-64., end[:-1]]
@@ -53,7 +53,7 @@ def fixed_extract(root, *, width=70, satellite="GF1"):
                                    "input_sha256": {"fixture": "c" * 64}})
         write_json(path.with_suffix(".json"), record)
     report = {key: record[key] for key in ("window_list_sha256", "field_model", "script_sha256", "packages", "rules")}
-    write_json(root / "extraction.json", dict(report, rejected=[], windows={satellite: {"TRAIN": 1, "VAL": 1}}))
+    write_json(root / "extraction.json", dict(report, rejected=[], windows={satellite: {k: splits.count(k) for k in splits}}))
 
 
 def reviewed_fixture(root, satellite, width=70):
@@ -86,8 +86,10 @@ class GracefoImport(unittest.TestCase):
         self.entries = importer._source_records(self.root, "GF1")
 
     def test_measured_roundtrip_and_training(self):
+        source_root = self.root / "학습_입력"
+        fixed_extract(source_root, splits=("TRAIN", "VAL", "TEST"))
         dest = self.root / "시험용_잡음_묶음"
-        manifest = importer._write_bundle(self.entries, dest, "GF1", TEST_FILTER_NOISE)
+        manifest = importer._write_bundle(importer._source_records(source_root, "GF1"), dest, "GF1", TEST_FILTER_NOISE)
         self.assertEqual(manifest["schema"], "bee-profile-data-v2")
         self.assertEqual(manifest["reference"]["label"], "기준(SCA1B)")
         self.assertEqual(manifest["mag_torquer_current_mA"], {
@@ -95,7 +97,7 @@ class GracefoImport(unittest.TestCase):
         self.assertEqual(manifest["profile_sigmas"][PROFILE], TEST_FILTER_NOISE)
         lock = json.loads((dest / "split_lock.json").read_bytes())
         self.assertEqual((lock["train"], lock["valid"], lock["validation_selection_ids"]), ([1], [2], [2]))
-        self.assertEqual((lock["guard"], lock["test"]), ([], []))
+        self.assertEqual((lock["guard"], lock["test"]), ([], [3]))
         second = manifest["records"][1]
         self.assertEqual(datetime.fromisoformat(lock["epoch_utc"]) + timedelta(seconds=second["start_s"]),
                          datetime.fromisoformat(second["t0_utc"]))
@@ -108,14 +110,14 @@ class GracefoImport(unittest.TestCase):
             self.assertEqual(sha256_file(dest / row[key]), row[f"{key}_sha256"])
         profile = row["profiles"][PROFILE]
         self.assertEqual(sha256_file(dest / profile["path"]), profile["sha256"])
-        self.assertEqual(manifest["extraction_records_sha256"]["1"], sha256_file(self.root / "GF1/0001.json"))
-        self.assertEqual(manifest["extraction_sha256"], sha256_file(self.root / "extraction.json"))
+        self.assertEqual(manifest["extraction_records_sha256"]["1"], sha256_file(source_root / "GF1/0001.json"))
+        self.assertEqual(manifest["extraction_sha256"], sha256_file(source_root / "extraction.json"))
         ds = TrainingData(dest, PROFILE)
         data = ds.window(1)
         folder, _ = filter_data.prepare_window(dest, manifest, PROFILE, 1)
         run_input = to_run_input(folder, PROFILE)
         self.assertEqual(len(data["gyro_start_s"]), (70 + 64) * 8)
-        with np.load(self.root / "GF1/0001.npz", allow_pickle=False) as source:
+        with np.load(source_root / "GF1/0001.npz", allow_pickle=False) as source:
             for key in (*importer.PROFILE_KEYS, *importer.FIELD_KEYS):
                 np.testing.assert_array_equal(data[key], source[key])
                 np.testing.assert_array_equal(run_input[key], source[key])

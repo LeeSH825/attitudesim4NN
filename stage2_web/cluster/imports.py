@@ -72,10 +72,12 @@ def _collection(runtime, asset_id, root, info, dependencies):
             and isinstance(doc.get("created_at"), str) and len(doc["created_at"]) <= 64
             and isinstance(doc.get("counts"), dict) and isinstance(doc.get("members"), list)
             and isinstance(doc.get("groups"), list) and isinstance(doc.get("assignments"), dict)
-            and all(isinstance(m, dict) and m.get("id") in dependencies for m in doc["members"])):
+            and all(isinstance(m, dict) and (m.get("split") == "TEST" or m.get("id") in dependencies)
+                    for m in doc["members"])):
         raise ValueError("공유된 묶음 기록의 형식을 확인할 수 없습니다.")
     # Members point at the cached datasets, as a remote collection does for training.
-    ids = {m["id"]: "asset:" + dependencies[m["id"]] for m in doc["members"]}
+    ids = {m["id"]: ("asset:" + dependencies[m["id"]] if m["id"] in dependencies
+                     else "heldout-" + m["manifest_sha256"]) for m in doc["members"]}
     imported = {**doc, "id": local, "name": doc["name"][:100 - len(_SUFFIX)] + _SUFFIX,
                 "members": [dict(m, id=ids[m["id"]]) for m in doc["members"]],
                 "groups": [dict(g, dataset_ids=[ids[k] for k in g["dataset_ids"]]) for g in doc["groups"]],
@@ -117,6 +119,8 @@ def _model(asset_id, root, info, store=None):
     for bundle in GATE_BUNDLES:
         if (root / bundle[0]).is_file():
             names += bundle
+    if (root / "validation.jsonl").is_file():
+        names += ("validation.jsonl",)
     for name in names:
         if file_digest(root / name) != file_digest(target / name):
             raise ValueError("가져온 모델의 설정 또는 학습 결과 해시가 다릅니다.")
@@ -320,6 +324,9 @@ def bring(runtime, body):
                     curve_available=_import_curve(runtime, model))
     result = _bring(runtime, body)
     if body["kind"] == "training_result" and result["state"] in ("local", "imported"):
+        if result["state"] == "imported":
+            from ..heldout_evaluation import returned_model
+            returned_model(runtime, result["local_id"])
         # Cached files can still be imported when this node has no grant to read remote results.
         state = runtime.agent.store.read()
         try:

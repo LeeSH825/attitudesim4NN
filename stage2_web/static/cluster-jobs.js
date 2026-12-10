@@ -127,22 +127,20 @@
     const table = el("table"), header = table.createTHead().insertRow(), body = table.createTBody();
     const columns = [
       ["method", "방법"], ["dependency", "의존 전용"], ["parent", "부모"],
-      ["job-state", "상태"], ["steps", "스텝 / 라운드"], ["rms", "VALID RMS (도)"],
+      ["job-state", "상태"], ["steps", "스텝 / 라운드"],
       ["chosen", "선택 스텝 / 라운드"], ["weights", "체크포인트 SHA"], ["result-id", "결과 자산 ID"],
       ["error", "오류"],
     ];
-    if (showEvaluation) columns.push(["last-progress", "VALID 전체 평가"]);
     for (const [key, name] of columns) header.append(window.ClusterHelp.mark(el("th", name), key));
     const titles = window.Stage9Training.trainingRowLabels(rows, settings, r => methods[r.method || method] || "저장된 모델");
     for (const [index, r] of rows.entries()) {
       const row = body.insertRow();
       for (const value of [titles[index], r.dependency_only ? "예" : "—",
                            r.depends_on, label(r.status || attempt.state), r.round ?? r.pretrain_step ?? r.rounds,
-                           r.val_rms_deg ?? r.best_rms_deg, r.selected_round ?? r.selected_step,
+                           r.selected_round ?? r.selected_step,
                            r.checkpoint_sha256?.slice(0,16), r.result_asset_id, window.Stage9Training.errorText(r.error)]) {
         row.insertCell().textContent = value ?? "—";
       }
-      if (showEvaluation) row.insertCell().textContent = window.Stage9Training.evaluationText(r, result.node_id) || "—";
     }
     part.append(table);
   }
@@ -239,7 +237,6 @@
       jobs.push(...page.jobs); cursor = page.next_cursor;
     } while (cursor);
     const job = v.id && await api(v,"jobs/" + v.id);
-    if (current() && (job?.kind === "evaluate_model" || job?.spec?.params?.training?.evaluate_valid)) await window.ModelEvaluation.loadNodeNames();
     if (current() && job?.kind?.startsWith("train_")) await window.Stage9Training.loadOptionDefaults();
     if (!current()) return;
     window.ClusterHelp.refreshContents(v.list, listing(jobs));

@@ -5,10 +5,7 @@ import json
 import os
 from pathlib import Path
 
-import numpy as np
-
 from srcs.configs.paths import RUNTIME_DIR, STATE_ROOT, StorageLayout, current_layout, layout_for, storage_layout
-from srcs.configs.stage3 import VALIDATION_SELECTION_LIMIT
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file, write_json
 from srcs.datasets.split import as_utc
@@ -107,10 +104,7 @@ def _reduce(folder, rows, source, limit):
     lock = _read(folder / "split_lock.json")
     for key in ("train", "valid"):
         lock[key] = [i for i in lock[key] if i in ids]
-    n_select = min(len(lock["valid"]), VALIDATION_SELECTION_LIMIT)
-    lock["validation_selection_ids"] = [
-        lock["valid"][i] for i in np.linspace(0, len(lock["valid"]) - 1, n_select, dtype=int)
-    ]
+    lock["validation_selection_ids"] = list(lock["valid"])
     write_json(folder / "split_lock.json", lock)
     manifest = _read(folder / "manifest.json")
     manifest["records"] = [r for r in manifest["records"] if r["id"] in ids]

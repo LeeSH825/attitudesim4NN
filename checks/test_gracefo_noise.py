@@ -177,6 +177,7 @@ class GracefoNoise(unittest.TestCase):
                            if row["split"] == ("VAL" if split == "VALID" else split)]
                 members.append(dict(id=key, split=split, window_s=70, windows=windows,
                                     manifest_sha256=single["manifest_sha256"]))
+            members.append(dict(id="d" * 32, split="TEST", windows=[dict(id=1)]))
             collection = dict(name="시험", id="c" * 32, version=1, preview_token="고정", members=members)
             stack.enter_context(patch.object(stage9_sources, "read_collection",
                                              side_effect=lambda *_: nullcontext(collection)))
@@ -187,13 +188,15 @@ class GracefoNoise(unittest.TestCase):
                 self.assertEqual(_validation_ids(projected, 2), projected.validation_ids)
                 self.assertNotEqual(local["fingerprint"], fingerprint([collection["id"], collection["preview_token"]]))
             stack.enter_context(patch.object(collections, "get_collection", return_value=collection))
-            stack.enter_context(patch.object(artifact_scanners, "_simple_files"))
+            publish = stack.enter_context(patch.object(artifact_scanners, "_simple_files"))
             stack.enter_context(patch.object(artifact_scanners, "_dataset_path", return_value=dataset))
             stack.enter_context(patch.object(artifact_scanners, "_dataset_observation", return_value=origin))
             remote = artifact_scanners._collection(ctx, collection["id"])[-1]
             self.assertTrue(remote["usable_for_training"])
             self.assertEqual(remote["summary"]["validation_windows"], len(valid_ids))
             self.assertEqual(remote["summary"]["fingerprint"], local["fingerprint"])
+            self.assertEqual(set(publish.call_args.args[-1]), {"a" * 32, "b" * 32})
+            self.assertEqual(remote["summary"]["test_windows"], 1)
             from checks.compare_options_source import _local_collection
             with patch("checks.compare_options_source.get_collection", return_value=collection):
                 self.assertEqual(_local_collection(ctx.store, collection["id"], local["fingerprint"]), collection)
@@ -205,7 +208,8 @@ class GracefoNoise(unittest.TestCase):
                                                 evaluation_fingerprint=historical) as (recorded, projection, roots):
                 old = TrainingData(projection, PROFILE, cache_mib=0, member_roots=roots)
                 self.assertEqual(recorded["fingerprint"], historical)
-                self.assertEqual(len(old.validation_ids), 16)
+                self.assertEqual(len(json.loads((projection / "split_lock.json").read_bytes())["validation_selection_ids"]), 16)
+                self.assertEqual(old.validation_ids, old.ids("VALID"))
                 self.assertEqual(len(_validation_ids(old, 1)), len(valid_ids))
 
             from stage2_web.stage9_jobs import TrainingJobs
@@ -233,17 +237,40 @@ class GracefoNoise(unittest.TestCase):
             run.validation_window_count = len(valid_ids)
             _check_model(run, asset_source, projected, PROFILE, {})
 
-    def test_validation_selection_preserves_bee_windows(self):
+    def test_validation_selection_keeps_archived_bee_identity(self):
         import numpy as np
         from srcs.datasets.collection_split import fingerprint
-        from srcs.datasets.split import collection_validation_indices
+        from srcs.datasets.split import archived_validation_indices, collection_validation_indices
 
         selected = list(np.linspace(0, 22, 16, dtype=int))
-        self.assertEqual(collection_validation_indices([(False, 11), (False, 12)]), selected)
+        self.assertEqual(archived_validation_indices([(False, 11), (False, 12)]), selected)
+        self.assertEqual(collection_validation_indices([(False, 11), (False, 12)]), list(range(23)))
         identity = dict(id="기존", preview_token="자료")
         self.assertEqual(fingerprint(stage9_sources.collection_identity(identity, selected)), fingerprint(["기존", "자료"]))
         mixed = collection_validation_indices([(False, 11), (True, 7), (False, 12)])
-        self.assertEqual(mixed, sorted([i if i < 11 else i + 7 for i in selected] + list(range(11, 18))))
+        self.assertEqual(mixed, list(range(30)))
+
+    def test_new_experiment_choices_keep_fixed_models(self):
+        from stage2_web.experiment_metrics import matrix_response
+
+        def model(name, sensor=False, **settings):
+            return dict(id=name, label=name, checkpoint_sha256="a" * 64, profile=PROFILE, sensor_nn=sensor,
+                        kind="split", features=False, joint=False, options=settings)
+
+        fixed = dict(gyro_nn="legacy_uncapped", mag_nn="legacy")
+        good = [model("원시"), model("보정", True, **fixed),
+                model("작은망", True, **fixed, mag_gate="mlp", mag_gate_training="frozen"),
+                model("로그선형", True, **fixed, mag_gate="log_linear", mag_gate_training="frozen")]
+        hidden = [dict(model("특징", True, **fixed), features=True), dict(model("연계", True, **fixed), joint=True),
+                  model("방향", True, gyro_nn="legacy_uncapped", mag_nn="direction"),
+                  model("제한", True, gyro_nn="affine_cnn"),
+                  model("미세조정", True, **fixed, mag_gate="mlp", mag_gate_training="finetune")]
+        params = dict(gyro_profile=PROFILE, mag_profile=PROFILE, include_stage9="true", split="TEST")
+        with patch("stage2_web.experiment_metrics.filter_options",
+                   return_value=dict(stage9_runs=good + hidden, stage9_warnings=[])):
+            conditions = matrix_response(params)["conditions"]
+        self.assertEqual({c["stage9"]["id"] for c in conditions if "stage9" in c}, {r["id"] for r in good})
+        self.assertEqual({c["id"] for c in conditions if "stage9" not in c}, {"mekf-direct-raw", "mekf-raw60-raw"})
 
     def test_requested_comparison_sigma_and_recorded_window(self):
         from types import SimpleNamespace
@@ -256,11 +283,11 @@ class GracefoNoise(unittest.TestCase):
 
         with isolated_layout() as layout, ExitStack() as resources:
             root = layout.state.parent / "실측"
-            fixed_extract(layout.state.parent)
+            fixed_extract(layout.state.parent, splits=("TRAIN", "TEST"))
             manifest = importer._write_bundle(importer._source_records(layout.state.parent, "GF1"), root, "GF1",
                                               TEST_FILTER_NOISE)
             row = manifest["records"][1]
-            member = dict(id="실측", label="고정 자료", scenario_id="시험", window_s=70, split="VALID",
+            member = dict(id="실측", label="고정 자료", scenario_id="시험", window_s=70, split="TEST",
                           manifest_sha256=sha256_file(root / "manifest.json"), protocol_sha256=manifest["protocol_sha256"],
                           windows=[{k: row[k] for k in ("id", "start_s", "end_s")}])
             collection = dict(id="시험", name="시험 묶음", version=1, members=[member],
@@ -268,26 +295,36 @@ class GracefoNoise(unittest.TestCase):
             layout.experiments.parent.mkdir(parents=True, exist_ok=True)
             manager = experiments.ExperimentManager(SimpleNamespace(folder=layout.runtime, layout=layout))
             resources.callback(manager.close)
-            base = dict(name="잡음 비교", collection_id="시험", split="VALID", reference_id="mekf-direct-raw", workers=1)
+            base = dict(name="잡음 비교", collection_id="시험", split="TEST", reference_id="mekf-direct-raw", workers=1)
             options = dict(gyro_profile=PROFILE, mag_profile=PROFILE)
-            def conditions(mode):
-                matrix = matrix_response(dict(options, sigma_mode=mode))["conditions"]
-                return [c for c in matrix if c["id"] == base["reference_id"]]
+            from stage2_web.evaluation_noise import train_rms
+            ref = train_rms(root, manifest, PROFILE, PROFILE)
+            self.assertAlmostEqual(ref["mag_uT"], .1)
+            self.assertEqual(ref["gyro_rad_s"], 0)
+            base["conditions"] = [c for c in matrix_response(dict(options, split="TEST"))["conditions"]
+                                  if c["id"] == base["reference_id"]]
             with (patch.object(experiments, "get_collection", return_value=collection),
                   patch.object(experiments, "open_dataset", side_effect=lambda *_: nullcontext((root, manifest, {}))),
                   patch.object(manager, "_running", return_value=True)):
-                with self.assertRaisesRegex(ValueError, "공통값 또는 묶음 값"):
-                    manager.preview(dict(base, conditions=conditions("bundle")))
-                with self.assertRaisesRegex(ValueError, "선택한 공통값 또는 묶음 값"):
-                    manager.preview(dict(base, sigma_mode="bundle", conditions=conditions("common")))
-                for mode, gyro, mag in (("common", DEFAULT_GYRO_SIGMA_RAD_S, DEFAULT_MAG_SIGMA_UT),
-                                       ("bundle", TEST_FILTER_NOISE["gyro_rad_s"], TEST_FILTER_NOISE["mag_uT"])):
-                    spec = manager.create(dict(base, sigma_mode=mode, conditions=conditions(mode)))
+                with self.assertRaisesRegex(ValueError, "잡음을 각각"):
+                    manager.preview(base)
+                for choice in ("dataset", "manual"):
+                    selection = dict(gyro=dict(mode=choice), mag=dict(mode=choice))
+                    if choice == "manual":
+                        selection["gyro"]["value"] = DEFAULT_GYRO_SIGMA_RAD_S
+                        selection["mag"]["value"] = DEFAULT_MAG_SIGMA_UT
+                    spec = manager.create(dict(base, raw_noise=selection))
+                    from stage2_web.heldout_evaluation import _read_history
+                    self.assertEqual(len(_read_history(manager.store, member["manifest_sha256"])), int(choice == "manual"))
                     manager._run(spec)
                     result, = manager.rows(spec["id"])
                     self.assertEqual(result["status"], "done", result.get("error"))
-                    self.assertEqual(result["filter_sigmas"], dict(gyro_sigma_rad_s=gyro, mag_sigma_uT=mag))
-                    self.assertEqual(spec["sigma_mode"], mode)
+                    expected_mag = TEST_FILTER_NOISE["mag_uT"] if choice == "dataset" else DEFAULT_MAG_SIGMA_UT
+                    expected_gyro = TEST_FILTER_NOISE["gyro_rad_s"] if choice == "dataset" else DEFAULT_GYRO_SIGMA_RAD_S
+                    self.assertEqual(result["filter_sigmas"], dict(gyro_sigma_rad_s=expected_gyro, mag_sigma_uT=expected_mag))
+                    self.assertEqual(result["filter_noise_source"]["mag_source"],
+                                     TEST_FILTER_NOISE["mag_source"] if choice == "dataset" else "직접 입력")
+                    self.assertEqual(spec["raw_noise"], selection)
 
     def test_replay_profile_names_in_remote_paths_and_requests(self):
         digest = "a" * 64

@@ -249,7 +249,7 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
              compact=False, progress=None, start="raw60", initial_state=None, agreement_ids=None):
     baseline = gain is None and sensor is None
     recorded = initial_state_record(start, initial_state, uses_covariance=gain is None)
-    if baseline and start not in RECORDED_STARTS:
+    if baseline and start not in RECORDED_STARTS and agreement_ids is None:
         start = "raw60"
     trusted = start == "trusted60"
     if trusted:

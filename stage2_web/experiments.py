@@ -14,18 +14,20 @@ from uuid import uuid4
 
 import numpy as np
 
-from srcs.datasets.collection_split import SPLITS, fingerprint
+from srcs.datasets.collection_split import fingerprint
 from srcs.configs.paths import RUNTIME_DIR, layout_for, set_layout, storage_layout
 from srcs.datasets.metadata import sha256_file
 from srcs.datasets.windows import profile_filename
 
-from .collections import CollectionConflictError, get_collection, verify_member, verify_window_inputs
+from .collections import CollectionConflictError, get_collection, verify_member
+from .experiment_test import experiment_inputs, preview_clock
+from .evaluation_noise import resolve_noise
 from .experiment_limits import parse_worker_count, worker_limits
 from .experiment_metrics import ci_group_reason, describe_recorded_condition
 from .experiment_rule import RuleGatePlans, rule_eligible
 from .experiment_worker import EvaluationProcess, WorkerExited
 from .filter_analysis import _checkpoint_path, filter_settings
-from .filter_data import open_dataset, prepare_window, recorded_start_metadata, require_recorded_start
+from .filter_data import open_dataset, recorded_start_metadata, require_recorded_start
 from .filter_options import DEFAULT_GYRO_SIGMA_RAD_S, DEFAULT_MAG_SIGMA_UT, parse_filter_config
 from .runs import IDENTIFIER, PROJECT, own_storage, read_json
 from .stage9_checkpoints import get_stage9_run
@@ -86,9 +88,12 @@ def _weight_digest(path, mtime, ctime, size):
     return sha256_file(path)
 
 
-def _weights(config):
+def _weights(config, *, final=False):
     if config.stage9_run:
         run = get_stage9_run(config.stage9_run, config.stage9_sha256)
+        if final:
+            from .heldout_evaluation import require_final_checkpoint
+            require_final_checkpoint(run)
         return {f"stage9/{run.id}/{run.filename}": run.checkpoint_sha256}
     selections = {(s.profile, s.weights_set, s.model) for s in (config.gyro, config.mag) if s.model != "none"}
     if config.split_gain == "checkpoint":
@@ -133,6 +138,20 @@ def _comparison_noise(mode, inputs, gyro, mag):
     if mode == "common":
         return {"gyro_sigma_rad_s": DEFAULT_GYRO_SIGMA_RAD_S, "mag_sigma_uT": DEFAULT_MAG_SIGMA_UT}
     return {}
+
+
+def _raw_reference(params):
+    return (params.get("baseline", "mekf") == "mekf" and not params.get("stage9_run")
+            and params.get("gyro_model", "none") == params.get("mag_model", "none") == "none"
+            and params.get("method", "raw_mekf") != "sensor_nn_mekf")
+
+
+def _condition_noise(spec, condition, inputs, gyro, mag):
+    if spec.get("raw_noise") and _raw_reference(condition["config"]):
+        values = resolve_noise(spec["raw_noise"], inputs["profile_sigmas"], gyro, mag)
+        return ({"gyro_sigma_rad_s": values["gyro_rad_s"], "mag_sigma_uT": values["mag_uT"]},
+                {k: values[k] for k in ("gyro_source", "mag_source")})
+    return _comparison_noise(spec.get("sigma_mode"), inputs, gyro, mag), {}
 
 
 def _window_metadata(member, window, group_id, spec):
@@ -208,8 +227,8 @@ class ExperimentManager:
         self.db.close()
 
     def _plan(self, payload):
-        if not isinstance(payload, dict) or payload.get("split") not in SPLITS:
-            raise ValueError("저장한 묶음과 평가 분할을 선택하세요.")
+        if not isinstance(payload, dict) or payload.get("split") != "TEST":
+            raise ValueError("실험 비교에는 저장한 묶음의 TEST 분할을 선택하세요.")
         workers = parse_worker_count(payload.get("workers"))
         name = payload.get("name", "")
         if not isinstance(name, str) or len(name) > 128:
@@ -219,21 +238,18 @@ class ExperimentManager:
         members = [m for m in collection["members"] if m["split"] == split and m["windows"]]
         if not members:
             raise ValueError("선택한 분할에 저장된 시간창이 없습니다.")
+        if any(m.get("source") == "cluster_cache" for m in members):
+            raise ValueError("TEST 실험은 원본 데이터셋이 있는 PC에서 실행하세요.")
         conditions = _conditions(payload)
-        sigma_mode = payload.get("sigma_mode")
-        if "sigma_mode" in payload and sigma_mode not in ("common", "bundle"):
-            raise ValueError("필터 잡음에 공통값 또는 묶음 값을 선택하세요.")
+        if "sigma_mode" in payload:
+            raise ValueError("원시 입력 MEKF의 자이로와 자력계에 데이터셋 값 또는 직접 입력을 선택하세요.")
         has_gracefo = False
-        if sigma_mode is not None:
-            common = _comparison_noise("common", None, None, None)
-            for condition in conditions:
-                params = condition["config"].copy()
-                explicit = {k: params[k] for k in common if k in params}
-                if explicit and (sigma_mode == "bundle" or explicit != common):
-                    raise ValueError("각 조건의 필터 잡음 수치가 선택한 공통값 또는 묶음 값과 다릅니다.")
-                if sigma_mode == "common":
-                    params.update(common)
-                condition["config"] = params
+        raw = any(_raw_reference(c["config"]) for c in conditions)
+        if raw and not payload.get("raw_noise"):
+            raise ValueError("원시 입력 MEKF의 자이로와 자력계 잡음을 각각 선택하세요.")
+        if raw and any({"gyro_sigma_rad_s", "mag_sigma_uT"} & c["config"].keys()
+                       for c in conditions if _raw_reference(c["config"])):
+            raise ValueError("원시 입력 MEKF의 잡음은 선택한 출처와 함께 한 곳에서 지정하세요.")
         for condition in conditions:
             params = condition["config"]
             if "stage9_run" in params:
@@ -265,7 +281,7 @@ class ExperimentManager:
                 profile_filename(parsed.mag.profile)
                 profile_pairs.add((parsed.gyro.profile, parsed.mag.profile))
                 configs[width].append(parsed)
-                weights.update(_weights(parsed))
+                weights.update(_weights(parsed, final=True))
         if len(profile_pairs) != 1:
             raise ValueError("짝지은 비교에는 모든 조건에 동일한 자이로·자력계 입력 프로파일이 필요합니다.")
         gyro, mag = profile_pairs.pop()
@@ -280,23 +296,28 @@ class ExperimentManager:
             count = len(member["windows"])
             allowed_starts = None
             try:
-                with open_dataset(self.store, member["id"]) as (root, manifest, _):
+                with open_dataset(self.store, member["id"]) as (root, manifest, source):
+                    if source.get("source") == "cluster_cache":
+                        raise ValueError("TEST 실험은 원본 데이터셋이 있는 PC에서 실행하세요.")
                     if (manifest.get("schema") == "bee-profile-data-v2"
                             and manifest.get("satellite") in ("GF1", "GF2")
                             and manifest.get("data_kind") in ("실측", "합성")):
                         has_gracefo = True
-                        if sigma_mode is None:
-                            continue
                     if manifest.get("schema") == "bee-profile-data-v2" or "gyro_nominal_hz" in manifest:
                         previous_grid = False
                     if recorded_starts:
                         allowed_starts = recorded_start_metadata([manifest]).get("recorded_starts", ())
                     verify_member(collection, member["id"], manifest, root, split=split)
-                    _, manifest = prepare_window(root, manifest, gyro, member["windows"][0]["id"], mag_profile=mag)
+                    manifest = preview_clock(root, manifest)
+                    if raw:
+                        resolve_noise(payload["raw_noise"], manifest["profile_sigmas"], gyro, mag)
                     for condition, cfg in zip(conditions, configs[member["window_s"]]):
-                        if sigma_mode or manifest.get("schema") == "bee-profile-data-v2":
-                            noise = _comparison_noise(sigma_mode, manifest, gyro, mag)
+                        if raw or manifest.get("schema") == "bee-profile-data-v2":
+                            noise, _ = _condition_noise(payload, condition, manifest, gyro, mag)
                             cfg = parse_filter_config({**condition["config"], **noise}, member["window_s"], manifest=manifest)
+                        if manifest.get("schema") != "bee-profile-data-v2" and not {"gyro_rate_hz", "mag_rate_hz"} <= manifest.keys():
+                            available_by_condition[condition["id"]] += count
+                            continue
                         reason = filter_settings(manifest, config=cfg)["unavailable_reason"]
                         if reason:
                             warnings[reason] = warnings.get(reason, 0) + count
@@ -309,10 +330,6 @@ class ExperimentManager:
             if allowed_starts is not None:
                 for start in recorded_starts:
                     require_recorded_start(start, allowed_starts)
-        if has_gracefo and sigma_mode is None:
-            raise ValueError("GRACE-FO 비교에는 필터 잡음의 공통값 또는 묶음 값을 선택하세요.")
-        if sigma_mode and not has_gracefo:
-            raise ValueError("필터 잡음 선택은 GRACE-FO 자료를 포함한 비교에서 사용합니다.")
         implementation = self.implementation if has_gracefo else self.non_gracefo_implementation
         count = sum(len(m["windows"]) for m in members)
         return {
@@ -328,7 +345,7 @@ class ExperimentManager:
             "available_total": sum(available_by_condition.values()), "available_by_condition": available_by_condition,
             "warnings": [*collection.get("warnings", ()), *(f"{reason} ({n}개 평가)" for reason, n in warnings.items())],
             "checkpoint_sha256": weights, "workers": workers,
-            **({"sigma_mode": sigma_mode} if sigma_mode else {}),
+            **({"raw_noise": payload["raw_noise"]} if raw else {}),
             **({"window_common_start": True} if any(c["config"].get("initial") == "trusted60"
                                                     for c in conditions) else {}),
         }
@@ -475,10 +492,7 @@ class ExperimentManager:
                 raise CollectionConflictError("평가 당시의 가중치와 달라 센서 시계열을 복원할 수 없습니다.")
             collection = get_collection(self.store, spec["collection_id"])
             with open_dataset(self.store, dataset_id) as (root, manifest, _):
-                verify_member(collection, dataset_id, manifest, root, window_id, spec["split"])
-                gyro, mag = config.gyro.profile, config.mag.profile
-                verify_window_inputs(root, manifest, window_id, gyro, mag)
-                folder, inputs = prepare_window(root, manifest, gyro, window_id, mag_profile=mag)
+                folder, inputs = experiment_inputs(self.store, spec, collection, dataset_id, root, manifest, window_id)
                 with closing(EvaluationProcess(self.implementation)) as evaluator:
                     _, replay = evaluator.evaluate(folder, inputs, {**condition["config"], **result.get("filter_sigmas", {})},
                                                    result["common_start_s"],
@@ -553,6 +567,11 @@ class ExperimentManager:
                         if (spec["implementation_sha256"] == self.grid_implementation
                                 and (manifest.get("schema") == "bee-profile-data-v2" or "gyro_nominal_hz" in manifest)):
                             raise CollectionConflictError("관측 시각을 쓰는 필터 구현이 바뀌었습니다. 새 실험으로 평가하세요.")
+        if spec["split"] == "TEST":
+            for condition in spec["conditions"]:
+                cfg = parse_filter_config(condition["config"], next(m["window_s"] for m in collection["members"] if m["split"] == "TEST"))
+                if any(not v or spec["checkpoint_sha256"].get(k) != v for k, v in _weights(cfg, final=True).items()):
+                    raise CollectionConflictError("TEST 평가 전에 고정한 체크포인트를 확인하세요.")
         with self.lock:
             finished = set(map(tuple, self.db.execute(
                 "SELECT dataset,window,condition FROM results WHERE experiment=?", (identifier,))))
@@ -593,7 +612,7 @@ class ExperimentManager:
                             except (OSError, ValueError, KeyError) as exc:
                                 problem = str(exc) or "확정한 원본 데이터셋을 읽을 수 없습니다."
                         meta = _window_metadata(member, window, groups[dataset], spec)
-                        self._run_window(spec, meta, pending, source, problem, evaluator, stop)
+                        self._run_window(spec, meta, pending, source, problem, evaluator, stop, collection)
             except BaseException:
                 stop.set()
                 raise
@@ -614,7 +633,7 @@ class ExperimentManager:
             for future in futures:
                 future.result()
 
-    def _run_window(self, spec, meta, pending, source, problem, evaluator, stop):
+    def _run_window(self, spec, meta, pending, source, problem, evaluator, stop, collection):
         if source is not None:
             root, manifest, records = source
             try:
@@ -624,15 +643,13 @@ class ExperimentManager:
                 meta.update(sensor_seed=manifest.get("seed"), truth_sha256=original.get("truth_sha256"),
                             field_sha256=original.get("field_sha256"),
                             sensor_sha256={p: original["profiles"].get(p, {}).get("sha256") for p in (gyro, mag)})
-                verify_window_inputs(root, manifest, window_id, gyro, mag)
-                folder, inputs = prepare_window(root, manifest, gyro, window_id, mag_profile=mag)
-                if spec.get("sigma_mode"):
-                    meta["filter_sigmas"] = _comparison_noise(spec["sigma_mode"], inputs, gyro, mag)
+                folder, inputs = experiment_inputs(self.store, spec, collection, meta["dataset_id"], root, manifest, window_id)
                 if spec.get("window_common_start"):
                     starts = [meta["common_start_s"]]
                     for condition in spec["conditions"]:
                         if condition["config"].get("initial") == "trusted60":
-                            params = {**condition["config"], **meta.get("filter_sigmas", {})}
+                            noise, _ = _condition_noise(spec, condition, inputs, gyro, mag)
+                            params = {**condition["config"], **noise}
                             state, _ = evaluator.evaluate(folder, inputs, params, None, needs_torch=True)
                             starts.append(state["tracking_start_s"])
                     meta["common_start_s"] = max(starts)
@@ -644,6 +661,11 @@ class ExperimentManager:
             row = {**meta, "condition_id": condition["id"], "status": "failed", "metrics": {}, "error": problem}
             if not problem:
                 try:
+                    noise, origin = _condition_noise(spec, condition, inputs, gyro, mag)
+                    if noise:
+                        row["filter_sigmas"] = noise
+                    if origin:
+                        row["filter_noise_source"] = origin
                     self._evaluate(spec, row, condition, folder, inputs, evaluator)
                 except (WorkerExited, sqlite3.Error):
                     raise
@@ -668,6 +690,8 @@ class ExperimentManager:
                 source["mag_sigma_uT"] = inputs["profile_sigmas"][config.mag.profile]["mag_uT"]
         key = fingerprint([spec["implementation_sha256"], source, inputs["gyro_rate_hz"], inputs["mag_rate_hz"],
                            config.document(), weights, row["common_start_s"]])
+        if spec["split"] == "TEST":
+            key = fingerprint(["TEST", row["dataset_id"], row["window_id"], key])
         with self.lock:
             previous = self.db.execute("SELECT metrics FROM evaluations WHERE cache_key=?", (key,)).fetchone()
             if previous:

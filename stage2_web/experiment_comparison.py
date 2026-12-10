@@ -51,7 +51,8 @@ def _conditions(spec):
 def _same_conditions(left, right):
     def weights(spec):
         return {k: v for k, v in spec.get("checkpoint_sha256", {}).items() if not k.startswith("stage9/")}
-    return (_conditions(left).keys() == _conditions(right).keys() and weights(left) == weights(right)
+    return (left.get("raw_noise") == right.get("raw_noise")
+            and _conditions(left).keys() == _conditions(right).keys() and weights(left) == weights(right)
             and all(left[k] == right[k] for k in ("gyro_profile", "mag_profile")))
 
 
@@ -183,6 +184,9 @@ def _window_set(store, spec):
                 epoch = member.get("epoch_utc")
                 if epoch:
                     epoch = (as_utc(epoch) + timedelta(seconds=start)).isoformat().replace("+00:00", "Z")
+                if not row.get("truth_sha256") and spec["split"] == "TEST":
+                    from .experiment_test import open_test_window
+                    open_test_window(store, spec, collection, dataset, root, manifest, ident)
                 truth = truth_hash(root / "windows" / f"{ident:04d}", row)
                 signature = fingerprint([epoch, ident, start, end, truth])
                 windows.append(dict(signature=signature, dataset_id=dataset, window_id=ident, epoch_utc=epoch,
@@ -223,7 +227,7 @@ def _comparison(store, spec):
     manager = store.experiments
     experiments = manager.list()
     for item in experiments:
-        if item["id"] == spec["id"] or item["window_count"] != len(windows):
+        if item["id"] == spec["id"] or item.get("split", spec["split"]) != spec["split"] or item["window_count"] != len(windows):
             continue
         try:
             other = manager.get(item["id"])

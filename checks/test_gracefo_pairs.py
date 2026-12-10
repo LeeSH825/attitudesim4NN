@@ -24,22 +24,22 @@ def saved_results(directory, store=None):
         root.mkdir()
         (root / "manifest.json").write_text(kind, encoding="utf-8")
         digest = sha256_file(root / "manifest.json")
-        names = [dict(id=i, split="VAL", window_name=f"공통 창 {i}", t0_gps=1000*i,
+        names = [dict(id=i, split="TEST", window_name=f"공통 창 {i}", t0_gps=1000*i,
                       truth_sha256=str(i), field_sha256=str(i)) for i in range(1, 48)]
-        names.append(dict(id=48, split="TEST"))
+        names.append(dict(id=48, split="VAL"))
         manifest = dict(schema="bee-profile-data-v2", window_s=70, name=f"GF1 {kind}" + (" 실현 1" if key == "s" else ""),
                         window_list_sha256="공통", satellite="GF1", data_kind=kind, records=names,
                         profile_sigmas={profile: dict(gyro_rad_s=.001, mag_uT=.04)})
         if key == "s":
             manifest["source_manifest_sha256"] = collections["m"]["members"][0]["manifest_sha256"]
         datasets[key] = (root, manifest, {})
-        member = dict(id=key, split="VALID", windows=[dict(id=i, source_split="VAL") for i in range(1, 48)],
+        member = dict(id=key, split="TEST", windows=[dict(id=i, source_split="TEST") for i in range(1, 48)],
                       manifest_sha256=digest)
         collections[key] = {"members": [member]}
         config = dict(initial="direct", baseline="mekf", gyro_profile=profile, mag_profile=profile)
-        specs[key] = dict(id=key, name="고정 결과", split="VALID", collection_id=key, gyro_profile=profile,
+        specs[key] = dict(id=key, name="고정 결과", split="TEST", collection_id=key, gyro_profile=profile,
                           mag_profile=profile, conditions=[dict(id="raw", label="원시 MEKF", config=config)])
-        results[key] = [dict(dataset_id=key, condition_id="raw", window_id=i, split="VALID",
+        results[key] = [dict(dataset_id=key, condition_id="raw", window_id=i, split="TEST",
                              status="done", manifest_sha256=digest, checkpoint_sha256={}, common_start_s=0,
                              metrics=dict(window_rmse_deg=i * (1 if key == "s" else 2)))
                         for i in range(1, 48)]
@@ -109,10 +109,10 @@ class GracefoPairs(unittest.TestCase):
             self.compare()
 
     def test_legacy_collection_with_locked_window_rejected(self):
-        self.collections["s"]["members"][0]["windows"].append(dict(id=48, source_split="TEST"))
+        self.collections["s"]["members"][0]["windows"].append(dict(id=48, source_split="VAL"))
         with patch.object(np, "load", side_effect=AssertionError("창 파일 접근")):
             self.assertEqual(len(pairs.pair_choices(self.store)["choices"]), 1)
-            with self.assertRaisesRegex(PermissionError, "TEST"):
+            with self.assertRaisesRegex(ValueError, "분할"):
                 self.compare()
 
     def test_v2_reference_series_preserve_clocks(self):
