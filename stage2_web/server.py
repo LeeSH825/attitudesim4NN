@@ -232,6 +232,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/batches" or path.startswith("/api/batches/"):
             self._batch_request(path, url.query)
             return
+        if path == "/api/gracefo-flight" or path.startswith("/api/gracefo-flight/"):
+            from .gracefo_flight_queue import dispatch
+            return dispatch(self, path)
         if self.command == "DELETE":
             prefix = "/api/jobs/"
             job_id = path.removeprefix(prefix)
@@ -351,6 +354,8 @@ class Handler(BaseHTTPRequestHandler):
                 path = self.path
         if self.storage and self.command == "POST":
             path = urlsplit(self.path).path
+            if path == "/api/gracefo-flight" or path.startswith("/api/gracefo-flight/"):
+                label = "비행 데이터 준비"
             for prefix, name in (("/api/cluster/transfers", "자료 전송"), ("/api/cluster/jobs", "원격 작업"),
                                  ("/api/cluster/cache/settings", "캐시 정리"), ("/api/cluster/cache/remove", "캐시 정리"),
                                  ("/api/cluster/import", "자료 가져오기"), ("/api/cluster/import/remove", "자료 가져오기"),

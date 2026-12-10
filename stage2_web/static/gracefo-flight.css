@@ -1,0 +1,49 @@
+#flight-generation {
+  max-width: 1050px;
+  margin: 0 auto 52px;
+}
+#flight-generation h1 { margin: 28px 0 18px; }
+#flight-generation h2 { margin: 0 0 15px; font-size: 20px; }
+#flight-generation h3 { margin: 14px 0 8px; font-size: 16px; }
+.flight-card {
+  margin: 14px 0;
+  padding: clamp(16px, 3vw, 28px);
+}
+.flight-card > .field, .flight-card > .flight-choices, .flight-card > details,
+.flight-card > .field-grid, .flight-card > .flight-references { margin: 12px 0; }
+.flight-card .field > label, .flight-choices legend { font-size: 14px; font-weight: 650; }
+.flight-card .hint { margin: 2px 0 0; overflow-wrap: anywhere; }
+.flight-top { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+.flight-top .field { flex: 1 1 180px; }
+.flight-card .flight-choices { padding: 0; border: none; }
+.flight-choices label { display: block; width: fit-content; margin: 5px 0; cursor: pointer; }
+.flight-choices input { margin-right: 8px; }
+.flight-references { display: flex; flex-wrap: wrap; gap: 10px 25px; }
+.flight-references dt, .flight-actions [role=status] { color: var(--muted); font-size: 13px; }
+.flight-references dd { margin: 3px 0; }
+.flight-actions, #flight-replay { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; }
+.flight-actions { margin-top: 16px; }
+.flight-actions .run { width: auto; padding-inline: 18px; }
+#flight-error { color: var(--danger); }
+.flight-card details { padding-block: 5px; }
+.flight-card summary { cursor: pointer; }
+.flight-card li { margin-block: 5px; }
+.flight-card table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 14px;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.flight-card .flight-table { max-width: 100%; overflow-x: auto; margin-block: 10px; }
+.flight-card caption { text-align: left; color: var(--muted); padding: 5px 0; }
+.flight-card th, .flight-card td { border-bottom: 1px solid var(--line); padding: 8px; vertical-align: top; }
+.flight-card thead th { background: var(--soft); }
+.flight-card .flight-hash { font-family: monospace; overflow-wrap: anywhere; }
+.flight-card .flight-numeric { display: block; white-space: nowrap; }
+#flight-current:not(:empty), #flight-gyro:not(:empty) { display: block; margin-top: 12px; }
+#flight-generation [hidden] { display: none; }
+@media (max-width: 650px) {
+  .flight-card .field-grid { grid-template-columns: 1fr; }
+  .flight-top > .field { flex-basis: 100%; }
+}

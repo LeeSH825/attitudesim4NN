@@ -155,7 +155,7 @@ def run_replay(directory, request, report):
     return summary
 
 
-def register_measured(source, layout):
+def register_measured(source, layout, *, check=None):
     """창 영수증·해시·분할을 대조하고 일반 실행과 같은 디렉터리에 원자적으로 등록한다."""
     source = Path(source).resolve()
     if layout.jobs.resolve() != layout.jobs:
@@ -188,6 +188,8 @@ def register_measured(source, layout):
                 or any(protocol[k] != doc[k] or lock[k] != doc[k] for k in ("duration_s", "window_s"))):
             raise ValueError("실측 묶음의 생성 기록과 고정 분할이 다릅니다.")
         for row in _locked_records(doc, lock):
+            if check:
+                check()
             relative = Path("windows") / f"{row['id']:04d}"
             (dest / relative).mkdir(parents=True)
             with preparation_item(row, "receipt.json"):
@@ -215,7 +217,7 @@ def register_measured(source, layout):
         settings = _settings(doc, lock)
         write_json(staged / "configuration.json", settings)
         write_json(staged / "request.json", {"name": doc["name"], "source_manifest_sha256": sha256_file(dest / "manifest.json")})
-        write_json(staged / "summary.json", _archive(staged, doc, staged))
+        write_json(staged / "summary.json", _archive(staged, doc, staged, check))
         write_json(staged / "job.json", {"id": key, "name": doc["name"], "created_at": datetime.now(timezone.utc).isoformat(),
                    "epoch_utc_iso": settings["epoch_utc_iso"], "orbit_source": settings["orbit_source"],
                    "attitude_model": "SCA1B", "duration_s": doc["duration_s"], "status": "done", "stage": "done", "progress": 100})

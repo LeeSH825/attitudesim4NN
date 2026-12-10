@@ -1715,9 +1715,13 @@ function route() {
   const cluster = page === "#cluster";
   const workspace = !history && !filter && !trainingGroups && !collections && !experiments && !cluster;
   const batch = page === "#workspace" && mode === "batch";
+  const flight = page === "#workspace" && mode === "flight";
+  const single = workspace && !batch && !flight;
   get("workspace").hidden = !workspace;
-  get("single-generation").hidden = !workspace || batch;
-  if (workspace && !batch) window.ClusterPlacement?.mount(get("run"), "generate");
+  get("single-generation").hidden = !single;
+  get("workspace").querySelector(".hero").hidden = flight;
+  get("flight-generation").hidden = !flight;
+  if (single) window.ClusterPlacement?.mount(get("run"), "generate");
   get("batch-generation").hidden = !batch;
   get("history").hidden = !history;
   get("dataset-collections").hidden = !collections;
@@ -1726,7 +1730,7 @@ function route() {
   get("filter-experiments").hidden = !experiments;
   get("cluster-nodes").hidden = !cluster;
   for (const [linkId, active] of [["studio-link", workspace], ["history-link", history], ["collections-link", collections],
-    ["cluster-link", cluster], ["filter-link", filter || trainingGroups || experiments], ["single-mode-link", workspace && !batch], ["batch-mode-link", batch]]) {
+    ["cluster-link", cluster], ["filter-link", filter || trainingGroups || experiments], ["single-mode-link", single], ["batch-mode-link", batch], ["flight-mode-link", flight]]) {
     const link = get(linkId);
     link.classList.toggle("active", active);
     if (active) link.setAttribute("aria-current", "page");
@@ -1734,6 +1738,7 @@ function route() {
   }
   clearTimeout(state.timer);
   if (!batch) window.DatasetBatches.leave();
+  if (!flight) window.GracefoFlight.leave();
   if (!history) locatedHistoryMember = null;
   if (!experiments) window.FilterExperiments.leave();
   if (!trainingGroups) window.FilterTrainingGroups.leave();
@@ -1757,7 +1762,8 @@ function route() {
   } else if (cluster) {
     window.ClusterNodes.open(mode, id);
   } else if (collections) {
-    window.DatasetCollections.open(mode === "version" ? id : undefined, mode === "batch" ? id || "" : undefined);
+    if (mode === "replay") window.DatasetCollections.openReplay(id);
+    else window.DatasetCollections.open(mode === "version" ? id : undefined, mode === "batch" ? id || "" : undefined);
   } else if (experiments) {
     window.FilterExperiments.open(mode, id);
   } else if (trainingGroups) {
@@ -1768,6 +1774,7 @@ function route() {
   } else {
     historyNotice("");
     if (batch) window.DatasetBatches.open(get("batch-generation"), id);
+    else if (flight) window.GracefoFlight.open(id);
     else if (page === "#workspace" && ["truth", "orbit", "attitude"].includes(mode)) selectTab(mode);
     requestAnimationFrame(artForSettings);
   }
