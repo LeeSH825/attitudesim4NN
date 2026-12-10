@@ -294,7 +294,7 @@ assert all(os.environ[k] == '{threads}' for k in ('OMP_NUM_THREADS', 'OPENBLAS_N
 {extra}
 destination = Path(sys.argv[sys.argv.index({flag!r}) + 1])
 shutil.copytree({str(fixture)!r}, destination, dirs_exist_ok=True)
-print('완료', flush=True)
+print('done', flush=True)
 """
     path.write_text(source, encoding="utf8")
     return path

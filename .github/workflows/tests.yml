@@ -196,7 +196,7 @@ jobs:
             python -B -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          python -B -m pip install -r requirements.txt -r requirements-dev.txt pandas==2.3.0
+          python -B -m pip install -r requirements.txt -r requirements-dev.txt
       - run: |
           if ($IsLinux) { python -B -m playwright install --with-deps chromium }
           else { python -B -m playwright install chromium }
@@ -263,7 +263,7 @@ jobs:
             "TORCH_HOME=$tmpDir/torch"
           ) >> $env:GITHUB_ENV
       - name: Install runtime and workflow test dependencies
-        run: python -B -m pip install -r requirements.txt PyYAML==6.0.3 pandas==2.3.0
+        run: python -B -m pip install -r requirements.txt PyYAML==6.0.3
       # Default-equivalence tests compare with copies of the code before each training option.
       - name: Copy the code before the training options
         run: python -B -m checks.stage0_ci base-copies
