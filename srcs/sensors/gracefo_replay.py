@@ -45,7 +45,13 @@ def _stationary_bias(times, sd, tau, rng):
     return bias
 
 
-def replay_window(profile, timing_arrays, truth, field_reference, *, seed, window_id, realization, no_temperature_terms):
+def gyro_white_sigma(profile, dt):
+    """각 자이로 적분 구간의 백색 잡음 표준편차 [rad/s]."""
+    return np.deg2rad(profile["gyro"]["noise_asd_deg_s_sqrt_hz"]) * np.sqrt(1 / (2 * dt))
+
+
+def replay_window(profile, timing_arrays, truth, field_reference, *, seed, window_id, realization,
+                  no_temperature_terms, field_delta_uT=None):
     """음수 시각의 이력을 포함한 한 창의 자이로·자력계 배열을 독립적으로 생성한다."""
     coefficients = resolve_sensor_profile(profile)
     temperature_terms_status(profile, no_temperature_terms=no_temperature_terms)
@@ -75,8 +81,17 @@ def replay_window(profile, timing_arrays, truth, field_reference, *, seed, windo
     gyro = gyro_clean(rates, reference, gyro_bias, coefficients, reference_C=reference)
     mag = mag_clean(field, reference, mag_bias, 0., coefficients, reference_C=reference,
                     torquer_current_mA=field_reference.get("mag_torquer_current_mA"))
-    sigma = np.deg2rad(profile["gyro"]["noise_asd_deg_s_sqrt_hz"]) * np.sqrt(1 / (2 * dt))
-    return {
+    sigma = gyro_white_sigma(profile, dt)
+    noise = make_rng(*entropy, stage3.MAG_WHITE_ID).standard_normal(mag.shape) * coefficients["sigma_mag_uT"]
+    raw = {
         "gyro_raw_rad_s": _measure(gyro, sigma[:, None], make_rng(*entropy, stage3.GYRO_WHITE_ID)),
-        "mag_raw_uT": _measure(mag, coefficients["sigma_mag_uT"], make_rng(*entropy, stage3.MAG_WHITE_ID)),
+        "mag_raw_uT": mag + noise,
     }
+    if field_delta_uT is not None:
+        active = np.any(field_delta_uT != 0, axis=1)
+        if np.any(active):
+            raw["mag_baseline_uT"] = raw["mag_raw_uT"].copy()
+            response = mag_clean(field, reference, mag_bias, field_delta_uT, coefficients, reference_C=reference,
+                                 torquer_current_mA=field_reference.get("mag_torquer_current_mA"))
+            raw["mag_raw_uT"][active] = (response + noise)[active]
+    return raw

@@ -195,6 +195,7 @@ function showSavedSettings(body, snapshot) {
       "결과 ZIP에 센서 데이터셋 포함": stage3.include_in_zip ?? stage3.enabled,
       window_s: stage3.window_s, seed: stage3.seed,
       noise_scale: stage3.noise_scale,
+      "토커 항": stage3.torquer_term === "none" ? noTorquerTermText : undefined,
       ...(stage3.sensors ? { sensors: stage3.sensors } : { profiles: stage3.profiles }),
     }) : "",
     settingsGroup("추가 설정", extra),

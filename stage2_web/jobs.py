@@ -200,13 +200,14 @@ def run_job(directory: Path, cfg: dict, external_states: tuple[np.ndarray, np.nd
                     data, data / "stage3", window_s=sensor_settings["window_s"], seed=sensor_settings["seed"],
                     noise_scale=sensor_settings["noise_scale"], profiles=sensor_settings["sensor_model"],
                     sensor_profiles=sensor_profiles, window_policy=sensor_settings.get("window_policy", "beacon"),
-                    disturbances=sensor_settings["disturbances"],
+                    disturbances=sensor_settings["disturbances"], torquer_term=sensor_settings.get("torquer_term"),
                 )
             else:
                 dataset = write_stage2_dataset(
                     data, data / "stage3", window_s=sensor_settings["window_s"], seed=sensor_settings["seed"],
                     noise_scale=sensor_settings["noise_scale"], profiles=sensor_settings["sensor_model"],
                     sensor_profiles=sensor_profiles, window_policy=sensor_settings.get("window_policy", "beacon"),
+                    torquer_term=sensor_settings.get("torquer_term"),
                 )
             summary["stage3"] = {
                 "window_s": dataset["window_s"], "saved_windows": len(dataset["records"]),

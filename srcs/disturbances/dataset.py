@@ -26,14 +26,15 @@ from .field_stream import FieldStream
 
 
 def _write_windows(root, records, truth_window, profiles, channels, model, env, seed, width, noise_scale,
-                   sigmas, history):
+                   sigmas, history, torquer_term):
     get_truth = truth_window if callable(truth_window) else TruthWindowSource(truth_window)
     state = WindowState(history)
     streams = {}
     if model:
         before_response = history.get("field_injection") == "before_response"
         for name, kinds in channels.items():
-            options = dict(config=profiles, seed=seed, window_s=width, noise_scale=noise_scale, channels=kinds)
+            options = dict(config=profiles, seed=seed, window_s=width, noise_scale=noise_scale, channels=kinds,
+                           torquer_term=torquer_term)
             if before_response and "mag" in kinds:
                 streams[name] = FieldStream(env, name, state=state, **options)
             else:
@@ -86,10 +87,25 @@ def _write_windows(root, records, truth_window, profiles, channels, model, env, 
     return receipts
 
 
+def write_history(root, history):
+    """창별 적용을 마친 교란 기록을 쓰고 manifest에 넣을 요약을 반환한다."""
+    write_json(root / "disturbances.json", history)
+    summary = {
+        "schema": history["schema"], "file": "disturbances.json",
+        "sha256": sha256_file(root / "disturbances.json"), "count": len(history["disturbances"]),
+        "by_kind": dict(Counter(event["kind"] for event in history["disturbances"])),
+        "windows": sum(bool(ids) for ids in history["windows"].values()),
+        "ids_encoding": history["ids_encoding"], "init_window": history["init_window"],
+    }
+    if "field_injection" in history:
+        summary["field_injection"] = history["field_injection"]
+    return summary
+
+
 def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=None, window_s=stage3.WINDOW_S,
                   seed=stage3.SEED, *, epoch_utc, env=None, timestamps_path=None, noise_scale=stage3.NOISE_SCALE,
                   physical_parent_id=None, source_manifest_sha256=None, sensor_profiles=None,
-                  window_policy="beacon", disturbances):
+                  window_policy="beacon", disturbances, torquer_term=None):
     """교란 설정과 같은 시드로 실현한 측정값 및 창 영수증을 한꺼번에 공개한다."""
     dest = Path(out_dir).expanduser().absolute()
     if dest.is_symlink() or (dest.exists() and (not dest.is_dir() or any(dest.iterdir()))):
@@ -134,24 +150,14 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
                          receipt_rows=split["receipt_rows"], timestamp_file_sha256=timestamp_sha,
                          physical_parent_id=physical_parent_id)
         records = _write_windows(root, split["records"], truth_window, config, channels,
-                                 model, env, seed, width, noise_scale, sigmas, history)
+                                 model, env, seed, width, noise_scale, sigmas, history, torquer_term)
         manifest = write_manifest(
             root, records, sigmas, seed=seed, window_s=width, duration_s=duration,
             sensor_dir=Path(simulation.__file__).parent, prepare_path=__file__,
             model=SENSOR_MODEL_SCHEMA if model else "noise_only", noise_scale=noise_scale,
-            source_manifest_sha256=source_manifest_sha256, sensor_profiles=sensor_profiles,
+            source_manifest_sha256=source_manifest_sha256, sensor_profiles=sensor_profiles, torquer_term=torquer_term,
         )
-        write_json(root / "disturbances.json", history)
-        summary = {
-            "schema": history["schema"], "file": "disturbances.json",
-            "sha256": sha256_file(root / "disturbances.json"), "count": len(history["disturbances"]),
-            "by_kind": dict(Counter(event["kind"] for event in history["disturbances"])),
-            "windows": sum(bool(ids) for ids in history["windows"].values()),
-            "ids_encoding": history["ids_encoding"], "init_window": history["init_window"],
-        }
-        if "field_injection" in history:
-            summary["field_injection"] = history["field_injection"]
-        manifest["disturbances"] = summary
+        manifest["disturbances"] = write_history(root, history)
         write_json(root / "manifest.json", manifest)
         if dest.is_dir():
             dest.rmdir()  # 비어 있는 기존 폴더만 교체할 수 있다.
@@ -161,7 +167,7 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
 
 def write_stage2_dataset(source_dir, out_dir, *, window_s=stage3.WINDOW_S, seed=stage3.SEED,
                          noise_scale=stage3.NOISE_SCALE, profiles=stage3.SENSOR_MODEL_PATH, timestamps_path=stage3.RECEIPTS_PATH, sensor_profiles=None,
-                         window_policy="beacon", disturbances):
+                         window_policy="beacon", disturbances, torquer_term=None):
     """데이터 생성 결과 ZIP을 푼 폴더 또는 웹 작업 폴더로부터 센서 창을 저장한다.
 
     source_dir 안의 manifest.json 및 environment/run.json에서 기간과 UTC epoch를
@@ -210,4 +216,5 @@ def write_stage2_dataset(source_dir, out_dir, *, window_s=stage3.WINDOW_S, seed=
         window_s=window_s, seed=seed, noise_scale=noise_scale, env=env, epoch_utc=config["epoch_utc_iso"],
         timestamps_path=timestamps_path, physical_parent_id=f"stage2-run-sha256:{sha256_file(run_path)}",
         source_manifest_sha256=sha256_file(manifest_path), sensor_profiles=sensor_profiles, window_policy=window_policy,
+        torquer_term=torquer_term,
     )

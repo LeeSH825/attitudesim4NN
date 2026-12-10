@@ -82,12 +82,12 @@ def _profile_channels(active, sensor_profiles, *, native):
     return by_profile
 
 
-def _write_windows(root, records, truth_window, profiles, channels, model, env, seed, width, noise_scale):
+def _write_windows(root, records, truth_window, profiles, channels, model, env, seed, width, noise_scale, torquer_term):
     get_truth = truth_window if callable(truth_window) else TruthWindowSource(truth_window)
     streams = {}
     if model:
         streams = {name: simulation.SensorStream(env, name, config=profiles, seed=seed, window_s=width,
-                                                 noise_scale=noise_scale, channels=kinds)
+                                                 noise_scale=noise_scale, channels=kinds, torquer_term=torquer_term)
                    for name, kinds in channels.items()}
     receipts = []
     (root / "windows").mkdir()
@@ -137,7 +137,7 @@ def _publish(root, dest):
 def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=None, window_s=stage3.WINDOW_S,
                   seed=stage3.SEED, *, epoch_utc, env=None, timestamps_path=None, noise_scale=stage3.NOISE_SCALE,
                   physical_parent_id=None, source_manifest_sha256=None, sensor_profiles=None,
-                  window_policy="beacon"):
+                  window_policy="beacon", torquer_term=None):
     """참값에서 창별 NPZ와 분할·출처 목록을 저장하고 완성된 manifest를 반환한다.
 
     truth_window는 iter_truth_chunks의 출력, 0초부터의 참값 dict 또는
@@ -190,12 +190,12 @@ def write_dataset(out_dir, truth_window, duration_s, receipt_s=None, profiles=No
                          receipt_rows=split["receipt_rows"], timestamp_file_sha256=timestamp_sha,
                          physical_parent_id=physical_parent_id)
         records = _write_windows(root, split["records"], truth_window, config, channels,
-                                 model, env, seed, width, noise_scale)
+                                 model, env, seed, width, noise_scale, torquer_term)
         manifest = write_manifest(
             root, records, sigmas, seed=seed, window_s=width, duration_s=duration,
             sensor_dir=Path(simulation.__file__).parent, prepare_path=__file__,
             model=SENSOR_MODEL_SCHEMA if model else "noise_only", noise_scale=noise_scale,
-            source_manifest_sha256=source_manifest_sha256, sensor_profiles=sensor_profiles,
+            source_manifest_sha256=source_manifest_sha256, sensor_profiles=sensor_profiles, torquer_term=torquer_term,
         )
         if dest.is_dir():
             dest.rmdir()  # 비어 있는 기존 폴더만 교체할 수 있다.

@@ -18,7 +18,8 @@ BASE_COMMITS = ("6f1b968956b153223d6b445e9d7b98bdbc7e91bd", "03731505d395341f4ad
                 "584ecf26849dc7e180aa452a839fcd43e4e69ce9", "9ac2fff85c141d617f66dca1a385c5a2d9c3060d",
                 "0e1f2d808be2b9ef95d880b0bf28b826126984ca", "274c1764ef61ff0ab989aacc0ddd010c9c4b8456",
                 "166a9d90d01e81143a8cf57dd8309a1eb881a76f", "d21b47d8ccf76872853aa9d974cfb250d948844a",
-                "1208baca281e2bd5a71e752ed0aba007c15071fb", "026e6cc6be5d30ac85c15729b462e4beb9d100f1")
+                "1208baca281e2bd5a71e752ed0aba007c15071fb", "026e6cc6be5d30ac85c15729b462e4beb9d100f1",
+                "7636ac07b08dd18c6e713fe5f135152e31929991")
 BATCH_BASE = "584ecf26849dc7e180aa452a839fcd43e4e69ce9"
 BATCH_TESTS = "checks.test_batch_history checks.test_batch_delete checks.test_batch_web checks.test_batch_scale_history"
 TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote "
@@ -34,6 +35,7 @@ TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped ch
                            "checks.test_arrival_timing checks.test_gyro_history checks.test_gracefo_import checks.test_gracefo_extraction",
                            "checks.test_recorded_start_filters checks.test_recorded_start_training checks.test_recorded_start_web checks.test_recorded_start_comparison",
                            "checks.test_gracefo_noise checks.test_gracefo_profiles checks.test_gracefo_replay checks.test_gracefo_synth",
+                           "checks.test_gracefo_sim_profiles checks.test_disturbance_sample_times checks.test_gracefo_synth_disturbances",
                            "checks.test_filter_scales checks.test_gracefo_jobs checks.test_gracefo_pairs checks.test_gracefo_web checks.test_gracefo_test_evaluation")
 
 
@@ -71,7 +73,7 @@ def check_workflow():
                             "checks.test_experiment_routes checks.test_web_stage3"],
         "browser": ["playwright install chromium","checks.stage0_ci support-data","checks.test_batch_browser checks.test_storage_browser checks.test_stage8_browser_e2e", "checks.test_stage6_placement_logic checks.test_stage6_browser_e2e checks.test_stage6_browser_retry_logic",
                     "checks.test_disturbance_browser checks.test_comparison_browser", "checks.stage0_ci base-copies", "checks.test_training_forms_browser checks.test_recorded_start_browser",
-                    "checks.test_gracefo_jobs_browser checks.test_gracefo_pairs_browser checks.test_gracefo_web_browser checks.test_gracefo_test_browser", "checks.test_remote_eval_browser"],
+                    "checks.test_gracefo_jobs_browser checks.test_gracefo_pairs_browser checks.test_gracefo_web_browser checks.test_gracefo_test_browser checks.test_gracefo_sim_browser", "checks.test_remote_eval_browser"],
         "real-baseline": ["checks.stage0_ci support-data", "checks.stage0_baseline --compare", "checks.test_stage8_single_mode_e2e", "checks.test_storage_e2e", "checks.test_stage5_training_e2e",
                           "checks.stage0_ci base-copies", "checks.test_disturbance_node_e2e", "checks.test_remote_eval_e2e checks.test_existing_model_evaluation", "checks.test_stage6_results_e2e checks.test_stage6_restore_e2e checks.test_stage6_update_e2e"],
         "training-options": ["checks.stage0_ci base-copies", "checks.stage0_ci support-data", *TRAINING_OPTION_MODULES,

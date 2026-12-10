@@ -32,7 +32,7 @@ def _truth_chunks(root, first, last):
 
 def write_stage2_dataset(source_dir, out_dir, *, window_s=WINDOW_S, seed=SEED, noise_scale=NOISE_SCALE,
                          profiles=SENSOR_MODEL_PATH, timestamps_path=RECEIPTS_PATH, sensor_profiles=None,
-                         window_policy="beacon"):
+                         window_policy="beacon", torquer_term=None):
     """데이터 생성 결과 ZIP을 푼 폴더 또는 웹 작업 폴더로부터 센서 창을 저장한다.
 
     source_dir 안의 manifest.json 및 environment/run.json에서 기간과 UTC epoch를
@@ -83,4 +83,5 @@ def write_stage2_dataset(source_dir, out_dir, *, window_s=WINDOW_S, seed=SEED, n
         window_s=window_s, seed=seed, noise_scale=noise_scale, env=env, epoch_utc=config["epoch_utc_iso"],
         timestamps_path=timestamps_path, physical_parent_id=f"stage2-run-sha256:{sha256_file(run_path)}",
         source_manifest_sha256=sha256_file(manifest_path), sensor_profiles=sensor_profiles, window_policy=window_policy,
+        torquer_term=torquer_term,
     )

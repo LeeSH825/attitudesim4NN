@@ -25,7 +25,8 @@ class SensorStream:
     않는 구간도 처리해야 다음 창이 같은 열 이력과 바이어스 궤적에서 시작한다.
     """
 
-    def __init__(self, env, profile_name, *, config, seed, window_s, noise_scale, channels=("gyro", "mag")):
+    def __init__(self, env, profile_name, *, config, seed, window_s, noise_scale, channels=("gyro", "mag"),
+                 torquer_term=None):
         stage3.validate_sensor_settings()
         self.channels = tuple(channels)
         if not self.channels or set(self.channels) - {"gyro", "mag"}:
@@ -45,7 +46,13 @@ class SensorStream:
 
         profile = config["profiles"][profile_name]
         self.si = resolve_sensor_profile(profile)
-        require_no_torquer_current(self.si["mag"])
+        if torquer_term == "none":
+            # 계산용 계수에서만 C·I를 생략한다. 원본 프로파일과 저장할 스냅샷은 보존한다.
+            self.si["mag"].pop("torquer_C_uT_per_mA", None)
+        elif torquer_term is not None:
+            raise ValueError("토커 전류가 없는 시뮬레이션은 토커 항 없음(none)만 지원합니다.")
+        elif "mag" in self.channels:
+            require_no_torquer_current(self.si["mag"])
         self.sigma_g, self.sigma_m = profile_sigmas(profile, noise_scale)
         self.temperature = config["temperature"]
         self.reference_C = config["reference_C"]

@@ -525,6 +525,7 @@ function renderForms() {
   state.sensorRates = Object.fromEntries(Object.entries(truth)
     .filter(([key]) => key.endsWith("_rate_hz"))
     .map(([key, value]) => [key.slice(0, -"_rate_hz".length), String(value)]));
+  state.pendingSensorRates = new Set();
   get("panel-truth").innerHTML =
     sensorControls(d.stage3) +
     (d.stage3 && !state.options.choices.stage3_error ? Disturbances.html() : "") +
@@ -1112,6 +1113,11 @@ function payload(batchTiming) {
     }
     cfg.stage3.sensor_model = Object.hasOwn(cfg.stage3, "sensor_model")
       ? mergeSettings(model, cfg.stage3.sensor_model) : model;
+    const magNames = cfg.stage3.sensors
+      ? sensorChannelChoices(cfg.stage3.sensors).filter(([kind]) => kind === "mag").map(([, choice]) => choice.profile)
+      : names;
+    if (magNames.some(name => hasTorquerCoefficients(cfg.stage3.sensor_model.profiles[name])))
+      cfg.stage3.torquer_term = "none";
   }
   return cfg;
 }
@@ -1874,8 +1880,10 @@ function installListeners() {
       setError("spacecraft-error", "");
       get("spacecraft-status").textContent = "";
     }
-    if (e.target.hasAttribute("data-sensor-rate"))
+    if (e.target.hasAttribute("data-sensor-rate")) {
+      state.pendingSensorRates.delete(e.target.id);
       state.sensorRates[e.target.id] = e.target.value;
+    }
     updateRow(e.target);
     if (e.target.id === "box") artForSettings();
     sync();
@@ -1883,7 +1891,16 @@ function installListeners() {
   editor.addEventListener("change", (e) => {
     if (!state.settings) return;
     if (e.target.matches("[data-channel-profile]")) {
-      rememberSensorRows(e.target.closest("[data-sensor-channel]"));
+      const channel = e.target.closest("[data-sensor-channel]");
+      rememberSensorRows(channel);
+      const kind = channel.dataset.sensorChannel;
+      if (isGracefoProfile(e.target.value)) {
+        state.pendingSensorRates.add(kind);
+        get(kind).value = "";
+      } else if (!state.sensorChannelProfiles[kind].some(isGracefoProfile) && state.pendingSensorRates.delete(kind)) {
+        get(kind).value = state.sensorRates[kind];
+      }
+      syncSensorRateHints(channel);
       syncTemperatureControls();
     }
     if (e.target.matches("[data-channel-temperature]")) {

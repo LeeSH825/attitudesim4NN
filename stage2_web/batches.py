@@ -448,6 +448,9 @@ class BatchManager:
     def create(self, payload, *, cluster=None, replay=False, **catalog_paths):
         if not isinstance(payload, dict):
             raise ValueError("일괄 생성 설정이 필요합니다.")
+        if replay:
+            from .gracefo_jobs import replay_choice
+            replay_choice(payload)
         batch_id = payload.get("request_id", uuid4().hex)
         if not _identifier(batch_id):
             raise ValueError("요청 ID는 32자리 소문자 16진수여야 합니다.")
@@ -560,6 +563,8 @@ class BatchManager:
         if plan.get("gracefo_replay"):
             cfg = {**plan["configuration"], "gracefo_replay_source": plan["source_id"]}
             request = {k: plan[k] for k in ("gracefo_replay", "source_id", "profile", "source_manifest_sha256", "no_temperature_terms")}
+            if "disturbances" in plan:
+                request["disturbances"] = plan["disturbances"]
             request.update(seed=plan["sensor_seed"], realization=index + 1)
         else:
             scenario, _ = divmod(index, plan["replicas"])

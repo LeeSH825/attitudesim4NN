@@ -217,7 +217,7 @@ jobs:
       - run: python -B -m checks.stage0_ci base-copies
         if: runner.os == 'Windows'
       - run: python -B -m unittest checks.test_training_forms_browser checks.test_recorded_start_browser
-      - run: python -B -m unittest checks.test_gracefo_jobs_browser checks.test_gracefo_pairs_browser checks.test_gracefo_web_browser checks.test_gracefo_test_browser
+      - run: python -B -m unittest checks.test_gracefo_jobs_browser checks.test_gracefo_pairs_browser checks.test_gracefo_web_browser checks.test_gracefo_test_browser checks.test_gracefo_sim_browser
         if: runner.os == 'Windows'
       - run: |
           $env:ORBIT_STUDIO_BROWSER_PYTHON = (Get-Command python).Source
@@ -279,6 +279,7 @@ jobs:
       - run: python -B -m unittest checks.test_arrival_timing checks.test_gyro_history checks.test_gracefo_import checks.test_gracefo_extraction
       - run: python -B -m unittest checks.test_recorded_start_filters checks.test_recorded_start_training checks.test_recorded_start_web checks.test_recorded_start_comparison
       - run: python -B -m unittest checks.test_gracefo_noise checks.test_gracefo_profiles checks.test_gracefo_replay checks.test_gracefo_synth
+      - run: python -B -m unittest checks.test_gracefo_sim_profiles checks.test_disturbance_sample_times checks.test_gracefo_synth_disturbances
       - run: python -B -m unittest checks.test_filter_scales checks.test_gracefo_jobs checks.test_gracefo_pairs checks.test_gracefo_web checks.test_gracefo_test_evaluation
       - run: python -B -m unittest checks.test_valid_evaluation checks.test_remote_eval_assemble
       - name: Collect small diagnostic files

@@ -129,7 +129,8 @@ def write_split_lock(root, split, *, epoch_utc, duration_s, window_s, receipt_ro
 
 
 def write_manifest(root, records, profile_sigmas, *, seed, window_s, duration_s,
-                   sensor_dir, prepare_path, model, noise_scale, source_manifest_sha256=None, sensor_profiles=None):
+                   sensor_dir, prepare_path, model, noise_scale, source_manifest_sha256=None, sensor_profiles=None,
+                   torquer_term=None):
     """분할·창 목록을 대조한 뒤 재현 설정과 READY manifest를 차례로 쓴다.
 
     profile_sigmas에는 실제 생성한 프로파일별 백색 잡음 표준편차(rad/s, µT)가 들어간다.
@@ -198,5 +199,7 @@ def write_manifest(root, records, profile_sigmas, *, seed, window_s, duration_s,
         manifest["window_policy"] = lock["window_policy"]
     if sensor_profiles is not None:
         manifest["sensor_profiles"] = sensor_profiles
+    if torquer_term is not None:
+        manifest["torquer_term"] = torquer_term
     write_json(root / "manifest.json", manifest)
     return manifest

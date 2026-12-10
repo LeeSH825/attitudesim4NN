@@ -14,8 +14,10 @@ import numpy as np
 
 from srcs.configs.paths import RUNTIME_DIR
 from srcs.datasets.gracefo_import import GYRO_NOMINAL_HZ, _sigmas, check_window_arrays, preparation_item
-from srcs.datasets.gracefo_synth import OTHER_PROFILES, _checked_bytes, _locked_records, _profile_and_noise, synthesize_gracefo
+from srcs.datasets.gracefo_synth import (OTHER_PROFILES, _checked_bytes, _locked_records, _profile_and_noise,
+                                         replay_disturbance_record, replay_sample_times, synthesize_gracefo)
 from srcs.datasets.metadata import sha256_file
+from srcs.disturbances.settings import canonical
 from srcs.sensors.gracefo_replay import temperature_terms_status
 from srcs.sensors.profiles import GRACEFO_SATELLITES, GRACEFO_SENSOR_MODEL_PATH, load_sensor_config
 
@@ -46,7 +48,31 @@ def _settings(manifest, lock):
             "spacecraft": {"model_tag": manifest["satellite"]}, "attitude": {"model": "SCA1B"}}
 
 
-def replay_plan(store, payload):
+def replay_choice(payload):
+    if "disturbances" not in payload:
+        raise ValueError("센서 교란 넣기에서 넣지 않음 또는 넣음을 고르세요")
+    return payload["disturbances"]
+
+
+def _preview_replay(root, manifest, rows, name, seed, count, choice):
+    if choice == "none":
+        raise ValueError("센서 교란을 켜고 교란을 하나 이상 넣으세요.")
+    timeline = replay_sample_times(root, rows, f"GRACE-FO-{manifest['satellite']}", manifest, choice["init_window"])
+    runs, counts, warnings = [], [], []
+    for index in range(count):
+        record = replay_disturbance_record(choice, seed, index + 1, name, manifest, rows, timeline)
+        counts.append(len(record["disturbances"]))
+        if index in (0, count - 1):
+            for event in record["disturbances"]:
+                event["samples"][name] = event["saved_samples"][name] = timeline.count_samples(event)
+                event["affected"][name] = None
+            runs.append({"index": index, **record})
+            warnings.extend(f"{index + 1}번째 실행 · {w}" for w in record["warnings"])
+    return {"runs": runs, "warnings": warnings, "disturbance_counts": counts}
+
+
+def replay_plan(store, payload, *, preview=False):
+    choice = replay_choice(payload)
     key, name = payload.get("source_id"), payload.get("profile")
     seed, count, off = (payload.get(k) for k in ("seed", "realizations", "no_temperature_terms"))
     if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
@@ -60,11 +86,16 @@ def replay_plan(store, payload):
         profile, _ = _profile_and_noise(name, sat, manifest["profile_sigmas"][f"GRACE-FO-{sat}"])
         temperature_terms_status(profile, no_temperature_terms=off)
         locked = json.loads(_checked_bytes(root, "split_lock.json", manifest["split_sha256"]))
-        _locked_records(manifest, locked)
+        rows = _locked_records(manifest, locked)
+        if choice != "none":
+            choice = canonical(choice, manifest["duration_s"], {name: ["gyro", "mag"]}, native=True)
+        if preview:
+            return _preview_replay(root, manifest, rows, name, seed, count, choice)
         size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
         return {"gracefo_replay": True, "name": f"GRACE-FO 합성 {sat} · {name} · seed {seed}",
                 "count": 1, "replicas": count, "total_runs": count, "sensor_seed": seed, "source_id": key,
-                "profile": name, "no_temperature_terms": off, "source_manifest_sha256": sha256_file(root / "manifest.json"),
+                "profile": name, "no_temperature_terms": off, "disturbances": choice,
+                "source_manifest_sha256": sha256_file(root / "manifest.json"),
                 "configuration": _settings(manifest, locked), "duration_s": manifest["duration_s"],
                 "window_s": manifest["window_s"], "estimated_split_groups": 1, "estimated_bytes": 2 * size * count,
                 "can_create": True}
@@ -75,6 +106,10 @@ def _archive(directory, manifest, settings_dir, check=None):
     summary = {"name": manifest["name"], "duration_s": manifest["duration_s"],
                "stage3": {"window_s": manifest["window_s"], "saved_windows": len(manifest["records"]),
                           "profiles": list(manifest["profile_sigmas"])}}
+    if "disturbances" in manifest:
+        details = manifest["disturbances"]
+        keys = ("count", "by_kind", "windows", "init_window", "field_injection")
+        summary["stage3"]["disturbances"] = {k: details[k] for k in keys if k in details}
     write_json(data / "manifest.json", {"stage3": {"manifest": "stage3/manifest.json"}, "counts": summary})
     files = _archive_files(data, data / "manifest.json", True)
     files.extend((settings_dir / name, name) for name in ("request.json", "configuration.json"))
@@ -105,7 +140,8 @@ def run_replay(directory, request, report):
     with TemporaryDirectory(prefix=".replay-", dir=directory) as temp:
         staged = Path(temp)
         check()
-        manifest = synthesize_gracefo(source, staged / "data/stage3", progress=progress,
+        manifest = synthesize_gracefo(source, staged / "data/stage3", progress=progress, check_cancelled=check,
+                                      disturbances=request.get("disturbances"),
                                       **{k: request[k] for k in ("profile", "seed", "realization", "no_temperature_terms")})
         report("archive", 100 * len(manifest["records"]) / (len(manifest["records"]) + 1))
         summary = _archive(staged, manifest, directory, check)
