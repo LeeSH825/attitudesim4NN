@@ -5,7 +5,12 @@ import unittest
 import numpy as np
 import torch
 
+from srcs.filters.mag_gate import MagGate, mag_gate_step
+from srcs.filters.split_filter import run_split
+from srcs.filters.split_gain import build_gain
 from srcs.filters.tracking import run_raw60_mekf
+from srcs.filters.trusted_start import initialize_trusted60
+from srcs.sensors.calibration import build_sensor
 from srcs.sensors.timing import window_timing
 from srcs.training.data import make_batch
 from srcs.training.mag_gate_pretraining import _labels
@@ -76,3 +81,102 @@ class FilterSampleRates(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "자력계 측정"):
             window_timing(dict(data, mag_rate_hz=1))
         self.assertTrue(window_timing(window(10, 1)).legacy)
+
+    @torch.no_grad()
+    def test_closed_gate_tracks_seconds_until_reset(self):
+        # 실제 창의 관측 시각으로 같은 90초와 180초를 두 주기에서 비교한다.
+        for gyro_hz, mag_hz in ((10, 1), (20, 2)):
+            with self.subTest(mag_hz=mag_hz):
+                times = window_timing(window(gyro_hz, mag_hz, seconds=182)).mag
+                gate = MagGate("log_linear")
+                gate.u[0] = -1000.
+                mag = torch.zeros((1, 3), dtype=torch.float64)
+                field = torch.zeros_like(mag)
+                dq = mag.new_tensor([[1., 0., 0., 0.]])
+                state = mag.clone(), field.clone(), mag.new_zeros((1, 1))
+                gate_inputs = []
+                hook = gate.register_forward_pre_hook(lambda _, args: gate_inputs.append(args[1].item()))
+                self.addCleanup(hook.remove)
+                for j, dt in enumerate(np.diff(times, prepend=0.)[:180 * mag_hz + 1]):
+                    w, _, _, age, state = mag_gate_step(
+                        gate, mag, field, dq, state, torch.tensor([j == 0]), dt=mag.new_tensor([dt]))
+                    if j == 0:
+                        self.assertEqual((w.item(), age.item()), (1., 0.))
+                        mag[0, 0] = 1.
+                        continue
+                    elapsed = times[j] - times[0]
+                    self.assertEqual(w.item(), 0.)
+                    expected_age = elapsed if elapsed < 180 else 0.
+                    self.assertEqual(age.item(), expected_age)
+                    self.assertEqual(state[0][0, 0].item(), float(elapsed == 180))
+                    if j == 90 * mag_hz + 1:
+                        self.assertEqual(gate_inputs[-1], 1 / (1 + (0.05 * 90) ** 2))
+
+    @torch.no_grad()
+    def test_follow_fraction_and_exact_one_second_in_mixed_batch(self):
+        gate = MagGate("log_linear")
+        gate.u[0] = -0.5  # 모든 행에서 w = 0.5
+        mag = torch.ones((3, 3), dtype=torch.float64)
+        field = mag * 2
+        dq = mag.new_tensor([[1., 0., 0., 0.]]).expand(3, -1)
+        previous = mag.new_tensor([[9.], [2.], [1.]])
+        state = torch.zeros_like(mag), torch.zeros_like(mag), previous
+        dt = mag.new_tensor([1., .5, .49975])
+        w, _, _, age, (c, b, _) = mag_gate_step(
+            gate, mag, field, dq, state, torch.zeros(3, dtype=torch.bool), dt=dt)
+        f = np.array([.3 * .5, 1 - (1 - .3 * .5) ** .5, 1 - (1 - .3 * .5) ** .49975])
+        self.assertEqual(c[0, 0].item(), .3 * .5)
+        np.testing.assert_allclose(c[:, 0], f, rtol=0, atol=2e-16)
+        np.testing.assert_allclose(b[:, 0], 2 * f, rtol=0, atol=4e-16)
+        self.assertTrue(torch.equal(age, (1 - w) * (previous[:, 0] + dt)))
+
+    def test_batch_keeps_actual_interval_across_a_cut(self):
+        regular = window(20, 2)
+        shifted = dict(regular, mag_t_s=regular["mag_t_s"].copy())
+        shifted["mag_t_s"][119::2] -= .00025
+        ds = SimpleNamespace(window=lambda i: (regular, shifted)[i], window_s=70, mag_rate_hz=2)
+        inputs, _ = make_batch(ds, [0, 1], 60, 10, include_qinit=False)
+        for i, data in enumerate((regular, shifted)):
+            expected = np.diff(data["mag_t_s"][119:140])
+            np.testing.assert_array_equal(inputs["mag_dt_s"][i].numpy(), expected)
+
+    @torch.no_grad()
+    def test_filter_trace_elapsed_seconds_across_chunks(self):
+        data = window(20, 2, seconds=4)
+        data["mag_t_s"][::2] -= .00025
+        norm = dict(gyro_nn="affine", gyro_S_inv=np.eye(3), gyro_b=np.zeros(3),
+                    mmean=np.zeros(3), mstd=np.ones(3), affine_C=np.eye(3), affine_d=np.zeros(3),
+                    fieldscale=32., alpha=.4)
+        with torch.random.fork_rng(devices=[]):
+            sensor = build_sensor(norm)
+            gate = MagGate("log_linear")
+            gate.u[0] = -1000.
+            gain = build_gain(norm, mag_gate=gate)
+        result = run_split(data, {}, gain, sensor, initial="direct", chunk_s=1, trace=True)
+        times = data["mag_t_s"]
+        np.testing.assert_array_equal(result["trace"]["time"], times)
+        np.testing.assert_array_equal(result["trace"]["gain_factor"].ravel(), np.r_[1., np.zeros(len(times) - 1)])
+        np.testing.assert_allclose(result["trace"]["mag_gate_age_s"].ravel(), times - times[0], rtol=0, atol=1e-15)
+
+    @torch.no_grad()
+    def test_trusted_start_uses_the_same_half_second_tracker(self):
+        data = window(20, 2, seconds=60)
+        timing = window_timing(data)
+        field = data["B_I_uT"]
+        mag = field.copy()
+        mag[:, 0] += 1.5 * np.sin(9 * timing.mag)
+        gate = MagGate("log_linear", scales=(1., .5))
+        gate.u.copy_(gate.u.new_tensor([.1, -.04, -.08]))
+        trusted = initialize_trusted60(data["gyro_raw_rad_s"], mag, field, dict(gyro_rad_s=1e-5, mag_uT=.1),
+                                       gate.state_dict(), timing=timing)
+        self.assertEqual(trusted["trusted_count"], 120)
+        # 영각속도이므로 NumPy 시작 추적과 torch 배율에 같은 몸체 좌표 관측을 넣을 수 있다.
+        m, b = torch.from_numpy(mag), torch.from_numpy(field)
+        state = m[:1], b[:1], m.new_zeros(1, 1)
+        dq = m.new_tensor([[1., 0., 0., 0.]])
+        weights = []
+        for j in range(1, len(m)):
+            weight, _, _, _, state = mag_gate_step(
+                gate, m[j:j+1], b[j:j+1], dq, state, torch.tensor([False]), dt=timing.mag[j] - timing.mag[j-1])
+            weights.append(weight.item())
+        np.testing.assert_allclose(trusted["w"][1:], weights, rtol=0, atol=3e-15)

@@ -20,7 +20,9 @@ from srcs.training.rule_gate import FIRST, checks, fit_rule
 
 def _stream(path, prefix):
     with np.load(path, allow_pickle=False) as arrays:
-        return tuple(arrays[prefix + key] for key in ("mag", "field", "turn", "size"))
+        mag, field, turn, size = (arrays[prefix + key] for key in ("mag", "field", "turn", "size"))
+        # 대조할 실험 기록은 정수 초에 저장된 1 Hz 자료다.
+        return mag, field, turn, np.ones_like(size, dtype=np.float64), size
 
 
 def check_pretrain(args):
@@ -81,7 +83,7 @@ def _check_rule_case(experiment, training, short, seed, ds):
             raise ValueError(f"{name}: 저장한 배율의 창 수, 추적 시간 또는 값이 올바르지 않습니다.")
         for index, version in enumerate(versions):
             inputs = (streams[f"{version}_{key}"] for key in ("mag", "field", "turn"))
-            closed = checks(*inputs, thresholds)["closed"].numpy()
+            closed = checks(*inputs, thresholds, mag_dt_s=np.ones(weights.shape[1:]))["closed"].numpy()
             np.testing.assert_array_equal(closed[:, FIRST + 1:], weights[index, :, FIRST + 1:] < 0.5,
                                           err_msg=f"{name} {version} 닫힌 초")
     print(f"{name}: TRAIN 630창 중 30개, 임계값 d1={thresholds[0]:.8g}, d3={thresholds[1]:.8g} µT, "

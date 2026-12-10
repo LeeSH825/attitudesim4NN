@@ -153,6 +153,10 @@ class GracefoPairs(unittest.TestCase):
         # bd3073c에서 모델 단위를 명시한 기존 자료 요청의 전체 소스 지문.
         self.assertEqual(fingerprint(files), "d268fd32d4354d7c96b06210b4f6eecdaa468471c0db27edbc61f96d37532956")
         self.assertEqual(explicit, fingerprint([versions, files]))
+        # 시각 배열을 쓰는 창에는 실제 간격으로 계산한 새 구현 지문을 적용한다.
+        self.assertFalse(experiments._sampled_generation(dict(schema="bee-profile-data-v1")))
+        self.assertTrue(experiments._sampled_generation(dict(schema="bee-profile-data-v1", gyro_nominal_hz=8)))
+        self.assertNotIn(experiments._implementation_hash(variable_sampling=True), (previous, explicit))
 
     def test_v2_reference_clock_matches_saved_observation(self):
         from stage2_web import experiment_metrics as metrics

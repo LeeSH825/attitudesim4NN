@@ -219,7 +219,7 @@ class SplitInjection(unittest.TestCase):
                 raw_g, raw_m = sample(2, 240), sample(2, 192)
                 projected = torch.cat(net.project_context(raw_g, raw_m), dim=-1)
                 chronological.append(projected)
-                state, _ = split_update(gain, tuple(state), sample(2, 3), sample(2, 3), raw_g, raw_m)
+                state, _ = split_update(gain, tuple(state), sample(2, 3), sample(2, 3), raw_g, raw_m, dt=raw_g.new_ones(2))
                 count = min(step + 1, 32)
                 self.assertTrue(torch.equal(state.context_count, state.q.new_full((2, 1), count)))
                 recent = chronological[-count:]
@@ -237,13 +237,13 @@ class SplitInjection(unittest.TestCase):
         mag = state.q.new_tensor([[10, 5, 21]])
         raw_g = torch.linspace(-1, 1, 240, dtype=state.q.dtype).reshape(1, -1).requires_grad_()
         raw_m = torch.linspace(1, -1, 192, dtype=state.q.dtype).reshape(1, -1).requires_grad_()
-        first, record = split_update(gain, state, mag, field, raw_g, raw_m)
+        first, record = split_update(gain, state, mag, field, raw_g, raw_m, dt=mag.new_ones(len(mag)))
         # 첫 초에서 오는 미분 경로 중 투영 이력만 연결한다.
         isolated = type(first)(*(v if name == "context_history" else v.detach()
                                  for name, v in zip(first._fields, first, strict=True)))
         # 두 번째 입력은 0이므로 투영 가중치 기울기는 첫 초에서만 생긴다.
         next_state = split_update(gain, isolated, mag, field, raw_g.detach() * 0, raw_m.detach() * 0,
-                                  trace=False)
+                                  dt=mag.new_ones(len(mag)), trace=False)
         targets = (raw_g, raw_m, record["projected_gyro"], record["projected_mag"],
                    gain.split.project_g.weight, gain.split.project_m.weight)
         for grad in torch.autograd.grad(next_state.q.sum(), targets):
@@ -310,15 +310,18 @@ class SplitInjection(unittest.TestCase):
                         restore_split_state(tuple(state)[:-1], gain)
                     fake = namedtuple("WrongFields", (*fields[:-1], "bad_field"))(*state)
                     with self.assertRaisesRegex(ValueError, "상태"):
-                        gain(fake, gyro, mag[:, None], field[:, None], q.new_zeros(1, 10, 240), q.new_zeros(1, 1, 192))
+                        gain(fake, gyro, mag[:, None], field[:, None], q.new_zeros(1, 10, 240), q.new_zeros(1, 1, 192),
+                             mag_dt_s=q.new_ones(1, 1))
                     if window:
                         self.assertEqual(state.ema_gyro.numel() + state.ema_mag.numel() + state.recent_y.numel(), 0)
                         with self.assertRaisesRegex(ValueError, "이동 통계"):
-                            gain.update(state, q, mag, field, q.new_zeros(1, 245), q.new_zeros(1, 195))
+                            gain.update(state, q, mag, field, q.new_zeros(1, 245), q.new_zeros(1, 195), dt=q.new_ones(1))
                     if method == "attention" and not window:
                         hg, hm = q.new_zeros(1, 10, 240), q.new_zeros(1, 1, 192)
-                        next_state = split_update(gain, tuple(state), mag, field, hg[:, -1], hm[:, 0], trace=False)
-                        attitude, advanced = split_advance(gain, tuple(state), gyro, mag[:, None], field[:, None], hg, hm)
+                        next_state = split_update(gain, tuple(state), mag, field, hg[:, -1], hm[:, 0],
+                                                  dt=q.new_ones(1), trace=False)
+                        attitude, advanced = split_advance(gain, tuple(state), gyro, mag[:, None], field[:, None], hg, hm,
+                                                           mag_dt_s=q.new_ones(1, 1))
                         compare_values(attitude[:, 0], next_state.q, "첫 자세")
                         self.assertIs(type(next_state), type(advanced))
                         compare_values(next_state, advanced, "첫 갱신 상태")

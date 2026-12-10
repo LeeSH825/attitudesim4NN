@@ -150,7 +150,56 @@ _SAMPLING_EQUIVALENT = {
 }
 
 
+# 정확히 1초인 기존 격자에서 같은 값을 내는 파일 버전에만 적용한다.
+_ONE_SECOND_EQUIVALENT = {
+    "acquisition.py": (
+        "9d6dbaf050c67d2097f4a0aa0eb55074013754f75ff4e2b79fb53edab4736cd8",
+        "ac2c4598a73296407215b1ac682b7e2a204c960e879d05225b2aa354a680ac67",
+    ),
+    "mag_gate.py": (
+        "2ee15cd9826645727651a650b9657d4334acaaed2a01d1174ad4d22933a96a94",
+        "e73937f6c91e7f85cea12088cc1b2eb5e42584626e01c0c665fb475be0c802d6",
+    ),
+    "split_context.py": (
+        "af6809a7df315eeb556714b9de511ca086243694e540e03a9d1ca29068f73d8b",
+        "c34cbc29e95db2c6cc5613f4fd2f09665d9106e549a125b48a1da030f1b56d67",
+    ),
+    "split_filter.py": (
+        "af0e50e8749e6235d0a936ae7732d9b823665fd208d77f97ae8b2122c98872eb",
+        "89730abc5662110aaaf9f6b3f94b5b9dd7bb86a19d4128f1cc947e61038d75f2",
+    ),
+    "trusted_start.py": (
+        "f816815bc189d194219a407be07d9aef3861ac0ff2898f6d3ab8d50b74eaf250",
+        "c807fca6beb561180dadb546d1d255700c7336b29f6ef8bc21a0779326672cc8",
+    ),
+    "data.py": (
+        "877920f11dfc5747e08c3f2b9ff4fa938bba1fa1ad06fe90075508bfc31c58c8",
+        "676318538b0e5fc7ea3fd60c1bdb4bd3d1aa5553f8fb276bcd71f88c0764394e",
+    ),
+    "gain.py": (
+        "edaa385e06257ab82e7b2d95e75fd1c786169140a8cfadf7cb32af132195cdfc",
+        "0e3be5c5d01b3fd545381580d45f6d8e3e7dcc8e845d7cba2e28c68eab740852",
+    ),
+    "rule_gate.py": (
+        "73e219a72899e535d580a79b42f74a380445e18e801f9dfad03a3cecc6be6782",
+        "6a407cb194e52eba70551a52acc46ecd88a20417e4b065fa6a2b32971cd1792b",
+    ),
+    "sensors.py": (
+        "24e99cb92b02651bce82b4d66eba6f0f6b8ad0f8cba3c5833f9c01ec2e5b7abf",
+        "0dc1fb605efd564ef45db8783ad43014154b4954a04ecff65abb28bcca04e957",
+    ),
+    "experiments.py": (
+        "6d4b7f2da420e8e10daf54b1ec707d61959769da40259dd7441fa68449c4e6d9",
+        "28aa1d04fdc17520b56fa9f578016a8a473b5245a345091f45e418ae5690d69e",
+    ),
+}
+
+
 def evaluation_digest(path, digest, *, previous_grid=False, non_gracefo=False):
+    if non_gracefo or previous_grid:
+        change = _ONE_SECOND_EQUIVALENT.get(path.name)
+        if change and digest == change[0]:
+            digest = change[1]
     sampling = _SAMPLING_EQUIVALENT.get(path.name)
     if sampling and digest == sampling[0]:
         digest = sampling[1]

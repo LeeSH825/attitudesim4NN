@@ -90,7 +90,7 @@ def _verify_models(folder, threads):
         compare_values(sensor(packet), direct(packet), "복원된 센서 출력")
         if gain is not None:
             q = torch.tensor([[1., 0., 0., 0.]], dtype=torch.float64).expand(2, -1)
-            inputs = dict(g=gyro, m=mag, BI=mag + 1, active_start=0)
+            inputs = dict(g=gyro, m=mag, BI=mag + 1, mag_dt_s=torch.ones_like(mag[..., 0]), active_start=0)
             labels = dict(gyro=gyro + 0.001, mag=mag - 0.1)
 
             def attitude(model, calibration):

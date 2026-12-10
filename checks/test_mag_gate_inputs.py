@@ -83,7 +83,8 @@ class MagGateFormula(unittest.TestCase):
                 age[i] = (1 - w[i]) * (age[i] + 1)
                 if age[i] >= 180.:
                     c[i], b[i], age[i] = mag[i], field[i], 0.
-            actual = mag_gate_step(gate, torch.tensor(mag), torch.tensor(field), dq, state, torch.tensor(first))
+            actual = mag_gate_step(gate, torch.tensor(mag), torch.tensor(field), dq, state, torch.tensor(first),
+                                   dt=dq.new_ones(len(dq)))
             state = actual[-1]
             if t == 0:
                 self.assertEqual(age[1], 0.)
@@ -99,7 +100,7 @@ class MagGateFormula(unittest.TestCase):
         field = torch.tensor([[1., 4., 2.]], dtype=torch.float64, requires_grad=True)
         dq = torch.tensor([[1., 0., 0., 0.]], dtype=torch.float64, requires_grad=True)
         state = (field.detach().clone(), field.detach().clone(), mag.new_zeros((1, 1)))
-        w, d1, d3, age, state = mag_gate_step(gate, mag, field, dq, state, torch.tensor([False]))
+        w, d1, d3, age, state = mag_gate_step(gate, mag, field, dq, state, torch.tensor([False]), dt=mag.new_ones(1))
         self.assertFalse(any(v.requires_grad for v in (d1, d3, age, *state)))
         w.sum().backward()
         self.assertTrue((gate.u.grad != 0).all())
@@ -144,7 +145,8 @@ class MagGateTrajectory(unittest.TestCase):
                 self.assertEqual(state._fields, (*base._fields, "gate_c", "gate_b", "gate_age"))
                 raw_gains = []
                 with gain.split.register_forward_hook(lambda m, args, out: raw_gains.append(out.gain)):
-                    state, _, trace = gain(state, o.gyro, o.mag, inputs["BI"], o.hg, o.hm, outputs=o, trace=True)
+                    state, _, trace = gain(state, o.gyro, o.mag, inputs["BI"], o.hg, o.hm, mag_dt_s=inputs["mag_dt_s"],
+                                           outputs=o, trace=True)
                 self.assertIs(type(restore_split_state(tuple(state), gain)), type(state))
                 for raw, row in zip(raw_gains, trace):
                     expected = row["gain_factor"].unsqueeze(-1) * raw
@@ -181,7 +183,7 @@ class MagGateTrajectory(unittest.TestCase):
         for lo in range(first, self.ds.window_s, 30):
             hi = min(lo + 30, self.ds.window_s)
             g, _, m, _ = sensor_chunk(self.sensor, raw_g, raw_m, lo, hi, return_hidden=False)
-            state, q, trace = self.gain(state, g, m, field[:, lo:hi], trace=True)
+            state, q, trace = self.gain(state, g, m, field[:, lo:hi], mag_dt_s=m.new_ones(m.shape[:2]), trace=True)
             compare_values(q[0], torch.from_numpy(result["qhat_wxyz"][lo:hi]), "자세")
             for key in TRACE_FIELDS:
                 expected = torch.stack([row[key][0] for row in trace])
@@ -196,13 +198,14 @@ class MagGateTrajectory(unittest.TestCase):
         gain = self.gain
         q0 = [[1., 0., 0., 0.], [0., 1., 0., 0.]]
         first = gain.initial_state(q0)
-        initial, _, _ = gain(first, outputs.gyro[:, :10], outputs.mag[:, :1], inputs["BI"][:, :1], trace=True)
+        initial, _, _ = gain(first, outputs.gyro[:, :10], outputs.mag[:, :1], inputs["BI"][:, :1],
+                                   mag_dt_s=inputs["mag_dt_s"][:, :1], trace=True)
         # 한 행만 이미 추적 중인 경우도 첫 초의 초기화를 행마다 적용한다.
         initial = initial._replace(update_count=initial.update_count.new_tensor([[0.], [1.]]))
 
         def advance(state, start, stop):
             return gain(state, outputs.gyro[:, 10*start:10*stop], outputs.mag[:, start:stop],
-                        inputs["BI"][:, start:stop], trace=True)
+                        inputs["BI"][:, start:stop], mag_dt_s=inputs["mag_dt_s"][:, start:stop], trace=True)
 
         final, attitude, trace = advance(initial, 1, 20)
         self.assertEqual(trace[0]["gain_factor"][0].item(), 1.)
@@ -317,7 +320,7 @@ class MagGateReference(unittest.TestCase):
         actual = {key: torch.empty_like(values[key]) for key in names}
         for t in range(int(first.min()), length):
             w, d1, d3, age, state = mag_gate_step(gate, mag[:, t], values["field"][:, t], values["turn"][:, t],
-                                                  state, t == first)
+                                                  state, t == first, dt=mag.new_ones(rows))
             for key, output in zip(names, (w, d1, d3, age)):
                 actual[key][:, t] = output
         for key in names:

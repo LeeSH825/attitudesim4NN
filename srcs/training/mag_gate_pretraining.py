@@ -58,11 +58,12 @@ def disturbance_sizes(ds):
 
 @torch.no_grad()
 def sensor_stream(sensor, ds, ids, *, start_mode="raw60"):
-    """60번 표본부터 보정 자기장, 기준장, 초별 자이로 회전을 30초씩 구한다."""
+    """60초 이후의 보정 자기장, 기준장, 구간 회전과 관측 간격을 30초씩 구한다."""
     sensor.eval()
     mag = torch.zeros(len(ids), observation_count(ds, ds.window_s), 3, dtype=torch.float64)
     field = torch.zeros_like(mag)
     turn = torch.zeros(len(ids), observation_count(ds, ds.window_s), 4, dtype=torch.float64)
+    mag_dt = torch.zeros_like(mag[..., 0])
     for start in range(FIRST, ds.window_s, 30):
         seconds = min(30, ds.window_s - start)
         inputs, _ = make_batch(ds, ids, start, seconds, include_qinit=False, start_mode=start_mode)
@@ -71,14 +72,15 @@ def sensor_stream(sensor, ds, ids, *, start_mode="raw60"):
         mag[:, window] = outputs.mag
         field[:, window] = inputs["BI"]
         turn[:, window] = gyro_turn(outputs.gyro, inputs.get("pieces"))
-    return mag, field, turn
+        mag_dt[:, window] = inputs["mag_dt_s"]
+    return mag, field, turn, mag_dt
 
 
 class _LabeledStream:
-    def __init__(self, mag, field, turn, size, *, mag_hz=1):
+    def __init__(self, mag, field, turn, mag_dt_s, size, *, mag_hz=1):
         first = FIRST * mag_hz
         observations = (torch.as_tensor(v, dtype=torch.float64).detach()[:, first:].unbind(1)
-                        for v in (mag, field, turn))
+                        for v in (mag, field, turn, mag_dt_s))
         self.samples = tuple(zip(*observations, strict=True))
         self.size_features = None
         self.mask, self.labels, self.counts = _labels(size, mag_hz)
@@ -89,14 +91,14 @@ class _LabeledStream:
 
     @torch.no_grad()
     def features(self, gate):
-        mag, field, _ = self.samples[0]
+        mag, field, _, _ = self.samples[0]
         age = mag.new_zeros(len(mag))
         state = mag, field, age[:, None]
         first = torch.zeros(len(mag), dtype=torch.bool)
         sizes, changes, ages = [], [], []
-        for mag, field, turn in self.samples[1:]:
+        for mag, field, turn, dt in self.samples[1:]:
             ages.append(age)
-            _, d1, d3, age, state = mag_gate_step(gate, mag, field, turn, state, first)
+            _, d1, d3, age, state = mag_gate_step(gate, mag, field, turn, state, first, dt=dt)
             if self.size_features is None:
                 sizes.append(d1)
             changes.append(d3)
@@ -126,7 +128,7 @@ class _LabeledStream:
 
 
 def fit_mag_gate(train, selection, *, form, seed, scales, on_cycle=None, mag_hz=1):
-    """각각 (자기장, 기준장, 회전, 교란 크기)인 두 창 묶음으로 배율을 선택한다."""
+    """각각 (자기장, 기준장, 회전, 관측 간격, 교란 크기)인 두 창 묶음으로 배율을 선택한다."""
     train, selection = _LabeledStream(*train, mag_hz=mag_hz), _LabeledStream(*selection, mag_hz=mag_hz)
     history = []
     best_loss, best_cycle = math.inf, 0

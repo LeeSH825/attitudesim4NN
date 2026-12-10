@@ -1,7 +1,6 @@
 """전달 특징의 원소, 기울기와 진단용 추론 제한을 확인한다."""
 
 from importlib import import_module
-from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
@@ -9,6 +8,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from checks.stage0_runtime import BASE_COPIES
 from srcs.attitude.quaternion import body, qexp, qlog, qmul, qnormalize
 from srcs.filters.sensor_nn_mekf import sensor_chunk
 from srcs.filters.split_context import block_widths, context_blocks, raw_context, tangent_confidence
@@ -65,7 +65,7 @@ class SplitContextMath(unittest.TestCase):
 
     @torch.no_grad()
     def test_default_sensor_chunk_matches_reference(self):
-        base = Path(__file__).resolve().parents[1] / ".tmp/base-0373150"
+        base = BASE_COPIES / "base-0373150"
         if not (base / "srcs/filters/sensor_nn_mekf.py").is_file():
             self.skipTest("기준 코드 사본이 필요합니다.")
         # 별도 패키지 이름으로 두 구현을 함께 열고 같은 가중치와 입력을 사용한다.
@@ -124,6 +124,21 @@ class SplitContextMath(unittest.TestCase):
                 np.testing.assert_allclose(out.gyro, base + cap * expected_ratio, rtol=0, atol=1e-15)
 
     @torch.no_grad()
+    def test_window_ema_elapsed_seconds(self):
+        out = self.sensor("affine").outputs(self.g, self.m, active_start=3, details=True)
+        dt = self.field.new_tensor([1., .5])
+        args = (["window"], out)
+        _, _, previous = context_blocks(*args, self.field[:, 0], self.q[:, 0], 0, dt=dt)
+        _, _, current = context_blocks(*args, self.field[:, 1], self.q[:, 1], 1, dt=dt, window=previous)
+        x = torch.linalg.vector_norm(out.gyro[:, 10:20], dim=-1).mean(dim=1)
+        y = out.mag[:, 1].norm(dim=-1) - self.field[:, 1].norm(dim=-1)
+        for observed, prior, value in zip(current[:2], previous[:2], (x, y), strict=True):
+            for axis, tau in enumerate((10, 60)):
+                rate = 1 - np.exp(-dt.numpy() / tau)
+                expected = prior[:, axis] + torch.from_numpy(rate) * (value - prior[:, axis])
+                torch.testing.assert_close(observed[:, axis], expected, rtol=0, atol=1e-14)
+
+    @torch.no_grad()
     def test_raw_vectors(self):
         for mode in ("legacy", "affine", "affine_cnn"):
             with self.subTest(mode=mode):
@@ -160,7 +175,7 @@ class SplitContextMath(unittest.TestCase):
                     perpendicular = np.linalg.norm(np.cross(mag, direction), axis=1, keepdims=True)
                     expected_m += [np.log1p(abs(y)), np.log1p(perpendicular)]
                     g, m, window = raw_context(FEATURE_SOURCES, out, self.field[:, j], self.q[:, j], j,
-                                                labels=self.labels, window=window)
+                                                dt=self.field.new_ones(len(self.field)), labels=self.labels, window=window)
                     np.testing.assert_allclose(g, np.concatenate(expected_g, axis=1), rtol=0, atol=1e-13)
                     np.testing.assert_allclose(m, np.concatenate(expected_m, axis=1), rtol=0, atol=1e-13)
                 widths = ((0, 192), (0, 7)) if mode == "affine" else ((240, 192), (6, 7))
@@ -178,7 +193,8 @@ class SplitContextMath(unittest.TestCase):
     def test_gradients_and_projection(self):
         sensor = self.sensor("legacy")
         out = sensor.outputs(self.g, self.m, active_start=3, details=True)
-        g, m, _ = context_blocks(FEATURE_SOURCES, out, self.field[:, 0], self.q[:, 0], 0, labels=self.labels)
+        g, m, _ = context_blocks(FEATURE_SOURCES, out, self.field[:, 0], self.q[:, 0], 0,
+                                  dt=self.field.new_ones(len(self.field)), labels=self.labels)
         for blocks in (g, m):
             for name, value in blocks.items():
                 self.assertEqual(value.requires_grad, name == "hidden")

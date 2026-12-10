@@ -41,7 +41,7 @@ def _reference(train, selection, s1, s3):
 
     @torch.no_grad()
     def track(data):
-        mag, field, turn, size = (torch.as_tensor(v) for v in data)
+        mag, field, turn, _, size = (torch.as_tensor(v) for v in data)
         c, b = mag[:, 60].clone(), field[:, 60].clone()
         age = torch.zeros_like(c[:, 0])
         xs, ys = [], []
@@ -132,7 +132,7 @@ class GateCalculations(unittest.TestCase):
             mag = field + rng.normal(size=field.shape)
             angles = torch.from_numpy(rng.normal(scale=0.03, size=field.shape))
             size = rng.choice([0., 0.5, 2., 3.], size=field.shape[:2])
-            return mag, field, qexp(angles), size
+            return mag, field, qexp(angles), np.ones_like(size), size
 
         train, selection = data(4), data(3)
         scales = dict(s1=2.36, s3=1.31)
@@ -183,7 +183,7 @@ class PretrainingRuns(unittest.TestCase):
             for axis in sensor.mag.axes:
                 axis.output.weight.fill_(0.05)
             ids = ds.ids("TRAIN")[:2]
-            mag, field, turn = pretraining.sensor_stream(sensor, ds, ids)
+            mag, field, turn, dt = pretraining.sensor_stream(sensor, ds, ids)
             for lo, hi in [(60, 90), (90, 100)]:
                 inputs, _ = make_batch(ds, ids, lo, hi - lo, include_qinit=False)
                 out = sensor.outputs(inputs["g"], inputs["m"], active_start=inputs["active_start"])
@@ -191,8 +191,24 @@ class PretrainingRuns(unittest.TestCase):
                 expected = inc[:, :, 0]
                 for j in range(1, 10):
                     expected = qnormalize(qmul(expected, inc[:, :, j]))
-                for left, right in ((mag, out.mag), (field, inputs["BI"]), (turn, expected)):
+                for left, right in ((mag, out.mag), (field, inputs["BI"]), (turn, expected), (dt, inputs["mag_dt_s"])):
                     self.assertTrue(torch.equal(left[:, lo:hi], right))
+
+    def test_chunk_keeps_each_windows_previous_observation_time(self):
+        ds = self.ds
+        ids = ds.ids("TRAIN")[:2]
+        sensor = build_sensor(fit_norm(ds)).eval()
+        windows = {i: dict(ds.window(i)) for i in ids}
+        for lane, w in enumerate(windows.values(), 1):
+            ticks = np.arange(1, ds.window_s + 1, dtype=np.float64)
+            times = ticks - .4 + (ticks % 2) * lane * .0002
+            w.update(mag_t_s=times, gyro_t_s=np.arange(1, 10 * ds.window_s + 1) / 10,
+                     gyro_nominal_hz=10)
+        with patch.object(ds, "window", side_effect=windows.__getitem__):
+            _, _, _, intervals = pretraining.sensor_stream(sensor, ds, ids)
+        for lane, w in enumerate(windows.values()):
+            expected = np.diff(w["mag_t_s"], prepend=0.)
+            np.testing.assert_array_equal(intervals[lane, 60:].numpy(), expected[60:])
 
     def test_trusted_start_gate_files_and_resume(self):
         ds = self.ds

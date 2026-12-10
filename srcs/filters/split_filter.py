@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from .acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
+from .acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60, mag_intervals
 from .mag_gate import MagGate, combine_increments, mag_gate_step
 from .sensor_nn_mekf import corrected_arrays, sensor_chunk, validate_chunk_seconds
 from .gyro_rotation import compose, rotation_increments
@@ -155,7 +155,7 @@ class SplitKalmanNet(nn.Module):
             extra += (torch.zeros_like(previous_mag), torch.zeros_like(previous_mag), torch.zeros_like(count))
         return state_type(q, h1, h2, q, q, q, previous_mag, count, *extra)
 
-    def update(self, state, q_prior, mag, field_inertial, hg=None, hm=None, *, trace=False, window=None, dq=None,
+    def update(self, state, q_prior, mag, field_inertial, hg=None, hm=None, *, dt, trace=False, window=None, dq=None,
                rule_weight=None):
         """전파 직후의 자세에 같은 시각의 자력계 관측 한 개를 반영한다."""
         if getattr(state, "_fields", None) != split_state_type(self)._fields:
@@ -179,10 +179,10 @@ class SplitKalmanNet(nn.Module):
             factors = self.split(f1, f2, jacobian, state.h1, state.h2, projected)
         if hasattr(state, "gate_c"):
             if dq is None or dq.shape != q_prior.shape:
-                raise ValueError("자력계 배율 갱신에는 한 초 동안의 자이로 회전 dq (B, 4)가 필요합니다.")
+                raise ValueError("자력계 배율 갱신에는 직전 관측 뒤의 자이로 회전 dq (B, 4)가 필요합니다.")
             w, d1, d3, age, gate_state = mag_gate_step(
                 self.mag_gate, mag, field_inertial, dq, (state.gate_c, state.gate_b, state.gate_age),
-                state.update_count[:, 0] == 0,
+                state.update_count[:, 0] == 0, dt=dt,
             )
             factors = factors._replace(gain=w[:, None, None] * factors.gain, factor=w[:, None])
             history_fields += gate_state
@@ -212,7 +212,7 @@ class SplitKalmanNet(nn.Module):
             record.update(mag_gate_d1_uT=d1[:, None], mag_gate_d3_uT=d3[:, None], mag_gate_age_s=age[:, None])
         return next_state, record
 
-    def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, trace=False, outputs=None, labels=None,
+    def forward(self, state, gyro, mag, field_inertial, hg=None, hm=None, *, mag_dt_s, trace=False, outputs=None, labels=None,
                 rule_weights=None, pieces=None):
         """연속한 T초를 처리하여 마지막 상태와 매초의 사후 자세 (B, T, 4)를 반환한다.
 
@@ -227,6 +227,8 @@ class SplitKalmanNet(nn.Module):
         if mag.ndim != 3 or mag.shape[0] != batch or mag.shape[-1] != 3 or field_inertial.shape != mag.shape:
             raise ValueError("자력계와 기준장은 모두 (B, T, 3)이어야 합니다.")
         seconds = mag.shape[1]
+        if mag_dt_s.shape != (batch, seconds):
+            raise ValueError("각 창의 자력계 관측마다 직전 관측 뒤 경과 시간(초)이 필요합니다.")
         if rule_weights is not None and rule_weights.shape != (batch, seconds):
             raise ValueError("규칙 배율에는 각 창의 측정 초마다 배율 한 개가 필요합니다.")
         if pieces is None and gyro.shape != (batch, SPLIT_GYRO_HZ * seconds, 3):
@@ -251,7 +253,7 @@ class SplitKalmanNet(nn.Module):
             if self.split.use_context:
                 gyro_feature, mag_feature, window = raw_context(
                     self.split.feature_sources, outputs, field_inertial[:, j], q_prior, j,
-                    labels=labels, window=window, hg=hg, hm=hm, pieces=pieces,
+                    dt=mag_dt_s[:, j], labels=labels, window=window, hg=hg, hm=hm, pieces=pieces,
                 )
             gate_args = {}
             if hasattr(state, "gate_c"):
@@ -260,7 +262,7 @@ class SplitKalmanNet(nn.Module):
             if rule_weights is not None:
                 gate_args["rule_weight"] = rule_weights[:, j]
             result = self.update(state, q_prior, mag[:, j], field_inertial[:, j], gyro_feature, mag_feature,
-                                 trace=trace, window=window, **gate_args)
+                                 dt=mag_dt_s[:, j], trace=trace, window=window, **gate_args)
             if trace:
                 state, record = result
                 records.append(record)
@@ -278,16 +280,17 @@ def split_initial_state(gain, q0=None, *, q60=None):
     return gain.initial_state(q0 if q0 is not None else q60)
 
 
-def split_update(gain, state, m, B_I, hg=None, hm=None, *, trace=True, window=None, dq=None):
+def split_update(gain, state, m, B_I, hg=None, hm=None, *, dt, trace=True, window=None, dq=None):
     """전파된 자세 state[0]에 대해 한 번 측정 갱신한다."""
     state = restore_split_state(state, gain)
     kwargs = {} if dq is None else {"dq": dq}
-    return gain.update(state, state.q, m, B_I, hg, hm, trace=trace, window=window, **kwargs)
+    return gain.update(state, state.q, m, B_I, hg, hm, dt=dt, trace=trace, window=window, **kwargs)
 
 
-def split_advance(gain, state, gyro, mag, B_I, hg=None, hm=None, *, outputs=None, labels=None):
+def split_advance(gain, state, gyro, mag, B_I, hg=None, hm=None, *, mag_dt_s, outputs=None, labels=None):
     """활성 구간의 (B, T, 4) 사후 자세와 다음 구간으로 넘길 상태를 반환한다."""
-    state, attitudes = gain(restore_split_state(state, gain), gyro, mag, B_I, hg, hm, outputs=outputs, labels=labels)
+    state, attitudes = gain(restore_split_state(state, gain), gyro, mag, B_I, hg, hm, mag_dt_s=mag_dt_s,
+                            outputs=outputs, labels=labels)
     return attitudes, state
 
 
@@ -443,18 +446,17 @@ def run_split(data, sigmas, gain, sensor=None, chunk_s=30, trace=False, *, initi
             labels = {name: torch.as_tensor(np.array(data[key][lo:hi])).unsqueeze(0).to(state.q)
                       for name, key, lo, hi in (("gyro", "gyro_true_rad_s", start, stop),
                                                 ("mag", "mag_true_B_uT", start_s, stop_s))}
+        mag_dt_s = torch.as_tensor(mag_intervals(mag_t, start_s, stop_s), device=state.q.device).unsqueeze(0)
         rule_args = {}
         if rule_gate is not None:
-            checked = tracker.checks(m, fields[:, start_s:stop_s], gyro_turn(g, pieces))
+            checked = tracker.checks(m, fields[:, start_s:stop_s], gyro_turn(g, pieces), mag_dt_s=mag_dt_s)
             rule_args["rule_weights"] = (~checked["closed"]).to(state.q)
         result = gain(state, g.to(state.q), m.to(state.q), fields[:, start_s:stop_s].to(state.q),
                       hg.to(state.q) if hg is not None else None, hm.to(state.q) if hm is not None else None,
-                      trace=trace, outputs=outputs, labels=labels, pieces=pieces, **rule_args)
+                      mag_dt_s=mag_dt_s, trace=trace, outputs=outputs, labels=labels, pieces=pieces, **rule_args)
         if trace:
             state, tracked, records = result
             chunk = {key: torch.stack([row[key][0] for row in records]).cpu().numpy() for key in records[0]}
-            if "mag_gate_age_s" in chunk and timing.mag_rate_hz != 1:
-                chunk["mag_gate_age_s"] /= timing.mag_rate_hz
             j = np.arange(stop_s - start_s)
             last = timing.counts[start_s + 1:stop_s + 1] - 1
             dt = (np.full(j.size, LEGACY_DT) if timing.legacy else

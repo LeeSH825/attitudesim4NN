@@ -78,10 +78,11 @@ def capture(dataset, out):
 class GridEquivalence(unittest.TestCase):
     def test_training_tracking_and_validation(self):
         from checks.compare_default_training import compare_values
+        from checks.stage0_runtime import BASE_COPIES
         from checks.compare_options_fixture import _dataset
 
         project = Path(__file__).resolve().parents[1]
-        baseline = project / ".tmp" / "base-026e6cc"
+        baseline = BASE_COPIES / "base-026e6cc"
         command = ("import runpy,sys; from pathlib import Path; "
                    "runpy.run_path(sys.argv[1])['capture'](Path(sys.argv[2]), Path(sys.argv[3]))")
         with TemporaryDirectory(dir=os.environ["TEMP"]) as scratch:
@@ -89,12 +90,19 @@ class GridEquivalence(unittest.TestCase):
             dataset = root / "data"
             _dataset(dataset, 80, ["TRAIN", "TRAIN", "VAL", "VAL", "TEST"], True)
             for code, output in ((baseline, "baseline"), (project, "current")):
-                subprocess.run([sys.executable, "-B", "-c", command, __file__, str(dataset), str(root / output)],
-                               cwd=code, check=True, timeout=140, env={**os.environ, "PYTHONPATH": ""})
+                scratch_root = code / ".tmp"
+                scratch_root.mkdir(exist_ok=True)
+                with TemporaryDirectory(dir=scratch_root) as child_temp:
+                    env = dict(os.environ, TEMP=child_temp, TMP=child_temp, TMPDIR=child_temp, PYTHONPATH="",
+                               ORBIT_STUDIO_STATE_DIR=str(Path(child_temp) / "state"))
+                    subprocess.run([sys.executable, "-B", "-c", command, __file__, str(dataset), str(root / output)],
+                                   cwd=code, check=True, timeout=140, env=env)
             before, after = (torch.load(root / name / "comparison.pt", weights_only=True)
                              for name in ("baseline", "current"))
             from checks.compare_options_fixture import legacy_run_settings
             for key in ("config.json", "resume.pt", "pretrain_selected.pt"):
                 cfg = after[key] if key == "config.json" else after[key]["config"]
                 self.assertEqual(cfg.pop("run_settings"), legacy_run_settings(cfg, 1))
+            mag_dt = after["batch"][0].pop("mag_dt_s")
+            self.assertTrue(torch.equal(mag_dt, torch.ones(2, 10, dtype=torch.float64)))
             compare_values(before, after, "기존 격자")

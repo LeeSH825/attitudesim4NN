@@ -12,7 +12,7 @@ from .data import _gyro_batch, acquisition_for_start, calibrated_acquisition, ma
 from .options import DIAGNOSTIC_SOURCES, RECORDED_STARTS
 
 if "." in __package__:
-    from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
+    from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60, mag_intervals
     from ..filters.sensor_nn_mekf import sensor_chunk
     from ..filters.gyro_rotation import compose, rotation_increments
     from ..sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, window_timing
@@ -21,7 +21,7 @@ if "." in __package__:
     from ..filters.start_state import recorded_q0
     from ..sensors.calibration import SensorOutputs
 else:
-    from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
+    from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60, mag_intervals
     from filters.sensor_nn_mekf import sensor_chunk
     from filters.gyro_rotation import compose, rotation_increments
     from sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, window_timing
@@ -311,8 +311,9 @@ def _mag_check_priors(gain, sensor, ds, ids, end_s, *, start="raw60", acquisitio
             pieces = inputs["pieces"]
         # 초기 주입 가중치는 0이므로 진단용 특징의 잔차도 참값 없이 0으로 둘 수 있다.
         labels = {"gyro": outputs.gyro, "mag": outputs.mag} if DIAGNOSTIC_SOURCES.intersection(sources) else None
+        mag_dt = torch.from_numpy(np.stack([mag_intervals(t.mag, start, stop) for t in timings]))
         state, _, records = gain(state, outputs.gyro, outputs.mag, field[:, start:stop], outputs.hg, outputs.hm,
-                                 outputs=outputs, labels=labels, trace=True, pieces=pieces)
+                                 outputs=outputs, labels=labels, trace=True, pieces=pieces, mag_dt_s=mag_dt)
         parts.append(torch.stack([row["qprior"] for row in records], dim=1))
     return torch.cat(parts, dim=1)
 
@@ -333,7 +334,8 @@ def _normalization_samples(sources, outputs, inputs, labels, *, attitudes=None):
     window = None
     for t in range(outputs.mag.shape[1]):
         gyro, mag, window = context_blocks(selected, outputs, inputs["BI"][:, t], attitudes[:, t],
-                                           t, labels=labels, window=window, statistics=True, pieces=inputs.get("pieces"))
+                                           t, dt=inputs["mag_dt_s"][:, t], labels=labels, window=window,
+                                           statistics=True, pieces=inputs.get("pieces"))
         rows[0].append(gyro)
         rows[1].append(mag)
     for side, seconds in enumerate(rows):

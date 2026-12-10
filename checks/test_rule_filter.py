@@ -121,9 +121,10 @@ class RuleFilter(unittest.TestCase):
                                  active_start=history, return_hidden=False, details=True)
         field = batch("B_I_uT", 60)
         closed = checks(outputs.mag, field, gyro_turn(outputs.gyro),
-                        (self.rule["d1_uT"], self.rule["d3_uT"]), first=0)["closed"]
+                        (self.rule["d1_uT"], self.rule["d3_uT"]), first=0,
+                        mag_dt_s=torch.ones_like(field[..., 0]))["closed"]
         state = gain.initial_state(np.stack([r["initial"]["q60"] for r in individual]))
-        _, q, trace = gain(state, outputs.gyro, outputs.mag, field, trace=True, outputs=outputs,
+        _, q, trace = gain(state, outputs.gyro, outputs.mag, field, trace=True, outputs=outputs, mag_dt_s=field.new_ones(field.shape[:2]),
                            rule_weights=(~closed).to(field))
         weights = torch.cat([r["gain_factor"] for r in trace], dim=1).numpy()
         self.assertFalse(np.array_equal(weights[0], weights[1]))

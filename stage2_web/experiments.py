@@ -59,8 +59,9 @@ _MAG_FIELDS = ("mag_used_uT", "correction_time_s", "mag_correction_uT")
 
 
 def _sampled_generation(manifest):
-    return (manifest.get("schema") == "bee-profile-data-v1" and "mag_rate_hz" in manifest
-            and (manifest.get("gyro_nominal_hz", 10), manifest["mag_rate_hz"]) != (10, 1))
+    # 시각을 명시한 창은 같은 공칭 주기라도 관측 간격에 따라 배율이 달라질 수 있다.
+    return (manifest.get("schema") == "bee-profile-data-v1"
+            and ("gyro_nominal_hz" in manifest or "mag_rate_hz" in manifest))
 
 
 def _implementation_hash(*, previous_grid=False, non_gracefo=False, variable_sampling=False):
@@ -314,7 +315,8 @@ class ExperimentManager:
                         has_gracefo = True
                     if _sampled_generation(manifest):
                         variable_sampling = True
-                    if manifest.get("schema") == "bee-profile-data-v2" or "gyro_nominal_hz" in manifest:
+                        previous_grid = False
+                    elif manifest.get("schema") == "bee-profile-data-v2":
                         previous_grid = False
                     if recorded_starts:
                         allowed_starts = recorded_start_metadata([manifest]).get("recorded_starts", ())

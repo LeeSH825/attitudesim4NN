@@ -109,7 +109,8 @@ class SplitTiming(unittest.TestCase):
             inputs, labels = make_batch(ds, ids, list(ids), 3)
             outputs = sensor_outputs(sensor, inputs, details=True)
             result = gain(gain.initial_state(inputs["qinit"]), outputs.gyro, outputs.mag, inputs["BI"],
-                          outputs.hg, outputs.hm, outputs=outputs, labels=labels, pieces=inputs.get("pieces"), trace=True)
+                          outputs.hg, outputs.hm, outputs=outputs, labels=labels, mag_dt_s=inputs["mag_dt_s"],
+                          pieces=inputs.get("pieces"), trace=True)
             return *result, outputs
         with torch.no_grad():
             state, attitude, records, sensors = evaluate([0, 1])

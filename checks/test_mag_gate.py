@@ -17,6 +17,7 @@ import torch
 
 from checks.compare_default_training import compare_values
 from checks.compare_options_fixture import PROFILE, make_dataset
+from checks.stage0_runtime import BASE_COPIES
 from srcs.filters.split_context import block_widths, context_blocks
 from srcs.filters.split_filter import run_split
 from srcs.filters.split_gain import build_gain, load_gain
@@ -34,7 +35,7 @@ NORM = {"alpha": 0.4, "fieldscale": 30.0}
 
 
 def _reference_module(name):
-    root = Path(__file__).resolve().parents[1] / ".tmp"
+    root = BASE_COPIES
     for commit in ("ca685e6", "f7ddfc3"):
         base = root / f"base-{commit}"
         try:
@@ -73,14 +74,14 @@ class MagGateMath(unittest.TestCase):
         # z축 90° 회전 후의 몸체계 기준장은 (0, -30, 40)이다.
         mag = q.new_tensor([[36, 0, 48], [0, 50, 0], [0, -36, 48]], requires_grad=True)
         outputs = SimpleNamespace(mag=mag[:, None], gyro=q.new_zeros(3, 10, 3))
-        g, m, _ = context_blocks(["mag_check"], outputs, field, q, 0)
+        g, m, _ = context_blocks(["mag_check"], outputs, field, q, 0, dt=q.new_ones(len(q)))
         self.assertEqual(block_widths("mag_check", "legacy"), (0, 2))
         self.assertEqual(g, {})
         self.assertFalse(m["mag_check"].requires_grad)
         expected = q.new_tensor([[math.log(11), 0], [0, math.log(51)], [math.log(11), 0]])
         torch.testing.assert_close(m["mag_check"], expected, rtol=0, atol=1e-12)
         with self.assertRaisesRegex(ValueError, "기준장"):
-            context_blocks(["mag_check"], outputs, torch.zeros_like(field), q, 0)
+            context_blocks(["mag_check"], outputs, torch.zeros_like(field), q, 0, dt=q.new_ones(len(q)))
 
     @torch.no_grad()
     def test_gain_and_hidden(self):
@@ -187,7 +188,8 @@ class MagGateMath(unittest.TestCase):
                     for loader in (old_gain.load_gain, load_gain):
                         stream.seek(0)
                         model = loader(stream)
-                        state, attitude, trace = model(model.initial_state(q), *inputs, trace=True)
+                        clock = {"mag_dt_s": q.new_ones(2, 3)} if loader is load_gain else {}
+                        state, attitude, trace = model(model.initial_state(q), *inputs, trace=True, **clock)
                         outputs.append((tuple(state), attitude, trace))
                 compare_values(*outputs, "복원한 모델의 상태·자세·이득 기록")
 
@@ -276,7 +278,7 @@ class MagGateTraining(unittest.TestCase):
         def with_mag_check(selected, outputs, field, q, t, **kwargs):
             other = tuple(s for s in selected if s != "mag_check")
             gyro, mag, window = legacy_blocks(other, outputs, field, q, t, **kwargs)
-            _, check, _ = context_blocks(("mag_check",), outputs, field, q, t)
+            _, check, _ = context_blocks(("mag_check",), outputs, field, q, t, dt=q.new_ones(len(q)))
             mag.update(check)
             return gyro, mag, window
 

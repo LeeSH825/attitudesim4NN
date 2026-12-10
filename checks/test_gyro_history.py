@@ -49,7 +49,7 @@ class GyroHistory(unittest.TestCase):
         inputs, labels = make_batch(ds, [0, 1], 0, ds.window_s)
         outputs = sensor_outputs(sensor, inputs)
         _, attitude = gain(gain.initial_state(inputs["qinit"]), outputs.gyro, outputs.mag, inputs["BI"],
-                           outputs.hg, outputs.hm, pieces=inputs["pieces"])
+                           outputs.hg, outputs.hm, mag_dt_s=inputs["mag_dt_s"], pieces=inputs["pieces"])
         for i, row in enumerate(ds.rows):
             with self.subTest(i=i):
                 timing = window_timing(row)

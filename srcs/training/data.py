@@ -18,7 +18,7 @@ from .options import GYRO_MODES, LEGACY_ATTITUDE_SCALE_DEG, RECORDED_STARTS, rec
 
 if "." in __package__:
     from ..datasets.mag_disturbance import mag_disturbance_size
-    from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
+    from ..filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60, mag_intervals
     from ..filters.mekf import sensor_variances
     from ..filters.sensor_nn_mekf import corrected_arrays
     from ..filters.start_state import recorded_q0
@@ -26,7 +26,7 @@ if "." in __package__:
     from ..sensors.timing import LEGACY_GYRO_HZ, pack_pieces, stored_window_timing, window_timing
 else:
     from datasets.mag_disturbance import mag_disturbance_size
-    from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60
+    from filters.acquisition import DEFAULT_INITIAL_Q_WXYZ, RAW60_SECONDS, initialize_raw60, mag_intervals
     from filters.mekf import sensor_variances
     from filters.sensor_nn_mekf import corrected_arrays
     from filters.start_state import recorded_q0
@@ -435,7 +435,11 @@ def make_batch(ds, ids, off_s, length_s, *, sensor_only=False, include_qinit=Tru
     raw_prefix = start_mode == "raw60" or (start_mode is None and include_qinit and not sensor_only and acquisition is None)
     gyro_inputs, gyro_labels = _gyro_batch(windows, offsets, length_s, sensor_only=sensor_only,
                                            dt_input=getattr(ds, "gyro_dt_input", None), raw_prefix=raw_prefix)
-    inputs = {"g": gyro_inputs.pop("g"), "m": stack("mag_raw_uT"), **gyro_inputs}
+    # 시각 배열이 생략된 기존 격자 창에서는 이웃 자력계 표본 간격이 정확히 1초다.
+    mag_dt = [mag_intervals(w["mag_t_s"], off, off + length_s) if "mag_t_s" in w else np.ones(length_s)
+              for w, off in zip(windows, offsets)]
+    inputs = {"g": gyro_inputs.pop("g"), "m": stack("mag_raw_uT"), "mag_dt_s": torch.from_numpy(np.stack(mag_dt)),
+              **gyro_inputs}
     labels = {"q": stack("q_true_wxyz", 1), "mag": stack("mag_true_B_uT"), **gyro_labels}
     if getattr(ds, "mag_rate_hz", 1) != 1:
         labels["mag_rate_hz"] = ds.mag_rate_hz

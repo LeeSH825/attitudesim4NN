@@ -67,8 +67,12 @@ def initialize_trusted60(gyro, mag, B_I, sigmas, start_gate, *, gyro_t_s=None, m
             d3 = abs(np.linalg.norm(r) - np.linalg.norm(db))
             x3 = d3 ** 2 / (s3 ** 2 + (gamma * age) ** 2)
             w = weights[j] = _weight(u, x1, x3)
-            c, b = c + alpha * w * r, b + alpha * w * db
-            age = (1 - w) * (age + 1)
+            dt = timing.mag[j] - timing.mag[j - 1]
+            follow = alpha * w
+            if dt != 1:
+                follow = 1 - (1 - follow) ** dt
+            c, b = c + follow * r, b + follow * db
+            age = (1 - w) * (age + dt)
             if age >= max_age:
                 c, b, age = m0[j].copy(), fields[j].copy(), 0.
         keep = weights[:stop] >= 0.5

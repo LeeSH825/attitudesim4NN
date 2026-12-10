@@ -1,7 +1,6 @@
 """합성 창으로 필터 시작 자세, 학습 구간과 전체 평가 시계열을 검사한다."""
 
 from argparse import Namespace
-from copy import deepcopy
 from importlib import import_module
 import json
 import os
@@ -247,13 +246,15 @@ class StartTrajectoryTest(unittest.TestCase):
             self.skipTest("9ac2fff 기준 사본이 필요합니다.")
         with patch.object(sys, "path", [str(base.parent), *sys.path]), patch.object(sys, "dont_write_bytecode", True):
             reference = import_module(f"{base.name}.srcs.training.sensors")
+            reference_gain = import_module(f"{base.name}.srcs.filters.split_gain").build_gain
         norm = fit_norm(self.ds)
         for normalization in ("legacy", "spread"):
             with self.subTest(normalization=normalization):
                 options = dict(feature_sources=["hidden", "mag_check"], feature_norm=normalization,
                                injection="gain_sigmoid")
-                old = build_gain(norm, context=True, options=options)
-                new = deepcopy(old)
+                old = reference_gain(norm, context=True, options=options)
+                new = build_gain(norm, context=True, options=options)
+                new.load_state_dict(old.state_dict())
                 expected = reference.refit_context(old, self.sensor, self.ds)
                 actual = sensors.refit_context(new, self.sensor, self.ds, start="raw60")
                 self.assertEqual(np.asarray(actual).tobytes(), np.asarray(expected).tobytes())

@@ -104,7 +104,7 @@ def mag_gate_scales(sensor, ds, *, start="raw60", batch=4):
                 if state is None:
                     state = (torch.zeros_like(mag), torch.zeros_like(mag), mag.new_zeros((len(lane), 1)))
                 _, size, change, _, state = mag_gate_step(
-                    gate, mag, inputs["BI"][:, j], turns[:, j], state, initial, always_open=True)
+                    gate, mag, inputs["BI"][:, j], turns[:, j], state, initial, dt=inputs["mag_dt_s"][:, j], always_open=True)
                 d1.append(size)
                 d3.append(change)
             clean = ~mask[:, observation_count(ds, off):observation_count(ds, off + seconds)]
@@ -128,9 +128,9 @@ def _advance(gain, state, inputs, outputs, labels=None, *, trace=False):
             gyro, _ = active_gyro_samples(inputs["g"], inputs["active_start"], inputs["g_lengths"])
         else:
             gyro = inputs["g"][:, inputs["active_start"]:]
-        return gain(state, gyro, inputs["m"], inputs["BI"], trace=trace, **timing)
+        return gain(state, gyro, inputs["m"], inputs["BI"], mag_dt_s=inputs["mag_dt_s"], trace=trace, **timing)
     return gain(state, outputs.gyro, outputs.mag, inputs["BI"], outputs.hg, outputs.hm,
-                outputs=outputs, labels=labels, trace=trace, **timing)
+                outputs=outputs, labels=labels, mag_dt_s=inputs["mag_dt_s"], trace=trace, **timing)
 
 
 def _attitude_loss(posterior, truth, *, keep_mag=None):

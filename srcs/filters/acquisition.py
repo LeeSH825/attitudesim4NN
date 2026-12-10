@@ -22,6 +22,12 @@ class InsufficientGeometryError(ValueError):
     """측정한 자기장 방향들로는 초기 자세를 결정할 수 없다."""
 
 
+def mag_intervals(times, start, stop):
+    """창 시작 또는 직전 관측부터 각 자력계 표본까지 흐른 초를 구한다."""
+    times = np.asarray(times, dtype=np.float64)
+    return np.diff(times[start:stop], prepend=times[start - 1] if start else 0.)
+
+
 def transport_magnetometer(rel, gyro, gyro_edges_s, m):
     """이전 상대 자세에서 자이로를 적분하고, 구간 끝의 자기장 m을 0초 본체 축으로 옮긴다."""
     rel = qnormalize(rel)

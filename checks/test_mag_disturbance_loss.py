@@ -147,7 +147,8 @@ class DisturbanceLoss(unittest.TestCase):
     def _expected_losses(self, inputs, labels, mask):
         gain = build_gain(self.norm)
         out = gain_training.sensor_outputs(self._initial_sensor(), inputs, return_hidden=False)
-        _, q = gain(gain.initial_state(inputs["qinit"]), out.gyro, out.mag, inputs["BI"])
+        _, q = gain(gain.initial_state(inputs["qinit"]), out.gyro, out.mag, inputs["BI"],
+                    mag_dt_s=inputs["mag_dt_s"])
         q_dot = (q * labels["q"][:, 1:]).sum(-1).abs().clamp_max(1.)
         cosine = torch.nn.functional.cosine_similarity(out.mag, labels["mag"], dim=-1).clamp(-1., 1.)
         lv = out.log_variance

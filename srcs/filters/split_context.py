@@ -18,7 +18,8 @@ _BLOCK_WIDTHS = {
     "oracle_magnitude": (1, 1),
     "mag_check": (0, 2),
 }
-_EMA_RATES = tuple(1 - math.exp(-1 / tau) for tau in (10, 60))
+_EMA_SECONDS = (10, 60)
+_EMA_RATES = tuple(1 - math.exp(-1 / tau) for tau in _EMA_SECONDS)
 
 
 def block_widths(source, gyro_nn):
@@ -55,7 +56,7 @@ def _sample_mean(values, mask):
     return torch.where(mask[..., None], values, 0.).sum(dim=1) / mask.sum(dim=1, keepdim=True)
 
 
-def _window_values(gyro, mismatch, previous, statistics, mask=None):
+def _window_values(gyro, mismatch, previous, statistics, dt, mask=None):
     if mask is None:
         x = torch.linalg.vector_norm(gyro, dim=-1).mean(dim=1, keepdim=True)
         std = gyro.std(dim=1, correction=0)
@@ -68,7 +69,8 @@ def _window_values(gyro, mismatch, previous, statistics, mask=None):
         ema_g, ema_m, history = x.expand(-1, 2), y.expand(-1, 2), y
     else:
         old_g, old_m, history = previous
-        rates = x.new_tensor(_EMA_RATES)
+        elapsed = dt.reshape(-1, 1)
+        rates = torch.where(elapsed == 1, x.new_tensor(_EMA_RATES), 1 - torch.exp(-elapsed / x.new_tensor(_EMA_SECONDS)))
         ema_g, ema_m = old_g + rates * (x - old_g), old_m + rates * (y - old_m)
         history = torch.cat((history[:, -9:], y), dim=-1)
     g = torch.cat((std, x.expand(-1, 2) if statistics else ema_g), dim=-1)
@@ -87,7 +89,7 @@ def _hidden(hg, hm, second, pieces):
     return hg[torch.arange(len(hg), device=hg.device), last], hm[:, second]
 
 
-def context_blocks(sources, outputs, field, q, second, *, labels=None, window=None, statistics=False, pieces=None):
+def context_blocks(sources, outputs, field, q, second, *, dt, labels=None, window=None, statistics=False, pieces=None):
     """현재 초의 특징을 종류별로 만들고 다음 초로 넘길 이동 통계를 돌려준다."""
     g, m = {}, {}
     mask = None
@@ -127,7 +129,7 @@ def context_blocks(sources, outputs, field, q, second, *, labels=None, window=No
                                              _sample_mean(observations(outputs.gyro_ratio), mask)), dim=-1)
             m["calibrator"] = torch.cat((outputs.mu[:, second], outputs.log_variance[:, second], mismatch), dim=-1)
         if "window" in sources:
-            g["window"], m["window"], window = _window_values(gyro, mismatch, window, statistics, mask)
+            g["window"], m["window"], window = _window_values(gyro, mismatch, window, statistics, dt, mask)
         if "physical" in sources:
             if pieces is None:
                 g["physical"] = _rotation_vector(gyro)
@@ -158,14 +160,14 @@ def context_blocks(sources, outputs, field, q, second, *, labels=None, window=No
     return g, m, window
 
 
-def raw_context(sources, outputs, field, q, second, *, labels=None, window=None, hg=None, hm=None, pieces=None):
+def raw_context(sources, outputs, field, q, second, *, dt, labels=None, window=None, hg=None, hm=None, pieces=None):
     """선택한 종류의 블록을 센서별로 이어 붙인다."""
     if len(sources) == 1 and sources[0] == "hidden":
         if outputs is not None:
             hg, hm = outputs.hg, outputs.hm
         xg, xm = _hidden(hg, hm, second, pieces)
         return xg if xg is not None else xm[:, :0], xm, None
-    g, m, window = context_blocks(sources, outputs, field, q, second, labels=labels, window=window, pieces=pieces)
+    g, m, window = context_blocks(sources, outputs, field, q, second, dt=dt, labels=labels, window=window, pieces=pieces)
     xg = torch.cat([g[k] for k in sources if k in g], dim=-1) if g else field[:, :0]
     xm = torch.cat([m[k] for k in sources], dim=-1)
     return xg, xm, window

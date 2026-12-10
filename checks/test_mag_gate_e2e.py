@@ -95,8 +95,8 @@ class MagGateWebE2E(unittest.TestCase):
 
             with timed("80초 합성 묶음 생성 및 공유"):
                 batch = origin.ok("/api/batches", dict(name="자력계 검사 자료", base_config=generation_payload(),
-                                  duration_s=80, window_s=80, count=2, replicas=2, spacing_s=86400,
-                                  ratios={"TRAIN": 50, "VALID": 50, "TEST": 0}))
+                                  duration_s=80, window_s=80, count=3, replicas=2, spacing_s=86400,
+                                  ratios={"TRAIN": 34, "VALID": 33, "TEST": 33}))
                 collection = finished(origin, "/api/batches/" + batch["id"], "done", 600)["collection_id"]
                 origin.ok("shares", {"selected": [dict(scope="collection", local_id=collection)]})
                 origin.ok("rescan", {})
@@ -160,7 +160,7 @@ class MagGateWebE2E(unittest.TestCase):
                 condition = matches[0]
                 self.assertEqual(condition["config"]["stage9_sha256"], child["checkpoint_sha256"])
                 experiment = origin.ok("/api/experiments", dict(name="가져온 모델 비교", collection_id=collection,
-                                       split="VALID", conditions=matches, reference_id=condition["id"], workers=1))
+                                       split="TEST", conditions=matches, reference_id=condition["id"], workers=1))
                 path = "/api/experiments/" + experiment["id"]
                 record = finished(origin, path, "done", 180)
                 self.assertEqual(record["failed"], 0)

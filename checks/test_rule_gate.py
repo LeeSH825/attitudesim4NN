@@ -76,24 +76,25 @@ class RuleGateTests(unittest.TestCase):
         field = mag.copy()
         field[0] = 0
 
+        dt = np.ones(mag.shape[:2])
         for first in (0, 60):
             for thresholds in (None, (2., 1.)):
                 with self.subTest(first=first, thresholds=thresholds):
-                    actual = checks(mag, field, turn, thresholds, first=first)
+                    actual = checks(mag, field, turn, thresholds, first=first, mag_dt_s=dt)
                     expected = reference_checks(mag, field, turn, thresholds, first)
                     tracker = RuleTracker(thresholds)
                     for t in range(first, mag.shape[1], 30):
                         block = slice(t, t + 30)
-                        chunk = tracker.checks(mag[:, block], field[:, block], turn[:, block])
+                        chunk = tracker.checks(mag[:, block], field[:, block], turn[:, block], mag_dt_s=dt[:, block])
                         for key in expected:
                             self.assertTrue(torch.equal(chunk[key], expected[key][:, block]), key)
                     for i in range(3):
-                        single = checks(mag[i:i+1], field[i:i+1], turn[i:i+1], thresholds, first=first)
+                        single = checks(mag[i:i+1], field[i:i+1], turn[i:i+1], thresholds, first=first, mag_dt_s=dt[i:i+1])
                         for key in expected:
                             self.assertTrue(torch.equal(actual[key][i], expected[key][i]), key)
                             self.assertTrue(torch.equal(actual[key][i], single[key][0]), key)
 
-        record = checks(mag, field, turn, (2., 1.))
+        record = checks(mag, field, turn, (2., 1.), mag_dt_s=dt)
         self.assertTrue(record["closed"][0, 61:241].all())
         self.assertTrue(record["resets"][0, 241])
         self.assertFalse(record["closed"][0, 241])
@@ -103,6 +104,25 @@ class RuleGateTests(unittest.TestCase):
         self.assertTrue(record["closed"][1, 61:74].all())
         self.assertFalse(record["closed"][1, 74])
         self.assertFalse(record["resets"][1].any())
+
+    def test_half_second_hold_release_and_follow(self):
+        mag = torch.zeros(1, 363, 3, dtype=torch.float64)
+        field = torch.zeros_like(mag)
+        turn = torch.zeros(1, 363, 4, dtype=torch.float64)
+        turn[..., 0] = 1
+        dt = torch.full_like(mag[..., 0], 0.5)
+        mag[:, 1:, 0] = 3
+        rule = checks(mag, field, turn, (2., 1.), first=0, mag_dt_s=dt)
+        self.assertTrue(rule["closed"][0, 1:361].all())
+        self.assertTrue(rule["resets"][0, 361])
+        self.assertFalse(rule["resets"][0, :361].any())
+        mag[:, 2:] = 0
+        rule = checks(mag, field, turn, (2., 1.), first=0, mag_dt_s=dt)
+        self.assertTrue(rule["closed"][0, 1:22].all())
+        self.assertFalse(rule["closed"][0, 22])
+        tracker = RuleTracker(None)
+        tracker.checks(mag[:, :2], field[:, :2], turn[:, :2], mag_dt_s=dt[:, :2])
+        self.assertAlmostEqual(tracker.track[0, 0].item(), 3 * (1 - 0.7 ** 0.5), places=14)
 
     def test_clean_train_selection(self):
         for count, stride in ((630, 21), (45, 1), (29, None)):
@@ -144,7 +164,7 @@ class RuleGateTests(unittest.TestCase):
             true_turn = qnormalize(qmul(true_turn, inc[:, :, j]))
         for first in (0, 60):
             for result, want in zip(sensor_stream(gain, sensor, ds, ids, first=first),
-                                    (true_mag, true_field, true_turn)):
+                                    (true_mag, true_field, true_turn, torch.ones_like(true_mag[..., 0])), strict=True):
                 self.assertTrue(torch.equal(result[:, first:], want[:, first:]))
         cfg = fit_rule(gain, sensor, ds)
         record = reference_checks(true_mag, true_field, true_turn)

@@ -740,7 +740,9 @@ def call_initial_state(U, gain, q):
 
 def call_update(U, gain, state, m, BI, hg, hm):
     if U['split_update'] is not None:
-        return as_state(U['split_update'](gain, state, m, BI, hg, hm))
+        step = U['split_update']
+        interval = {'dt': m.new_ones(len(m))} if step.accepts('dt') else {}
+        return as_state(step(gain, state, m, BI, hg, hm, **interval))
     if hasattr(gain, 'update'):
         return as_state(gain.update(state, m, BI, hg, hm))
     raise AttributeError('split_update 함수도 gain.update 메서드도 없음')
@@ -1268,14 +1270,19 @@ def test_training_ready(rep, U, R, loaded, sensors, demo, tol, seed):
         return torch.stack(qs, 1), st
 
     if U['split_advance'] is not None and gain is not None:
+        def advance(state, g_, m, BI, hg, hm):
+            step = U['split_advance']
+            clock = {'mag_dt_s': m.new_ones(m.shape[:2])} if step.accepts('mag_dt_s') else {}
+            return step(gain, state, g_, m, BI, hg, hm, **clock)
+
         def adv():
             q0, g_, m, BI, hg, hm = segment()
             with torch.no_grad():
                 qo, so = orig_advance(M.gain, M.gain.split.initial_state(q0), g_, m, BI, hg, hm)
                 qo2, so2 = orig_advance(M.gain, so, g_, m, BI, hg, hm)
                 su = call_initial_state(U, gain, q0)
-                qu, su1 = U['split_advance'](gain, su, g_, m, BI, hg, hm)
-                qu2, su2 = U['split_advance'](gain, tuple(su1), g_, m, BI, hg, hm)
+                qu, su1 = advance(su, g_, m, BI, hg, hm)
+                qu2, su2 = advance(tuple(su1), g_, m, BI, hg, hm)
             e = max(qdiff(qu, qo), qdiff(qu2, qo2), max(state_errors(tuple(su2), so2).values()))
             return e, f'배치 3, 10초 묶음 두 번 이어서: 사후 자세와 상태 8개 = 원본 Gain.advance'
         check(rep, g, 'split_advance(배치 3, 상태 이어 받기) = 원본', tol, adv, optional=True)
@@ -1297,7 +1304,7 @@ def test_training_ready(rep, U, R, loaded, sensors, demo, tol, seed):
             for p in gain.parameters():
                 p.requires_grad_(True)
             gain.zero_grad(set_to_none=True)
-            qu, _ = U['split_advance'](gain, call_initial_state(U, gain, q0), g_, m, BI, hg, hm)
+            qu, _ = advance(call_initial_state(U, gain, q0), g_, m, BI, hg, hm)
             lu = R.model_mod.geodesic2(qu, truth).mean()
             lu.backward()
             gu = {n: p.grad.detach().clone() for n, p in gain.named_parameters() if p.grad is not None}

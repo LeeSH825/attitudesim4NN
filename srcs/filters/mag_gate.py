@@ -105,11 +105,17 @@ def combine_increments(increments):
     return dq
 
 
-def mag_gate_step(gate, mag, field, dq, state, first, *, always_open=False):
-    """한 초의 배율, 두 검사값, 갱신 뒤 경과 시간 및 다음 추적 상태를 낸다."""
+def tracking_fraction(one_second, dt):
+    """1초에 따라가는 비율을 실제 관측 간격의 비율로 바꾼다."""
+    return torch.where(dt == 1, one_second, 1 - (1 - one_second) ** dt)
+
+
+def mag_gate_step(gate, mag, field, dq, state, first, *, dt, always_open=False):
+    """현재 관측의 배율, 두 검사값, 갱신 뒤 경과 초 및 다음 추적 상태를 낸다."""
     mag, field, dq = mag.detach(), field.detach(), dq.detach()
     c, b, age = (v.detach() for v in state)
     age = age.reshape(-1)
+    dt = torch.as_tensor(dt, dtype=age.dtype, device=age.device).reshape(-1)
     first = first.reshape(-1)
     p = body(dq, c)
     r, delta = mag - p, field - b
@@ -121,8 +127,8 @@ def mag_gate_step(gate, mag, field, dq, state, first, *, always_open=False):
         x1 = (d1 / gate.s1).square()
         x3 = d3.square() / (gate.s3.square() + (gate.gamma * age).square())
         w = torch.where(first, 1.0, gate(x1, x3))
-    follow = (gate.alpha * w.detach()).unsqueeze(-1)
-    age = (1 - w.detach()) * (age + 1)
+    follow = tracking_fraction(gate.alpha * w.detach(), dt).unsqueeze(-1)
+    age = (1 - w.detach()) * (age + dt)
     reset = first | (age >= gate.t_max)
     c = torch.where(reset[:, None], mag, p + follow * r)
     b = torch.where(reset[:, None], field, b + follow * delta)
