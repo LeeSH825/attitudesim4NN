@@ -27,7 +27,7 @@ def validate(kind, inputs, params):
     from ..stage9_jobs import SENSOR_FIELDS, _group_gate, group_filter_variants, validate_group_options, validate_mode_options
 
     single = kind == "train_single"
-    _fields(inputs, ("source",), ("pretrained",) if single else ())
+    _fields(inputs, ("source",), ("test_windows", "pretrained") if single else ("test_windows",))
     _require(all(grants.is_digest(v) for v in inputs.values()))
     _fields(params, ("source", "name", "training") if single else ("source", "name", "training", "profile", "methods"),
             ("pretrained",) if single else ())
@@ -132,7 +132,7 @@ def _validate_children(rows):
         _require(row["depends_on"] is None or row["depends_on"] in ids)
 
 
-def validate_progress(kind, summary, *, evaluate_valid=False):
+def validate_progress(kind, summary, *, evaluate_valid=False, evaluate_test=False):
     from .jobs import _fields, _id, _require, _uint
 
     evaluate_valid = evaluate_valid or kind == "evaluate_model"
@@ -143,7 +143,10 @@ def validate_progress(kind, summary, *, evaluate_valid=False):
     for row in rows:
         fields = ("local_id", "method", "dependency_only", "depends_on", "status") if group else ()
         counters = ("evaluation_done", "evaluation_total") if evaluate_valid else ()
-        _fields(row, fields, ("round", "pretrain_step", "val_rms_deg", *counters))
+        test = ("test_done", "test_total") if evaluate_test else ()
+        _fields(row, fields, ("round", "pretrain_step", "val_rms_deg", *counters, *test))
+        if any(key in row for key in test):
+            _require(all(_uint(row.get(key)) for key in test) and row["test_done"] <= row["test_total"])
         if any(key in row for key in counters):
             _require(all(_uint(row.get(key)) for key in counters) and row["evaluation_done"] <= row["evaluation_total"])
         if group:
@@ -165,13 +168,19 @@ def validate_result(kind, result, state, *, evaluate_valid=False, training=None,
     evaluate_valid = evaluate_valid or kind == "evaluate_model"
     group = kind == "train_group"
     section = "children" if group else "run"
-    optional = ("assets_reason", "cancelled_during_evaluation") if evaluate_valid and group else ("assets_reason",)
+    _require(isinstance(result, dict) and isinstance(result.get("assets"), dict))
+    evaluate_test = kind != "evaluate_model" and "test_windows" in result["assets"]
+    optional = ["assets_reason"]
+    if group and evaluate_valid:
+        optional.append("cancelled_during_evaluation")
+    if group and evaluate_test:
+        optional.append("cancelled_during_test_evaluation")
     _fields(result, ("node_id", "local_id", "assets", section), optional)
     if kind == "evaluate_model":
         _fields(result["assets"], ("source", "model"))
         _require(grants.is_digest(result["assets"]["model"]))
     else:
-        _fields(result["assets"], ("source",), () if group else ("pretrained",))
+        _fields(result["assets"], ("source",), ("test_windows",) if group else ("test_windows", "pretrained"))
     _require(all(grants.is_digest(v) for v in result["assets"].values()))
     if "assets_reason" in result:
         _require(result["assets_reason"] == "inventory_pending")
@@ -181,7 +190,21 @@ def validate_result(kind, result, state, *, evaluate_valid=False, training=None,
         keys = ("method", "status", "selected_step", "selected_round", "best_rms_deg", "rounds",
                 "checkpoint_sha256", "result_asset_id", "error")
         _fields(record, (*keys, "local_id", "dependency_only", "depends_on") if group else keys,
-                (*WEB_RECORDED, *SCALE_FIELDS, "scale_usage", "initial_state", "initial_state_usage", "attitude_source", "gyro_nominal_hz", "mag_rate_hz", *(("evaluation",) if evaluate_valid else ())))
+                (*WEB_RECORDED, *SCALE_FIELDS, "scale_usage", "initial_state", "initial_state_usage", "attitude_source", "gyro_nominal_hz", "mag_rate_hz", *(("evaluation",) if evaluate_valid else ()), *(("test",) if evaluate_test else ())))
+        if evaluate_test and record["status"] == "done":
+            _require("test" in record)
+        if "test" in record:
+            test = record["test"]
+            metrics = ("rms_deg", "split_rms_deg", "mekf_rms_deg")
+            _fields(test, ("state", "asset_id", "error", "windows", *metrics, "node_id"))
+            complete = test["state"] == "complete"
+            _require(complete or test["state"] in ("skipped", "failed"))
+            _require(test["asset_id"] is None or complete and grants.is_digest(test["asset_id"]))
+            _require(test["node_id"] == result["node_id"] or not complete and test["node_id"] is None)
+            _require(test["error"] is None or isinstance(test["error"], str))
+            _require(_uint(test["windows"]) or not complete and test["windows"] is None)
+            for key in metrics:
+                _require(test[key] is None or type(test[key]) in (int, float) and math.isfinite(test[key]) and test[key] >= 0)
         hz = record.get("gyro_nominal_hz", 10)
         _require(type(hz) in (int, float) and math.isfinite(hz) and hz > 0)
         mag = record.get("mag_rate_hz", 1)
@@ -262,6 +285,11 @@ def validate_result(kind, result, state, *, evaluate_valid=False, training=None,
                  and any(row["status"] == "done" and (row.get("evaluation") or {}).get("state") == "skipped"
                          for row in entries))
         expected = "succeeded"
+    if "cancelled_during_test_evaluation" in result:
+        _require(result["cancelled_during_test_evaluation"] is True and statuses == {"done", "cancelled"}
+                 and any(row["status"] == "done" and (row.get("test") or {}).get("state") == "skipped"
+                         for row in entries))
+        expected = "succeeded"
     _require(state == expected)
 
 
@@ -302,6 +330,21 @@ def catalog_training_source(runtime, ref):
     return source, alias
 
 
+def _test_windows(runtime, source_id, origin):
+    query = {"kind": "test_windows", "origin": origin["origin_node_id"], "limit": 200}
+    while True:
+        page = runtime.agent.relay("/v1/catalog?" + urlencode(query))
+        for asset in page["assets"]:
+            if asset["kind"] == "test_windows" and any(
+                    a["kind"] == "test_windows" and a["origin_node_id"] == origin["origin_node_id"]
+                    and a["local_id"] == origin["local_id"] and a["summary"].get("source_asset_id") == source_id
+                    for a in asset["aliases"]):
+                return asset["asset_id"]
+        if not page["next_cursor"]:
+            raise ValueError("TEST 창 공유가 아직 준비되지 않았습니다. 잠시 후 다시 시도하세요.")
+        query["cursor"] = page["next_cursor"]
+
+
 def snapshot(runtime, body):
     from ..stage9_jobs import _group_plan, _settings, require_web_start
     from . import jobs
@@ -313,7 +356,7 @@ def snapshot(runtime, body):
     require_web_start(params)
     ref = params["source"]
     source, alias = catalog_training_source(runtime, ref)
-    inputs = {"source": ref["asset_id"]}
+    inputs = {"source": ref["asset_id"], "test_windows": _test_windows(runtime, ref["asset_id"], alias)}
     frozen = dict(name=params.get("name", ""), source=dict(kind=source["kind"], origin_node_id=alias["origin_node_id"],
                   origin_local_id=alias["local_id"], fingerprint=source["fingerprint"],
                   manifest_sha256=source.get("manifest_sha256"), split_sha256=source.get("split_sha256")))

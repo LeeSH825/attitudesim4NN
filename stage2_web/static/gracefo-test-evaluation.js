@@ -32,7 +32,7 @@ window.GracefoTestEvaluation = (() => {
         link.href = record.collection_id && record.window_id != null
           ? "#experiments/run/" + encodeURIComponent(record.run_id) : endpoint + "/" + encodeURIComponent(record.id);
         link.textContent = "TEST 결과 열기"; link.target = "_blank"; link.rel = "noopener";
-        item.append(link); return item;
+        item.append(window.ModelEvaluation.evaluator(record), " · ", link); return item;
       }));
     }
     async function sync() {
@@ -90,6 +90,7 @@ window.GracefoTestEvaluation = (() => {
       try {
         const result = await api(endpoint, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
         status.textContent = `TEST 평가 완료 · ${result.windows}창 · 자세 오차 RMS ${result.rms_deg.toFixed(4)}°`;
+        status.append(" · ", window.ModelEvaluation.evaluator(result));
       } catch (error) { status.textContent = error.message; }
       try {
         const data = await api(endpoint + "?" + new URLSearchParams({source_kind:kind, source_id:key}));

@@ -82,7 +82,7 @@ class TrainingResultTransfers(unittest.TestCase):
         for i, split in enumerate(("TRAIN", "VALID", "TEST")):
             key = uuid.uuid4().hex
             _, files = scientific_files(ctx, key, parent=key, day=9 + i)
-            item, = artifacts.scan_item(ctx, "project_dataset", key)
+            item = next(row for row in artifacts.scan_item(ctx, "project_dataset", key) if row["kind"] == "dataset")
             summary = item["summary"]
             self.assertEqual([summary[k] for k in ("window_s", "train_windows", "validation_windows", "profiles")],
                              [80, 1, 1, ["common", "other"]])
@@ -94,7 +94,7 @@ class TrainingResultTransfers(unittest.TestCase):
         path = ctx.store.folder / "collections" / group / "manifest.json"
         json_file(path, dict(schema="scenario-collection-v1", id=group, name="pair", preview_token="fixed",
                              version=1, members=members))
-        *_, item = artifacts.scan_item(ctx, "collection", group)
+        item = next(row for row in artifacts.scan_item(ctx, "collection", group) if row["kind"] == "collection")
         self.assertEqual([item["summary"][k] for k in ("window_s", "train_windows", "validation_windows", "profiles")],
                          [80, 1, 1, ["common", "other"]])
         manifest = {"manifest.json": path.read_bytes()}

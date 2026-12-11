@@ -3,10 +3,10 @@
 window.ClusterPlacement = (() => {
   const mounted = new WeakMap();
   const local = "";
-  const reasons = {target_no_evaluation:"이 노드는 학습 뒤 평가를 지원하지 않습니다", target_offline:"오프라인", target_incompatible:"버전 또는 작업 종류 비호환",
+  const reasons = {target_no_test_evaluation:"TEST 평가 미지원", target_no_evaluation:"이 노드는 학습 뒤 평가를 지원하지 않습니다", target_offline:"오프라인", target_incompatible:"버전 또는 작업 종류 비호환",
     target_draining:"신규 접수 중지", target_busy:"작업 슬롯 사용 중", target_resources:"계산 자원 부족",
     target_not_permitted:"실행 권한 없음", target_session_conflict:"세션 충돌"};
-  const blocked = new Set(["target_no_evaluation","target_not_permitted","target_incompatible","target_draining","target_session_conflict","target_training_unavailable"]);
+  const blocked = new Set(["target_no_test_evaluation","target_no_evaluation","target_not_permitted","target_incompatible","target_draining","target_session_conflict","target_training_unavailable"]);
   const waiting = reason => reason && !blocked.has(reason) ? "지금은 대기합니다: " + (reasons[reason] || reason) : "";
   function reasonText(reason, node) {
     if (reason === "target_training_unavailable") {
@@ -63,6 +63,7 @@ window.ClusterPlacement = (() => {
     if (!node?.permissions?.includes("execute")) return "target_not_permitted";
     // A node that cannot load PyTorch also drops its evaluation kinds; name the real cause.
     const unavailable = node.train_wait_reason === "target_training_unavailable";
+    if (kind.startsWith("train_") && !unavailable && !node.capabilities?.job_kinds?.includes("evaluate_test")) return "target_no_test_evaluation";
     if (evaluate && !unavailable && !node.capabilities?.job_kinds?.includes("evaluate_valid")) return "target_no_evaluation";
     if (node.draining) return "target_draining";
     const caps = node.capabilities;
@@ -155,7 +156,7 @@ window.ClusterPlacement = (() => {
           }
           option.text = [nodeLabel(node), node.state === "online" ? "온라인" : "오프라인",
             unavailable ? "" : node.capabilities?.protocol_version == null ? "호환 미확인" :
-              node.compatible === false || reason === "target_no_evaluation" || !node.capabilities.job_kinds?.includes(kind) ? "비호환" : "호환",
+              node.compatible === false || ["target_no_test_evaluation","target_no_evaluation"].includes(reason) || !node.capabilities.job_kinds?.includes(kind) ? "비호환" : "호환",
             node.draining ? "drain 켬" : "drain 끔", reasonText(reason, node)].filter(Boolean).join(" · ");
           option.disabled = blocked.has(reason);
         }
@@ -176,6 +177,15 @@ window.ClusterPlacement = (() => {
     }
     throw new Error("원격 실행에 쓸 입력을 공유 목록에 게시한 뒤 다시 선택하세요.");
   }
+  function testWindowsRef(data, ref) {
+    for (const asset of data.assets.values()) {
+      if (asset.kind !== "test_windows") continue;
+      const alias = asset.aliases.find(a => a.origin_node_id === ref.alias.origin_node_id &&
+        a.local_id === ref.alias.local_id && a.summary?.source_asset_id === ref.asset.asset_id);
+      if (alias) return {asset, alias};
+    }
+    throw new Error("TEST 창 공유가 아직 준비되지 않았습니다. 잠시 후 다시 시도하세요.");
+  }
   async function prepare(data, request, info, target) {
     const {kind} = data;
     const refs = [];
@@ -192,9 +202,9 @@ window.ClusterPlacement = (() => {
       }
     } else {
       const {source_kind, source_id, pretrained_sha256, ...settings} = request;
-      const ref = info.asset_id ? {asset:data.assets.get(info.asset_id), alias:info.alias} : findAlias(data, source_kind, source_id);
+      const ref = info?.asset_id ? {asset:data.assets.get(info.asset_id), alias:info.alias} : findAlias(data, source_kind, source_id);
       if (!ref.asset) throw new Error("공유 목록에서 입력 버전을 다시 확인하세요.");
-      refs.push(ref);
+      refs.push(ref, testWindowsRef(data, ref));
       params = {...settings, source:{kind:source_kind, asset_id:ref.asset.asset_id}};
       if (settings.pretrained) {
         let model;
@@ -303,7 +313,7 @@ window.ClusterPlacement = (() => {
       if (methods && !methods.includes("C2") && methods.some(m => !["C2","C3"].includes(m))) methods.push("의존 C2");
       dialog.append(info("confirm-method","p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
         info("confirm-budget","p","학습 예산 · " + Object.keys(budgets).filter(k => k in params).map(k => budgets[k] + " " + (params[k] ?? "자동")).join(" · ")));
-      if (params.mode || params.methods) dialog.append(element("p","확정된 모델의 TEST 평가는 원본 자료가 있는 PC에서 실행합니다."));
+      dialog.append(element("p","선정된 모델의 TEST 평가는 학습 노드에서 실행합니다."));
       const options = info("confirm-options", "section");
       trainingOptions(options, params, params.methods ? plans.map(plan => plan.preview) : null);
       dialog.append(options);

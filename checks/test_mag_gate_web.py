@@ -209,6 +209,8 @@ class MagGateWeb(unittest.TestCase):
                      usable_for_training=True, summary=source)
         model = stage9_checkpoints.get_stage9_run(self.job["run_id"])
         assets = [dict(asset_id=source_id, kind="collection", usable_for_training=True, aliases=[alias]),
+                  dict(asset_id="c"*64, kind="test_windows", aliases=[dict(alias, kind="test_windows",
+                       summary={"source_asset_id": source_id})]),
                   dict(asset_id=model_id, kind="training_result", schema="stage9-split/1")]
         history = dict(result_asset_id=model_id, summary=dict(sha256=model.checkpoint_sha256),
                        input=dict(source, asset_id=source_id))

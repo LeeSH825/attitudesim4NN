@@ -7,9 +7,10 @@ import shutil
 import threading
 import time
 import uuid
+from tempfile import TemporaryDirectory
 
 from . import db
-from .artifacts import is_digest, read_asset_manifest
+from .artifacts import EVALUATION_RESULTS, is_digest, read_asset_manifest
 from .cache_validation import CacheValidationError, MAX_MANIFEST, check_limits, check_running, confined, verify_tree
 from .errors import ClusterError
 
@@ -105,11 +106,15 @@ class VerifiedCache:
             self._roots[kind] = _root_path(store, layout, key_dir, configured, override)
         self.root = self.root_for("dataset")
         self.lock = threading.RLock()
+        self._test_copy_ready = threading.Condition(self.lock)
+        self._test_copies = set()
+        self.transfer_reservations = {}
+        self._copy_reservations = {}
         self.cleanup_marker = Path(self.db_path).with_name("cache-cleanup.pending")
         self.cleaning = False
 
     def root_for(self, kind):
-        return self._roots["training_result" if kind in ("training_result", "evaluation_result") else "dataset"]
+        return self._roots["training_result" if kind in ("training_result", *EVALUATION_RESULTS) else "dataset"]
 
     def _folder(self, name, root=None):
         root = root or self.root
@@ -142,7 +147,7 @@ class VerifiedCache:
                     check_limits(manifest)
                     if self.root_for(manifest["kind"]) != root:
                         raise ValueError("unsupported_path")
-                    pending.append((manifest["kind"] in ("collection", "evaluation_result"), key, obj, manifest))
+                    pending.append((manifest["kind"] in ("collection", *EVALUATION_RESULTS), key, obj, manifest))
                 except (OSError, ValueError, TypeError, ClusterError):
                     self._quarantine(obj, "invalid_manifest", register=key not in verified)
         if missing:
@@ -244,7 +249,74 @@ class VerifiedCache:
                 self._sidecar(key, manifest_bytes, cache_root)
             self._register(key, manifest, origin, signatures, restriction)
 
-    def publish(self, asset_id, manifest_bytes, origin):
+    @contextmanager
+    def lease_test_windows(self, asset_id):
+        """Lease the verified tree, assembling it from a local provider only on a cache miss."""
+        if not is_digest(asset_id):
+            raise FileNotFoundError
+        with ExitStack() as pins:
+            with self._test_copy_ready:
+                self._test_copy_ready.wait_for(lambda: asset_id not in self._test_copies)
+                result = pins.enter_context(self.lease(asset_id, "test_windows"))
+                copy = result[1]["source"] == "cluster_origin"
+                if copy:
+                    self._test_copies.add(asset_id)
+            if copy:
+                try:
+                    with pins.pop_all():
+                        result = self._copy_test_windows(asset_id, result[1]["id"], pins)
+                finally:
+                    with self._test_copy_ready:
+                        self._test_copies.remove(asset_id)
+                        self._test_copy_ready.notify_all()
+            yield result
+
+    def _copy_test_windows(self, asset_id, local_id, pins):
+        from . import provider
+
+        item = provider._item(self.inventory, asset_id)
+        if item["local_id"] != local_id:
+            raise FileNotFoundError
+        directory, wire, doc = provider._source(self.inventory, item, asset_id)
+        check_limits(doc)
+        required = sum(row["bytes"] for row in doc["files"])
+        with ExitStack() as copying:
+            with self.lock:
+                # A download may have published this exact tree since we leased its origin.
+                cached = self._acquire_cached(asset_id, "test_windows", pins)
+                if cached is not None:
+                    return cached
+                self.reserve_space(asset_id, required, "test_windows", local_copy=True)
+                copying.callback(self.release_space, asset_id, local_copy=True)
+            cache_root = self.root_for("test_windows")
+            scratch = copying.enter_context(TemporaryDirectory(dir=self._folder("partial", cache_root)))
+            tree = Path(scratch) / "tree"
+            tree.mkdir()
+            for row in doc["files"]:
+                path = provider._file_path(self.inventory, directory, item, row)
+                dest = confined(tree, row["path"])
+                dest.parent.mkdir(exist_ok=True, parents=True)
+                with provider._pinned(path) as stream, dest.open("xb") as out:
+                    provider._plain(self.inventory, path)
+                    shutil.copyfileobj(stream, out, 1 << 20)
+            origin = dict(node_id=self.agent.store.read()["node_id"], local_id=item["local_id"],
+                          display_name=item["display_name"])
+            return self.publish(asset_id, wire, origin, staged=tree, pins=pins)
+
+    def _use_existing(self, target, asset_id, manifest, origin, manifest_bytes):
+        if not target.exists():
+            return False
+        try:
+            self._register_existing(asset_id, manifest, origin, manifest_bytes)
+        except CacheValidationError as exc:
+            with db.transaction(self.db_path, write=False) as conn:
+                if conn.execute("SELECT 1 FROM cache_leases WHERE asset_id=?", (asset_id,)).fetchone():
+                    raise ClusterError("cache_busy", 409) from None
+            self._quarantine(target, exc.reason)
+            return False
+        return True
+
+    def publish(self, asset_id, manifest_bytes, origin, *, staged=None, pins=None):
         if len(manifest_bytes) > MAX_MANIFEST:
             raise CacheValidationError("limit_exceeded")
         manifest = read_asset_manifest(manifest_bytes, expected_asset_id=asset_id)
@@ -257,40 +329,39 @@ class VerifiedCache:
         cache_root = self.root_for(manifest["kind"])
         target = self._folder(f"objects/{asset_id}", cache_root)
         partial = self._folder(f"partial/{asset_id}", cache_root)
-        if target.exists():
-            try:
-                self._register_existing(asset_id, manifest, origin, manifest_bytes)
-            except CacheValidationError as exc:
-                # Repair an invalid object only after ensuring no earlier reader still uses it.
-                with self.lock, db.transaction(self.db_path, write=False) as conn:
-                    if conn.execute("SELECT 1 FROM cache_leases WHERE asset_id=?", (asset_id,)).fetchone():
-                        raise ClusterError("cache_busy", 409) from None
-                    self._quarantine(target, exc.reason)
-            else:
-                _clean(partial)
-                return
-        tree = self._folder(f"partial/{asset_id}/tree", cache_root)
-        tree.mkdir(parents=True, exist_ok=True)
-        for index, entry in enumerate(manifest["files"]):
-            dest = confined(tree, entry["path"])
-            if not dest.exists():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                _rename(self.file_path(asset_id, index, manifest["kind"]), dest)
+        with self.lock:
+            if self._use_existing(target, asset_id, manifest, origin, manifest_bytes):
+                if staged is None:
+                    _clean(partial)
+                return pins.enter_context(self.lease(asset_id, manifest["kind"])) if pins is not None else None
+        tree = staged
+        if tree is None:
+            tree = self._folder(f"partial/{asset_id}/tree", cache_root)
+            tree.mkdir(parents=True, exist_ok=True)
+            for index, entry in enumerate(manifest["files"]):
+                dest = confined(tree, entry["path"])
+                if not dest.exists():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    _rename(self.file_path(asset_id, index, manifest["kind"]), dest)
         # Keep collection dependencies pinned across the rename and DB registration.
         with ExitStack() as stack:
             for key in set(manifest["dependencies"].values()):
-                dep_kind = "training_result" if manifest["kind"] == "evaluation_result" else "dataset"
+                dep_kind = "training_result" if manifest["kind"] in EVALUATION_RESULTS else "dataset"
                 stack.enter_context(self.lease(key, dep_kind))
             signatures, restriction = verify_tree(tree, manifest, self.lease)
-            self._sidecar(asset_id, manifest_bytes, cache_root)
-            with db.transaction(self.db_path) as conn:
-                conn.execute("""INSERT INTO cache_entries(asset_id,state,origin,kind) VALUES (?,'publishing',?,?)
-                                ON CONFLICT(asset_id) DO UPDATE SET state='publishing',origin=excluded.origin,kind=excluded.kind""",
-                             (asset_id, json.dumps(origin, ensure_ascii=False), manifest["kind"]))
-            _rename(tree, target)
             with self.lock:
-                self._register(asset_id, manifest, origin, signatures, restriction)
-        _clean(partial)
+                if not self._use_existing(target, asset_id, manifest, origin, manifest_bytes):
+                    self._sidecar(asset_id, manifest_bytes, cache_root)
+                    with db.transaction(self.db_path) as conn:
+                        conn.execute("""INSERT INTO cache_entries(asset_id,state,origin,kind) VALUES (?,'publishing',?,?)
+                                        ON CONFLICT(asset_id) DO UPDATE SET state='publishing',origin=excluded.origin,kind=excluded.kind""",
+                                     (asset_id, json.dumps(origin, ensure_ascii=False), manifest["kind"]))
+                    _rename(tree, target)
+                    self._register(asset_id, manifest, origin, signatures, restriction)
+                result = pins.enter_context(self.lease(asset_id, manifest["kind"])) if pins is not None else None
+        if staged is None:
+            _clean(partial)
+        return result
 
     @contextmanager
     def lease(self, asset_id, kind=None, *, members=True):
@@ -302,12 +373,12 @@ class VerifiedCache:
                 result = self._acquire(asset_id, kind, stack)
                 root, info, dependencies = result
                 if dependencies and info.get("kind") != "generation_result":
-                    if info.get("kind") not in ("collection", "evaluation_result"):
+                    if info.get("kind") not in ("collection", *EVALUATION_RESULTS):
                         raise FileNotFoundError
-                    if info["kind"] == "evaluation_result" and set(dependencies) != {"training_result"}:
+                    if info["kind"] in EVALUATION_RESULTS and set(dependencies) != {"training_result"}:
                         raise FileNotFoundError
                     for dep in set(dependencies.values()) if members else ():
-                        dep_kind = "training_result" if info["kind"] == "evaluation_result" else "dataset"
+                        dep_kind = "training_result" if info["kind"] in EVALUATION_RESULTS else "dataset"
                         stack.enter_context(self.lease(dep, dep_kind))
             yield result
 
@@ -318,7 +389,7 @@ class VerifiedCache:
                 "SELECT asset_id FROM cache_entries WHERE state='verified' AND asset_id IN (SELECT value FROM json_each(?))",
                 (json.dumps(sorted(set(asset_ids))),))}
 
-    def _acquire(self, key, kind, stack):
+    def _acquire_cached(self, key, kind, stack):
         with db.transaction(self.db_path, write=False) as conn:
             row = conn.execute("SELECT * FROM cache_entries WHERE asset_id=? AND state='verified'", (key,)).fetchone()
             signatures = (conn.execute("SELECT path,bytes,mtime_ns FROM cache_signatures WHERE asset_id=?", (key,))
@@ -350,6 +421,12 @@ class VerifiedCache:
                 if row["kind"] == "training_result":
                     info["origin"] = origin
                 return root, info, json.loads(row["dependencies"])
+        return None
+
+    def _acquire(self, key, kind, stack):
+        cached = self._acquire_cached(key, kind, stack)
+        if cached is not None:
+            return cached
         from ..collections import CollectionConflictError
         from .provider import verified_origin
         try:
@@ -383,7 +460,7 @@ class VerifiedCache:
         with db.transaction(self.db_path, write=False) as conn:
             return [r[0] for r in conn.execute("""SELECT asset_id FROM cache_entries WHERE state='verified'
                 UNION SELECT last_asset_id FROM inventory_items WHERE last_asset_id IS NOT NULL
-                AND kind IN ('dataset','collection','trajectory','training')""")]
+                AND kind IN ('dataset','collection','trajectory','training','test_windows','test_evaluation')""")]
 
     def local_ids(self):
         return [key for key in self.candidate_ids() if self.is_local(key)]
@@ -443,8 +520,8 @@ class VerifiedCache:
         self.trim()
         return {"cache_max_bytes":cache_max_bytes, "auto_cleanup":self.agent.store.read().get("auto_cleanup",True)}
 
-    def _available(self, root):
-        free = shutil.disk_usage(root).free - DISK_RESERVE
+    def _available(self, root, root_reserved=0, disk_reserved=0):
+        free = shutil.disk_usage(root).free - DISK_RESERVE - disk_reserved
         limit = self.agent.store.read().get("cache_max_bytes")
         if limit is None:
             return free
@@ -452,7 +529,38 @@ class VerifiedCache:
             groups = conn.execute("""SELECT kind,SUM(bytes) FROM cache_entries
                                     WHERE state='verified' GROUP BY kind""")
             used = sum(n for kind, n in groups if self.root_for(kind) == root)
-        return min(free, limit - used)
+        return min(free, limit - used - root_reserved)
+
+    def _reserved(self, root, exclude_transfer=None):
+        entries = list(self._copy_reservations.values())
+        entries.extend(entry for key, entry in self.transfer_reservations.items() if key != exclude_transfer)
+        volume = root.stat().st_dev
+        return (sum(size for path, size in entries if path == root),
+                sum(size for path, size in entries if path.stat().st_dev == volume))
+
+    def transfer_available(self, kind=None, *, exclude=None):
+        roots = set(self._roots.values()) if kind is None else (self.root_for(kind),)
+        with self.lock:
+            return max(0, min(self._available(root, *self._reserved(root, exclude)) for root in roots))
+
+    def reserve_space(self, asset, required, kind, *, local_copy=False):
+        root = self.root_for(kind)
+        reservations = self._copy_reservations if local_copy else self.transfer_reservations
+        with self.lock:
+            reservations.pop(asset, None)
+            on_root, on_disk = self._reserved(root)
+            available = max(0, self._available(root, on_root, on_disk))
+            if required > available:
+                self.trim(required + on_root, kind)
+                available = max(0, self._available(root, on_root, on_disk))
+            if required > available:
+                raise ClusterError("insufficient_space", 409, required_bytes=required, available_bytes=available)
+            reservations[asset] = (root, required)
+
+    def release_space(self, asset, *, local_copy=False):
+        with self.lock:
+            reservations = self._copy_reservations if local_copy else self.transfer_reservations
+            reservations.pop(asset, None)
 
     def available(self, kind=None):
         roots = set(self._roots.values()) if kind is None else (self.root_for(kind),)

@@ -305,9 +305,11 @@ class Driver:
         target = self.cfg["node2"] if kind == "generation" else self.node3
         expect(dialog.locator(f'p[title="{target}"]')).to_contain_text(target[:8])
         if kind in ("training","group"):
-            expect(dialog.locator("code")).to_have_attribute("title", self.cfg["asset_id"])
+            source = dialog.locator(f'[data-origin-node-id="{self.cfg["node5"]}"]').filter(
+                has=page.locator(f'code[title="{self.cfg["asset_id"]}"]'))
+            expect(source).to_have_count(1)
             expect(dialog).to_contain_text("원시 센서" if kind == "training" else "C3, C4, 의존 C2")
-            expect(dialog.locator(f'[data-origin-node-id="{self.cfg["node5"]}"]')).to_contain_text(self.source_label)
+            expect(source).to_contain_text(self.source_label)
         self.shot(page, kind + "-preview")
         dialog.get_by_role("button", name="제출", exact=True).click()
         page.wait_for_url(re.compile(r"/#cluster/jobs/[0-9a-f]{32}$"))

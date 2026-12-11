@@ -13,11 +13,11 @@ window.GracefoData = (() => {
         ? "미정" : `자이로 ${noise.gyro_rad_s} rad/s · 자력계 ${noise.mag_uT} µT`], ["자이로 σ 출처", noise.gyro_source], ["자력계 σ 출처", noise.mag_source]);
     }
     for (const record of info.test_openings || []) rows.push(["TEST 개봉 기록",
-      `이 묶음의 TEST는 이미 열렸습니다 (${record.opened_at}, ${record.run_id})`]);
+      `이 묶음의 TEST는 이미 열렸습니다 (${record.opened_at}, ${record.run_id})`, record]);
     if (info.data_kind === "합성") rows.push(["원본 실측 묶음 SHA-256", info.source_manifest_sha256],
       ["시드", info.seed], ["실현", info.realization], ["온도·태양전지·히터 항", info.temperature_terms_status]);
-    return '<dl class="fw-settings-list">' + rows.filter(([,v]) => v != null).map(([k,v]) =>
-      `<div><dt>${esc(k)}</dt><dd>${esc(String(v))}</dd></div>`).join("") + "</dl>";
+    return '<dl class="fw-settings-list">' + rows.filter(([,v]) => v != null).map(([k,v,opening]) =>
+      `<div><dt>${esc(k)}</dt><dd>${esc(String(v))}${opening ? " · " + window.ModelEvaluation.evaluator(opening).outerHTML : ""}</dd></div>`).join("") + "</dl>";
   }
 
   const noiseRms = {

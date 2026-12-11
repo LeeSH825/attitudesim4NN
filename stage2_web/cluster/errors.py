@@ -25,6 +25,7 @@ MESSAGES = {
     "clone_suspected": "이 노드 상태 폴더가 다른 PC 또는 다른 위치에서 복사되었습니다. 원래 PC를 확인한 뒤 이 PC는 새 노드로 등록하세요.",
     "unknown_target": "대상 노드가 등록되어 있지 않습니다.",
     "target_no_evaluation": "이 노드는 학습 뒤 평가를 지원하지 않습니다",
+    "target_no_test_evaluation": "이 노드는 TEST 평가를 지원하지 않습니다.",
     "target_revoked": "대상 노드는 폐기되었습니다.",
     "unknown_job": "작업을 찾을 수 없습니다.",
     "unknown_attempt": "이 노드에 발급된 시도를 찾을 수 없습니다.",

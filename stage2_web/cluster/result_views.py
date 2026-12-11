@@ -14,7 +14,7 @@ from .transfer import _length, _response_error, record_bytes
 PARTS = {"generation_result": ("settings", "summary", "download"),
          "training_result": ("model", "config"), "training_curve": ("curve",),
          # A batch's collection is fetched whole through a transfer, not opened part by part.
-         "collection": (), "evaluation_result": ()}
+         "collection": (), "evaluation_result": (), "test_evaluation_result": ()}
 NAMES = {"settings": ("request.json", "configuration.json"), "summary": ("summary.json",),
          "download": ("results.zip",), "config": ("config.json", "web_result.json"), "curve": ("curve.json",)}
 CHUNK = 64 * 1024
@@ -86,6 +86,17 @@ def _job_assets(conn, job):
         if not aid:
             continue
         yield "training_result", local_id, aid
+        test = run.get("test") or {}
+        if test.get("state") == "complete":
+            test_id = test.get("asset_id")
+            if not test_id:
+                late = conn.execute("""SELECT a.asset_id FROM assets a JOIN aliases x USING(asset_id)
+                    WHERE a.kind='test_evaluation_result' AND json_extract(a.dependencies,'$.training_result')=?
+                    AND x.kind='test_evaluation' AND x.origin_node_id=? AND json_extract(x.item,'$.availability')='confirmed'
+                    ORDER BY x.observed_at DESC, a.asset_id LIMIT 1""", (aid, job["target_node_id"])).fetchone()
+                test_id = late[0] if late else None
+            if test_id:
+                yield "test_evaluation_result", local_id, test_id
         from .evaluate_model import available
         confirmed = next(iter(available(conn, aid)), None)
         evaluation = run.get("evaluation") or {}
@@ -137,9 +148,10 @@ def coordinator_summary(conn, job_id, now, interval):
         if not artifacts.is_digest(aid):
             continue
         entry = dict(kind=kind, local_id=local, asset_id=aid, parts=PARTS[kind], **replica_status(conn, aid, now, interval))
-        if kind == "evaluation_result":
-            row = conn.execute("""SELECT item FROM aliases WHERE asset_id=? AND kind='evaluation'
-                                  ORDER BY observed_at DESC LIMIT 1""", (aid,)).fetchone()
+        if kind in ("evaluation_result", "test_evaluation_result"):
+            alias = "evaluation" if kind == "evaluation_result" else "test_evaluation"
+            row = conn.execute("""SELECT item FROM aliases WHERE asset_id=? AND kind=?
+                                  ORDER BY observed_at DESC LIMIT 1""", (aid, alias)).fetchone()
             if row:
                 entry["summary"] = json.loads(row["item"]).get("summary") or {}
         assets.append(entry)

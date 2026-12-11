@@ -18,8 +18,8 @@ from .errors import ClusterError
 
 FORMAT = "orbit-studio-transfer-grant/1"
 PREFIX = FORMAT.encode("ascii") + b"\n"
-KINDS = ("dataset", "collection", "trajectory", "training_result", "evaluation_result")
-VIEW_KINDS = ("generation_result", "training_result", "training_curve", "evaluation_result")
+KINDS = ("dataset", "collection", "test_windows", "trajectory", "training_result", "evaluation_result", "test_evaluation_result")
+VIEW_KINDS = ("generation_result", "training_result", "training_curve", "evaluation_result", "test_evaluation_result")
 PURPOSE_KINDS = {"input": KINDS, "view": VIEW_KINDS}
 FIELDS = {"asset_id", "expires_at", "format", "generation", "grant_id", "issued_at", "kind",
           "network_id", "provider_node_id", "purpose", "recipient_node_id"}

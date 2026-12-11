@@ -11,7 +11,7 @@
     unsupported_spec:"이 노드에서 실행할 수 없는 작업 명세입니다.",
     resource_wait:"계산 자원 대기", resource_exceeds_budget:"노드 자원 예산 초과", done:"완료",
     target_draining:"대상이 신규 작업 접수를 중지했습니다", target_not_permitted:"대상에 실행 권한 없음", target_incompatible:"대상 버전 또는 작업 종류 비호환",
-    target_no_evaluation:"이 노드는 학습 뒤 평가를 지원하지 않습니다", target_session_conflict:"대상 실행 세션 충돌", delivered:"수령 확인 대기", input_check:"입력 확인",
+    target_no_test_evaluation:"TEST 평가 미지원", target_no_evaluation:"이 노드는 학습 뒤 평가를 지원하지 않습니다", target_session_conflict:"대상 실행 세션 충돌", delivered:"수령 확인 대기", input_check:"입력 확인",
     input_transfer:"입력 전송", local_queue:"로컬 큐 대기", blocked:"차단", open:"열림", reconciling:"기록 대조 중",
     waiting_previous_workers:"이전 워커 종료 대기", clone_suspected:"상태 폴더 복제 의심", no_provider:"공급 노드 대기",
     reference_data_missing:"참조 자료 누락", reference_mismatch:"참조 파일 불일치", config_mismatch:"설정 불일치",
@@ -118,7 +118,6 @@
     const methods = {c2:"C2 · 센서 NN + MEKF", c3:"C3 · 원시 센서 + Split", c4:"C4 · 센서 고정 + Split",
       c5:"C5 · 센서 고정 + Split FiLM", c6:"C6 · 센서 연계 + Split", c7:"C7 · 센서 연계 + Split FiLM"};
     const settings = job.spec.params.training || {};
-    const showEvaluation = settings.evaluate_valid || job.kind === "evaluate_model";
     const method = {sensor:"c2", raw:"c3", frozen:settings.features ? "c5" : "c4",
       joint:settings.features ? "c7" : "c6"}[settings.mode];
     const rows = single ? [{...summary.training, ...result.run, local_id:attempt.local_id}]
@@ -131,6 +130,8 @@
       ["chosen", "선택 스텝 / 라운드"], ["weights", "체크포인트 SHA"], ["result-id", "결과 자산 ID"],
       ["error", "오류"],
     ];
+    const showTest = rows.some(r => r.test || r.test_total != null);
+    if (showTest) columns.push(["progress","TEST 평가"]);
     for (const [key, name] of columns) header.append(window.ClusterHelp.mark(el("th", name), key));
     const titles = window.Stage9Training.trainingRowLabels(rows, settings, r => methods[r.method || method] || "저장된 모델");
     for (const [index, r] of rows.entries()) {
@@ -141,6 +142,7 @@
                            r.checkpoint_sha256?.slice(0,16), r.result_asset_id, window.Stage9Training.errorText(r.error)]) {
         row.insertCell().textContent = value ?? "—";
       }
+      if (showTest) window.ModelEvaluation.testStatus(row.insertCell(), r);
     }
     part.append(table);
   }
@@ -183,7 +185,7 @@
         cause && window.Stage9Training.errorText(cause), failure && window.Stage9Training.errorText(failure)].filter(Boolean).join(" · "));
       if (a.result) {
         line(row,"result-location", "결과 위치",a.result.node_id + " · " + a.result.local_id);
-        const kinds = {model:"선택 모델", source:"학습 입력", generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적",collection:"데이터셋 묶음"};
+        const kinds = {model:"선택 모델", source:"학습 입력", test_windows:"TEST 창", generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적",collection:"데이터셋 묶음"};
         for (const [kind,id] of Object.entries(a.result.assets || {})) line(row,"attempt-asset",kinds[kind] || kind,id);
         if (a.result.assets_reason === "inventory_pending") line(row,"published", "공유 목록","게시 확인 대기");
       }
@@ -216,6 +218,7 @@
       const rows = ev.summary?.children || [ev.summary?.training];
       const progress = rows.filter(r => r?.evaluation_done != null).map(r =>
         [r.method?.toUpperCase(), window.Stage9Training.evaluationText(r)].filter(Boolean).join(" · "));
+      for (const r of rows) if (r?.test_total != null) progress.push(window.ModelEvaluation.progress(r.test_done, r.test_total));
       line(part,"event",ev.seq,[label(ev.state),ev.phase && label(ev.phase),ev.stage,ev.reason && label(ev.reason),
         progress.length ? progress.join(", ") : ev.summary && JSON.stringify(ev.summary)].filter(Boolean).join(" · "));
     }

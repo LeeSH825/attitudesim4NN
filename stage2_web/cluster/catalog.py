@@ -10,7 +10,7 @@ from uuid import UUID
 
 from srcs.training.options import FIELDS, RECORDED_STARTS, SCALE_FIELDS, WEB_RECORDED, validate_initial_state
 
-from .artifacts import SCHEMAS
+from .artifacts import EVALUATION_RESULTS, SCHEMAS, TEST_COLLECTION, TEST_DATASET
 from .errors import ClusterError
 
 
@@ -44,7 +44,8 @@ CREATE TABLE inventory_pages(
     FOREIGN KEY(node_id,snapshot_id) REFERENCES inventory_snapshots ON DELETE CASCADE);
 """
 SCOPES = {"job_input", "generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model"}
-ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory", "training_curve", "evaluation"}
+ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory", "training_curve", "evaluation",
+               "test_windows", "test_evaluation"}
 HISTORY_KEYS = set("""local_run_id group_id method mode features sensor_nn joint status input split profile
     selected_round selected_step metrics error result_asset_id created_at last_record pretrained children start gyro_nn gyro_dt_input initial_state
     methods stage3_published include_in_zip curve_asset_id""".split())
@@ -124,7 +125,8 @@ def _public(value, depth=0):
 def _asset(value, alias_kind):
     _keys(value, ("kind", "schema", "bytes", "asset_id", "file_count", "dependencies"))
     _hash(value["asset_id"])
-    kind = {"generation": "generation_result", "training": "training_result", "evaluation": "evaluation_result"}.get(alias_kind, alias_kind)
+    kind = {"generation": "generation_result", "training": "training_result", "evaluation": "evaluation_result",
+            "test_evaluation": "test_evaluation_result"}.get(alias_kind, alias_kind)
     _require(value["kind"] == kind)
     _enum(value["schema"], SCHEMAS[kind])
     _integer(value["bytes"])
@@ -135,7 +137,7 @@ def _asset(value, alias_kind):
         _hash(dependency)
     if kind == "generation_result":
         _require(set(value["dependencies"]) <= {"trajectory"})
-    elif kind == "evaluation_result":
+    elif kind in EVALUATION_RESULTS:
         _require(set(value["dependencies"]) == {"training_result"})
     elif kind != "collection":
         _require(not value["dependencies"])
@@ -144,7 +146,7 @@ def _asset(value, alias_kind):
 def _identity(kind, local_id):
     _enum(kind, ALIAS_KINDS)
     _text(local_id)
-    if kind == "evaluation":
+    if kind in ("evaluation", "test_evaluation"):
         _require(HEX32.fullmatch(local_id))
     _require(not ABSOLUTE.search(local_id) and "\\" not in local_id
              and all(p not in ("", ".", "..") for p in local_id.split("/")))
@@ -289,7 +291,9 @@ def _item(value):
     if value.get("summary") is not None:
         summary = value["summary"]
         if kind == "training":
-            _keys(summary, (), ("profile", "sha256", "input_asset_id", "gracefo"))
+            _keys(summary, (), ("profile", "sha256", "input_asset_id", "gracefo", "test_evaluation"))
+            if "test_evaluation" in summary:
+                _enum(summary["test_evaluation"], ("complete", "failed", "skipped"))
             if "gracefo" in summary:
                 _require(isinstance(summary["gracefo"], dict))
                 _public(summary["gracefo"])
@@ -298,9 +302,24 @@ def _item(value):
                     _hash(summary[key])
             if summary.get("profile") is not None:
                 _text(summary["profile"])
-        elif kind == "evaluation":
-            _keys(summary, ("training_result", "windows", "split_rms_deg", "mekf_rms_deg"),
-                  ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256", "node_id", "fallback_windows"))
+        elif kind == "test_windows":
+            source = summary.get("source_kind")
+            _enum(source, ("dataset", "collection"))
+            fields = ("manifest_sha256", "split_sha256") if source == "dataset" else ("collection_sha256",)
+            _keys(summary, ("source_kind", "source_asset_id", "test_windows", *fields))
+            _integer(summary["test_windows"])
+            _require(summary["test_windows"] > 0 and not value["usable_for_training"] and value["asset"]
+                     and value["asset"]["schema"] == (TEST_DATASET if source == "dataset" else TEST_COLLECTION))
+            for key in ("source_asset_id", *fields):
+                _hash(summary[key])
+        elif kind in ("evaluation", "test_evaluation"):
+            base = ("training_result", "windows", "split_rms_deg", "mekf_rms_deg")
+            if kind == "evaluation":
+                _keys(summary, base,
+                      ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256", "node_id", "fallback_windows"))
+            else:
+                _keys(summary, (*base, "rms_deg", "checkpoint_sha256", "manifest_sha256", "node_id"))
+                _require(summary["node_id"] is not None and not value["usable_for_training"])
             for field in ("checkpoint_sha256", "fingerprint", "manifest_sha256", "split_sha256"):
                 if field in summary:
                     _hash(summary[field])
@@ -313,7 +332,9 @@ def _item(value):
             if "fallback_windows" in summary:
                 _integer(summary["fallback_windows"])
                 _require(summary["fallback_windows"] <= summary["windows"])
-            for key in ("split_rms_deg", "mekf_rms_deg"):
+            for key in ("split_rms_deg", "mekf_rms_deg", "rms_deg"):
+                if key not in summary:
+                    continue
                 _require(summary[key] is None or type(summary[key]) in (int, float) and summary[key] >= 0)
         else:
             _keys(summary, (), ("manifest_sha256", "protocol_sha256", "split_sha256", "fingerprint",
@@ -568,8 +589,8 @@ def transfer_assets(conn, root, *, include_members=True):
                          files=row["file_count"], dependencies=json.loads(row["dependencies"]))
         opened[aid] = asset
         stack.append((aid, True))
-        if include_members and asset["kind"] in ("collection", "evaluation_result"):
-            if asset["kind"] == "evaluation_result":
+        if include_members and asset["kind"] in ("collection", *EVALUATION_RESULTS):
+            if asset["kind"] in EVALUATION_RESULTS:
                 dep = asset["dependencies"]["training_result"]
                 target = conn.execute("SELECT kind FROM assets WHERE asset_id=?", (dep,)).fetchone()
                 _require(target is None or target["kind"] == "training_result")
@@ -629,7 +650,7 @@ def _parse_query(query):
             if key in args:
                 _hash(args[key])
         if "training_result" in args:
-            _require(args.get("kind") == "evaluation_result")
+            _require(args.get("kind") in EVALUATION_RESULTS)
         for key in ("node", "origin"):
             if key in args:
                 _require(str(UUID(args[key])) == args[key])

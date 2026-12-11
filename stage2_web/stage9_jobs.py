@@ -459,7 +459,7 @@ def _group_summary(group):
         status = "running"
     elif "failed" in states:
         status = "failed"
-    elif "cancelled" in states and not group.get("cancelled_during_evaluation"):
+    elif "cancelled" in states and not (group.get("cancelled_during_evaluation") or group.get("cancelled_during_test_evaluation")):
         status = "cancelled"
     else:
         status = "done"
@@ -584,7 +584,7 @@ class TrainingJobs:
                     continue
                 if has_marker:
                     try:
-                        if (self.records[key]["request"].get("evaluate_valid")
+                        if ((self.records[key]["request"].get("evaluate_valid") or self.records[key].get("cluster", {}).get("test_windows"))
                                 and not (self.output / key / "web_result.json").is_file()):
                             raise ValueError("학습 완료 기록이 없습니다.")
                         self._finish(key, recovering=True)
@@ -611,6 +611,9 @@ class TrainingJobs:
             try:
                 if source.get("asset_id") or record.get("kind") != "evaluate_model":
                     pins.enter_context(resolver.lease(source.get("asset_id"), source["kind"]))
+                test = record.get("cluster", {}).get("test_windows")
+                if test:
+                    pins.enter_context(resolver.lease_test_windows(test))
                 if record.get("kind") == "evaluate_model" and record["request"].get("model_asset"):
                     pins.enter_context(resolver.lease(record["request"]["model_asset"], "training_result"))
                 model = record.get("request", {}).get("pretrained")
@@ -648,8 +651,8 @@ class TrainingJobs:
 
     @staticmethod
     def _waiting(job):
-        return job["status"] == "queued" or (job["status"] == "running" and
-                                              job.get("evaluation", {}).get("state") == "queued")
+        return job["status"] == "queued" or (job["status"] == "running" and any(
+            job.get(field, {}).get("state") == "queued" for field in ("evaluation", "test_evaluation")))
 
     def _dispatch_recovered(self, key):
         job = self.records[key]
@@ -663,8 +666,12 @@ class TrainingJobs:
                 return
             if not self._recover_input_leases(owner, resolver):
                 error = "복구할 학습 입력 또는 사전학습 모델 사본을 찾을 수 없습니다."
-                if "evaluation" in job:
+                if "test_evaluation" in job:
+                    self._update(key, **self._test_end(key, "failed", error))
+                elif "evaluation" in job:
                     self._end_evaluation(key, "failed", error)
+                    if self.records[key].get("test_evaluation", {}).get("state") == "queued":
+                        self._update(key, **self._test_end(key, "failed", error))
                 else:
                     self._update(key, status="failed", error=error)
                 return
@@ -678,7 +685,7 @@ class TrainingJobs:
             from .heldout_evaluation import resume_imports
             resume_imports(self)
             for job in sorted(self.records.values(), key=self._queue_order):
-                if job.get("test_evaluation", {}).get("state") in ("queued", "running"):
+                if job["status"] == "done" and job.get("test_evaluation", {}).get("state") in ("queued", "running"):
                     self.pool.submit(self._final_test, job["id"])
                 if self._waiting(job):
                     owner = job.get("group_id") or job["id"]
@@ -698,7 +705,7 @@ class TrainingJobs:
     def _update(self, key, **changes):
         with self.lock:
             record = {**self.records[key], **changes}
-            final_test = (changes.get("status") == "done" and "result" in record
+            final_test = (changes.get("status") == "done" and "result" in record and "cluster" not in record
                           and record.get("kind") != "evaluate_model"
                           and record.get("source", {}).get("test_windows", 0) > 0
                           and "test_evaluation" not in record)
@@ -806,17 +813,25 @@ class TrainingJobs:
     def _cancel_changes(self, job):
         if job["status"] not in ("queued", "running"):
             return {}
-        if "evaluation" in job:
+        if "evaluation" in job or "test_evaluation" in job:
             if self.active and self.active[0] == job["id"] and self.stop_evaluation:
                 self.stop_evaluation()
                 self.active[1].wait()
+            if job.get("cluster", {}).get("test_windows"):
+                changes = self._test_end(job["id"], "skipped")
+                if "test_evaluation" not in job:
+                    changes.update(self._evaluation_marker(job["id"], "skipped"))
+                return changes
             return self._evaluation_marker(job["id"], "skipped")
         return {"status": "cancelled"}
 
     def cancel_group(self, key):
         with self.lock:
             group = self._get_group(key)
-            if any(j["status"] == "running" and j.get("evaluation", {}).get("state") in ("queued", "running")
+            if any(j["status"] == "running" and j.get("test_evaluation", {}).get("state") in ("queued", "running")
+                   for j in group["jobs"]):
+                group = dict(group, cancelled_during_test_evaluation=True)
+            elif any(j["status"] == "running" and j.get("evaluation", {}).get("state") in ("queued", "running")
                    for j in group["jobs"]):
                 # Keep the time of the group cancellation distinct from earlier, individually skipped evaluations.
                 group = dict(group, cancelled_during_evaluation=True)
@@ -847,7 +862,11 @@ class TrainingJobs:
         return {"status": status, "evaluation": evaluation, **({"error": error} if standalone and error else {})}
 
     def _end_evaluation(self, key, state, error=None):
-        self._update(key, **self._evaluation_marker(key, state, error))
+        changes = self._evaluation_marker(key, state, error)
+        if changes["status"] == "done":
+            self._after_selection(key, evaluation=changes["evaluation"])
+        else:
+            self._update(key, **changes)
 
     def _evaluation_directory(self, key):
         root = self.folder if self.records[key].get("kind") == "evaluate_model" else self.output
@@ -893,7 +912,52 @@ class TrainingJobs:
             else:
                 status = "failed" if summary["state"] == "failed" else "cancelled"
         extra = {"error": summary["error"]} if status == "failed" else {}
-        self._update(key, status=status, evaluation=summary, **extra)
+        if job.get("kind") != "evaluate_model":
+            self._after_selection(key, evaluation=summary)
+        else:
+            self._update(key, status=status, evaluation=summary, **extra)
+
+    def _after_selection(self, key, *, recovering=False, **changes):
+        job = self.records[key]
+        if not job.get("cluster", {}).get("test_windows"):
+            self._update(key, status="done", **changes)
+            return
+        if recovering:
+            checkpoint = changes["result"]["checkpoint_sha256"]
+            summary = self._terminal_test(key, checkpoint)
+            if summary:
+                self._update(key, status="done", test_evaluation=summary, **changes)
+                return
+        self._update(key, test_evaluation=dict(state="queued", split="TEST", done=0,
+                                              total=job["source"]["test_windows"]), **changes)
+
+    def _terminal_test(self, key, checkpoint):
+        try:
+            summary = read_json(self.output / key / "test-evaluation.json")
+        except (OSError, ValueError):
+            return None
+        if not isinstance(summary, dict) or summary.get("checkpoint_sha256") != checkpoint:
+            return None
+        if (summary.get("state") == "complete" and summary.get("node_id")
+                and isinstance(summary.get("id"), str) and IDENTIFIER.fullmatch(summary["id"])):
+            return summary
+        if summary.get("state") == "skipped":
+            return dict(state="skipped", split="TEST")
+        if summary.get("state") == "failed":
+            # A child can finish just before the supervisor persists the job record.
+            return dict(state="failed", split="TEST", error="TEST 평가를 완료하지 못했습니다.")
+        return None
+
+    def _test_end(self, key, state, error=None):
+        summary = dict(state=state, split="TEST")
+        if error:
+            summary["error"] = error
+        try:
+            digest = self.records[key]["result"]["checkpoint_sha256"]
+            write_json(self.output / key / "test-evaluation.json", dict(summary, checkpoint_sha256=digest))
+        except (OSError, KeyError):
+            pass
+        return dict(status="done", test_evaluation=summary)
 
     def submit_evaluation(self, run_id, **settings):
         from .model_evaluation import submit
@@ -920,12 +984,12 @@ class TrainingJobs:
                     result["checkpoint_sha256"] = digest
             if not marker.is_file() or "group_id" in job or "cluster" in job:
                 write_json(marker, result)
-            if not job["request"].get("evaluate_valid"):
-                self._update(key, status="done", result=result)
+            if not job["request"].get("evaluate_valid") or (recovering and "test_evaluation" in job):
+                self._after_selection(key, recovering=recovering, result=result)
                 return
             evaluation = self._evaluation_summary(key) if recovering else None
             if evaluation is not None:
-                self._update(key, status="done", result=result, evaluation=evaluation)
+                self._after_selection(key, recovering=recovering, result=result, evaluation=evaluation)
             else:
                 self._update(key, result=result, evaluation=dict(state="queued" if recovering else "running",
                              done=0, total=job.get("evaluation", {}).get("total", total)))
@@ -942,12 +1006,14 @@ class TrainingJobs:
             if record["run_settings"] is None and (record.get("source") or {}).get("validation_windows") == 16:
                 record["legacy_selection"] = "16창 선택"
         if record["status"] == "running":
-            if record.get("evaluation", {}).get("state") == "running":
+            for field in ("evaluation", "test_evaluation"):
+                if record.get(field, {}).get("state") != "running":
+                    continue
                 try:
-                    progress = read_json(self.folder / key / "evaluation_progress.json")
-                    total = record["evaluation"]["total"]
+                    progress = read_json(self.folder / key / (field + "_progress.json"))
+                    total = record[field]["total"]
                     if progress["total"] == total and 0 <= progress["done"] <= total:
-                        record["evaluation"] = dict(record["evaluation"], done=progress["done"])
+                        record[field] = dict(record[field], done=progress["done"])
                 except (FileNotFoundError, ValueError, TypeError, KeyError):
                     pass
             out = self.output / key
@@ -1195,6 +1261,64 @@ class TrainingJobs:
             reason = read_json(error).get("error") if error.is_file() else None
             self._end_evaluation(key, "failed", reason or "평가 프로세스가 정상적으로 끝나지 않았습니다.")
 
+    def _node_test(self, key, leases):
+        from .evaluation_process import evaluation_process
+        from .heldout_evaluation import _directory
+        with self.lock:
+            job = self.records[key]
+            if (self.closing or job["status"] != "running"
+                    or job.get("test_evaluation", {}).get("state") != "queued"):
+                return
+        resolver = self.store.asset_resolver
+        root, _, _ = leases.enter_context(resolver.lease_test_windows(job["cluster"]["test_windows"]))
+        source = dict(job["source"], origin_local_id=job["cluster"]["origin"]["local_id"])
+        source_root = None
+        if source["kind"] == "collection":
+            source_root, _, _ = leases.enter_context(resolver.lease(source["asset_id"], "collection", members=False))
+        directory = self.folder / key
+        checkpoint = job["result"]["checkpoint_sha256"]
+        settings = dict(dataset=str(root), source=source, source_root=str(source_root) if source_root else None,
+                        key=key, checkpoint_sha256=checkpoint, run=str(self.output / key), output=str(_directory(self.store)),
+                        node_id=resolver.agent.store.read()["node_id"])
+        with ExitStack() as owned:
+            with self.lock:
+                if self.closing or self.records[key]["status"] != "running":
+                    return
+                (directory / "test_evaluation_progress.json").unlink(missing_ok=True)
+                (directory / "test_evaluation_error.json").unlink(missing_ok=True)
+                write_json(directory / "test_evaluation.json", settings)
+                self._update(key, test_evaluation=dict(job["test_evaluation"], state="running"))
+                process, stop = owned.enter_context(evaluation_process(
+                    [sys.executable, "-B", "-m", "stage2_web.test_evaluation_worker", str(directory)],
+                    cwd=PROJECT, env=layout_for(self.store).worker_env(), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+                self.active, self.stop_evaluation = (key, process), stop
+            try:
+                code = process.wait()
+            finally:
+                with self.lock:
+                    self.stop_evaluation = None
+        with self.lock:
+            if self.closing or self.records[key]["status"] != "running":
+                return
+            summary = self._terminal_test(key, checkpoint) if not code else None
+            if summary and summary["state"] == "complete":
+                self._update(key, status="done", test_evaluation=summary)
+            else:
+                path = directory / "test_evaluation_error.json"
+                reason = read_json(path).get("error") if path.is_file() else None
+                self._update(key, **self._test_end(key, "failed", reason or "TEST 평가를 완료하지 못했습니다."))
+
+    def _reserve_training(self, leases, key, params):
+        resources = getattr(self.store, "resources", None)
+        if resources is not None:
+            from .cluster.resources import TRAINING_OVERHEAD_MIB
+            def cancelled():
+                return self.closing or self.records[key]["status"] in ("cancelled", "done")
+            leases.enter_context(resources.reserve("training", key, params["threads"],
+                params["cache_mib"] + TRAINING_OVERHEAD_MIB, cancelled=cancelled))
+
     def _run(self, key):
         directory = self.folder / key
         try:
@@ -1202,7 +1326,8 @@ class TrainingJobs:
                 job = self.records[key]
                 if self.closing or not self._waiting(job):
                     return
-                resume = "evaluation" in job
+                resume_test = "test_evaluation" in job
+                resume = "evaluation" in job or resume_test
                 params = job["request"]
                 dependency = job.get("depends_on")
                 if dependency and not resume:
@@ -1220,6 +1345,10 @@ class TrainingJobs:
                     self._update(key, status="running", request=params)
             directory.mkdir(exist_ok=True)
             with ExitStack() as leases:
+                if resume_test:
+                    self._reserve_training(leases, key, params)
+                    self._node_test(key, leases)
+                    return
                 if standalone:
                     from . import model_evaluation
                     selected = model_evaluation.pinned_model(self, job)
@@ -1250,16 +1379,13 @@ class TrainingJobs:
                 env = layout_for(self.store).worker_env()
                 for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
                     env[var] = str(params["threads"])
-                if resources is not None:
-                    from .cluster.resources import TRAINING_OVERHEAD_MIB
-                    def cancelled():
-                        return self.closing or self.records[key]["status"] in ("cancelled", "done")
-                    leases.enter_context(resources.reserve("training", key, params["threads"],
-                        params["cache_mib"] + TRAINING_OVERHEAD_MIB, cancelled=cancelled))
+                self._reserve_training(leases, key, params)
                 if not resume:
                     self._train(key, params, env)
                     if not params.get("evaluate_valid"):
                         self._finish(key)
+                        if job.get("cluster", {}).get("test_windows"):
+                            self._node_test(key, leases)
                         return
                 try:
                     total = len(read_json(root / "split_lock.json")["valid"])
@@ -1267,17 +1393,31 @@ class TrainingJobs:
                     total = 0
                 if not resume:
                     self._finish(key, total=total)
-                self._evaluate(job, params, source, root, roots, member_epochs, env, total)
+                try:
+                    self._evaluate(job, params, source, root, roots, member_epochs, env, total)
+                except Exception:
+                    with self.lock:
+                        if self.closing or self.records[key]["status"] != "running":
+                            return
+                        self._end_evaluation(key, "failed", "평가 입력 또는 결과를 확인할 수 없습니다.")
+                if job.get("cluster", {}).get("test_windows"):
+                    self._node_test(key, leases)
         except Exception as exc:
             with self.lock:
                 if isinstance(exc, WorkerFailure) and exc.cause in IMPORT_CAUSES:
                     self.readiness.unavailable(exc.cause)
                 status = self.records[key]["status"]
-                if "evaluation" in self.records[key]:
+                if "test_evaluation" in self.records[key]:
+                    from .cluster.resources import ReservationCancelled
+                    if not self.closing and status == "running" and not isinstance(exc, ReservationCancelled):
+                        self._update(key, **self._test_end(key, "failed", "TEST 평가 입력 또는 결과를 확인할 수 없습니다."))
+                elif "evaluation" in self.records[key]:
                     from .cluster.resources import ReservationCancelled
                     # RunStore closes the resource ledger just before the training queue.
                     if not self.closing and status == "running" and not isinstance(exc, ReservationCancelled):
                         self._end_evaluation(key, "failed", "평가 입력 또는 결과를 확인할 수 없습니다.")
+                        if self.records[key].get("test_evaluation", {}).get("state") == "queued":
+                            self._update(key, **self._test_end(key, "failed", "TEST 평가 입력을 확인할 수 없습니다."))
                 elif status != "cancelled" and not (self.closing and status == "queued"):
                     detail = _failure_record(exc, "cluster" in self.records[key])
                     self._update(key, status="failed", **detail)

@@ -12,6 +12,7 @@ from .errors import ClusterError
 
 FORMAT = "orbit-studio-job/1"
 MAX_SPEC = 1024 * 1024
+MAX_TRAINING_RESULT_BYTES = 65536
 TERMINAL = ("succeeded", "failed", "cancelled")
 ACTIVE = ("preparing", "running", "publishing")
 # Both generation kinds use a node's generation slot; everything else is training.
@@ -193,12 +194,14 @@ def _supports_evaluation(target, kind=None):
     return ("evaluate_model" if kind == "evaluate_model" else "evaluate_valid") in json.loads(target["capabilities"] or "{}").get("job_kinds", ())
 
 
-def _wait(conn, target, kind, now, interval, evaluate_valid=False):
+def _wait(conn, target, kind, now, interval, evaluate_valid=False, evaluate_test=False):
     if target["revoked"] or "execute" not in json.loads(target["permissions"]):
         return "target_not_permitted"
     caps = json.loads(target["capabilities"] or "{}")
     # A node that cannot load PyTorch also drops its evaluation kinds; report that cause below instead.
     unavailable = kind in TRAINING and caps.get("training", {}).get("state") == "unavailable"
+    if evaluate_test and "evaluate_test" not in caps.get("job_kinds", ()):
+        return "target_no_test_evaluation"
     if (evaluate_valid or kind == "evaluate_model") and not unavailable and not _supports_evaluation(target, kind):
         return "target_no_evaluation"
     if target["local_drain"] or target["admin_drain"]:
@@ -247,9 +250,11 @@ def _reject_over_budget(conn, target, now, interval):
             conn.execute("""UPDATE jobs SET status='failed',wait_reason='resource_exceeds_budget',updated_at=?
                             WHERE target_node_id=? AND status='queued' AND kind=? AND
                             (? OR json_extract(spec,'$.params.training.evaluate_valid') IS NULL) AND
+                            (? OR json_extract(spec,'$.inputs.test_windows') IS NULL) AND
                              (json_extract(spec,'$.params.training.threads') > ? OR
                              json_extract(spec,'$.params.training.cache_mib') > ?)""",
-                         (now, target["node_id"], kind, "evaluate_valid" in caps["job_kinds"], resources["cpu_total"],
+                         (now, target["node_id"], kind, "evaluate_valid" in caps["job_kinds"],
+                          "evaluate_test" in caps["job_kinds"], resources["cpu_total"],
                           resources["memory_total_mib"] - TRAINING_OVERHEAD_MIB))
 
 
@@ -295,6 +300,8 @@ def submit(conn, node, body, now, interval):
         caps = json.loads(target["capabilities"] or "{}")
         # Without PyTorch the node also drops its evaluation kinds; queue it like other training instead.
         unavailable = caps.get("training", {}).get("state") == "unavailable"
+        if "test_windows" in spec["inputs"] and "evaluate_test" not in caps.get("job_kinds", ()):
+            raise ClusterError("target_no_test_evaluation", 409)
         if _evaluation_requested(spec) and not unavailable and not _supports_evaluation(target, spec["kind"]):
             raise ClusterError("target_no_evaluation", 409)
         if spec["kind"] == "evaluate_model" and not spec["params"].get("force"):
@@ -311,7 +318,8 @@ def submit(conn, node, body, now, interval):
         conn.execute("""INSERT INTO jobs(job_id,issuer_node_id,request_id,request_sha256,target_node_id,
                         kind,spec,status,wait_reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                      (jid, node["node_id"], rid, digest, target["node_id"], spec["kind"], encoded.decode(),
-                      status, _wait(conn, target, spec["kind"], now, interval), now, now))
+                      status, _wait(conn, target, spec["kind"], now, interval, _evaluation_requested(spec),
+                                    "test_windows" in spec["inputs"]), now, now))
         if spec["kind"] in TRAINING:
             _reject_over_budget(conn, target, now, interval)
             status = _job(conn, jid)["status"]
@@ -337,7 +345,9 @@ def _summary(conn, row, now, interval, *, spec=False):
         doc["reason"] = doc["wait_reason"]
     if doc["status"] == "queued":
         node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (row["target_node_id"],)).fetchone()
-        doc["wait_reason"] = _wait(conn, node, row["kind"], now, interval, _evaluation_requested(json.loads(row["spec"])))
+        queued = json.loads(row["spec"])
+        doc["wait_reason"] = _wait(conn, node, row["kind"], now, interval, _evaluation_requested(queued),
+                                   "test_windows" in queued["inputs"])
     return doc
 
 
@@ -471,8 +481,10 @@ def claim(conn, node, body, now, interval):
         queue = conn.execute(f"""SELECT job_id,current_attempt FROM jobs WHERE target_node_id=?
                              AND status='queued' AND kind IN ({placeholders})
                              AND (? OR json_extract(spec,'$.params.training.evaluate_valid') IS NULL)
+                             AND (? OR json_extract(spec,'$.inputs.test_windows') IS NULL)
                              ORDER BY created_at,rowid LIMIT ?""",
-                             (nid, *allowed, _supports_evaluation(node), limit)).fetchall()
+                             (nid, *allowed, _supports_evaluation(node),
+                              "evaluate_test" in json.loads(node["capabilities"])["job_kinds"], limit)).fetchall()
         for job in queue:
             aid = secrets.token_hex(16)
             fence, sequence = conn.execute("""UPDATE job_counters SET fence=fence+1,delivery_seq=delivery_seq+1
@@ -501,7 +513,7 @@ def claim(conn, node, body, now, interval):
             "stale": [e["attempt_id"] for e in notices if e["state"] in ("stale", "unknown_attempt")]}
 
 
-def _event_payload(event, kind="generate", *, evaluate_valid=False, training=None, gyro_nominal_hz=10, mag_rate_hz=1):
+def _event_payload(event, kind="generate", *, evaluate_valid=False, evaluate_test=False, training=None, gyro_nominal_hz=10, mag_rate_hz=1):
     _fields(event, ("seq", "state"), ("phase", "stage", "progress", "reason", "summary", "result"))
     _require(_uint(event["seq"]) and event["seq"] > 0 and event["state"] in ("accepted", *ACTIVE, *TERMINAL))
     if event.get("phase") is not None:
@@ -517,7 +529,7 @@ def _event_payload(event, kind="generate", *, evaluate_valid=False, training=Non
         _require(isinstance(event["summary"], dict) and len(canonical_bytes(event["summary"])) <= 65536)
         if kind in TRAINING and event["state"] == "running":
             from .training_spec import validate_progress
-            validate_progress(kind, event["summary"], evaluate_valid=evaluate_valid)
+            validate_progress(kind, event["summary"], evaluate_valid=evaluate_valid, evaluate_test=evaluate_test)
         if kind == "generate_batch" and event["state"] in ("running", *TERMINAL) and "batch" in event["summary"]:
             counts = event["summary"]["batch"]
             _fields(counts, ("total", "done", "failed"))
@@ -527,8 +539,8 @@ def _event_payload(event, kind="generate", *, evaluate_valid=False, training=Non
         if kind in TRAINING:
             _require(event["state"] in TERMINAL)
             from .training_spec import validate_result
-            if evaluate_valid:
-                _require(len(canonical_bytes(result)) <= 65536)
+            if evaluate_valid or evaluate_test:
+                _require(len(canonical_bytes(result)) <= MAX_TRAINING_RESULT_BYTES)
             validate_result(kind, result, event["state"], evaluate_valid=evaluate_valid, training=training,
                             gyro_nominal_hz=gyro_nominal_hz, mag_rate_hz=mag_rate_hz)
         else:
@@ -570,7 +582,7 @@ def record_events(conn, node, aid, body, now, interval):
     evaluate_valid = _evaluation_requested(spec)
     training = spec["params"].get("training")
     source = spec["params"].get("source", {}) if training is not None else {}
-    packets = [_event_payload(e, job["kind"], evaluate_valid=evaluate_valid, training=training,
+    packets = [_event_payload(e, job["kind"], evaluate_valid=evaluate_valid, evaluate_test="test_windows" in spec["inputs"], training=training,
                               gyro_nominal_hz=source.get("gyro_nominal_hz", 10),
                               mag_rate_hz=source.get("mag_rate_hz", 1)) for e in batch]
     if job["status"] == "unreconciled":

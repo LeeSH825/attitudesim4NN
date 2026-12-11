@@ -54,3 +54,6 @@ class Placement(unittest.TestCase):
 
     def test_download_bytes_include_distinct_dependencies_and_confirmed_copies(self):
         self.run_case("bytes")
+
+    def test_training_requires_test_capability_and_exact_paired_windows(self):
+        self.run_case("source-test-windows")

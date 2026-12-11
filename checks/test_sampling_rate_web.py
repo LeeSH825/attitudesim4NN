@@ -147,7 +147,8 @@ class GenerationRateWeb(unittest.TestCase):
                                 start="raw60", pretrain_updates=1, batch=1, threads=1, cache_mib=0,
                                 passes=1, validate_every=1))
         alias = dict(origin_node_id=old["origin_node_id"], local_id=old["origin_local_id"])
-        with patch.object(training_spec, "catalog_training_source", return_value=(source, alias)):
+        with (patch.object(training_spec, "catalog_training_source", return_value=(source, alias)),
+              patch.object(training_spec, "_test_windows", return_value="d"*64)):
             frozen = training_spec.snapshot(None, body)
         self.assertEqual((frozen["params"]["source"]["gyro_nominal_hz"], frozen["params"]["source"]["mag_rate_hz"]),
                          (20, 2))

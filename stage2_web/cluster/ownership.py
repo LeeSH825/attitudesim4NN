@@ -21,7 +21,7 @@ else:
 
 PROTECTION_ERROR = {reason: MESSAGES[reason] for reason in ("job_object_unavailable", "service_unit_unavailable")}
 _MODULES = {"stage2_web.runs": "generate", "stage2_web.stage9_worker": "train",
-            "stage2_web.valid_evaluation_worker": "train",
+            "stage2_web.valid_evaluation_worker": "train", "stage2_web.test_evaluation_worker": "train",
             "stage2_web.experiment_worker": "experiment"}
 
 

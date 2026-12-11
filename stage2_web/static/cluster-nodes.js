@@ -10,7 +10,7 @@
     witness_ahead: "노드가 조정자보다 높은 원장 순번을 보고했습니다.",
     witness_conflict: "같은 원장 순번의 해시가 서로 다릅니다.", ledger_regressed: "조정자의 원장 순번이 저장된 증인보다 낮습니다."};
   const jobNames = {generate: "데이터 생성", generate_batch: "묶음 생성", train_single: "단일 학습", train_group: "그룹 학습",
-    evaluate_valid: "이전 실행의 검증 기록", evaluate_model: "저장된 모델 평가"};
+    evaluate_valid: "이전 실행의 검증 기록", evaluate_model: "저장된 모델 평가", evaluate_test: "노드 TEST 평가"};
   let view = null;
   let csrf = "";
 

@@ -420,6 +420,61 @@ def _dataset_observation(ctx, key):
         return dict(_item("dataset", key, key, "unknown"), availability="read_failed", error="read_failed")
 
 
+def _test_windows(ctx, source):
+    from .artifacts import TEST_COLLECTION, TEST_DATASET
+    from .cache_validation import test_window_entries
+
+    if not source.get("asset") or not source.get("usable_for_training") or not source["summary"].get("test_windows"):
+        return []
+    key, kind = source["local_id"], source["kind"]
+    item = _item("test_windows", key, source["display_name"] + " · TEST 창", "READY")
+    _track(ctx, "test_windows", key)
+    files = []
+
+    def add_member(local_id, member=None):
+        root = _dataset_path(ctx, local_id)
+        doc = _json(root / "manifest.json")
+        entries = test_window_entries(doc, member, lambda p: _json(root / p), lambda p: _exists(root / p))
+        prefix = f"members/{local_id}/" if member is not None else ""
+        hashes = {}
+        for name, expected in entries.items():
+            entry = _file(ctx, prefix + name, root / name)
+            hashes[name] = entry["sha256"]
+            if expected is not None and expected != hashes[name]:
+                raise ValueError("source_mismatch")
+            files.append(entry)
+        if member is not None:
+            for field, name in (("manifest_sha256", "manifest.json"), ("split_sha256", "split_lock.json"),
+                                ("protocol_sha256", "protocol.json")):
+                if (name == "manifest.json" or member.get(field) is not None) and member[field] != hashes.get(name):
+                    raise ValueError("source_mismatch")
+        return hashes
+
+    try:
+        summary = dict(source_kind=kind, source_asset_id=source["asset"]["asset_id"],
+                       test_windows=source["summary"]["test_windows"])
+        if kind == "dataset":
+            hashes = add_member(key)
+            summary.update(manifest_sha256=hashes["manifest.json"], split_sha256=hashes["split_lock.json"])
+            schema = TEST_DATASET
+        else:
+            path = layout_for(ctx.store).collections / key / "manifest.json"
+            files.append(_file(ctx, "collection.json", path))
+            summary["collection_sha256"] = files[0]["sha256"]
+            for member in _json(path)["members"]:
+                if member["split"] == "TEST":
+                    add_member(member["id"], member)
+            schema = TEST_COLLECTION
+        item.update(asset=_asset(ctx, "test_windows", schema, files), summary=summary)
+    except FileNotFoundError:
+        item["reason"] = "missing_input"
+    except UnsupportedPath:
+        item["reason"] = "unsupported_path"
+    except (KeyError, TypeError, ValueError):
+        item["reason"] = "source_mismatch"
+    return [item]
+
+
 def _collection(ctx, key):
     from srcs.datasets.split import archived_validation_indices, collection_validation_indices
     from srcs.datasets.collection_split import fingerprint
@@ -535,7 +590,7 @@ def _collection(ctx, key):
             item["usable_for_training"] = False
         if item["usable_for_training"]:
             item["summary"].update(gate_class_summary(gate_windows.values(), profiles, width, rates[1]))
-    return [*results, item]
+    return [*results, item, *_test_windows(ctx, item)]
 
 
 def _public_error(value):
@@ -569,6 +624,7 @@ def _generation(ctx, key):
     if status == "done":
         dataset = _dataset_observation(ctx, key)
         extras.append(dataset)
+        extras.extend(_test_windows(ctx, dataset))
         if request.get("orbit_source") == "external":
             upload = request.get("upload_id")
             if not isinstance(upload, str) or not re.fullmatch("[a-f0-9]{32}", upload):
@@ -818,6 +874,12 @@ def _training_job(ctx, job):
         curve["asset"] = _asset(ctx, "training_curve", "orbit-studio-training-curve/1", files)
         item["history"]["curve_asset_id"] = curve["asset"]["asset_id"]
         items = [item, curve]
+        test = job.get("test_evaluation") or {}
+        if item["asset"] and (job.get("cluster") or {}).get("test_windows") and test.get("state") in (
+                "complete", "failed", "skipped"):
+            item["summary"]["test_evaluation"] = test["state"]
+            if test["state"] == "complete":
+                items.extend(_test_result(ctx, test, item))
         if (item["asset"] and job.get("request", {}).get("evaluate_valid")
                 and (job.get("evaluation") or {}).get("state") == "complete"
                 and ctx.evaluation_supported()):
@@ -828,6 +890,38 @@ def _training_job(ctx, job):
             items.extend(_evaluation(ctx, key, item, folder, evidence))
         return items
     return [item]
+
+
+def _test_result(ctx, test, model):
+    from ..heldout_evaluation import _directory
+    from .artifacts import TEST_RESULT
+    from .cache_validation import check_test_result, test_output_hashes
+    from .grants import node_id
+
+    try:
+        key = test["id"]
+        if not re.fullmatch("[0-9a-f]{32}", key):
+            return []
+        root = _directory(ctx.store) / key
+        doc = _json(root / "result.json")
+        if (doc["id"] != key or doc["checkpoint_sha256"] != model["summary"]["sha256"]
+                or not node_id(doc["evaluated_by"]["node_id"])):
+            return []
+        _track(ctx, "test_evaluation", key)
+        outputs = test_output_hashes(doc)
+        if {p.relative_to(root).as_posix() for p in root.rglob("*.npz")} != outputs.keys():
+            return []
+        files = [_file(ctx, name, root / name) for name in ("result.json", *outputs)]
+        check_test_result(doc, {r["path"]: r["sha256"] for r in files})
+        dependency = {"training_result": model["asset"]["asset_id"]}
+        item = _item("test_evaluation", key, model["display_name"] + " · TEST 결과", "done")
+        item["summary"] = dict(dependency, **{k: doc.get(k) for k in (
+            "windows", "rms_deg", "split_rms_deg", "mekf_rms_deg", "checkpoint_sha256", "manifest_sha256")},
+            node_id=doc["evaluated_by"]["node_id"])
+        item["asset"] = _asset(ctx, "test_evaluation_result", TEST_RESULT, files, dependency)
+        return [item]
+    except (KeyError, OSError, TypeError, ValueError):
+        return []
 
 
 def _training_record(manager, key):
@@ -885,7 +979,8 @@ def _scan_item(ctx, scope, local_id):
     if "/" in local_id:
         raise UnsupportedPath("unsupported_path")
     if scope in ("project_dataset", "sample_dataset"):
-        return [_dataset(ctx, local_id)]
+        item = _dataset(ctx, local_id)
+        return [item, *_test_windows(ctx, item)]
     if scope == "job_input":
         return [trajectory_item(ctx, local_id)]
     if scope == "generation":

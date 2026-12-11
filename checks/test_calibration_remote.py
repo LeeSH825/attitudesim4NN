@@ -61,7 +61,9 @@ class RemoteOptions(unittest.TestCase):
                          kind=source["kind"], usable_for_training=True, summary=info, display_name="학습 자료")
             asset = dict(asset_id=spec["inputs"]["source"], kind=source["kind"], usable_for_training=True,
                          aliases=[alias])
-            runtime = SimpleNamespace(agent=SimpleNamespace(relay=lambda _: dict(assets=[asset], next_cursor=None)))
+            windows = dict(kind="test_windows", asset_id="1"*64, aliases=[dict(
+                alias, kind="test_windows", summary={"source_asset_id": asset["asset_id"]})])
+            runtime = SimpleNamespace(agent=SimpleNamespace(relay=lambda _: dict(assets=[asset, windows], next_cursor=None)))
             params = {**pinned["training"], "source": dict(kind=source["kind"], asset_id=asset["asset_id"]),
                       "name": pinned["name"]}
             if "methods" in pinned:
@@ -71,6 +73,7 @@ class RemoteOptions(unittest.TestCase):
                 training_spec.snapshot(runtime, body)
             params["start"] = "raw60"
             spec = deepcopy(spec)
+            spec["inputs"]["test_windows"] = windows["asset_id"]
             spec["params"]["training"].update(start="raw60", gyro_nn="legacy")
             spec["params"]["source"].update(gyro_nominal_hz=10, mag_rate_hz=1)
             self.assertEqual(training_spec.snapshot(runtime, body), spec)
@@ -354,13 +357,22 @@ class RemoteWorkers(unittest.TestCase):
             self.assertFalse(self.harness.runtime.training.list())
 
     def test_leased_pretrained_options_mismatch(self):
+        from stage2_web.cluster.artifact_scanners import _test_windows
         from stage2_web.stage9_sources import training_source
         source = self.harness.attempt()["spec"]["inputs"]["source"]
         with training_source(self.harness.fx.store, "dataset", "asset:" + source) as (summary, _, _):
             model = self.harness.sensor(summary)
         alias = dict(kind="dataset", usable_for_training=True, display_name="학습 자료", summary=summary,
                      origin_node_id=self.harness.node, local_id=self.harness.fx.local_id)
+        fx = self.harness.fx
+        windows, = _test_windows(fx.sender, dict(alias, asset={"asset_id": source}))
+        test_id = windows["asset"]["asset_id"]
+        wire = (fx.sender.exports / "manifests" / (test_id + ".json")).read_bytes()
+        for index, entry in enumerate(json.loads(wire)["files"]):
+            fx.cache.file_path(test_id, index, "test_windows").write_bytes((fx.root / entry["path"]).read_bytes())
+        fx.cache.publish(test_id, wire, dict(node_id=self.harness.node, local_id=fx.local_id))
         assets = [dict(kind="dataset", asset_id=source, usable_for_training=True, aliases=[alias]),
+                  dict(kind="test_windows", asset_id=test_id, aliases=[dict(windows, origin_node_id=self.harness.node)]),
                   dict(kind="training_result", schema="stage9-sensor/1", asset_id=model[0],
                        aliases=[dict(usable_for_training=True, summary=dict(profile="common", sha256=model[1],
                                                                             input_asset_id=source))])]

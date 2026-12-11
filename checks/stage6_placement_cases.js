@@ -89,6 +89,50 @@ async function run(name) {
     assert.equal(article().children.at(-1).children.length,0);
     return;
   }
+  if (name === "source-test-windows") {
+    const trainer = node("trainer"), self = node("local");
+    trainer.capabilities.job_kinds.push("train_single", "train_group");
+    trainer.capabilities.slots.train = {used:0, total:1};
+    const source = {kind:"dataset", asset_id:"a".repeat(64), bytes:10, replicas:[],
+      aliases:[{local_id:"data", origin_node_id:"local", display_name:"원본", summary:{test_windows:1}}]};
+    const windows = (key, origin, local, sourceId, bytes) => ({kind:"test_windows", asset_id:key.repeat(64), bytes, replicas:[],
+      aliases:[{local_id:local, origin_node_id:origin, display_name:"TEST 창", summary:{source_asset_id:sourceId}}]});
+    const test = windows("b", "local", "data", source.asset_id, 7);
+    const others = [windows("c", "other", "data", source.asset_id, 20), windows("d", "local", "other", source.asset_id, 30),
+      windows("e", "local", "data", "f".repeat(64), 40)];
+    const catalog = {assets:[source, ...others]};
+    const status = {enabled:true, network:true, session:true, node_id:"local"};
+    window.ClusterNodes.initialStatus = Promise.resolve(status);
+    const replies = {status, nodes:{nodes:[self,trainer]}, "catalog?limit=100":catalog};
+    global.fetch = async path => ({ok:true, json:async () => replies[path.slice("/api/cluster/".length)]});
+    for (const kind of ["train_single", "train_group"]) {
+      const p = moduleUnderTest.mount(submit,kind); await p.ready;
+      const option = p.target.children[1];
+      p.target.value = trainer.node_id;
+      assert.equal(option.disabled,true);
+      assert.match(option.text,/TEST 평가 미지원/);
+      const group = kind === "train_group";
+      const request = {source_kind:"dataset", source_id:"data", profile:"common", ...(group ? {methods:["c3"]} : {mode:"raw"})};
+      const preview = group ? [{payload:request, name:"묶음", filter_count:1, jobs:[{method:"c3"}]}] : null;
+      await assert.rejects(moduleUnderTest.intercept(submit,request,null,preview), /TEST 평가 미지원/);
+      trainer.capabilities.job_kinds.push("evaluate_test");
+      const supported = moduleUnderTest.mount(submit,kind); await supported.ready;
+      assert.equal(supported.target.children[1].disabled,false);
+      supported.target.value = trainer.node_id;
+      await assert.rejects(moduleUnderTest.intercept(submit,request,null,preview), /TEST 창 공유가 아직 준비되지 않았습니다/);
+      assert.equal(supported.dialog,undefined);
+      catalog.assets.push(test);
+      await moduleUnderTest.intercept(submit,request,null,preview);
+      assert.equal(supported.dialog.open,true);
+      assert.ok(supported.dialog.children.some(c => c.textContent === "다운로드 예상 크기 · 17 바이트"));
+      const inputs = supported.dialog.children.flatMap(c => (c.children || []).filter(n => n.tag === "code").map(n => n.title));
+      assert.deepEqual(inputs, [source.asset_id, test.asset_id]);
+      supported.dialog.close();
+      catalog.assets.pop();
+      trainer.capabilities.job_kinds.pop();
+    }
+    return;
+  }
   if (name === "bytes") {
     const obj = (bytes,dependencies,replicas) => ({bytes,dependencies,replicas});
     const here = [{node_id:"target",availability:"confirmed"}];
@@ -124,7 +168,7 @@ async function run(name) {
     const status = {enabled:true,network:true,session:true,node_id:"local"};
     window.ClusterNodes.initialStatus = Promise.resolve(status);
     const asset = {asset_id:"a".repeat(64),bytes:42,replicas:[]};
-    const alias = {display_name:"A",origin_node_id:"remote"};
+    const alias = {display_name:"A",origin_node_id:"remote",local_id:"A"};
     const responses = {status,nodes:{nodes:[here,remote]},"catalog?limit=100":{assets:[asset]},
       cache:{items:[]},session:{},jobs:{job_id:"b".repeat(32)}};
     const posts = [];
@@ -160,8 +204,10 @@ async function run(name) {
       return;
     }
     if (name === "local-input") {
-      here.capabilities.job_kinds.push("train_single");
+      here.capabilities.job_kinds.push("train_single","evaluate_test");
       here.capabilities.slots.train = {used:1,total:1};
+      responses["catalog?limit=100"].assets.push({kind:"test_windows",asset_id:"c".repeat(64),bytes:5,replicas:[],
+        aliases:[{...alias, summary:{source_asset_id:asset.asset_id}}]});
     }
     for (const [reason, label] of (name === "queue" ? [
       ["target_busy","작업 슬롯 사용 중"], ["target_resources","계산 자원 부족"], ["target_offline","오프라인"]
@@ -200,6 +246,8 @@ async function run(name) {
   trainNode.capabilities.job_kinds.push("train_single");
   trainNode.capabilities.slots.train = {used:0,total:1};
   trainNode.train_wait_reason = "waiting_claim";
+  assert.equal(moduleUnderTest.waitReason(trainNode,"train_single"),"target_no_test_evaluation");
+  trainNode.capabilities.job_kinds.push("evaluate_test");
   assert.equal(moduleUnderTest.waitReason(trainNode,"train_single"),null);
   p.target.value = options[1].value;
   p = moduleUnderTest.mount(submit,"generate"); await p.ready;

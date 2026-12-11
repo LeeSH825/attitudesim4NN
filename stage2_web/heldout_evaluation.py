@@ -6,10 +6,13 @@ from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 import json
+import math
 import os
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 from threading import Lock, RLock
+from time import monotonic
 from uuid import uuid4
 
 from srcs.configs.paths import layout_for
@@ -43,7 +46,8 @@ def _read_history(store, digest):
 
 def opened_history(store, root, digest=None):
     records = _read_history(store, digest or sha256_file(saved_file(root / "manifest.json")))
-    fields = ("id", "opened_at", "run_id", "checkpoint_sha256", "result_path", "collection_id", "window_id")
+    fields = ("id", "opened_at", "run_id", "checkpoint_sha256", "result_path", "collection_id", "window_id",
+              "evaluated_by", "received_at")
     return [{key: row[key] for key in fields if key in row} for row in records]
 
 
@@ -76,6 +80,20 @@ def _bundle(root, manifest):
     return [rows[i] for i in ids]
 
 
+def _collection_member(doc, member, root, manifest):
+    dataset = member["id"]
+    verify_member(doc, dataset, manifest, root, split="TEST")
+    rows = {r["id"]: r for r in manifest["records"]}
+    chosen = []
+    for window in member["windows"]:
+        row = rows[window["id"]]
+        if (row["split"] == "GUARD" or (row["start_s"], row["end_s"]) !=
+                (window["start_s"], window["end_s"])):
+            raise ValueError("선택한 TEST 창의 경계와 원본 저장 기록이 다릅니다.")
+        chosen.append(row)
+    return dataset, root, manifest, chosen, member["epoch_utc"]
+
+
 @contextmanager
 def _source(store, kind, key):
     # TEST 배열은 원본 자료가 있는 앱에서만 읽는다.
@@ -100,22 +118,51 @@ def _source(store, kind, key):
                 root, manifest, info = pins.enter_context(open_dataset(store, dataset))
                 if info.get("source") == "cluster_cache":
                     raise ValueError("TEST 평가는 원본 데이터가 있는 컴퓨터에서 실행하세요.")
-                verify_member(doc, dataset, manifest, root, split="TEST")
-                rows = {r["id"]: r for r in manifest["records"]}
-                chosen = []
-                for window in member["windows"]:
-                    row = rows[window["id"]]
-                    if (row["split"] == "GUARD" or (row["start_s"], row["end_s"]) !=
-                            (window["start_s"], window["end_s"])):
-                        raise ValueError("선택한 TEST 창의 경계와 원본 저장 기록이 다릅니다.")
-                    chosen.append(row)
-                if chosen:
-                    members.append((dataset, root, manifest, chosen, member["epoch_utc"]))
+                part = _collection_member(doc, member, root, manifest)
+                if part[3]:
+                    members.append(part)
         else:
             raise ValueError("TEST 평가를 할 데이터 또는 묶음 버전을 선택하세요.")
         if not any(rows for _, _, _, rows, _ in members):
             raise ValueError("이 데이터에는 TEST 창이 없어 최종 평가를 할 수 없습니다.")
         yield name, digest, members
+
+
+@contextmanager
+def cached_source(test_root, source, *, source_root=None):
+    root = saved_file(Path(test_root))
+    key = source["origin_local_id"]
+    if source["kind"] == "dataset":
+        path = saved_file(root / "manifest.json")
+        digest = sha256_file(path)
+        lock = saved_file(root / "split_lock.json")
+        if digest != source["manifest_sha256"] or sha256_file(lock) != source["split_sha256"]:
+            raise ValueError("노드 TEST 자료의 해시가 학습 원본과 다릅니다.")
+        manifest = read_json(path)
+        name = manifest.get("name") or source.get("label") or key
+        members = [(key, root, manifest, _bundle(root, manifest), read_json(lock).get("epoch_utc"))]
+    elif source["kind"] == "collection":
+        path = saved_file(root / "collection.json")
+        digest = sha256_file(path)
+        if digest != sha256_file(saved_file(Path(source_root) / "manifest.json")):
+            raise ValueError("노드 TEST 묶음이 학습에 사용한 묶음과 다릅니다.")
+        doc = read_json(path)
+        name, members = doc["name"], []
+        for member in doc["members"]:
+            if member["split"] == "TEST":
+                from .cluster.artifacts import validate_path
+                dataset = validate_path(member["id"])
+                if "/" in dataset:
+                    raise ValueError("TEST 멤버 경로를 확인하세요.")
+                folder = saved_file(root / "members" / dataset)
+                part = _collection_member(doc, member, folder, read_json(saved_file(folder / "manifest.json")))
+                if part[3]:
+                    members.append(part)
+    else:
+        raise ValueError("TEST 자료 종류를 확인하세요.")
+    if not any(part[3] for part in members):
+        raise ValueError("이 데이터에는 TEST 창이 없어 최종 평가를 할 수 없습니다.")
+    yield name, digest, members
 
 
 def preview(manager, dataset_id, kind="dataset"):
@@ -273,8 +320,11 @@ def _model_parts(run):
 
 def _summary(result):
     fields = ("id", "state", "split", "run_id", "checkpoint_sha256", "windows", "opened_at",
-              "result_path", "rms_deg", "split_rms_deg", "mekf_rms_deg", "error")
-    return {k: result[k] for k in fields if k in result}
+              "result_path", "rms_deg", "split_rms_deg", "mekf_rms_deg", "error", "fallback")
+    summary = {k: result[k] for k in fields if k in result}
+    if result.get("evaluated_by"):
+        summary["node_id"] = result["evaluated_by"]["node_id"]
+    return summary
 
 
 def latest(manager, run_id):
@@ -306,17 +356,48 @@ def _cpu_budget():
             torch.set_num_threads(before)
 
 
-def _calculate(request, run, kind, key, digest, *, source, directory, marker=None):
+def _inputs(request, run, saved, options, members):
+    from srcs.training.options import RECORDED_STARTS, validate_checkpoint_timing
+    from .evaluation_noise import resolve_noise
+
+    inputs, windows = [], []
+    for dataset, root, manifest, rows, epoch in members:
+        profiles = manifest["profile_sigmas"]
+        profile = request.get("profile") or (run.profile if run and run.profile in profiles else
+                                             next(iter(profiles)) if len(profiles) == 1 else None)
+        if profile not in profiles:
+            raise ValueError("TEST 평가에 사용할 센서 프로파일을 선택하세요.")
+        validate_input_profiles(manifest, profile, profile)
+        if run:
+            validate_checkpoint_timing(saved, manifest.get("gyro_nominal_hz", 10), options.get("gyro_dt_input"))
+        start = options["start"]
+        if start in RECORDED_STARTS and start not in recorded_start_metadata([manifest]).get("recorded_starts", []):
+            raise ValueError("이 자료에서는 선택한 시작 자세를 사용할 수 없습니다.")
+        noise = profiles[profile] if run else resolve_noise(request.get("raw_noise"), profiles, profile, profile)
+        _check_paths(root, rows, profile)
+        inputs.append((dataset, root, manifest, rows, epoch, profile, noise))
+        windows.append([r["id"] for r in rows])
+    identity = dict(member_manifests={m[0]: sha256_file(m[1] / "manifest.json") for m in inputs},
+                    windows=sum(map(len, windows)), noise_by_dataset={m[0]: m[6] for m in inputs},
+                    profile=inputs[0][5])
+    if len(inputs) == 1:
+        identity.update(profile_sigmas=inputs[0][6], split_sha256=sha256_file(inputs[0][1] / "split_lock.json"))
+        identity.update({k: inputs[0][2][k] for k in ("data_kind", "satellite") if k in inputs[0][2]})
+    return inputs, windows, identity
+
+
+def _calculate(request, run, kind, key, digest, *, source, directory, marker=None, progress=None,
+               evaluated_by=None, fallback=None):
     import torch
     from srcs.training.data import with_dt_input
-    from srcs.training.options import RECORDED_STARTS, validate_checkpoint_timing, validate_initial_state
+    from srcs.training.options import RECORDED_STARTS, validate_initial_state
     from .valid_evaluation import _measure
 
+    started = monotonic()
     if run:
         saved, cfg, options, gain, sensor = _model_parts(run)
         start = options["start"]
     else:
-        from .evaluation_noise import resolve_noise
         start = request.get("start")
         if start not in {"direct", "raw60", *RECORDED_STARTS}:
             raise ValueError("원시 입력 MEKF에 사용할 시작 방식을 선택하세요.")
@@ -329,21 +410,7 @@ def _calculate(request, run, kind, key, digest, *, source, directory, marker=Non
     with source as (name, actual, members):
         if digest != actual:
             raise ValueError("선택한 자료가 변경됐습니다. TEST 평가 자료를 다시 선택하세요.")
-        inputs = []
-        for dataset, root, manifest, rows, epoch in members:
-            profiles = manifest["profile_sigmas"]
-            profile = request.get("profile") or (run.profile if run and run.profile in profiles else
-                                                 next(iter(profiles)) if len(profiles) == 1 else None)
-            if profile not in profiles:
-                raise ValueError("TEST 평가에 사용할 센서 프로파일을 선택하세요.")
-            validate_input_profiles(manifest, profile, profile)
-            if run:
-                validate_checkpoint_timing(saved, manifest.get("gyro_nominal_hz", 10), options.get("gyro_dt_input"))
-            if start in RECORDED_STARTS and start not in recorded_start_metadata([manifest]).get("recorded_starts", []):
-                raise ValueError("이 자료에서는 선택한 시작 자세를 사용할 수 없습니다.")
-            noise = profiles[profile] if run else resolve_noise(request.get("raw_noise"), profiles, profile, profile)
-            _check_paths(root, rows, profile)
-            inputs.append((dataset, root, manifest, rows, epoch, profile, noise))
+        inputs, windows, identity = _inputs(request, run, saved, options, members)
         ident = uuid4().hex
         folder = directory / ident
         folder.mkdir(parents=True)
@@ -351,14 +418,15 @@ def _calculate(request, run, kind, key, digest, *, source, directory, marker=Non
         record = dict(id=ident, split="TEST", opened_at=datetime.now(timezone.utc).isoformat(),
                       run_id=run.id if run else "raw_mekf", checkpoint_sha256=run.checkpoint_sha256 if run else None,
                       model=run.label if run else "원시 입력 MEKF", dataset_id=key, source_kind=kind, dataset_name=name,
-                      manifest_sha256=digest, member_manifests={m[0]: sha256_file(m[1] / "manifest.json") for m in inputs},
+                      manifest_sha256=digest, member_manifests=identity.pop("member_manifests"),
                       result_path=str(target), options=options, training_config=cfg, method=run.kind if run else "raw_mekf",
-                      threads=torch.get_num_threads(), windows=sum(len(m[3]) for m in inputs),
-                      noise_by_dataset={m[0]: m[6] for m in inputs}, profile=inputs[0][5])
-        if len(inputs) == 1:
-            m = inputs[0][2]
-            record.update(profile_sigmas=inputs[0][6], split_sha256=sha256_file(inputs[0][1] / "split_lock.json"))
-            record.update({k: m[k] for k in ("data_kind", "satellite") if k in m})
+                      threads=torch.get_num_threads(), **identity)
+        if evaluated_by:
+            import numpy as np
+            record["evaluated_by"] = dict(evaluated_by, numpy=np.__version__, torch=str(torch.__version__),
+                                          threads=record["threads"])
+        if fallback is not None:
+            record["fallback"] = fallback
         if not run:
             record["raw_noise"] = request["raw_noise"]
         write_json(target, dict(record, state="opened"))
@@ -367,10 +435,13 @@ def _calculate(request, run, kind, key, digest, *, source, directory, marker=Non
             if marker:
                 write_json(marker, _summary(dict(record, state="running")))
             parts, window_ids = [], []
+            if progress:
+                progress(0, record["windows"])
             for n, (dataset, root, manifest, rows, epoch, profile, noise) in enumerate(inputs):
-                dest = folder if len(inputs) == 1 else folder / f"member-{n}"
+                nested = len(inputs) > 1 or (evaluated_by and kind == "collection")
+                dest = folder / f"member-{n}" if nested else folder
                 dest.mkdir(exist_ok=True)
-                ids = [r["id"] for r in rows]
+                ids = windows[n]
                 metadata = {r["id"]: dict(dataset_id=dataset, epoch_utc=r.get("t0_utc") or
                             (datetime.fromisoformat(epoch) + timedelta(seconds=r["start_s"])).isoformat())
                             for r in rows}
@@ -380,7 +451,9 @@ def _calculate(request, run, kind, key, digest, *, source, directory, marker=Non
                     ds.sigmas = noise
                     stats = _measure(ds, ids, metadata, gain=gain, sensor=sensor, norm=saved["norm"] if sensor else None,
                                      folder=dest, compact=True, start=start, initial_state=options.get("initial_state"),
-                                     agreement_ids=ids[:2])
+                                     agreement_ids=ids[:2], progress=(
+                                         (lambda done, _: progress(len(window_ids) + done, record["windows"]))
+                                         if progress else None))
                 hashes = {p.name: sha256_file(p) for p in dest.glob("*.npz")}
                 parts.append(dict(dataset_id=dataset, windows=len(ids), window_ids=ids, **stats,
                                   output_sha256=hashes, directory=dest.relative_to(folder).as_posix()))
@@ -392,6 +465,8 @@ def _calculate(request, run, kind, key, digest, *, source, directory, marker=Non
                          for k in ("rms_deg", "mekf_rms_deg", "split_rms_deg") if k in parts[0]}
             result = dict(record, **{k:v for k,v in stats.items() if k not in ("dataset_id", "window_ids", "windows")})
             result.update(state="complete", window_ids=window_ids, members=parts)
+            if evaluated_by:
+                result["evaluated_by"] = dict(record["evaluated_by"], seconds=monotonic() - started)
             write_json(target, result)
             if marker:
                 write_json(marker, _summary(result))
@@ -453,7 +528,110 @@ def evaluate(manager, request):
                           directory=_directory(manager.store))
 
 
-def evaluate_run(manager, run_id, digest, *, automatic=False):
+class NodeResultMismatch(ValueError):
+    """원본 PC의 결과 기록에 남길 수 있는 대조 사유."""
+
+
+def _check_node_identity(result, manager, run):
+    if result.get("checkpoint_sha256") != run.checkpoint_sha256:
+        raise NodeResultMismatch("노드 TEST 체크포인트가 가져온 모델과 다릅니다.")
+    kind, key, digest = _origin(manager, run)
+    with _source(manager.store, kind, key) as (_, actual, members):
+        if actual != digest or result.get("manifest_sha256") != digest or result.get("source_kind") != kind:
+            raise NodeResultMismatch("노드 TEST 자료의 manifest가 원본과 다릅니다.")
+        saved, _, options, _, _ = _model_parts(run)
+        inputs, windows, identity = _inputs({}, run, saved, options, members)
+    parts = result["members"]
+    if not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts):
+        raise NodeResultMismatch("노드 TEST 멤버 기록을 확인하세요.")
+    expected_ids = [m[0] for m in inputs]
+    if kind == "dataset" and len(parts) == 1:
+        # 같은 manifest를 다른 로컬 ID로 등록한 소유 PC도 받을 수 있다.
+        expected_ids = [parts[0]["dataset_id"]]
+        for field in ("member_manifests", "noise_by_dataset"):
+            identity[field] = {expected_ids[0]: identity[field][key]}
+    keys = ["profile", "windows", "member_manifests", "noise_by_dataset"]
+    if kind == "dataset":
+        keys.append("split_sha256")
+    if any(result.get(k) != identity[k] for k in keys):
+        raise NodeResultMismatch("노드 TEST 분할·프로파일·잡음 또는 멤버 자료가 원본과 다릅니다.")
+    if ([part["dataset_id"] for part in parts] != expected_ids
+            or [part["window_ids"] for part in parts] != windows
+            or [part["windows"] for part in parts] != list(map(len, windows))
+            or result.get("window_ids") != [i for ids in windows for i in ids]):
+        raise NodeResultMismatch("노드 TEST 창 목록이 원본과 다릅니다.")
+
+
+def accept_node_result(manager, run_id, root, manifest):
+    """전송 자산의 배열과 원본 평가 조건을 대조한 뒤 소유 PC의 결과로 등록한다."""
+    from .cluster.cache_validation import check_test_result, confined, tree_files
+    from .jobs import _publish_output
+
+    with _evaluation_lock:
+        run = _trained(manager, run_id)
+        hashes = {row["path"]: row["sha256"] for row in manifest["files"]}
+        if tree_files(root) != hashes.keys():
+            raise NodeResultMismatch("노드 TEST 결과의 파일 목록이 다릅니다.")
+        raw = confined(root, "result.json").read_bytes()
+        if sha256(raw).hexdigest() != hashes["result.json"]:
+            raise NodeResultMismatch("노드 TEST 결과 기록의 해시가 다릅니다.")
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError("노드 TEST 결과 기록을 확인하세요.")
+        check_test_result(result, hashes)
+        ident = result["id"]
+        author = result["evaluated_by"]
+        if (not all(isinstance(author.get(k), str) and author[k] for k in ("app_version", "numpy", "torch"))
+                or type(author.get("threads")) is not int or not 1 <= author["threads"] <= 4
+                or author["threads"] != result.get("threads")
+                or type(author.get("seconds")) not in (int, float) or not math.isfinite(author["seconds"])
+                or author["seconds"] < 0 or not isinstance(result.get("opened_at"), str)
+                or datetime.fromisoformat(result["opened_at"]).tzinfo is None):
+            raise NodeResultMismatch("노드 TEST 실행 환경과 개봉 기록을 확인하세요.")
+        _check_node_identity(result, manager, run)
+        directory = _directory(manager.store)
+        directory.mkdir(parents=True, exist_ok=True)
+        folder = saved_file(directory / ident)
+        target = saved_file(folder / "result.json")
+        marker = saved_file(run.path.parent / "test-evaluation.json")
+        received = dict(result, result_path=str(target), received_at=datetime.now(timezone.utc).isoformat())
+        if folder.exists():
+            previous = read_json(target)
+            if not previous.get("received_at") or previous != dict(received, received_at=previous["received_at"]):
+                raise ValueError("같은 ID로 다른 TEST 결과가 이미 등록되었습니다.")
+            received = previous
+            for name, digest in hashes.items():
+                if name != "result.json":
+                    if sha256_file(confined(root, name)) != digest:
+                        raise NodeResultMismatch("노드 TEST 배열의 해시가 다릅니다.")
+                    if sha256_file(confined(folder, name)) != digest:
+                        raise NodeResultMismatch("등록된 노드 TEST 배열의 해시가 다릅니다.")
+        else:
+            with TemporaryDirectory(dir=directory) as tmp:
+                staged = Path(tmp) / ident
+                staged.mkdir()
+                for name, digest in hashes.items():
+                    if name != "result.json":
+                        path = staged / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(confined(root, name), path)
+                        if sha256_file(path) != digest:
+                            raise NodeResultMismatch("노드 TEST 배열의 해시가 다릅니다.")
+                write_json(staged / "result.json", received)
+                _publish_output(staged, folder)
+        history = _read_history(manager.store, received["manifest_sha256"])
+        seen = any(entry["id"] == ident for entry in history)
+        if not seen:
+            fields = ("id", "split", "opened_at", "checkpoint_sha256", "manifest_sha256", "member_manifests",
+                      "dataset_id", "source_kind", "result_path", "evaluated_by", "received_at")
+            _append_opening(directory, dict(run_id=run.id, **{k: received[k] for k in fields}))
+        summary = _summary(received)
+        if not seen or not marker.exists() or read_json(marker).get("state") != "complete":
+            write_json(marker, summary)
+        return summary
+
+
+def evaluate_run(manager, run_id, digest, *, automatic=False, fallback=None):
     with _evaluation_lock:
         run = _trained(manager, run_id, digest)
         if automatic and latest(manager, run_id).get("state") == "complete":
@@ -469,17 +647,19 @@ def evaluate_run(manager, run_id, digest, *, automatic=False):
                 raise
             with _cpu_budget():
                 result = _calculate({}, run, kind, key, manifest, source=_source(manager.store, kind, key),
-                                    directory=_directory(manager.store), marker=marker)
+                                    directory=_directory(manager.store), marker=marker, fallback=fallback)
             return _summary(result)
         except Exception as exc:
             failure = dict(state="failed", split="TEST", checkpoint_sha256=run.checkpoint_sha256, error=str(exc))
+            if fallback is not None:
+                failure["fallback"] = fallback
             write_json(marker, failure)
             if automatic:
                 return failure
             raise
 
 
-def returned_model(runtime, run_id):
+def returned_model(runtime, run_id, *, fallback=None):
     """소유 PC에 모델이 돌아오면 학습 완료 기록과 원본을 확인한 후 평가한다."""
     manager = getattr(runtime, "training", None)
     if manager is None:
@@ -495,12 +675,13 @@ def returned_model(runtime, run_id):
             return
         if latest(manager, run_id)["state"] in ("complete", "running", "queued"):
             return
+        args = {"fallback": fallback} if fallback is not None else {}
         if manager.pool is None:
-            evaluate_run(manager, run_id, run.checkpoint_sha256, automatic=True)
+            evaluate_run(manager, run_id, run.checkpoint_sha256, automatic=True, **args)
         else:
             write_json(run.path.parent / "test-evaluation.json",
-                       dict(state="queued", split="TEST", checkpoint_sha256=run.checkpoint_sha256))
-            manager.pool.submit(evaluate_run, manager, run_id, run.checkpoint_sha256, automatic=True)
+                       dict(state="queued", split="TEST", checkpoint_sha256=run.checkpoint_sha256, **args))
+            manager.pool.submit(evaluate_run, manager, run_id, run.checkpoint_sha256, automatic=True, **args)
 
 
 def resume_imports(manager):
@@ -509,4 +690,4 @@ def resume_imports(manager):
             status = read_json(saved_file(marker))
             if status.get("state") in ("queued", "running") and status.get("checkpoint_sha256"):
                 manager.pool.submit(evaluate_run, manager, "cluster/" + marker.parent.name,
-                                    status["checkpoint_sha256"], automatic=True)
+                                    status["checkpoint_sha256"], automatic=True, fallback=status.get("fallback"))

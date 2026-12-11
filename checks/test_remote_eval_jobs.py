@@ -49,7 +49,9 @@ def request_records(enabled=None, *, replay=False, archived=False):
             alias = dict(origin_node_id=origin["origin_node_id"], local_id=origin["origin_local_id"],
                          kind=origin["kind"], usable_for_training=True, summary=source, display_name="자료")
             asset = dict(asset_id=asset_id, kind=origin["kind"], usable_for_training=True, aliases=[alias])
-            rt = SimpleNamespace(agent=SimpleNamespace(relay=lambda _: dict(assets=[asset], next_cursor=None)))
+            catalog = [asset, dict(kind="test_windows", asset_id="1"*64, aliases=[dict(
+                alias, kind="test_windows", summary={"source_asset_id": asset_id})])]
+            rt = SimpleNamespace(agent=SimpleNamespace(relay=lambda _: dict(assets=catalog, next_cursor=None)))
             params = dict(pinned["training"], name=pinned["name"])
             if not replay:
                 params["start"] = "raw60"

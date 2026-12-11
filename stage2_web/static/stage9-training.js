@@ -595,10 +595,12 @@ window.Stage9Training = (() => {
         const job = await api("/api/stage9/jobs/" + encodeURIComponent(id));
         if (stopped || seq !== jobRequest) return;
         const evaluating = ["queued","running"].includes(job.test_evaluation?.state);
-        const parts = [evaluating ? "TEST 평가 중" : names[job.status] || job.status], p = job.progress || {}, r = job.result || {};
+        const test = job.test_evaluation;
+        const parts = [evaluating ? (test.total == null ? "TEST 평가 중" : window.ModelEvaluation.progress(test.done, test.total))
+          : names[job.status] || job.status], p = job.progress || {}, r = job.result || {};
         if (p.round != null) parts.push(`이득 학습 ${p.round}/${job.request.rounds}라운드`);
         else if (p.pretrain_step != null) parts.push(`센서 사전학습 ${p.pretrain_step}/${job.request.pretrain_updates}회`);
-        else if (job.status === "running" && !job.evaluation) parts.push("입력 준비·TRAIN 정규화");
+        else if (job.status === "running" && !job.evaluation && !evaluating) parts.push("입력 준비·TRAIN 정규화");
         if (job.gracefo && job.status === "done" && Number.isInteger(job.source?.validation_windows))
           parts.push(`모델 선택 VALID ${job.source.validation_windows}창`);
         if (r.best_round != null) parts.push(`선택 라운드 ${r.best_round}`);

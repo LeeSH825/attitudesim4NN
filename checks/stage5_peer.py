@@ -57,6 +57,31 @@ def observed_dataset_oracle(net, node, member):
     return aid, wire
 
 
+def test_windows_oracle(node, kind, key, splits):
+    """Build the fixture's expected transfer bytes from its original TEST windows."""
+    paths = {}
+    selected = defaultdict(list)
+    for (member, window), split in splits.items():
+        if split == "TEST":
+            selected[member or key].append(window)
+    if kind == "collection":
+        paths["collection.json"] = node.state / "runtime/collections" / key / "manifest.json"
+    for member, windows in selected.items():
+        root = node.state / "runtime/jobs" / member / "data/stage3"
+        prefix = f"members/{member}/" if kind == "collection" else ""
+        for name in ("manifest.json", "split_lock.json", "profiles.json", "protocol.json"):
+            if (root / name).is_file():
+                paths[prefix + name] = root / name
+        for index in windows:
+            for file in (root / "windows" / f"{index:04d}").iterdir():
+                if file.is_file():
+                    paths[prefix + file.relative_to(root).as_posix()] = file
+    files = [dict(path=name, bytes=file.stat().st_size, sha256=digest(file)) for name, file in sorted(paths.items())]
+    manifest = dict(format="orbit-studio-asset/1", kind="test_windows", schema=f"orbit-studio-test-windows-{kind}/1",
+                    files=files, dependencies={})
+    return sha256(canonical(manifest)).hexdigest(), files
+
+
 def report_test_reads(net, aid, copy_reads):
     """Join operation observations to the pre-transfer split using the original member and window."""
     phases = ("provider_payload", "received_hash", "cache_validation", "source_oracle", "copy_oracle")

@@ -363,7 +363,9 @@ window.FilterTrainingGroups = (() => {
           if (r.selected_step != null) notes.push(`센서 선택 step ${r.selected_step}`);
           if (job.status === "done") notes.push(window.ModelEvaluation.settingsText(job));
           const evaluating = ["queued","running"].includes(job.test_evaluation?.state);
-          const state = evaluating ? "TEST 평가 중" : statusLabel[job.status] || job.status;
+          const test = job.test_evaluation;
+          const state = evaluating ? (test.total == null ? "TEST 평가 중" : window.ModelEvaluation.progress(test.done, test.total))
+            : statusLabel[job.status] || job.status;
           if (job.error) notes.push(window.Stage9Training.errorText(job.error));
           if (job.worker_log) notes.push("작업 기록 파일 · " + job.worker_log);
           const method = selected.has(job.method) ? labels.get(job.method) || job.method : "공유 센서 사전학습";

@@ -72,7 +72,7 @@ window.ClusterOperations = (() => {
     const d = status.deployment;
     if (d && !window.ClusterHelp.reading(target.identity)) {
       target.identity.append(details([["app-version", "앱 버전",d.app_version],["protocol", "프로토콜",d.protocol_version],
-        ["job-kinds", "지원 작업",d.job_kinds?.map(kind => ({evaluate_valid:"이전 실행의 검증 기록", evaluate_model:"저장된 모델 평가"}[kind] || kind)).join(" · ")],["coord-schema", "조정자 DB 스키마",d.coordinator_schema],["agent-schema", "에이전트 DB 스키마",d.agent_schema],
+        ["job-kinds", "지원 작업",d.job_kinds?.map(kind => ({evaluate_valid:"이전 실행의 검증 기록", evaluate_model:"저장된 모델 평가", evaluate_test:"노드 TEST 평가"}[kind] || kind)).join(" · ")],["coord-schema", "조정자 DB 스키마",d.coordinator_schema],["agent-schema", "에이전트 DB 스키마",d.agent_schema],
         ["cache-path", "캐시 폴더",status.cache_dir || d.cache_dir],["backup-path", "백업 폴더",status.backups_dir || d.backups_dir],
         ["accepting", "신규 접수",d.local_drain || d.admin_drain ? "중지 (drain)" : "허용"],["remaining", "남은 작업",counts(d)],...certificates(d)]));
       target.identity.append(button(d.local_drain ? "local-resume" : "local-stop", d.local_drain ? "이 PC의 신규 접수 재개" : "이 PC의 신규 접수 중지",

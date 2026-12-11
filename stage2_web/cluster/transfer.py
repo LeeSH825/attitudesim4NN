@@ -136,7 +136,7 @@ class TransferManager:
         self.workers = []
         self.running = set()
         self.downloading = set()
-        self.reservations = {}
+        self.reservations = cache.transfer_reservations
         self.failures = {}
         self.retry_at = {}
         self.backoff = {}
@@ -178,6 +178,8 @@ class TransferManager:
         self.files.shutdown(wait=True)
         with self.condition:
             self.condition.wait_for(lambda: not self.callers)
+        with self.cache.lock:
+            self.reservations.clear()
 
     def request(self, asset_id, purpose="input"):
         if not artifacts.is_digest(asset_id) or purpose != "input":
@@ -334,7 +336,7 @@ class TransferManager:
                     or item["asset_id"] in seen or item.get("state") not in ("local", "granted", "waiting")
                     or not isinstance(item.get("dependencies"), dict)):
                 raise ClusterError("invalid_response", 502)
-            if purpose == "input" and item.get("kind") in ("collection", "evaluation_result") and any(
+            if purpose == "input" and item.get("kind") in ("collection", *artifacts.EVALUATION_RESULTS) and any(
                     not artifacts.is_digest(dep) or dep not in seen for dep in item["dependencies"].values()):
                 raise ClusterError("invalid_response", 502)
             seen.add(item["asset_id"])
@@ -360,6 +362,8 @@ class TransferManager:
                 page = self.agent.relay(f"/v1/catalog?kind=collection&asset={root}&limit=1")
                 if not page["assets"] and self.agent.store.read().get("evaluation_version") == 1:
                     page = self.agent.relay(f"/v1/catalog?kind=evaluation_result&asset={root}&limit=1")
+                    if not page["assets"]:
+                        page = self.agent.relay(f"/v1/catalog?kind=test_evaluation_result&asset={root}&limit=1")
                 match = next((a for a in page["assets"] if a["asset_id"] == root), None)
                 if match is not None:
                     known.update(match["dependencies"].values())
@@ -481,9 +485,9 @@ class TransferManager:
                 self._blocked(root, asset, reason, failed, immediate=reason in EXCLUDABLE)
                 return
             finally:
+                self.cache.release_space(asset)
                 with self.condition:
                     self.downloading.discard(asset)
-                    self.reservations.pop(asset, None)
                     self.condition.notify_all()
         self._finish(root, "verified")
 
@@ -584,29 +588,10 @@ class TransferManager:
             return wire, manifest
 
     def _reserve(self, asset, required, kind="dataset"):
-        with self.condition:
-            root = self.cache.root_for(kind)
-            if required > self.available(kind):
-                reserved = sum(n for other, n in self.reservations.values() if other == root)
-                self.cache.trim(required + reserved, kind)
-            available = self.available(kind)
-            if required > available:
-                raise ClusterError("insufficient_space", 409, required_bytes=required, available_bytes=available)
-            self.reservations[asset] = (root, required)
+        self.cache.reserve_space(asset, required, kind)
 
     def available(self, kind=None, *, exclude=None):
-        from .cache import DISK_RESERVE
-        import shutil
-        with self.condition:
-            if kind is None:
-                return min(self.available(k, exclude=exclude) for k in ("dataset", "training_result"))
-            root = self.cache.root_for(kind)
-            reserved = [(r, n) for asset, (r, n) in self.reservations.items() if asset != exclude]
-            volume = root.stat().st_dev
-            same_root = sum(n for r, n in reserved if r == root)
-            same_disk = sum(n for r, n in reserved if r.stat().st_dev == volume)
-            return max(0, min(self.cache.available(kind) - same_root,
-                              shutil.disk_usage(root).free - DISK_RESERVE - same_disk))
+        return self.cache.transfer_available(kind, exclude=exclude)
 
     def _download(self, item):
         from .cache_validation import MAX_BYTES, MAX_FILES
@@ -640,9 +625,7 @@ class TransferManager:
                     offset = min(prev["completed"], path.stat().st_size, spec["bytes"])
                 done = bool(prev and prev["verified"] and offset == spec["bytes"] and path.is_file())
                 files.append((i, spec, path, offset, done))
-            with self.condition:
-                self.reservations.pop(asset, None)
-                self._reserve(asset, sum(s["bytes"] - offset for _,s,_,offset,_ in files), item["kind"])
+            self._reserve(asset, sum(s["bytes"] - offset for _,s,_,offset,_ in files), item["kind"])
             self._mark(asset, "downloading", received_bytes=sum(r[3] for r in files),
                        available_bytes=None, required_bytes=None)
             self._download_files(item, [entry[:4] for entry in files if not entry[4]])

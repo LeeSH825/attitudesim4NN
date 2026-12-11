@@ -136,17 +136,23 @@ def prepare(runtime, attempt):
         payload.update(pretrained="asset:" + model, pretrained_sha256=params["pretrained"]["sha256"])
     cluster = {k: attempt[k] for k in ("attempt_id", "job_id", "request_sha256", "issuer_node_id")}
     cluster["origin"] = dict(node_id=pinned["origin_node_id"], local_id=pinned["origin_local_id"])
+    if "test_windows" in inputs:
+        cluster["test_windows"] = inputs["test_windows"]
+    kinds = {"source": pinned["kind"], "pretrained": "training_result", "test_windows": "test_windows"}
+    resolver = runtime.store.asset_resolver
     with ExitStack() as pins, ExitStack() as leases:
-        for name in ("source", "pretrained"):
+        for name in kinds:
             if name not in inputs:
                 continue
-            asset = inputs[name]
-            pending = _transfer(runtime, attempt, name, asset, ids)
+            pending = _transfer(runtime, attempt, name, inputs[name], ids)
             if pending:
                 return pending
+        for name, asset in inputs.items():
             try:
-                pins.enter_context(runtime.store.asset_resolver.lease(
-                    asset, pinned["kind"] if name == "source" else "training_result"))
+                if name == "test_windows":
+                    pins.enter_context(resolver.lease_test_windows(asset))
+                else:
+                    pins.enter_context(resolver.lease(asset, kinds[name]))
             except FileNotFoundError:
                 ids.pop(name)
                 _save_transfers(runtime, attempt, ids)
@@ -202,6 +208,9 @@ def _numbers(record):
     evaluation = record.get("evaluation") or {}
     if record.get("request", {}).get("evaluate_valid") and evaluation.get("state") == "running":
         values.update(evaluation_done=evaluation["done"], evaluation_total=evaluation["total"])
+    test = record.get("test_evaluation") or {}
+    if record.get("cluster", {}).get("test_windows") and test.get("state") in ("queued", "running"):
+        values.update(test_done=test["done"], test_total=test["total"])
     return {k: n for k, n in values.items() if type(n) in (int, float) and math.isfinite(n)}
 
 
@@ -225,6 +234,24 @@ def _result_error(value, evaluating):
     return message
 
 
+def _fit_group_errors(result):
+    overflow = len(jobs.canonical_bytes(result)) - jobs.MAX_TRAINING_RESULT_BYTES
+    if overflow <= 0:
+        return
+    diagnostics = [part for row in result["children"] for part in (row, row.get("evaluation"), row.get("test"))
+                   if part and part.get("error")]
+    if not diagnostics:
+        return
+    previous = sum(len(jobs.canonical_bytes(part["error"])) for part in diagnostics)
+    budget = (previous - overflow) // len(diagnostics)
+    for part in diagnostics:
+        message = part["error"]
+        if len(jobs.canonical_bytes(message)) > budget:
+            # A JSON escape consumes at most six bytes per character. Keep valid Unicode boundaries.
+            count = max(0, (budget - len(jobs.canonical_bytes("…"))) // 6)
+            part["error"] = message[:count] + "…"
+
+
 def publish(runtime, attempt):
     record = runtime.training.find_cluster(attempt["local_id"])
     children = record.get("jobs", [record])
@@ -245,6 +272,7 @@ def publish(runtime, attempt):
     pending = any(item.get("availability") != "confirmed" or item.get("status") != final[key]
                   for key, item in items.items())
     evaluate = jobs._evaluation_requested(attempt["spec"])
+    test_ids = set()
     runs = []
     for child in children:
         if standalone:
@@ -259,7 +287,8 @@ def publish(runtime, attempt):
         runs.append(dict(method=child.get("method"), status=child["status"], selected_step=outcome.get("selected_step"),
                          selected_round=outcome.get("best_round"), best_rms_deg=outcome.get("best_rms_deg"),
                          rounds=outcome.get("rounds"), checkpoint_sha256=outcome.get("checkpoint_sha256"),
-                         result_asset_id=asset, error=_result_error(child.get("error"), evaluate)))
+                         result_asset_id=asset, error=_result_error(child.get("error"), evaluate or
+                             "test_windows" in attempt["spec"]["inputs"])))
         if evaluate:
             evaluation = child.get("evaluation") or {"state": "skipped"}
             evaluation_asset = None
@@ -275,6 +304,20 @@ def publish(runtime, attempt):
                                           split_rms_deg=evaluation.get("split_rms_deg"), mekf_rms_deg=evaluation.get("mekf_rms_deg"))
             if "fallback_windows" in evaluation:
                 runs[-1]["evaluation"]["fallback_windows"] = evaluation["fallback_windows"]
+        test = child.get("test_evaluation") or {}
+        if child.get("cluster", {}).get("test_windows") and test:
+            test_asset = None
+            if test["state"] == "complete":
+                test_ids.add(test["id"])
+                shared = inventory.lookup_item("test_evaluation", test["id"]) or {}
+                descriptor = shared.get("asset") or {}
+                if shared.get("availability") == "confirmed" and descriptor.get("dependencies") == {"training_result": asset}:
+                    test_asset = descriptor.get("asset_id")
+                if not test_asset:
+                    pending = True
+            runs[-1]["test"] = {k: test.get(k) for k in ("state", "windows", "rms_deg", "split_rms_deg", "mekf_rms_deg")}
+            runs[-1]["test"].update(node_id=test.get("node_id") or attempt["spec"]["target_node_id"],
+                                    asset_id=test_asset, error=_result_error(test.get("error"), True))
         for key in ("gyro_cnn_scale_deg_s", "attitude_scale_deg", "scale_usage", "gyro_dt_input", "gyro_nominal_hz", "mag_rate_hz", "initial_state", "initial_state_usage", "attitude_source"):
             if key in outcome:
                 runs[-1][key] = outcome[key]
@@ -292,24 +335,30 @@ def publish(runtime, attempt):
                     raise ClusterError("training_mismatch", changed_keys=changed)
             runs[-1].update(recorded)
     if not pending:
-        placeholders = ",".join("?" for _ in keys)
+        ids = keys | test_ids
+        placeholders = ",".join("?" for _ in ids)
         with db.transaction(inventory.path, write=False) as conn:
             pending = conn.execute(f"""
                 SELECT 1 FROM inventory_events AS e
                 WHERE e.seq > (SELECT acked_seq FROM inventory_state)
-                  AND coalesce(json_extract(e.body, '$.item.kind'), json_extract(e.body, '$.kind')) IN ('training',?)
+                  AND coalesce(json_extract(e.body, '$.item.kind'), json_extract(e.body, '$.kind')) IN ('training',?,'test_evaluation')
                   AND coalesce(json_extract(e.body, '$.item.local_id'), json_extract(e.body, '$.local_id'))
-                      IN ({placeholders}) LIMIT 1""", ("evaluation" if evaluate else "training", *keys)).fetchone() is not None
+                      IN ({placeholders}) LIMIT 1""", ("evaluation" if evaluate else "training", *ids)).fetchone() is not None
     if pending and time.time() - attempt["updated_at"] < 600:
         return None
     result = dict(node_id=runtime.agent.store.read()["node_id"], local_id=record["id"],
                   assets=dict(attempt["spec"]["inputs"]))
     if "jobs" in record:
         result["children"] = [dict(_child(child), **run) for child, run in zip(children, runs)]
-        if evaluate and record["status"] == "done" and any(c["status"] == "cancelled" for c in children):
-            result["cancelled_during_evaluation"] = True
+        if record["status"] == "done" and any(c["status"] == "cancelled" for c in children):
+            if record.get("cancelled_during_test_evaluation"):
+                result["cancelled_during_test_evaluation"] = True
+            elif evaluate:
+                result["cancelled_during_evaluation"] = True
     else:
         result["run"] = runs[0]
     if pending:
         result["assets_reason"] = "inventory_pending"
+    if "children" in result and "test_windows" in result["assets"]:
+        _fit_group_errors(result)
     return {"result": result}

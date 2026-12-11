@@ -18,6 +18,8 @@ def optimize(data):
 def run(directory):
     from checks.stage0_runtime import safe_state
     from srcs.datasets.metadata import sha256_file, write_json
+    from srcs.filters.split_gain import build_gain
+    from srcs.sensors.calibration import build_sensor
     from srcs.training import TrainingData
     from srcs.training.data import fit_norm
     from srcs.training.options import option_fields
@@ -42,7 +44,10 @@ def run(directory):
         if time.monotonic() > deadline:
             raise TimeoutError("시험 학습 대기 시간 초과")
         time.sleep(.05)
-    fit_norm(data)
+    options = option_fields(request, keep_start=True)
+    torch.manual_seed(request.get("seed", 11))
+    norm = fit_norm(data, gyro_nn=options.get("gyro_nn", "legacy"), gyro_dt_input=options.get("gyro_dt_input"),
+                    filter_scales=options)
     optimize(data)
     validate(data)
     output.mkdir(parents=True)
@@ -57,26 +62,23 @@ def run(directory):
         if config["pretrained_sha256"] != request["pretrained_sha256"]:
             raise ValueError("가중치 SHA-256 불일치")
     if mode == "sensor":
-        checkpoint = dict(kind="stage9_pretrained_sensor", config=config, selected_step=1,
-                          sensor={"weight": torch.tensor([1.0])})
+        checkpoint = dict(kind="stage9_pretrained_sensor", config=config, selected_step=1, norm=norm,
+                          sensor=build_sensor(norm).state_dict())
         filename = "pretrain_selected.pt"
         (output / "pretrain.jsonl").write_text('{"step":1,"validation":{"step":1,"value":0.25}}\n', encoding="ascii")
     else:
         config.update(sensor_nn=mode != "raw", features=request["features"], joint=mode == "joint",
                       rounds=request["rounds"], warmup=request["warmup"])
-        gain = ({"split.project_g.weight": torch.ones(1), "split.project_m.weight": torch.ones(1),
-                 "split.mod_g.weight": torch.zeros(1)} if request["features"] else {})
-        checkpoint = dict(sensor={} if config["sensor_nn"] else None, gain=gain, round=1)
+        gain = build_gain(norm, context=request["features"], seed=options.get("seed", 11), options=options)
+        checkpoint = dict(sensor=build_sensor(norm).state_dict() if config["sensor_nn"] else None,
+                          norm=norm, gain=gain.state_dict(), round=1)
         filename = "best.pt"
         result.update(best_round=1, best_rms_deg=0.25, rounds=request["rounds"])
         (output / "validation.jsonl").write_text('{"round":1,"mean_rms_deg":0.25}\n', encoding="ascii")
         (output / "training.jsonl").write_text('{"round":1}\n', encoding="ascii")
-    options = option_fields(request, keep_start=True)
     if options:
         config.update(options)
         checkpoint["options"] = options
-        if "gyro_nn" in options:
-            checkpoint["norm"] = {"gyro_nn": options["gyro_nn"]}
     write_json(output / "config.json", config)
     torch.save(checkpoint, output / filename)
     if doc.get("record_checkpoint_sha256"):

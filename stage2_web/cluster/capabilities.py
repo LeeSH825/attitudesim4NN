@@ -118,7 +118,7 @@ def _evaluation(manager):
     return {"used": used, "reserved": reserved}
 
 
-ADVERTISED = ("generate", "generate_batch", "train_single", "train_group", "evaluate_valid", "evaluate_model")
+ADVERTISED = ("generate", "generate_batch", "train_single", "train_group", "evaluate_valid", "evaluate_model", "evaluate_test")
 
 
 def job_kinds(readiness):

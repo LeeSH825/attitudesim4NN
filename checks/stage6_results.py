@@ -73,20 +73,49 @@ def verify_generation(net, done):
         readers=[1, 3], blocked_reader=1, block_reason="provider_unreachable", unaffected_reader=3))
 
 
+def _training_assets(net, done):
+    result = done["result"]
+    windows = sum(split == "TEST" for split in net.splits[done["spec"]["inputs"]["source"]].values())
+    expected = {}
+    for run in result.get("children", [result.get("run")]):
+        key = run.get("local_id", result["local_id"])
+        expected[key, "training_result"] = run["result_asset_id"]
+        expected[key, "training_curve"] = run.get("curve_asset_id")
+        if windows:
+            test = run["test"]
+            CHECK.assertEqual(test["state"], "complete", test.get("error"))
+            CHECK.assertEqual(test["windows"], windows)
+            CHECK.assertEqual(test["node_id"], done["target_node_id"])
+            CHECK.assertRegex(test["asset_id"], r"^[0-9a-f]{64}$")
+            expected[key, "test_evaluation_result"] = test["asset_id"]
+        else:
+            CHECK.assertNotIn("test", run)
+    path = "jobs/" + done["job_id"] + "/result"
+    def published():
+        assets = net.nodes[1].ok(path)["assets"]
+        return assets if len(assets) >= len(expected) and all(a["available"] for a in assets) else None
+    assets = wait_for("학습 결과 자산 게시", published, 60)
+    CHECK.assertCountEqual([(a["local_id"], a["kind"]) for a in assets], expected.keys())
+    indexed = {(a["local_id"], a["kind"]): a for a in assets}
+    for entry, asset_id in expected.items():
+        asset = indexed[entry]
+        if asset_id is not None:
+            CHECK.assertEqual(asset["asset_id"], asset_id)
+        if entry[1] == "test_evaluation_result":
+            CHECK.assertEqual(asset["summary"]["training_result"], expected[entry[0], "training_result"])
+    return indexed
+
+
 def verify_group(net, done):
     first, third = net.nodes[1], net.nodes[3]
     path = "jobs/" + done["job_id"] + "/result"
     children = done["result"]["children"]
-    def published():
-        assets = first.ok(path)["assets"]
-        return assets if len(assets) == 2 * len(children) and all(a["available"] for a in assets) else None
-    assets = wait_for("그룹 자식 모델과 곡선", published, 60)
+    assets = _training_assets(net, done)
     observations = []
     for child in children:
         key = child["local_id"]
-        model = next(a for a in assets if a["local_id"] == key and a["kind"] == "training_result")
-        curve = next(a for a in assets if a["local_id"] == key and a["kind"] == "training_curve")
-        CHECK.assertEqual(model["asset_id"], child["result_asset_id"])
+        model = assets[key, "training_result"]
+        curve = assets[key, "training_curve"]
         CHECK.assertEqual(sha256(read_part(first, path + "/" + key + "/model", timeout=60)).hexdigest(), child["checkpoint_sha256"])
         exported = json.loads((third.cluster / "exports/training_curve" / key / "curve.json").read_bytes())
         CHECK.assertTrue(exported["validation"] or exported["pretrain"])
@@ -100,8 +129,7 @@ def verify_training(net, done):
     first, third = net.nodes[1], net.nodes[3]
     local = done["result"]["local_id"]
     path = "jobs/" + done["job_id"] + "/result"
-    assets = wait_for("모델과 곡선 게시", lambda: (a if len(a := first.ok(path)["assets"]) == 2
-                                                and all(s["available"] for s in a) else None), 60)
+    _training_assets(net, done)
     result_dir = third.state / "runs" / "web_stage9" / local
     checkpoint = result_dir / "best.pt"
     CHECK.assertEqual(sha256(read_part(first, path + "/model")).hexdigest(), sha256(checkpoint.read_bytes()).hexdigest())
@@ -114,4 +142,3 @@ def verify_training(net, done):
     CHECK.assertEqual(read_part(third, path + "/model"), checkpoint.read_bytes())
     CHECK.assertEqual(read_part(third, path + "/curve"), curve)
     CHECK.assertEqual(meter(third, "received", "view"), before)
-    CHECK.assertEqual({s["kind"] for s in assets}, {"training_result", "training_curve"})

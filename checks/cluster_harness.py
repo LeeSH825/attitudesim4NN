@@ -209,7 +209,7 @@ class Network:
                 alias["origin_node_id"] == self.ids[5] and alias["local_id"] == key for alias in a["aliases"])), None)
         asset = wait_for("고정 입력 공유", listed, 120)
         oracles, deps = {}, {}
-        from checks.stage5_peer import observed_dataset_oracle
+        from checks.stage5_peer import observed_dataset_oracle, test_windows_oracle
         for member in keys:
             aid, wire = observed_dataset_oracle(self, fifth, member)
             oracles[aid] = json.loads(wire)["files"]
@@ -221,6 +221,15 @@ class Network:
                                         dependencies=deps,files=files))).hexdigest()
             oracles[aid] = files
         CHECK.assertEqual(asset["asset_id"], aid)
+        if "TEST" in splits.values():
+            test_id, files = test_windows_oracle(fifth, kind, key, splits)
+            catalog_node = self.nodes[3 if 3 in self.ids else 1]
+            def listed_test():
+                return next((a for a in self.catalog(catalog_node, "test_windows") if any(
+                    alias["origin_node_id"] == self.ids[5] and alias["local_id"] == key
+                    and alias["summary"]["source_asset_id"] == aid for alias in a["aliases"])), None)
+            CHECK.assertEqual(wait_for("TEST 창 공유", listed_test, 120)["asset_id"], test_id)
+            oracles[test_id] = files
         self.sources[aid], self.oracles[aid], self.splits[aid] = (kind,key), oracles, splits
         self.report.setdefault("inputs",[]).append(dict(expected_asset_id=aid,actual_asset_id=asset["asset_id"],
                     fixture=self.fixture,schema=asset["schema"],origin=self.ids[5],origin_local_id=key,

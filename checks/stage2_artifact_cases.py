@@ -242,8 +242,8 @@ class ArtifactCases(unittest.TestCase):
         def scan(value):
             json_file(path, value)
             rows = artifacts.scan_item(self.ctx, "collection", key)
-            self.assertTrue(all(r["via"] == "collection" for r in rows[:-1]))
-            return rows[-1]
+            self.assertTrue(all(r["via"] == "collection" for r in rows if r["kind"] == "dataset"))
+            return next(r for r in rows if r["kind"] == "collection")
         entry = scan(doc)
         self.assertEqual(entry["asset"]["dependencies"], {k: children[k]["asset"]["asset_id"] for k in keys[:2]})
         self.assertTrue(entry["usable_for_training"])
@@ -266,7 +266,8 @@ class ArtifactCases(unittest.TestCase):
         self.assertEqual(artifacts.scan_item(self.ctx, "generation", self.key)[0]["reason"], "missing_dependency")
         self.ctx.store.uploads.mkdir()
         np.save(self.ctx.store.uploads / (key+".npy"), np.zeros((2, 6)))
-        gen, _, trajectory = artifacts.scan_item(self.ctx, "generation", self.key)
+        items = {i["kind"]: i for i in artifacts.scan_item(self.ctx, "generation", self.key)}
+        gen, trajectory = items["generation"], items["trajectory"]
         self.assertEqual(gen["asset"]["dependencies"], {"trajectory": trajectory["asset"]["asset_id"]})
         self.assertTrue(gen["history"]["stage3_published"])
         self.assertFalse(gen["history"]["include_in_zip"])

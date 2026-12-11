@@ -9,11 +9,17 @@ from .ledger import canonical_json
 
 FORMAT = "orbit-studio-asset/1"
 PROVENANCE = "orbit-studio-provenance/1"
+TEST_DATASET = "orbit-studio-test-windows-dataset/1"
+TEST_COLLECTION = "orbit-studio-test-windows-collection/1"
+TEST_RESULT = "orbit-studio-test-evaluation/1"
+EVALUATION_RESULTS = ("evaluation_result", "test_evaluation_result")
 SCHEMAS = {
     "dataset": {"bee-profile-data-v1", "bee-profile-data-v2"},
     "collection": {"scenario-collection-v1"},
     "training_result": {"stage9-sensor/1", "stage9-split/1"},
     "evaluation_result": {"orbit-studio-evaluation/1"},
+    "test_windows": {TEST_DATASET, TEST_COLLECTION},
+    "test_evaluation_result": {TEST_RESULT},
     "training_curve": {"orbit-studio-training-curve/1"},
     "generation_result": {"orbit-studio-generation/1"},
     "trajectory": {"orbit-studio-trajectory-npy/1"},
@@ -38,6 +44,10 @@ def validate_path(path):
     if not isinstance(path, str) or len(path) > 512:
         raise UnsupportedPath("unsupported_path")
     parts = path.split("/")
+    if len(parts) == 5 and parts[0] == "members":
+        validate_path(parts[1])
+        validate_path("/".join(parts[2:]))
+        return path
     if len(parts) == 3 and parts[0] == "windows" and re.fullmatch("[0-9]{4}", parts[1]) and parts[2].endswith(".npz"):
         if not parts[2].isascii() and is_gracefo_profile(parts[2][:-4]):
             return path

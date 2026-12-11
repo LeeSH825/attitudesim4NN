@@ -139,7 +139,7 @@ class InventoryCases(unittest.TestCase):
         before = originals()
         self.inv.set_shares({"selected": selected})
         self.sync(cursor)
-        self.assertEqual({("dataset", self.b), ("generation", self.b)},
+        self.assertEqual({("dataset", self.b), ("generation", self.b), ("test_windows", self.b)},
                          {(e["kind"], e["local_id"]) for e in self.events(cursor["seq"]) if e["op"] == "delete"})
         self.assertNotIn(self.b, json.dumps(self.catalog()))
         self.assertEqual(before, originals())

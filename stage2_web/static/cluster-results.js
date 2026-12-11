@@ -8,7 +8,7 @@ window.ClusterResults = (() => {
     succeeded:"완료",done:"완료",cancelled:"취소",failed:"실패",unknown:"미확정"};
   const parts = {settings:["settings", "생성 설정"], summary:["graph", "생성 그래프"], download:["zip", "생성 ZIP 다운로드"],
     model:["model", "모델 다운로드"], config:["config", "학습 설정"], curve:["curve", "학습 곡선"]};
-  const kinds = {generation_result:"생성 결과",training_result:"선택 모델",evaluation_result:"평가 결과",training_curve:"학습 곡선",collection:"데이터셋 묶음"};
+  const kinds = {generation_result:"생성 결과",training_result:"선택 모델",test_evaluation_result:"TEST 결과",evaluation_result:"평가 결과",training_curve:"학습 곡선",collection:"데이터셋 묶음"};
   function el(tag, text) {
     const node = document.createElement(tag);
     if (text != null) node.textContent = text;
@@ -52,6 +52,8 @@ window.ClusterResults = (() => {
       ["pick-step", "선택 스텝"], ["pick-round", "선택 라운드"],
       ["result-sha", "가중치 SHA-256"], ["result-id", "결과 자산 ID"], ["result-step", "최근 스텝 / 라운드"],
     ];
+    const showTest = rows.some(row => row.test || row.test_total != null);
+    if (showTest) columns.push(["last-progress", "TEST 평가"]);
     for (const [key, title] of columns) head.append(window.ClusterHelp.mark(el("th", title), key));
     const settings = job.spec?.params?.training || {};
     const titles = window.Stage9Training.trainingRowLabels(rows, settings, row => row.method?.toUpperCase() || settings.mode);
@@ -60,6 +62,7 @@ window.ClusterResults = (() => {
       for (const text of [titles[index],row.local_id || latest?.local_id,
         states[row.status || job.status],row.selected_step,row.selected_round,
         row.checkpoint_sha256,row.result_asset_id,row.round ?? row.pretrain_step ?? row.rounds]) tr.insertCell().textContent = text ?? "—";
+      if (showTest) window.ModelEvaluation.testStatus(tr.insertCell(), row);
     }
     card.append(table);
     return card;

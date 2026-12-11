@@ -2,6 +2,7 @@
   "use strict";
   const container = document.getElementById("cluster-nodes");
   const kinds = {dataset: "데이터셋", collection: "묶음 버전", training_result: "학습 결과",
+    test_windows: "TEST 창", test_evaluation_result: "TEST 결과", test_evaluation: "TEST 결과",
     evaluation_result: "평가 결과", evaluation: "평가", training_curve: "학습 곡선", generation_result: "생성 결과", trajectory: "궤적", training: "학습 이력", generation: "생성 이력"};
   const scopes = {generation: "웹 생성", project_dataset: "프로젝트 데이터", sample_dataset: "예제 데이터",
     collection: "묶음 버전", training: "웹 학습", stage9_model: "기존 모델"};
@@ -233,7 +234,7 @@
     if (v.supportsEvaluation !== supportsEvaluation) {
       v.supportsEvaluation = supportsEvaluation;
       options(v.fields.kind, Object.fromEntries(Object.entries(kinds).filter(([kind]) =>
-        kind !== "evaluation" && (supportsEvaluation || kind !== "evaluation_result"))));
+        !["evaluation", "test_evaluation"].includes(kind) && (supportsEvaluation || kind !== "evaluation_result"))));
       if (!v.fields.kind.value) v.fields.kind.value = "";
     }
     v.self = status.node_id;

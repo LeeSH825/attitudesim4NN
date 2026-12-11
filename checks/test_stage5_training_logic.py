@@ -56,12 +56,16 @@ class TrainingContracts(unittest.TestCase):
                       mag_gate="log_linear", mag_gate_training="frozen")
         with TemporaryDirectory(dir=safe_state(os.environ["TEMP"])) as tmp:
             manager = Mock(folder=Path(tmp), lock=RLock())
-            store = SimpleNamespace(asset_resolver=SimpleNamespace(lease=lambda *a: nullcontext()))
+            resolver = Mock(spec=["lease", "lease_test_windows"])
+            resolver.lease.return_value = nullcontext()
+            resolver.lease_test_windows.return_value = nullcontext()
+            store = SimpleNamespace(asset_resolver=resolver)
             runtime = SimpleNamespace(training=manager, store=store)
             alias = dict(pinned, local_id=pinned["origin_local_id"])
             for kind, options in (("train_single", dict(mode="frozen", features=False, rounds=1)),
                                   ("train_group", dict(methods=["c4"]))):
-                with patch.object(training_spec, "catalog_training_source", return_value=(source, alias)):
+                with (patch.object(training_spec, "catalog_training_source", return_value=(source, alias)),
+                      patch.object(training_spec, "_test_windows", return_value="d"*64)):
                     request = training_spec.snapshot(runtime, dict(kind=kind, target_node_id=spec["target_node_id"],
                                                                   params=dict(common, **options)))
                 attempt = dict(spec=request, local_id="a"*32, job_id="b"*32, attempt_id="c"*32,
@@ -70,8 +74,12 @@ class TrainingContracts(unittest.TestCase):
                       patch.object(training_exec, "_transfer", return_value=None),
                       patch.object(training_exec, "_validate_data"),
                       patch("stage2_web.stage9_sources.training_source", return_value=nullcontext((source, Path(tmp), {})))):
+                    resolver.reset_mock()
                     self.assertIsNone(training_exec.prepare(runtime, attempt))
+                resolver.lease.assert_called_once_with(aid, "collection")
+                resolver.lease_test_windows.assert_called_once_with(request["inputs"]["test_windows"])
                 called = manager.submit if kind == "train_single" else manager.create_group
+                self.assertEqual(called.call_args.kwargs["cluster"]["test_windows"], "d"*64)
                 payload = called.call_args.args[0]
                 self.assertEqual((payload["mag_gate"], payload["mag_gate_training"]), ("log_linear", "frozen"))
                 bad = deepcopy(request)
@@ -91,11 +99,13 @@ class TrainingContracts(unittest.TestCase):
                      usable_for_training=True,kind="collection",summary=info)
         aid = spec["inputs"]["source"]
         asset = dict(asset_id=aid,kind="collection",aliases=[alias],usable_for_training=True)
+        windows = dict(kind="test_windows", asset_id="7"*64, aliases=[dict(
+            alias, kind="test_windows", summary={"source_asset_id": aid})])
         posts, pages = [], []
         def relay(path, body=None):
             if path.startswith("/v1/catalog?"):
                 pages.append(path)
-                return {"assets":[asset],"next_cursor":None}
+                return {"assets":[windows if "kind=test_windows" in path else asset],"next_cursor":None}
             self.assertEqual(path,"/v1/jobs")
             frozen = {k:v for k,v in body.items() if k not in ("request_id","protocol_version")}
             posts.append(frozen)
@@ -110,7 +120,8 @@ class TrainingContracts(unittest.TestCase):
             self.assertEqual(submitter.submit(runtime,body)["job_id"],first["job_id"])
             self.assertEqual(posts[0],posts[1])
             self.assertEqual(posts[0]["params"]["methods"],["c4","c5"])
-            self.assertEqual(len(pages),1)
+            self.assertEqual(len(pages),2)
+            self.assertEqual(posts[0]["inputs"]["test_windows"], windows["asset_id"])
             with self.assertRaises(ClusterError) as conflict:
                 submitter.submit(runtime,dict(body,params=dict(params,name="새 이름")))
             self.assertEqual(conflict.exception.status,409)

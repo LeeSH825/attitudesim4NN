@@ -149,12 +149,19 @@ window.FilterExperiments = (() => {
       const [models, {imports}] = await Promise.all([sharedAssets("training_result"), clusterApi("imports")]);
       if (v !== visit) return;
       const done = new Map(imports.filter(i => i.local_id).map(i => [i.asset_id, i]));
+      const missingTest = new Set();
+      if (models.found.some(model => done.has(model.asset_id))) {
+        const tests = (await sharedAssets("test_evaluation_result")).found;
+        if (v !== visit) return;
+        for (const test of tests) missingTest.add(test.dependencies.training_result);
+        for (const test of tests) if (done.has(test.asset_id)) missingTest.delete(test.dependencies.training_result);
+      }
       const row = (asset, kind, nodes) => {
         const alias = asset.aliases.find(a => a.origin_node_id !== status.node_id);
         if (!alias) return "";
         const node = nodes.get(alias.origin_node_id);
         const place = node ? `${node.label} · ${node.display_no}번` : "다른 노드";
-        const action = done.has(asset.asset_id) ? '<span class="hint">가져옴</span>'
+        const action = done.has(asset.asset_id) && !missingTest.has(asset.asset_id) ? '<span class="hint">가져옴</span>'
           : `<button type="button" class="mini-button" data-import="${esc(asset.asset_id)}" data-kind="${kind}">가져오기</button>`;
         return `<li><span>${esc(alias.display_name || asset.asset_id.slice(0, 12))} · ${esc(place)} · ${esc(bytes(asset.bytes))}</span>${action}</li>`;
       };

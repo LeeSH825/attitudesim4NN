@@ -9,7 +9,7 @@ import re
 import stat
 import zipfile
 
-from .artifacts import SCHEMAS, read_provenance, validate_path
+from .artifacts import SCHEMAS, TEST_COLLECTION, TEST_DATASET, TEST_RESULT, is_digest, read_provenance, validate_path
 from . import disturbance_files
 from .training_curve import GATE_BUNDLES, gate_artifacts
 
@@ -85,6 +85,22 @@ def model_origin(manifest, origin):
 
 def check_limits(manifest):
     files = manifest["files"]
+    if manifest.get("kind") == "test_windows":
+        names = {row["path"] for row in files}
+        if manifest["schema"] == TEST_DATASET:
+            valid = {"manifest.json", "split_lock.json"} <= names
+        else:
+            valid = (manifest["schema"] == TEST_COLLECTION and "collection.json" in names
+                     and all(path == "collection.json" or path.startswith("members/") for path in names))
+        if not valid or manifest["dependencies"]:
+            raise CacheValidationError("protocol_error")
+    if manifest.get("kind") == "test_evaluation_result":
+        names = {row["path"] for row in files}
+        if (manifest["schema"] != TEST_RESULT or "result.json" not in names or len(names) < 2
+                or set(manifest["dependencies"]) != {"training_result"}
+                or any(not re.fullmatch(r"(?:member-(?:0|[1-9][0-9]*)/)?(?:attitude|sensor)\.npz", path)
+                       for path in names - {"result.json"})):
+            raise CacheValidationError("protocol_error")
     if manifest.get("kind") == "evaluation_result":
         names = {row["path"] for row in files}
         if (names not in ({"result.json", "attitude.npz"}, {"result.json", "attitude.npz", "sensor.npz"})
@@ -307,13 +323,163 @@ def _dataset(root, doc, hashes, schema):
         return "provenance_missing"
 
 
-def collection_document(root, expected_id=None):
-    doc = json.loads((root / "manifest.json").read_bytes())
+def collection_document(root, expected_id=None, *, filename="manifest.json"):
+    doc = json.loads((root / filename).read_bytes())
     key = doc.get("id")
     if (doc.get("schema") != "scenario-collection-v1" or not isinstance(key, str)
             or not re.fullmatch("[0-9a-f]{32}", key) or (expected_id is not None and key != expected_id)):
         raise CacheValidationError("protocol_error")
     return doc
+
+
+def test_window_entries(doc, member, read, exists):
+    """Resolve selected windows and the hashes recorded in both manifest and receipts."""
+    if doc.get("schema") not in SCHEMAS["dataset"] or doc.get("status") != "READY":
+        raise CacheValidationError("protocol_error")
+    disturbed = "disturbances" in doc
+    expected = {"manifest.json": None, "split_lock.json": doc.get("split_sha256")}
+    for name, field in (("protocol.json", "protocol_sha256"), ("profiles.json", "source_profiles_sha256")):
+        if doc.get(field) or exists(name):
+            expected[name] = doc.get(field)
+    if disturbed:
+        name, digest = disturbance_files.summary_entry(doc)
+        expected[name] = digest
+    records = {}
+    for row in doc["records"]:
+        idx = row["id"]
+        if type(idx) is not int or idx < 0 or idx in records:
+            raise CacheValidationError("protocol_error")
+        records[idx] = row
+    if member is None:
+        ids = read("split_lock.json")["test"]
+        if set(ids) != {idx for idx, r in records.items() if r["split"] == "TEST"}:
+            raise CacheValidationError("split_mismatch")
+    else:
+        ids = []
+        for window in member["windows"]:
+            idx = window["id"]
+            row = records[idx]
+            if (row["split"] == "GUARD" or (doc["schema"] == "bee-profile-data-v2" and row["split"] != "TEST")
+                    or (row["start_s"], row["end_s"]) != (window["start_s"], window["end_s"])):
+                raise CacheValidationError("split_mismatch")
+            ids.append(idx)
+    selected = set(ids)
+    if len(ids) != len(selected) or any(type(idx) is not int for idx in ids):
+        raise CacheValidationError("split_mismatch")
+    if member is None and not selected:
+        raise CacheValidationError("split_mismatch")
+    withheld = set()
+    for idx, row in records.items():
+        if idx not in selected:
+            withheld.update(path.casefold() for path, _ in _entries(row, True, disturbed))
+            withheld.add(row.get("receipt", f"windows/{idx:04d}/receipt.json").casefold())
+            if disturbed and row.get("disturbance"):
+                withheld.update(path.casefold() for path, _ in disturbance_files.window_entries(row))
+    if withheld.intersection(path.casefold() for path in expected):
+        raise CacheValidationError("unsupported_path")
+    def add(path, digest):
+        validate_path(path)
+        parts = path.casefold().split("/")
+        if (path in expected or path.casefold() in withheld or parts[0] == "orbit_export"
+                or len(parts) >= 2 and parts[0] == "windows" and parts[1].isdecimal() and int(parts[1]) not in selected):
+            raise CacheValidationError("unsupported_path")
+        expected[path] = digest
+    for idx in ids:
+        check_running()
+        row = records[idx]
+        names = set()
+        for path, digest in _entries(row, False, disturbed):
+            if not path.lower().endswith(".npz"):
+                raise CacheValidationError("unsupported_path")
+            add(path, digest)
+            names.add(path)
+        receipt = validate_path(row.get("receipt", f"windows/{idx:04d}/receipt.json"))
+        if not receipt.lower().endswith(".json"):
+            raise CacheValidationError("unsupported_path")
+        if exists(receipt) or "receipt" in row or "receipt_sha256" in row:
+            add(receipt, row.get("receipt_sha256"))
+            other = read(receipt)
+            arrays = list(_entries(other, False, disturbed))
+            if ({p for p, _ in arrays} != names or len(arrays) != len(names)
+                    or disturbed and other["disturbance"] != row["disturbance"]):
+                raise CacheValidationError("source_mismatch")
+            for path, digest in arrays:
+                if digest:
+                    if expected[path] and expected[path] != digest:
+                        raise CacheValidationError("source_mismatch")
+                    expected[path] = digest
+    return expected
+
+
+def _test_windows(root, schema, hashes):
+    expected = {}
+    def add_member(prefix, member):
+        def read(name):
+            if prefix + name not in hashes:
+                raise CacheValidationError("source_mismatch")
+            return json.loads((root / (prefix + name)).read_bytes())
+        files = test_window_entries(read("manifest.json"), member, read, lambda name: prefix + name in hashes)
+        if member is not None:
+            for name, field in (("manifest.json", "manifest_sha256"), ("split_lock.json", "split_sha256"),
+                                ("protocol.json", "protocol_sha256")):
+                if (name == "manifest.json" or member.get(field) is not None) and hashes.get(prefix + name) != member[field]:
+                    raise CacheValidationError("source_mismatch")
+        expected.update((prefix + name, digest) for name, digest in files.items())
+    if schema == TEST_DATASET:
+        add_member("", None)
+    else:
+        doc = collection_document(root, filename="collection.json")
+        seen = set()
+        test_members = set()
+        expected["collection.json"] = None
+        for member in doc["members"]:
+            key = validate_path(member["id"])
+            if "/" in key or key.casefold() in seen:
+                raise CacheValidationError("unsupported_path")
+            seen.add(key.casefold())
+            if member["split"] == "TEST":
+                test_members.add(key)
+                add_member(f"members/{key}/", member)
+        if not any(m["windows"] for m in doc["members"] if m["split"] == "TEST"):
+            raise CacheValidationError("split_mismatch")
+        if {p.name for p in (root / "members").iterdir()} != test_members:
+            raise CacheValidationError("unsupported_path")
+    if expected.keys() != hashes.keys() or any(d is not None and d != hashes[name] for name, d in expected.items()):
+        raise CacheValidationError("source_mismatch")
+
+
+def test_output_hashes(doc):
+    if (doc.get("state") != "complete" or doc.get("split") != "TEST"
+            or doc.get("source_kind") not in ("dataset", "collection") or not doc.get("members")):
+        raise CacheValidationError("source_mismatch")
+    outputs = {}
+    for index, member in enumerate(doc["members"]):
+        folder = "." if doc["source_kind"] == "dataset" else f"member-{index}"
+        arrays = member["output_sha256"]
+        if (member.get("directory") != folder or (folder == "." and index != 0)
+                or set(arrays) not in ({"attitude.npz"}, {"attitude.npz", "sensor.npz"})):
+            raise CacheValidationError("source_mismatch")
+        if len(doc["members"]) == 1 and any(k in doc and doc[k] != member[k] for k in ("directory", "output_sha256")):
+            raise CacheValidationError("source_mismatch")
+        outputs.update((name if folder == "." else f"{folder}/{name}", digest) for name, digest in arrays.items())
+    return outputs
+
+
+def check_test_result(doc, hashes):
+    from .grants import node_id
+    if (not isinstance(doc.get("id"), str) or not re.fullmatch("[0-9a-f]{32}", doc["id"])
+            or not isinstance(doc.get("evaluated_by"), dict) or not node_id(doc["evaluated_by"].get("node_id"))
+            or type(doc.get("windows")) is not int or doc["windows"] < 1
+            or not all(is_digest(doc.get(key)) for key in ("manifest_sha256", "checkpoint_sha256"))):
+        raise CacheValidationError("source_mismatch")
+    for key in ("rms_deg", "split_rms_deg", "mekf_rms_deg"):
+        value = doc.get(key)
+        if key != "rms_deg" and value is None:
+            continue
+        if type(value) not in (int, float) or not 0 <= value < math.inf:
+            raise CacheValidationError("source_mismatch")
+    if test_output_hashes(doc) != {p: d for p, d in hashes.items() if p != "result.json"} or "result.json" not in hashes:
+        raise CacheValidationError("source_mismatch")
 
 
 def evaluation_source(config):
@@ -401,6 +567,14 @@ def verify_tree(root, manifest, lease):
                     raise CacheValidationError("source_mismatch")
         elif manifest["kind"] == "dataset" and not deps:
             restriction = _dataset(root, json.loads((root / "manifest.json").read_bytes()), hashes, manifest["schema"])
+        elif manifest["kind"] == "test_windows":
+            _test_windows(root, manifest["schema"], hashes)
+        elif manifest["kind"] == "test_evaluation_result":
+            doc = json.loads((root / "result.json").read_bytes())
+            check_test_result(doc, hashes)
+            with lease(deps["training_result"], "training_result") as (_, model, _):
+                if doc.get("checkpoint_sha256") != model["origin"]["sha256"]:
+                    raise CacheValidationError("source_mismatch")
         elif manifest["kind"] == "collection":
             members = [m for m in collection_document(root)["members"] if m["split"] != "TEST"]
             if not deps or len(members) != len(deps) or {m["id"] for m in members} != deps.keys():
