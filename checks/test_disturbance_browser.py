@@ -66,8 +66,28 @@ def drive(port):
             for axis, value in zip("xyz", ["1", "2", "3"]):
                 editor.locator(f"[data-key=vector_{axis}]").fill(value)
             editor.locator("[data-key=pulse]").select_option("continuous")
+            shape = editor.locator("[data-key=shape]")
+            expect(shape.locator("option")).to_have_text(["선택하세요", "사각형 (켜진 동안 같은 크기)",
+                                                           "삼각형 (앞 절반 오름 · 뒤 절반 내림)"])
             editor.locator("[data-preview]").click()
+            expect(editor.locator("[data-error]")).to_contain_text("모양 항목을 고르세요")
+            shape.select_option("triangle")
+            editor.locator("[data-key=end_mode]").select_option("end")
+            expect(editor.locator("[data-key=shape]")).to_have_value("triangle")
+            editor.locator("[data-preview]").click()
+            expect(editor.locator("[data-error]")).to_contain_text("삼각형 모양에는 지속시간 또는 주기 펄스를 지정하세요")
+            editor.locator("[data-key=end_mode]").select_option("finite")
+            editor.locator("[data-key=duration_s]").fill("8")
+            with page.expect_request(lambda request: request.url.endswith("/api/disturbances/preview")) as sent:
+                editor.locator("[data-preview]").click()
+            assert sent.value.post_data_json["config"]["stage3"]["disturbances"]["manual"][0]["shape"] == "triangle"
             expect(editor.locator("[data-preview-area] table")).to_contain_text("외부 자기장")
+            expect(editor.locator("[data-preview-area] table")).to_contain_text("1, 2, 3 µT · 삼각형")
+            shape.select_option("rectangle")
+            with page.expect_request(lambda request: request.url.endswith("/api/disturbances/preview")) as sent:
+                editor.locator("[data-preview]").click()
+            assert "shape" not in sent.value.post_data_json["config"]["stage3"]["disturbances"]["manual"][0]
+            expect(editor.locator("[data-preview-area] table")).to_contain_text("1, 2, 3 µT · 사각형")
             page.locator("#run").click()
             confirm = page.get_by_role("dialog", name="센서 교란 생성 확인")
             expect(confirm).to_contain_text("초기화 구간 허용")
@@ -83,6 +103,7 @@ def drive(port):
             expect(card.locator("[data-detail]")).to_contain_text("교란 1 상세")
             expect(card.locator("[data-detail]")).to_contain_text("저장 창 활성 표본 수 (교란 전체) · test 21")
             expect(card.locator(".dist-table")).to_contain_text("61")
+            expect(card.locator(".dist-table")).to_contain_text("2, 3, 4 µT · 사각형")
             expect(card.locator("[data-plots] svg")).to_have_count(2)
             expect(card.locator("[data-plots] [data-shade]")).to_have_count(1)
             card.locator("[data-component-toggle]").check()

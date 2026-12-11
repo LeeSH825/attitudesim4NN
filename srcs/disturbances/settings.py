@@ -7,6 +7,9 @@ KINDS = ("bias_step", "bias_drift", "external_field", "spike", "noise_burst", "s
 VALUE_KEYS = {"bias_step": "magnitude", "bias_drift": "rate", "spike": "magnitude",
               "noise_burst": "factor", "saturation": "limit"}
 MAX_FACTOR = 100.0
+# 외부 자기장 모양. 사각형은 켜진 동안 같은 벡터, 삼각형은 켜진 구간의 앞 절반에 0에서 벡터까지 오르고
+# 뒤 절반에 0까지 내린다. 사각형은 항목을 저장하지 않는다(항목이 없는 예전 설정과 같다).
+FIELD_SHAPES = ("rectangle", "triangle")
 MAX_EVENTS = 10_000
 
 
@@ -142,9 +145,16 @@ def _row(row, random, duration, channels, field_injection, native):
             out["duty"] = _positive(row["duty"])
             if out["duty"] > 1:
                 raise ValueError("켜짐 비율은 0 초과 1 이하여야 합니다.")
+        shape = row.get("shape", "rectangle")
+        if shape not in FIELD_SHAPES:
+            raise ValueError("외부 자기장 모양은 사각형 또는 삼각형을 고르세요.")
+        if shape == "triangle":
+            if out.get("duration_s") is None and "period_s" not in out:
+                raise ValueError("삼각형 모양에는 지속시간 또는 주기 펄스를 지정하세요.")
+            out["shape"] = shape
     elif kind != "noise_burst":
         out["axis"] = _axis(row["axis"], random)
-    extra = row.keys() - out.keys()
+    extra = row.keys() - out.keys() - ({"shape"} if kind == "external_field" else set())
     if extra:
         raise ValueError(f"지원하지 않는 교란 항목입니다: {', '.join(sorted(extra))}")
     return dict(sorted(out.items()))

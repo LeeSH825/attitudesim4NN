@@ -7,6 +7,8 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
   const init = {allow:"허용", clear:"비움"};
   const inject = {before_response:"센서 응답 앞", output:"출력에 직접 더함"};
   const axes = {x:"X", y:"Y", z:"Z", xyz:"세 축 모두", vector:"본체 방향 벡터"};
+  const shapes = {rectangle:"사각형", triangle:"삼각형"};
+  const shapeChoices = {rectangle:"사각형 (켜진 동안 같은 크기)", triangle:"삼각형 (앞 절반 오름 · 뒤 절반 내림)"};
   const magnitudeKeys = {bias_step:"magnitude", bias_drift:"rate", spike:"magnitude", noise_burst:"factor", saturation:"limit"};
   const magnitudeNames = {magnitude:"크기", rate:"증가율", factor:"잡음 배율", limit:"포화 한계", magnitude_uT:"자기장 크기"};
   const factorMax = 100;
@@ -97,6 +99,7 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
         fields += pick("pulse","주기 펄스",{continuous:"연속", pulse:"주기적으로 켜짐"},data.pulse);
         if (data.pulse === "pulse")
           fields += numeric("period_s","주기 (s, > 0)",data) + numeric("duty","켜짐 비율 (0 초과 1 이하)",data);
+        fields += pick("shape","모양",shapeChoices,data.shape);
       } else if (kind !== "noise_burst") {
         fields += pick("axis","축",random ? {...axes, random_axis:"무작위 단일 축", random_direction:"무작위 방향"} : axes,data.axis);
         if (data.axis === "vector") fields += xyz("axis","방향 성분",data);
@@ -200,6 +203,11 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
         result.duty = num("duty");
         if (result.period_s <= 0 || result.duty <= 0 || result.duty > 1) fail("period_s","주기는 양수, 켜짐 비율은 0 초과 1 이하여야 합니다.");
       }
+      // 사각형은 항목 없이 보낸다(예전 설정과 같은 기록). 삼각형만 shape를 넣는다.
+      if (choose("shape") === "triangle") {
+        if (result.duration_s === null && result.period_s === undefined) fail("shape","삼각형 모양에는 지속시간 또는 주기 펄스를 지정하세요.");
+        result.shape = "triangle";
+      }
     } else if (kind !== "noise_burst") {
       result.axis = choose("axis") === "vector" ? vector("axis",true) : val(row,"axis");
     }
@@ -266,7 +274,8 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
     for (const source of ["manual","random"]) {
       for (const item of settings[source] ?? []) {
         const data = {...item,end_mode:item.duration_s === null ? "end" : "finite",
-          pulse:item.period_s == null ? "continuous" : "pulse",field_mode:item.vector ? "vector" : "direction"};
+          pulse:item.period_s == null ? "continuous" : "pulse",field_mode:item.vector ? "vector" : "direction",
+          shape:item.shape ?? "rectangle"};
         for (const [key,value] of Object.entries(item)) {
           if (!Array.isArray(value)) continue;
           if (["vector","direction","axis"].includes(key)) {
@@ -371,7 +380,8 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
     const key = magnitudeKeys[e.kind];
     const value = key ? e[key] : e.vector;
     if (value == null) return "—";
-    return `${Array.isArray(value) ? value.map(numberText).join(", ") : numberText(value)} ${displayUnit(e.unit)}`;
+    const shape = e.kind === "external_field" ? " · " + shapes[e.shape ?? "rectangle"] : "";
+    return `${Array.isArray(value) ? value.map(numberText).join(", ") : numberText(value)} ${displayUnit(e.unit)}${shape}`;
   }
   function table(record) {
     const head = ["종류","센서","프로파일","축","시작 (s)","끝 (s)","크기","저장 창 활성 표본 수 (교란 전체)"];
@@ -561,7 +571,7 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
         if (record.settings.field_injection==="before_response" && e.kind==="external_field") {
           const m=loaded?.channels.mag;
           const samples=m && e.profiles.includes(profile.value) ? m.t_s.map((t,i)=>({t,v:m.component[i]})).filter(({t})=>e.applied_intervals.some(r=>r.start_s<=t && t<=r.end_s)) : [];
-          detail.innerHTML+=`<p>입력 본체 자기장 d<sub>B</sub> (${esc(e.vector.map(numberText).join(", "))}) µT</p>
+          detail.innerHTML+=`<p>입력 본체 자기장 d<sub>B</sub>${e.shape === "triangle" ? " 꼭대기" : ""} (${esc(e.vector.map(numberText).join(", "))}) µT · ${shapes[e.shape ?? "rectangle"]}</p>
             <details><summary>실제 출력 변화 · 선택 창의 표시 표본 (${samples.length}개)</summary>
             <p>겹치는 교란을 모두 적용한 뒤 측정값에서 원 측정값을 뺀 성분입니다.</p>
             ${samples.length?`<div class="dist-table-scroll"><table><thead><tr><th>임무 시각 (s)</th><th>X (µT)</th><th>Y (µT)</th><th>Z (µT)</th></tr></thead>

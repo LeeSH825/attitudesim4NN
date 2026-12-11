@@ -25,11 +25,23 @@ def _ranges(event, times):
             yield left, right, start
 
 
+def _triangle(fraction):
+    """켜진 구간 안의 위치(0~1)에서 0 → 1 → 0으로 곧게 오르내리는 배율."""
+    return np.clip(1. - np.abs(2. * fraction - 1.), 0., 1.)
+
+
 def _field(event, times):
     vector = np.asarray(event["vector"])
+    triangle = event.get("shape") == "triangle"
     if "period_s" not in event:
+        if triangle:
+            # 뽑힌 지속시간 전체가 한 번의 삼각형이다. 임무 끝에서 잘려도 모양은 뽑힌 지속시간을 따른다.
+            return _triangle((times - event["start_s"]) / event["duration_s"])[:, None] * vector
         return np.broadcast_to(vector, (len(times), 3))
     phase = (times - event["start_s"]) % event["period_s"]
+    if triangle:
+        on = event["duty"] * event["period_s"]
+        return ((phase < on) * _triangle(phase / on))[:, None] * vector
     return (phase < event["duty"] * event["period_s"])[:, None] * vector
 
 

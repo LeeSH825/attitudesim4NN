@@ -19,7 +19,7 @@ BASE_COMMITS = ("6f1b968956b153223d6b445e9d7b98bdbc7e91bd", "03731505d395341f4ad
                 "0e1f2d808be2b9ef95d880b0bf28b826126984ca", "274c1764ef61ff0ab989aacc0ddd010c9c4b8456",
                 "166a9d90d01e81143a8cf57dd8309a1eb881a76f", "d21b47d8ccf76872853aa9d974cfb250d948844a",
                 "1208baca281e2bd5a71e752ed0aba007c15071fb", "026e6cc6be5d30ac85c15729b462e4beb9d100f1",
-                "7636ac07b08dd18c6e713fe5f135152e31929991")
+                "7636ac07b08dd18c6e713fe5f135152e31929991", "7ecc608e710edcac395981d09b9a84e259d89b41")
 BATCH_BASE = "584ecf26849dc7e180aa452a839fcd43e4e69ce9"
 BATCH_TESTS = "checks.test_batch_history checks.test_batch_delete checks.test_batch_web checks.test_batch_scale_history"
 TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped checks.test_calibration_math checks.test_calibration_options checks.test_calibration_remote "
@@ -66,7 +66,7 @@ def check_workflow():
                  "checks.test_storage_layout checks.test_storage_move checks.test_storage_web checks.test_storage_cluster",
                  "checks.stage0_ci batch-base", BATCH_TESTS,
                  "checks.stage0_ci base-copies",
-                 "checks.test_disturbance_config checks.test_disturbance_apply checks.test_disturbance_field checks.test_disturbance_identity checks.test_disturbance_web checks.test_disturbance_readers checks.test_disturbance_assets",
+                 "checks.test_disturbance_config checks.test_disturbance_apply checks.test_disturbance_field checks.test_disturbance_identity checks.test_disturbance_web checks.test_disturbance_readers checks.test_disturbance_assets checks.test_disturbance_shape",
                  "checks.test_experiment_comparison checks.test_comparison_curves checks.test_disturbance_compare_views",
                  "checks.test_remote_eval_jobs checks.test_remote_eval_cluster checks.test_remote_eval_protocol",
                  "checks.test_stage8_single_mode_logic", "checks.test_stage5_training_logic", "checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41"],

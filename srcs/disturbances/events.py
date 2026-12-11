@@ -145,6 +145,9 @@ def _event(row, source, source_index, event_index, start, duration, channels, rn
         event.update(vector=vector, file_value=vector, file_unit="uT", unit="uT")
         if "period_s" in row:
             event.update(period_s=row["period_s"], duty=row["duty"])
+        if row.get("shape") == "triangle":
+            # 모양은 난수를 쓰지 않는다. vector는 삼각형 꼭대기의 값이다.
+            event["shape"] = "triangle"
     if "axis" in row:
         event["axis"] = _sample_axis(row["axis"], rng)
     if kind == "spike":

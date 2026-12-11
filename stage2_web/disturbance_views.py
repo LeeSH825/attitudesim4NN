@@ -24,6 +24,12 @@ KINDS = {
     "spike": "스파이크", "noise_burst": "잡음 증가", "stuck": "출력 고착", "saturation": "포화",
 }
 UNITS = {"deg/s": "°/s", "deg/s/h": "°/s/h", "uT": "µT", "uT/h": "µT/h", "ratio": "배"}
+SHAPES = {"rectangle": "사각형", "triangle": "삼각형"}
+
+
+def _shape(event):
+    """외부 자기장 크기 옆에 붙이는 모양. 모양 항목이 없는 기록은 사각형이다."""
+    return " · " + SHAPES[event.get("shape", "rectangle")] if event["kind"] == "external_field" else ""
 
 
 def sensor_disturbances(output, cfg, *, normalize_only=False, seed=None, preview_counts=False):
@@ -147,7 +153,7 @@ def overlays_for_row(records, row, profiles, *, manifest=None):
         first = start if "t0_gps" in row else start + 1 / rates[sensor]
         magnitude = next((event[k] for k in ("vector", "magnitude", "rate", "factor", "limit") if k in event), None)
         unit = UNITS.get(event.get("unit"), "")
-        size = f"{_values(magnitude)} {unit}".strip() if magnitude is not None else "직전 출력 유지"
+        size = f"{_values(magnitude)} {unit}".strip() + _shape(event) if magnitude is not None else "직전 출력 유지"
         for span in event["applied_intervals"]:
             a, b = max(first, span["start_s"]), min(stop, span["end_s"])
             if a <= b:
@@ -191,7 +197,7 @@ def write_records_csv(stream, record):
     for event in record["disturbances"]:
         axis = _values(event.get("axis", event.get("vector", "세 축")))
         magnitude = next((event[k] for k in ("vector", "magnitude", "rate", "factor", "limit") if k in event), None)
-        size = "" if magnitude is None else f"{_values(magnitude)} {UNITS[event['unit']]}"
+        size = "" if magnitude is None else f"{_values(magnitude)} {UNITS[event['unit']]}" + _shape(event)
         for interval in event["applied_intervals"] or [{}]:
             for profile in event["profiles"]:
                 writer.writerow([KINDS[event["kind"]], "자이로" if event["sensor"] == "gyro" else "자력계",
