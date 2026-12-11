@@ -112,13 +112,33 @@ def direction_loss(corrected, truth, *, keep_mag=None):
     return mean_or_zero(torch.atan2(cross, dot).square())
 
 
-def _loss_terms(outputs, labels, mag_nn):
-    lg, lm = losses_from_outputs(outputs, labels)
+def _loss_terms(outputs, labels, mag_nn, keep_mag=None):
+    lg, lm = losses_from_outputs(outputs, labels, keep_mag=keep_mag)
     if mag_nn == "direction":
-        return lg, lm, direction_loss(outputs.mag, labels["mag"])
+        return lg, lm, direction_loss(outputs.mag, labels["mag"], keep_mag=keep_mag)
     if mag_nn != "legacy":
         raise ValueError(f"알 수 없는 자력계 손실: {mag_nn}")
     return lg, lm
+
+
+def _disturbed_mag(ds, ids):
+    """자력계 교란 기록이 있는 창만 창 번호별 교란 초 표시로 모은다."""
+    masks = {}
+    for window_id in ids:
+        mask = ds.mag_disturbance_mask(window_id)
+        if mask.any():
+            masks[int(window_id)] = mask
+    return masks
+
+
+def _clean_mag(masks, ds, ids, offset, length_s):
+    """묶음 구간에서 교란 기록이 없는 자력계 초를 True로 표시한다. 교란 초가 없으면 None이다."""
+    if not masks:
+        return None
+    start, stop = observation_count(ds, offset), observation_count(ds, offset + length_s)
+    disturbed = np.stack([masks[int(i)][start:stop] if int(i) in masks else np.zeros(stop - start, dtype=bool)
+                          for i in ids])
+    return torch.from_numpy(~disturbed) if disturbed.any() else None
 
 
 def check_loss_scales(scales, mag_nn):
@@ -145,9 +165,13 @@ def _scales(*terms):
 def loss_scales(sensor, ds, *, mag_nn="legacy"):
     """사전학습 전, 고정한 TRAIN 창 가운데 처음 네 창(최대)에서 척도를 잰다."""
     sensor.eval()
-    inputs, labels = make_batch(ds, _context_ids(ds)[:4], 60, 10, sensor_only=True)
+    ids = _context_ids(ds)[:4]
+    inputs, labels = make_batch(ds, ids, 60, 10, sensor_only=True)
+    keep = _clean_mag(_disturbed_mag(ds, ids), ds, ids, 60, 10)
+    if keep is not None and not keep.any():
+        raise ValueError("센서 척도를 잴 TRAIN 창의 60–70초가 모두 자력계 교란 구간입니다.")
     outputs = sensor_outputs(sensor, inputs, return_hidden=False)
-    return _scales(*_loss_terms(outputs, labels, mag_nn))
+    return _scales(*_loss_terms(outputs, labels, mag_nn, keep_mag=keep))
 
 
 @torch.no_grad()
@@ -187,17 +211,20 @@ def pretrain_sensor(sensor, ds, scales, updates=300, lr=1e-4, batch=128, *, on_r
     sensor.eval().requires_grad_(True)
     rng = np.random.default_rng(seed + 100)
     optimizer = torch.optim.Adam(sensor.parameters(), lr=lr)
+    # 보정 NN은 자력계 교란 기록이 없는 초로만 자력계 손실을 계산한다.
+    disturbed = _disturbed_mag(ds, [*train_ids, *val_ids])
 
     def objective(ids, offset):
         inputs, labels = make_batch(ds, ids, offset, 10, sensor_only=True)
         outputs = sensor_outputs(sensor, inputs, return_hidden=False)
-        terms = _loss_terms(outputs, labels, mag_nn)
+        keep = _clean_mag(disturbed, ds, ids, offset, 10)
+        terms = _loss_terms(outputs, labels, mag_nn, keep_mag=keep)
         value = terms[0] / s1 + terms[1] / s2
         if len(terms) == 3:
             value = value + terms[2] / scales[3]
         if not torch.isfinite(value):
             raise FloatingPointError("센서 사전학습 목적이 유한하지 않습니다.")
-        return value, terms
+        return value, terms, keep
 
     @torch.no_grad()
     def score():
@@ -213,13 +240,15 @@ def pretrain_sensor(sensor, ds, scales, updates=300, lr=1e-4, batch=128, *, on_r
         ids = rng.choice(train_ids, size=min(batch, len(train_ids)), replace=False)
         offset = int(rng.integers(0, ds.window_s - 10))
         optimizer.zero_grad(set_to_none=True)
-        value, terms = objective(ids, offset)
+        value, terms, keep = objective(ids, offset)
         lg, lm = terms[:2]
         value.backward()
         norm, coef = clip_gradients(sensor.parameters())
         optimizer.step()
         records.append(dict(step=step, ids=ids.tolist(), offset=offset, objective=value.item(),
                             lg=lg.item(), lm=lm.item(), gradient_norm=norm, clip=coef))
+        if keep is not None:
+            records[-1]["excluded_mag_seconds"] = int((~keep).sum()) / getattr(ds, "mag_rate_hz", 1)
         if len(terms) == 3:
             records[-1]["ld"] = terms[2].item()
         if on_record is not None:

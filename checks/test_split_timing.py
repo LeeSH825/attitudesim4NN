@@ -50,6 +50,9 @@ class Windows:
     def measurements(self, i):
         return self.rows[i]
 
+    def mag_disturbance_mask(self, i):
+        return np.zeros(len(self.rows[i]["mag_raw_uT"]), dtype=bool)
+
 
 class SplitTiming(unittest.TestCase):
     @classmethod

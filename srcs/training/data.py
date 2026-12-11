@@ -577,9 +577,15 @@ def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None, filter_scales=None):
     xy = np.zeros((4, 3))
     field_norms = []
     dt_count, dt_mean, dt_m2 = 0, 0., 0.
+    disturbed_mag = 0
     for window_id in train_ids:
         window = ds.window(window_id)
-        gyro, mag = window["gyro_raw_rad_s"], window["mag_raw_uT"]
+        gyro, mag, mag_true = window["gyro_raw_rad_s"], window["mag_raw_uT"], window["mag_true_B_uT"]
+        # 자력계 교란 기록이 있는 초는 자력계 정규화와 정적 보정 회귀에서 뺀다.
+        disturbed = ds.mag_disturbance_mask(window_id)
+        if disturbed.any():
+            disturbed_mag += int(disturbed.sum())
+            mag, mag_true = mag[~disturbed], mag_true[~disturbed]
         timing = window_timing(window) if gyro_dt_input or (affine_fit is not None and "gyro_t_s" in window) else None
         # 창 앞 측정은 CNN 이력·유지값에만 쓰며 TRAIN 정규화와 회귀 표본에서는 제외한다.
         end = window.get("gyro_t_s")
@@ -600,7 +606,7 @@ def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None, filter_scales=None):
             squares[i] += np.square(samples).sum(axis=0)
         x = np.column_stack((mag, np.ones(len(mag))))
         xx += x.T @ x
-        xy += x.T @ window["mag_true_B_uT"]
+        xy += x.T @ mag_true
         field_norms.append(np.linalg.norm(window["B_I_uT"][::observation_count(ds, 60)], axis=1))
     mean = sums / counts[:, None]
     std = np.sqrt(np.maximum(squares / counts[:, None] - mean**2, 1e-12))
@@ -622,6 +628,8 @@ def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None, filter_scales=None):
         "samples": {"gyro": int(counts[0]), "mag": int(counts[1])},
         "ols_condition": float(np.linalg.cond(xx)),
     }
+    if disturbed_mag:
+        norm["samples"]["mag_disturbed_excluded"] = disturbed_mag
     norm.update(scales)
     norm.update(getattr(ds, "sample_rates", {}))
     if affine_fit is not None:
