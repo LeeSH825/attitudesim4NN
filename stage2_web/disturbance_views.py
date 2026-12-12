@@ -35,6 +35,8 @@ def _shape(event):
 
 def sensor_disturbances(output, cfg, *, normalize_only=False, seed=None, preview_counts=False):
     from srcs.disturbances import normalize, realize
+    from srcs.disturbances.attitude_segments import open_attitudes
+    from srcs.disturbances.settings import has_attitude_rates, lock_attitudes
     from .configuration import sensor_choices
 
     duration, width = cfg["duration_s"], output["window_s"]
@@ -54,7 +56,11 @@ def sensor_disturbances(output, cfg, *, normalize_only=False, seed=None, preview
     rates = SamplingRates.checked(cfg["truth"]["gyro_rate_hz"], cfg["truth"]["mag_rate_hz"])
     # 생성 전에는 자세 구간표가 없다. 자세 구간별 발생률을 쓰는 생성기는 미리보기에서 빼고 경고로 알린다.
     method = normalize if normalize_only else partial(realize, defer_segmented=True)
-    record = method(output["disturbances"], output["seed"] if seed is None else seed, duration, channels,
+    settings = output["disturbances"]
+    if has_attitude_rates(settings):
+        # 이 생성 설정의 자세에 없는 자세의 칸은 0이어야 한다. 열린 칸이 하나면 임무 전체의 발생률이 된다.
+        settings = lock_attitudes(settings, open_attitudes(cfg))
+    record = method(settings, output["seed"] if seed is None else seed, duration, channels,
                     saved_starts=starts, window_s=width, native=native, sampling=rates)
     if preview_counts:
         _preview_counts(record, starts, width, rates)

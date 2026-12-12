@@ -26,12 +26,15 @@ BIAS = dict(kind="bias_step", sensor="gyro", profile="*", unit="deg/s", rate_per
 
 
 def v115_settings(form):
-    """old는 v1.1.5 꼴 그대로, equal은 이번 화면이 세 칸·세 값을 같게 적어 보낸 꼴이다."""
+    """old는 v1.1.5 꼴 그대로, equal은 세 칸·세 값을 같게 적은 꼴, usual은 «평소 자세 중» 칸만 열린 자료에서
+    잠긴 두 칸이 0인 꼴(잠금 검사를 거친다)이다."""
     def generator(row):
         if form == "old":
             return row
         out = {k: v for k, v in row.items() if k != "rate_per_hour"}
-        out["rate_per_hour_by_attitude"] = dict.fromkeys(("sun", "slew", "station"), row["rate_per_hour"])
+        rate = row["rate_per_hour"]
+        out["rate_per_hour_by_attitude"] = (dict.fromkeys(("sun", "slew", "station"), rate) if form == "equal"
+                                            else {"sun": rate, "slew": 0., "station": 0.})
         if row["kind"] == "external_field":
             out["direction_spread"] = [2.5, 2.5, 2.5]
         return out
@@ -43,6 +46,10 @@ def v115_settings(form):
 def probe(output, form):
     """기준 사본과 현재 트리에서 같은 교란 자료를 만든다(test_disturbance_identity의 방식)."""
     settings = v115_settings(form)
+    if form == "usual":
+        from srcs.disturbances.attitude_segments import USUAL_ONLY
+        from srcs.disturbances.settings import lock_attitudes
+        settings = {key: lock_attitudes(value, USUAL_ONLY) for key, value in settings.items()}
     fixture(output / "before", True, "scenario_group", ("gyro", "mag"), settings["before"], duration=DURATION, width=WIDTH)
     fixture(output / "output", False, "scenario_group", ("mag",), settings["output"], duration=DURATION, width=WIDTH)
 
@@ -157,13 +164,95 @@ class AttitudeSegments(unittest.TestCase):
         config = {"attitude": {"model": "sun_pointing", "schedule_s": [], "station_visibility": visibility}}
         manifest = {"attitude": {"station_visibility": dict(visibility, intervals_s=[[100., 300.]], skipped_intervals_s=[])}}
         self.assertEqual([s["kind"] for s in truth_segments(manifest, config, 600)], ["sun", "slew", "station", "slew", "sun"])
+        # 지구 지향 + 지상국 고도각 지향도 같은 기록과 규칙으로 구간표를 만든다(«평소 자세 중» = 지구 지향 중).
+        earth = {"attitude": {"model": "earth_pointing", "station_visibility": visibility}}
+        self.assertEqual(truth_segments(manifest, earth, 600), truth_segments(manifest, config, 600))
         with self.assertRaisesRegex(ValueError, "통과 구간 기록이 없어"):
             truth_segments({"attitude": {}}, config, 600)
-        for attitude in ({"model": "sun_pointing"}, {"model": "earth_pointing", "station_visibility": visibility},
+        for attitude in ({"model": "sun_pointing"}, {"model": "earth_pointing"}, {},
                          {"model": "reaction_wheels", "station_visibility": visibility},
+                         {"model": "scheduled_pointing", "station_visibility": visibility},
                          {"model": "sun_pointing", "schedule_s": [10, 20, 30, 40], "station_visibility": visibility}):
-            with self.subTest(attitude=attitude), self.assertRaisesRegex(ValueError, "태양 지향 \\+ 지상국"):
+            with self.subTest(attitude=attitude), self.assertRaisesRegex(ValueError, "«평소 자세 중» 칸만"):
                 truth_segments(manifest, {"attitude": attitude}, 600)
+
+
+class AttitudeLocks(unittest.TestCase):
+    """자료의 자세 설정에 없는 자세의 칸은 0으로 잠기고, 0이 아니면 서버가 막는다."""
+
+    ROW = dict(kind="spike", sensor="gyro", profile="*", unit="deg/s", length_samples=[1, 2], magnitude=[.5, 1.], axis="z")
+    VISIBILITY = {"station_id": "s", "min_elevation_deg": 5., "slew_s": 63., "min_contact_s": 126.}
+
+    def settings(self, rates):
+        return dict(version=1, init_window="allow", random=[dict(self.ROW, rate_per_hour_by_attitude=rates)])
+
+    def test_open_attitudes(self):
+        from srcs.disturbances.attitude_segments import USUAL_ONLY, open_attitudes
+
+        everything = ("sun", "slew", "station")
+        visibility = self.VISIBILITY
+        timetable = {"initial_target": "sun", "transitions": [{"start_s": 10, "end_s": 20, "target": "earth"}]}
+        cases = [({"model": "sun_pointing"}, USUAL_ONLY), ({}, USUAL_ONLY), ({"model": "earth_pointing"}, USUAL_ONLY),
+                 ({"model": "sun_pointing", "station_visibility": visibility}, everything),
+                 ({"model": "sun_pointing", "schedule_s": [], "station_visibility": visibility}, everything),
+                 ({"model": "earth_pointing", "station_visibility": visibility}, everything),
+                 # 예약 지향과 반작용휠은 지상국 고도각 지향을 켜도 «평소 자세 중» 칸만 열린다.
+                 ({"model": "scheduled_pointing", "schedule_s": timetable}, USUAL_ONLY),
+                 ({"model": "scheduled_pointing", "schedule_s": timetable, "station_visibility": visibility}, USUAL_ONLY),
+                 ({"model": "sun_pointing", "schedule_s": timetable, "station_visibility": visibility}, USUAL_ONLY),
+                 ({"model": "reaction_wheels", "commands": []}, USUAL_ONLY),
+                 ({"model": "reaction_wheels", "station_visibility": dict(visibility, slew_s=None)}, USUAL_ONLY)]
+        for attitude, expected in cases:
+            with self.subTest(attitude=attitude):
+                self.assertEqual(open_attitudes({"attitude": attitude}), expected)
+        with self.assertRaisesRegex(ValueError, "지향 모드를 알 수 없어"):
+            open_attitudes({"attitude": {"model": "SCA1B"}})
+
+    def test_one_open_field_is_the_whole_mission_rate(self):
+        from srcs.disturbances.attitude_segments import USUAL_ONLY
+        from srcs.disturbances.settings import lock_attitudes
+
+        given = self.settings({"sun": 5, "slew": 0, "station": -0.})
+        locked = lock_attitudes(given, USUAL_ONLY)
+        self.assertEqual(locked["random"], [dict(self.ROW, rate_per_hour=5.)])
+        self.assertIn("rate_per_hour_by_attitude", given["random"][0])  # 받은 설정은 바꾸지 않는다.
+        old = dict(version=1, init_window="allow", random=[dict(self.ROW, rate_per_hour=5.)])
+        self.assertIs(lock_attitudes(old, USUAL_ONLY), old)
+        # 세 칸이 모두 열린 자료에서는 그대로 둔다.
+        split = self.settings({"sun": 5, "slew": 2, "station": 0})
+        self.assertEqual(lock_attitudes(split, ("sun", "slew", "station")), split)
+
+    def test_locked_field_must_be_zero(self):
+        from srcs.disturbances.attitude_segments import USUAL_ONLY
+        from srcs.disturbances.settings import lock_attitudes
+
+        for rates, label in (({"sun": 5, "slew": 2, "station": 0}, "회전 중"), ({"sun": 5, "slew": 0, "station": 3}, "지상국 지향 중"),
+                             ({"sun": 5, "slew": 5, "station": 5}, "회전 중")):
+            with self.subTest(rates=rates), self.assertRaisesRegex(
+                    ValueError, f"^무작위 1행: 이 자료의 자세 설정에는 «{label}» 구간이 없어 그 칸은 0이어야 합니다.$"):
+                lock_attitudes(self.settings(rates), USUAL_ONLY)
+        with self.assertRaisesRegex(ValueError, "^무작위 1행: 자세 구간별 시간당 평균 발생 수 중 하나 이상은 0보다"):
+            lock_attitudes(self.settings({"sun": 0, "slew": 0, "station": 0}), USUAL_ONLY)
+
+    def test_preview_and_submission_use_the_lock(self):
+        from stage2_web.disturbance_views import sensor_disturbances
+
+        def run(attitude, rates, normalize_only=False):
+            output = {"window_s": 60, "window_policy": "scenario_group", "sensor_model": {}, "profiles": ["p"],
+                      "seed": 4, "disturbances": rates if "version" in rates else self.settings(rates)}
+            cfg = {"duration_s": 600, "epoch_utc_iso": "2026-01-01T00:00:00Z", "attitude": attitude,
+                   "truth": {"gyro_rate_hz": 10, "mag_rate_hz": 1}}
+            return sensor_disturbances(output, cfg, normalize_only=normalize_only)
+
+        sun = {"model": "sun_pointing"}
+        old = dict(version=1, init_window="allow", random=[dict(self.ROW, rate_per_hour=50.)])
+        self.assertEqual(run(sun, {"sun": 50, "slew": 0, "station": 0}), run(sun, old))
+        self.assertEqual(run(sun, {"sun": 50, "slew": 0, "station": 0}, True)["random"], old["random"])
+        with self.assertRaisesRegex(ValueError, "«지상국 지향 중» 구간이 없어"):
+            run(sun, {"sun": 50, "slew": 0, "station": 1}, True)
+        station = dict(sun, station_visibility=self.VISIBILITY)
+        record = run(station, {"sun": 50, "slew": 0, "station": 1})
+        self.assertIn("무작위 1행: 자세 구간은 자료를 만들 때 정해져 미리보기에 없습니다.", record["warnings"])
 
 
 class SegmentCounts(unittest.TestCase):
@@ -276,7 +365,7 @@ class ZeroAxis(unittest.TestCase):
 class TruthFolder(unittest.TestCase):
     """참값 폴더(manifest.json, environment/run.json)에서 구간표를 구해 교란 기록에 남긴다."""
 
-    def make_truth(self, root, intervals):
+    def make_truth(self, root, intervals, station=True, model="sun_pointing"):
         duration = 600
         chunk = truth(0, duration)
         (root / "truth").mkdir(parents=True)
@@ -285,7 +374,9 @@ class TruthFolder(unittest.TestCase):
         np.savez(root / "environment" / "environment.npz", t_s=np.arange(duration + 1, dtype=float),
                  r_I_m=np.tile([7e6, 0., 0.], (duration + 1, 1)), sun_I_m=np.tile([1.5e11, 0., 0.], (duration + 1, 1)))
         visibility = {"station_id": "s", "min_elevation_deg": 5., "slew_s": 63., "min_contact_s": 126.}
-        attitude = {"model": "sun_pointing", "schedule_s": [], "station_visibility": visibility}
+        attitude = {"model": model, "schedule_s": []}
+        if station:
+            attitude["station_visibility"] = visibility
         run = {"format_version": 1, "config": {"duration_s": duration, "epoch_utc_iso": "2026-01-01T00:00:00Z",
                                                "attitude": attitude},
                "environment_npz_sha256": sha256((root / "environment" / "environment.npz").read_bytes()).hexdigest()}
@@ -313,15 +404,17 @@ class TruthFolder(unittest.TestCase):
         rows = [dict(kind="spike", sensor="gyro", profile="*", unit="deg/s", length_samples=[1, 2], magnitude=[.5, 1.],
                      axis="z", rate_per_hour_by_attitude={"sun": .001, "slew": 600., "station": .001})]
         settings = dict(version=1, init_window="allow", random=rows)
-        source = self.make_truth(temp / "truth", [[100., 300.]])
-        self.write(source, temp / "out", settings)
-        record = json.loads((temp / "out" / "disturbances.json").read_bytes())
         expected = [("sun", 0., 100.), ("slew", 100., 163.), ("station", 163., 237.), ("slew", 237., 300.), ("sun", 300., 600.)]
-        self.assertEqual([(s["kind"], s["start_s"], s["end_s"]) for s in record["attitude_segments"]], expected)
-        self.assertIn("station_visibility", record["attitude_segments_source"])
-        self.assertTrue(record["disturbances"])
-        for event in record["disturbances"]:
-            self.assertEqual(segment_kind(record["attitude_segments"], event["start_s"]), "slew")
+        for model in ("sun_pointing", "earth_pointing"):
+            with self.subTest(model=model):
+                source = self.make_truth(temp / model / "truth", [[100., 300.]], model=model)
+                self.write(source, temp / model / "out", settings)
+                record = json.loads((temp / model / "out" / "disturbances.json").read_bytes())
+                self.assertEqual([(s["kind"], s["start_s"], s["end_s"]) for s in record["attitude_segments"]], expected)
+                self.assertIn("station_visibility", record["attitude_segments_source"])
+                self.assertTrue(record["disturbances"])
+                for event in record["disturbances"]:
+                    self.assertEqual(segment_kind(record["attitude_segments"], event["start_s"]), "slew")
 
     def test_old_truth_without_passes(self):
         temp = Path(self.enterContext(TemporaryDirectory(dir=os.environ.get("TEMP"))))
@@ -340,6 +433,25 @@ class TruthFolder(unittest.TestCase):
         self.assertEqual(files, sorted(p.relative_to(temp / "equal") for p in (temp / "equal").rglob("*") if p.is_file()))
         for key in files:
             self.assertTrue((temp / "old" / key).read_bytes() == (temp / "equal" / key).read_bytes(), str(key))
+
+
+    def test_usual_attitude_only(self):
+        """태양 지향만 한 참값과 반작용휠 참값: «평소 자세 중» 값이 임무 전체의 발생률이고, 잠긴 칸이 0이 아니면 막는다."""
+        temp = Path(self.enterContext(TemporaryDirectory(dir=os.environ.get("TEMP"))))
+        row = {k: v for k, v in GENERATOR.items() if k != "rate_per_hour"}
+        base = dict(version=1, init_window="allow", field_injection="output")
+        for name, model, station in (("sun", "sun_pointing", False), ("wheels", "reaction_wheels", True)):
+            with self.subTest(model=model):
+                root = temp / name
+                source = self.make_truth(root / "truth", [[100., 300.]] if station else None, station=station, model=model)
+                with self.assertRaisesRegex(ValueError, "«회전 중» 구간이 없어"):
+                    self.write(source, root / "bad", dict(base, random=[dict(row, rate_per_hour_by_attitude={"sun": 60., "slew": 1., "station": 0.})]))
+                self.write(source, root / "usual", dict(base, random=[dict(row, rate_per_hour_by_attitude={"sun": 60., "slew": 0., "station": 0.})]))
+                self.write(source, root / "old", dict(base, random=[dict(row, rate_per_hour=60.)]))
+                files = sorted(p.relative_to(root / "old") for p in (root / "old").rglob("*") if p.is_file())
+                self.assertEqual(files, sorted(p.relative_to(root / "usual") for p in (root / "usual").rglob("*") if p.is_file()))
+                for key in files:
+                    self.assertTrue((root / "old" / key).read_bytes() == (root / "usual" / key).read_bytes(), str(key))
 
 
 @unittest.skipUnless((BASE_COPIES / "base-7ecc608/srcs/datasets/writer.py").is_file(), "7ecc608 기준 사본이 필요합니다.")
@@ -371,7 +483,7 @@ class V115Bytes(unittest.TestCase):
         old = self.run_probe(BASE_COPIES / "base-7ecc608", "old")
         files = sorted(p.relative_to(old) for p in old.rglob("*") if p.is_file())
         self.assertTrue(any(p.name == "disturbances.json" for p in files))
-        for form in ("old", "equal"):
+        for form in ("old", "equal", "usual"):
             with self.subTest(form=form):
                 new = self.run_probe(PROJECT, form)
                 self.assertEqual(files, sorted(p.relative_to(new) for p in new.rglob("*") if p.is_file()))

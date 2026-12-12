@@ -17,7 +17,8 @@ from srcs.datasets.gracefo_import import GYRO_NOMINAL_HZ, _sigmas, check_window_
 from srcs.datasets.gracefo_synth import (OTHER_PROFILES, _checked_bytes, _locked_records, _profile_and_noise,
                                          replay_disturbance_record, replay_sample_times, synthesize_gracefo)
 from srcs.datasets.metadata import sha256_file
-from srcs.disturbances.settings import canonical
+from srcs.disturbances.attitude_segments import USUAL_ONLY
+from srcs.disturbances.settings import canonical, lock_attitudes
 from srcs.sensors.gracefo_replay import temperature_terms_status
 from srcs.sensors.profiles import GRACEFO_SATELLITES, GRACEFO_SENSOR_MODEL_PATH, load_sensor_config
 
@@ -88,7 +89,9 @@ def replay_plan(store, payload, *, preview=False):
         locked = json.loads(_checked_bytes(root, "split_lock.json", manifest["split_sha256"]))
         rows = _locked_records(manifest, locked)
         if choice != "none":
-            choice = canonical(choice, manifest["duration_s"], {name: ["gyro", "mag"]}, native=True)
+            # 측정 자세를 그대로 쓰므로 회전·지상국 지향 구간이 없다. «평소 자세 중» 칸만 열린다.
+            choice = canonical(lock_attitudes(choice, USUAL_ONLY), manifest["duration_s"], {name: ["gyro", "mag"]},
+                               native=True)
         if preview:
             return _preview_replay(root, manifest, rows, name, seed, count, choice)
         size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())

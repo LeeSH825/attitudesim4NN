@@ -10,9 +10,11 @@ MAX_FACTOR = 100.0
 # 외부 자기장 모양. 사각형은 켜진 동안 같은 벡터, 삼각형은 켜진 구간의 앞 절반에 0에서 벡터까지 오르고
 # 뒤 절반에 0까지 내린다. 사각형은 항목을 저장하지 않는다(항목이 없는 예전 설정과 같다).
 FIELD_SHAPES = ("rectangle", "triangle")
-# 자세 구간 종류: 태양 지향 중, 회전 중, 지상국 지향 중. 무작위 생성기의 시간당 발생 수를 종류마다 따로 받는다.
-# 세 값이 같으면 rate_per_hour 하나만 저장한다(예전 설정과 같은 기록과 같은 난수 사용).
+# 자세 구간 종류: 평소 자세 중(sun), 회전 중, 지상국 지향 중. 무작위 생성기의 시간당 발생 수를 종류마다 따로 받는다.
+# 자료의 자세 설정에 없는 자세의 칸은 0으로 잠긴다(lock_attitudes). 세 값이 같으면 rate_per_hour 하나만 저장한다
+# (예전 설정과 같은 기록과 같은 난수 사용).
 ATTITUDE_KINDS = ("sun", "slew", "station")
+ATTITUDE_LABELS = {"sun": "평소 자세 중", "slew": "회전 중", "station": "지상국 지향 중"}
 ATTITUDE_RATES_KEY = "rate_per_hour_by_attitude"
 # 무작위 방향의 축별 퍼짐(본체 또는 센서 출력 축 x, y, z). 세 값이 같으면 저장하지 않는다(모든 방향 균등).
 SPREAD_KEY = "direction_spread"
@@ -78,7 +80,7 @@ def _vector(value, direction):
 
 def _attitude_rates(value):
     if not isinstance(value, dict) or set(value) != set(ATTITUDE_KINDS):
-        raise ValueError("태양 지향 중, 회전 중, 지상국 지향 중의 시간당 평균 발생 수를 모두 입력하세요.")
+        raise ValueError("평소 자세 중, 회전 중, 지상국 지향 중의 시간당 평균 발생 수를 모두 입력하세요.")
     # 0이면 그 자세 구간에서는 생기지 않는다(예: 지상국 지향 중에만 생김). 세 칸이 모두 0일 수는 없다.
     rates = {kind: _number(value[kind]) + 0. for kind in ATTITUDE_KINDS}  # -0.0은 0.0으로 저장한다.
     if any(rate < 0 for rate in rates.values()):
@@ -108,6 +110,39 @@ def uses_attitude_rates(settings):
         if isinstance(rates, dict) and any(v != rates.get("sun") for v in rates.values()):
             return True
     return False
+
+
+def has_attitude_rates(settings):
+    """자세 구간별 칸(rate_per_hour_by_attitude)으로 입력한 무작위 생성기가 있는지 본다(검사 전 설정)."""
+    if not isinstance(settings, dict) or not isinstance(settings.get("random"), list):
+        return False
+    return any(isinstance(row, dict) and ATTITUDE_RATES_KEY in row for row in settings["random"])
+
+
+def lock_attitudes(settings, open_kinds):
+    """자료의 자세 설정에 없는 자세의 칸은 0으로 잠긴다. 잠긴 칸에 0이 아닌 값이 오면 막는다.
+
+    열린 칸이 «평소 자세 중» 하나뿐이면 그 값이 임무 전체의 발생률이다. 한 칸 설정(rate_per_hour)으로 바꿔
+    예전과 같은 실현과 기록을 쓴다. 자세 구간별 칸이 없는 설정은 받은 그대로 돌려준다.
+    """
+    if not has_attitude_rates(settings):
+        return settings
+    rows = []
+    for index, row in enumerate(settings["random"], 1):
+        if isinstance(row, dict) and ATTITUDE_RATES_KEY in row:
+            try:
+                rates = _attitude_rates(row[ATTITUDE_RATES_KEY])
+                for kind in ATTITUDE_KINDS:
+                    if kind not in open_kinds and rates[kind] != 0:
+                        raise ValueError(f"이 자료의 자세 설정에는 «{ATTITUDE_LABELS[kind]}» 구간이 없어 "
+                                         "그 칸은 0이어야 합니다.")
+            except ValueError as exc:
+                raise ValueError(f"무작위 {index}행: {exc}") from None
+            if tuple(open_kinds) == ("sun",) and "rate_per_hour" not in row:
+                row = {key: value for key, value in row.items() if key != ATTITUDE_RATES_KEY}
+                row["rate_per_hour"] = rates["sun"]
+        rows.append(row)
+    return {**settings, "random": rows}
 
 
 def _axis(value, random, direction=False):

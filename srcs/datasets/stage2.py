@@ -94,19 +94,17 @@ def write_stage2_dataset(source_dir, out_dir, *, window_s=WINDOW_S, seed=SEED, n
     if disturbances is not None:
         if "." in __package__:
             from ..disturbances.dataset import write_dataset
-            from ..disturbances.settings import uses_attitude_rates
+            from ..disturbances.settings import has_attitude_rates
         else:
             from disturbances.dataset import write_dataset
-            from disturbances.settings import uses_attitude_rates
-        if uses_attitude_rates(disturbances):
-            # 자세 구간별 발생률을 쓸 때만 참값 기록에서 구간표를 구해 설정과 함께 넘긴다.
+            from disturbances.settings import has_attitude_rates
+        if has_attitude_rates(disturbances):
+            # 자세 구간별 칸을 쓸 때만: 참값의 자세에 없는 자세의 칸을 검사하고, 세 칸이 다르면 구간표를 함께 넘긴다.
             if "." in __package__:
-                from ..disturbances.attitude_segments import SOURCE, truth_segments
-                from ..disturbances.events import SegmentedSettings
+                from ..disturbances.attitude_segments import prepared_settings
             else:
-                from disturbances.attitude_segments import SOURCE, truth_segments
-                from disturbances.events import SegmentedSettings
-            disturbances = SegmentedSettings(disturbances, truth_segments(manifest, config, duration), SOURCE)
+                from disturbances.attitude_segments import prepared_settings
+            disturbances = prepared_settings(disturbances, manifest, config, duration)
         extra["disturbances"] = disturbances
     return write_dataset(
         out_dir, _truth_chunks(root, first, last, rates), duration, profiles=profiles,

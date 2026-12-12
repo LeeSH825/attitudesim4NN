@@ -9,7 +9,8 @@ from ..configs.truth import LEGACY_RATES
 from ..filters.acquisition import RAW60_SECONDS
 from ..sensors.common import make_rng
 from .sample_times import SampleTimeline
-from .settings import ATTITUDE_KINDS, ATTITUDE_RATES_KEY, MAX_EVENTS, SPREAD_KEY, VALUE_KEYS, canonical
+from .settings import (ATTITUDE_KINDS, ATTITUDE_LABELS, ATTITUDE_RATES_KEY, MAX_EVENTS, SPREAD_KEY, VALUE_KEYS,
+                       canonical)
 
 
 DISTURBANCE_EVENT_ID = 35001
@@ -28,8 +29,8 @@ ATTITUDE_RNG_RULE = (
     "event draws its values in that order."
 )
 SEGMENTS_RULE = ("Mission seconds [start_s, end_s), covering 0 to the mission end without gaps. sun = holding the "
-                 "Sun-pointing attitude, slew = turning toward or away from the ground station, station = holding "
-                 "the ground-station attitude.")
+                 "usual attitude (Sun pointing, or Earth pointing for attitude.model earth_pointing), slew = turning "
+                 "toward or away from the ground station, station = holding the ground-station attitude.")
 SPREAD_RNG_RULE = (" A random direction with direction_spread multiplies the standard normal (3,) draw by the "
                    "per-axis spread (an axis with spread 0 is exactly 0) before normalizing.")
 _AXES = {"x": [1., 0., 0.], "y": [0., 1., 0.], "z": [0., 0., 1.], "xyz": [1., 1., 1.]}
@@ -178,9 +179,6 @@ def _segment_starts(rng, rates, segments, allowed):
                 raise ValueError(f"초기화 구간 밖에 «{ATTITUDE_LABELS[kind]}» 교란을 시작할 시간이 없습니다.")
             starts.extend(_random_starts(rng, counts[kind], None, open_ranges))
     return np.sort(np.asarray(starts, dtype=np.float64))
-
-
-ATTITUDE_LABELS = {"sun": "태양 지향 중", "slew": "회전 중", "station": "지상국 지향 중"}
 
 
 def _intervals(first, last, hz, starts, mask_width):

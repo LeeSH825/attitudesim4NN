@@ -62,20 +62,42 @@ def build_segmented_result(layout):
 
 
 def random_generator(page, editor):
-    """무작위 생성기 행: 자세 구간별 발생률 세 칸과 무작위 방향의 퍼짐 세 칸."""
+    """무작위 생성기 행: 자세 구간별 발생률 세 칸(자세 설정에 없는 자세의 칸은 0으로 잠김)과 무작위 방향의 퍼짐 세 칸."""
     from playwright.sync_api import expect
+
+    def station_pointing(on):
+        page.locator("#tab-attitude").click()
+        page.locator("#station-visibility-enabled").set_checked(on)
+        page.locator("#tab-truth").click()
+
+    def pointing_mode(mode):
+        page.locator("#tab-attitude").click()
+        page.locator("#attitude-mode").select_option(mode)
+        page.locator("#tab-truth").click()
+
+    def locked(keys, value=True):
+        for key in keys:
+            field = row.locator(f"[data-key={key}]")
+            if value:
+                expect(field).to_be_disabled()
+                expect(field).to_have_value("0")
+            else:
+                expect(field).to_be_enabled()
 
     editor.locator("[data-add=random]").click()
     row = editor.locator("[data-group=random] tr").last
     row.locator("[data-key=kind]").select_option("external_field")
     row.locator("[data-key=sensor]").select_option("mag")
     row.locator("[data-key=profile]").select_option("*")
-    labels = {"rate_sun": "태양 지향 중 시간당 평균 발생 수 (≥ 0)", "rate_slew": "회전 중 시간당 평균 발생 수 (≥ 0)",
+    labels = {"rate_sun": "평소 자세 중 시간당 평균 발생 수 (≥ 0)", "rate_slew": "회전 중 시간당 평균 발생 수 (≥ 0)",
               "rate_station": "지상국 지향 중 시간당 평균 발생 수 (≥ 0)"}
     for key, label in labels.items():
         expect(row.locator(f"label:has([data-key={key}]) span")).to_have_text(label)
-        expect(row.locator(f"[data-key={key}]")).to_have_value("")
-        row.locator(f"[data-key={key}]").fill("2")
+    # 기본 자세(태양 지향만)에는 회전·지상국 지향 구간이 없다. «평소 자세 중» 칸만 열린다.
+    expect(row.locator("[data-key=rate_sun]")).to_have_value("")
+    locked(("rate_sun",), False)
+    locked(("rate_slew", "rate_station"))
+    row.locator("[data-key=rate_sun]").fill("2")
     expect(row.locator("[data-key=rate_per_hour]")).to_have_count(0)
     row.locator("[data-key=duration_s_lo]").fill("5")
     row.locator("[data-key=duration_s_hi]").fill("8")
@@ -95,9 +117,21 @@ def random_generator(page, editor):
             editor.locator("[data-preview]").click()
         return sent.value.post_data_json["config"]["stage3"]["disturbances"]["random"][0]
 
-    # 세 칸·세 값이 같으면 예전 설정과 같은 꼴로 보낸다.
+    # 열린 칸이 하나면 그 값이 임무 전체의 발생률이다(예전 설정과 같은 꼴).
+    usual = sent_row()
+    assert usual["rate_per_hour"] == 2 and "rate_per_hour_by_attitude" not in usual and "direction_spread" not in usual, usual
+    # 지상국 고도각 지향을 켜면 세 칸이 모두 열린다. 열린 세 칸·세 값이 같으면 예전 설정과 같은 꼴로 보낸다.
+    station_pointing(True)
+    locked(("rate_slew", "rate_station"), False)
+    for key in ("rate_slew", "rate_station"):
+        row.locator(f"[data-key={key}]").fill("2")
     same = sent_row()
     assert same["rate_per_hour"] == 2 and "rate_per_hour_by_attitude" not in same and "direction_spread" not in same, same
+    # 지구 지향도 세 칸이 열리고, 예약 지향과 반작용휠은 지상국 고도각 지향을 켜도 «평소 자세 중» 칸만 열린다.
+    for mode, opened in (("earth_pointing", True), ("scheduled_pointing", False), ("reaction_wheels", False), ("sun_pointing", True)):
+        pointing_mode(mode)
+        locked(("rate_slew", "rate_station"), not opened)
+        locked(("rate_sun",), False)
     row.locator("[data-key=spread_y]").fill("-1")
     editor.locator("[data-preview]").click()
     expect(editor.locator("[data-error]")).to_contain_text("방향 퍼짐은 0 이상이어야 합니다.")
@@ -122,6 +156,13 @@ def random_generator(page, editor):
     area = editor.locator("[data-preview-area]")
     expect(area).to_contain_text("무작위 1행: 자세 구간은 자료를 만들 때 정해져 미리보기에 없습니다.")
     expect(area.locator("table")).to_contain_text("1, 2, 3 µT · 사각형")
+    station_pointing(False)
+    locked(("rate_slew", "rate_station"))
+    editor.locator("[data-preview]").click()
+    expect(editor.locator("[data-error]")).to_contain_text("자세 구간별 시간당 평균 발생 수 중 하나 이상은 0보다 커야 합니다.")
+    row.locator("[data-key=rate_sun]").fill("4")
+    usual = sent_row()
+    assert usual["rate_per_hour"] == 4 and "rate_per_hour_by_attitude" not in usual, usual
     row.locator("[data-dist-remove]").click()
     expect(editor.locator("[data-group=random] tr")).to_have_count(0)
 
@@ -212,7 +253,7 @@ def drive(port):
 
             page.goto(origin + "#history/" + SEGMENTED)
             segmented = page.locator("#result-card .dist-result")
-            expect(segmented).to_contain_text("자세 구간 (구간별 발생률에 사용) · 태양 지향 중 50 s · 회전 중 30 s · "
+            expect(segmented).to_contain_text("자세 구간 (구간별 발생률에 사용) · 평소 자세 중 50 s · 회전 중 30 s · "
                                               "지상국 지향 중 40 s · 구간 5개")
 
             page.goto(origin + "#history/" + CLEAN)

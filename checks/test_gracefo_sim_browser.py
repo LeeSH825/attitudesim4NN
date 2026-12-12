@@ -56,6 +56,29 @@ def drive(port):
             expect(page.locator("#dc-replay-status")).to_have_text("retry")
         assert attempts[0]["request_id"] == attempts[1]["request_id"] != attempts[2]["request_id"]
         assert attempts[2]["disturbances"]["manual"][0]["magnitude"] == 4
+        # 같은 구간 합성은 측정 자세 그대로라 «평소 자세 중» 칸만 열리고 나머지는 0으로 잠긴다.
+        editor.locator("[data-add=random]").click()
+        row = editor.locator("[data-group=random] tr").last
+        row.locator("[data-key=kind]").select_option("spike")
+        row.locator("[data-key=sensor]").select_option("mag")
+        row.locator("[data-key=profile]").select_option(profile)
+        expect(row.locator("label:has([data-key=rate_sun]) span")).to_have_text("평소 자세 중 시간당 평균 발생 수 (≥ 0)")
+        expect(row.locator("[data-key=rate_sun]")).to_be_enabled()
+        for key in ("rate_slew", "rate_station"):
+            expect(row.locator(f"[data-key={key}]")).to_be_disabled()
+            expect(row.locator(f"[data-key={key}]")).to_have_value("0")
+        row.locator("[data-key=rate_sun]").fill("5")
+        row.locator("[data-key=length_samples_lo]").fill("1")
+        row.locator("[data-key=length_samples_hi]").fill("2")
+        row.locator("[data-key=axis]").select_option("x")
+        row.locator("[data-key=magnitude_lo]").fill("1")
+        row.locator("[data-key=magnitude_hi]").fill("2")
+        with page.expect_response(lambda r: r.url.endswith("/api/disturbances/preview")) as answered:
+            editor.locator("[data-preview]").click()
+        assert answered.value.ok, answered.value.text()
+        generator = answered.value.request.post_data_json["replay"]["disturbances"]["random"][0]
+        assert generator["rate_per_hour"] == 5 and "rate_per_hour_by_attitude" not in generator, generator
+        row.locator("[data-dist-remove]").click()
         page.evaluate("location.hash = '#workspace/truth'")
         for kind in ("gyro", "mag"):
             card = page.locator(f"[data-sensor-channel={kind}]")
