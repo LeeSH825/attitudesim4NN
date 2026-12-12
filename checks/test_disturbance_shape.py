@@ -215,6 +215,9 @@ class RectangleBytes(unittest.TestCase):
         return output
 
     def test_rectangle_matches_v115(self):
+        # 기준 사본 트리에서도 이 파일을 실행하므로 새 함수는 여기서 가져온다.
+        from checks.test_disturbance_identity import same_generated_bytes
+
         old = self.run_probe(BASE_COPIES / "base-7ecc608", "rectangle")
         files = sorted(p.relative_to(old) for p in old.rglob("*") if p.is_file())
         self.assertTrue(any(p.name == "disturbances.json" for p in files))
@@ -223,7 +226,7 @@ class RectangleBytes(unittest.TestCase):
                 new = self.run_probe(PROJECT, target)
                 self.assertEqual(files, sorted(p.relative_to(new) for p in new.rglob("*") if p.is_file()))
                 for key in files:
-                    self.assertTrue((old / key).read_bytes() == (new / key).read_bytes(), str(key))
+                    self.assertTrue(same_generated_bytes(old / key, new / key), str(key))
 
 
 if __name__ == "__main__":

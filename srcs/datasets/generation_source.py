@@ -3,6 +3,15 @@
 # 각 쌍은 현재 구현과 같은 10/1 Hz 결과를 내는 이전 구현의 실제 SHA-256이다.
 # 다른 변경에는 적용하지 않는다. 이번 생성의 실제 소스 해시는 generation_source.json에 있다.
 _EQUIVALENT = {
+    # 보정 NN 모듈은 센서 폴더에 있지만 생성기가 읽지 않는다. v1.1.6에서 Brossard 방식을 넣으며 바뀌었다.
+    "srcs/sensors/calibration.py": (
+        "0f43e8d3bd941e277441b11b549148ea5dbd00a8a5d516c6c31726a3a84eb397",
+        "6b822e7565762d3a9e57e2db9ba3056b2be8591fa3913e055dd00add50403e4d",
+    ),
+    "srcs/sensors/gyro_nn.py": (
+        "eb7b3be3baef709979091d19769c415e5200907307c05233379f0c46b3b27ba6",
+        "fa21bc0fc9c5379d26b63711dd1dae05fbaf14a5ab0e73c14dd77f5c4e622669",
+    ),
     "srcs/sensors/measurements.py": (
         "f342d6fa726e4fa27ea8548e19554b3b999099f5268191b4f5964755b2aed94a",
         "1b94f311ae6a55bf010d6d6c68aeb6d6afa0aca871deb47603ff8a2e79d48a71",

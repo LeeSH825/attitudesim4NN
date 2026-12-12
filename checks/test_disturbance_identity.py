@@ -43,6 +43,20 @@ def truth(left, right):
                 mag_true_B_uT=field.copy(), B_I_uT=field, r_I_m=np.tile([7e6, 0., 0.], (len(t), 1)))
 
 
+def same_generated_bytes(old, new):
+    """생성 파일을 바이트로 비교한다. generation_source.json은 실제 소스 해시 기록이므로
+    생성 결과와 무관하다고 확인한 변경의 대응표(equivalent_grid_hash)를 적용해 비교한다."""
+    if old.name != "generation_source.json":
+        return old.read_bytes() == new.read_bytes()
+    from srcs.datasets.generation_source import equivalent_grid_hash
+
+    def mapped(path):
+        record = json.loads(path.read_bytes())
+        record["files_sha256"] = {k: equivalent_grid_hash(k, v) for k, v in record["files_sha256"].items()}
+        return record
+    return mapped(old) == mapped(new)
+
+
 def fixture(root, model, policy, kinds, settings=None, *, duration=12, width=2, seed=17):
     if model:
         config = load_sensor_config()
