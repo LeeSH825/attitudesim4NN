@@ -42,6 +42,7 @@ class Runtime:
         self.agent = None
         self.thread = None
         self.control_thread = None
+        self.copy_thread = None
         self.control_ready = threading.Condition()
         self.control_rounds = deque()
         self.stop = threading.Event()
@@ -271,6 +272,9 @@ class Runtime:
                             self._confirm_session(replies)
                 if self.execution and self.execution_state() == "open":
                     self._schedule_control(replies)
+                if self.transfers and not self.clone and not self.awaiting_session:
+                    from . import home_copy
+                    home_copy.schedule(self)
                 backoff = self.config.heartbeat_s
                 delay = max(0, started + backoff - time.monotonic())
             except Exception as err:
@@ -293,6 +297,8 @@ class Runtime:
             self.thread.join()
         if self.control_thread is not None:
             self.control_thread.join()
+        if self.copy_thread is not None:
+            self.copy_thread.join()
         if self.execution:
             self.execution.close()
         if self.provider:
@@ -684,6 +690,11 @@ class Runtime:
         if name == "list_jobs":
             query = body["query"]
             return self.agent.relay("/v1/jobs" + ("?" + query if query else ""))
+        if re.fullmatch(r"jobs/[0-9a-f]{32}/home-copy", name):
+            if body or self.transfers is None:
+                raise ClusterError("invalid_request")
+            from . import home_copy
+            return home_copy.start(self, name.split("/")[1])
         if re.fullmatch(r"jobs/[0-9a-f]{32}(/cancel|/retry)?", name):
             if name.endswith("/cancel"):
                 from .recovery import cancel
@@ -692,7 +703,8 @@ class Runtime:
                 with self.agent.lock:
                     operations.repin_for_retry(self.agent, [name.split("/")[1]])
                     return self.agent.relay("/v1/" + name, {"protocol_version": 1, **body})
-            return self.agent.relay("/v1/" + name, {"protocol_version": 1, **body} if name.count("/") == 2 else None)
+            from . import home_copy
+            return home_copy.annotate(self, self.agent.relay("/v1/" + name))
         if re.fullmatch(r"submissions/[0-9a-f]{32}/resend", name) and not body:
             from . import submitter
             return submitter.resend(self, name.split("/")[1])

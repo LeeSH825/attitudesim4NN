@@ -3,7 +3,7 @@
   const container = document.getElementById("cluster-nodes");
   const kinds = {dataset: "데이터셋", collection: "묶음 버전", training_result: "학습 결과",
     test_windows: "TEST 창", test_evaluation_result: "TEST 결과", test_evaluation: "TEST 결과",
-    test_evaluation_arrays: "TEST 그래프 자료", test_arrays: "TEST 그래프 자료",
+    test_evaluation_arrays: "TEST 그래프 자료", test_arrays: "TEST 그래프 자료", original_copy: "원본 사본",
     evaluation_result: "평가 결과", evaluation: "평가", training_curve: "학습 곡선", generation_result: "생성 결과", trajectory: "궤적", training: "학습 이력", generation: "생성 이력"};
   const scopes = {generation: "웹 생성", project_dataset: "프로젝트 데이터", sample_dataset: "예제 데이터",
     collection: "묶음 버전", training: "웹 학습", stage9_model: "기존 모델"};
@@ -13,7 +13,8 @@
   const reasons = {provenance_missing: "출처 없음", provenance_conflict: "출처 상충", collection_only: "묶음에서만 사용",
     not_ready: "준비 중", missing_input: "입력 누락", source_mismatch: "원천 해시 불일치",
     missing_dependency: "의존 자산 누락", unsupported_path: "지원하지 않는 경로", invalid_model: "모델 검증 실패",
-    metadata_too_large: "메타데이터 크기 한도 초과", read_failed: "읽기 실패"};
+    metadata_too_large: "메타데이터 크기 한도 초과", read_failed: "읽기 실패",
+    limit_exceeded: "전송 크기 한도 초과", unsupported_original: "원본 실행 폴더가 없는 자료"};
   let view;
   function el(tag, value, className) {
     const out = document.createElement(tag);

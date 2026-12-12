@@ -10,7 +10,8 @@ from uuid import UUID
 
 from srcs.training.options import FIELDS, RECORDED_STARTS, SCALE_FIELDS, WEB_RECORDED, validate_initial_state
 
-from .artifacts import EVALUATION_DEPENDENCY, EVALUATION_RESULTS, SCHEMAS, TEST_COLLECTION, TEST_DATASET
+from .artifacts import (EVALUATION_DEPENDENCY, EVALUATION_RESULTS, ORIGINAL_COLLECTION, ORIGINAL_RUN,
+                        SCHEMAS, TEST_COLLECTION, TEST_DATASET)
 from .errors import ClusterError
 
 
@@ -45,7 +46,7 @@ CREATE TABLE inventory_pages(
 """
 SCOPES = {"job_input", "generation", "project_dataset", "sample_dataset", "collection", "training", "stage9_model"}
 ALIAS_KINDS = {"dataset", "collection", "training", "generation", "trajectory", "training_curve", "evaluation",
-               "test_windows", "test_evaluation", "test_arrays"}
+               "test_windows", "test_evaluation", "test_arrays", "original_copy"}
 HISTORY_KEYS = set("""local_run_id group_id method mode features sensor_nn joint status input split profile
     selected_round selected_step metrics error result_asset_id created_at last_record pretrained children start gyro_nn gyro_dt_input initial_state
     methods stage3_published include_in_zip curve_asset_id""".split())
@@ -139,6 +140,8 @@ def _asset(value, alias_kind):
         _require(set(value["dependencies"]) <= {"trajectory"})
     elif kind in EVALUATION_RESULTS:
         _require(set(value["dependencies"]) == {EVALUATION_DEPENDENCY[kind]})
+    elif value["schema"] == ORIGINAL_COLLECTION:
+        _require(value["dependencies"] and all(HEX32.fullmatch(k) for k in value["dependencies"]))
     elif kind != "collection":
         _require(not value["dependencies"])
 
@@ -146,7 +149,7 @@ def _asset(value, alias_kind):
 def _identity(kind, local_id):
     _enum(kind, ALIAS_KINDS)
     _text(local_id)
-    if kind in ("evaluation", "test_evaluation", "test_arrays"):
+    if kind in ("evaluation", "test_evaluation", "test_arrays", "original_copy"):
         _require(HEX32.fullmatch(local_id))
     _require(not ABSOLUTE.search(local_id) and "\\" not in local_id
              and all(p not in ("", ".", "..") for p in local_id.split("/")))
@@ -302,6 +305,16 @@ def _item(value):
                     _hash(summary[key])
             if summary.get("profile") is not None:
                 _text(summary["profile"])
+        elif kind == "original_copy":
+            _require(value["asset"] and not value["usable_for_training"])
+            if value["asset"]["schema"] == ORIGINAL_RUN:
+                _keys(summary, ("manifest_sha256", "split_sha256"))
+                _hash(summary["split_sha256"])
+            else:
+                _keys(summary, ("manifest_sha256",), ("batch_id",))
+                if "batch_id" in summary:
+                    _hash(summary["batch_id"], HEX32)
+            _hash(summary["manifest_sha256"])
         elif kind == "test_windows":
             source = summary.get("source_kind")
             _enum(source, ("dataset", "collection"))
@@ -593,13 +606,18 @@ def transfer_assets(conn, root, *, include_members=True):
                          files=row["file_count"], dependencies=json.loads(row["dependencies"]))
         opened[aid] = asset
         stack.append((aid, True))
-        if include_members and asset["kind"] in ("collection", *EVALUATION_RESULTS):
+        if include_members and asset["kind"] in ("collection", "original_copy", *EVALUATION_RESULTS):
             if asset["kind"] in EVALUATION_RESULTS:
                 dep_kind = EVALUATION_DEPENDENCY[asset["kind"]]
                 dep = asset["dependencies"][dep_kind]
                 target = conn.execute("SELECT kind FROM assets WHERE asset_id=?", (dep,)).fetchone()
                 _require(target is None or target["kind"] == dep_kind)
             children = set(asset["dependencies"].values())
+            if asset["schema"] == ORIGINAL_COLLECTION:
+                wrong = conn.execute("""SELECT 1 FROM assets WHERE asset_id IN
+                    (SELECT value FROM json_each(?)) AND schema != ? LIMIT 1""",
+                                     (_json(sorted(children)), ORIGINAL_RUN)).fetchone()
+                _require(wrong is None)
             if len(children) >= MAX_GRAPH_ASSETS:
                 # A final reason: the receiver stops instead of asking for this plan again.
                 raise ClusterError("limit_exceeded")

@@ -29,6 +29,9 @@ def disk_busy(runtime, *, live=False):
                     SELECT 1 FROM transfer_requests WHERE state NOT IN ('verified','local','failed') LIMIT 1
                     """).fetchone():
                 busy.append(TRANSFER)
+            if TRANSFER not in busy and "home_copies" in tables and conn.execute(
+                    "SELECT 1 FROM home_copies WHERE asset_id IS NOT NULL AND state IN ('pending','transferring') LIMIT 1").fetchone():
+                busy.append(TRANSFER)
             if "execution_inbox" in tables and conn.execute("""
                     SELECT 1 FROM execution_inbox WHERE state NOT IN ('succeeded','failed','cancelled','stale') LIMIT 1
                     """).fetchone():

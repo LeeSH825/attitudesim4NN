@@ -12,7 +12,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   const remoteAsset = "d".repeat(64), remoteSource = "collection:asset:" + remoteAsset;
   const methods = ["c2","c3","c4","c5","c6","c7"].map(id => ({id, label:id}));
   const remote = {node_id:"peer", label:"원격", display_no:2, state:"online", permissions:["execute"],
-    compatible:true, capabilities:{protocol_version:1, job_kinds:["train_group","train_single","evaluate_valid","evaluate_model"], slots:{train:{used:0,total:1}}}};
+    compatible:true, capabilities:{protocol_version:1, job_kinds:["train_group","train_single","evaluate_valid","evaluate_model","evaluate_test"], slots:{train:{used:0,total:1}}}};
   const expanded = [], jobs = [], singles = [], postedGroups = [];
   const failedRun = {status:"failed", error:"torch_dll_failed · OSError · exit_1", worker_log:"worker.log"};
   const peerJob = {job_id:"e".repeat(32), kind:"train_group", issuer_node_id:"self", target_node_id:"peer",
@@ -84,8 +84,11 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
         {method:"c5", request:{features:true}, status:"done"},
         {method:"c5", request:{features:true, ...variant}, ...(groupDone ? {status:"done"} : failedRun)}]};
     } else if (url === "/api/cluster/status") data = {network:true, enabled:true, session:true, node_id:"self", evaluation_version:1};
-    else if (url === "/api/cluster/nodes") data = {nodes:[remote, {...remote, node_id:"peer2",label:"다른 노드"}, {...remote, node_id:"self",label:"이 PC"}, {...remote, node_id:"older", capabilities:{...remote.capabilities, job_kinds:["train_group","train_single"]}}]};
+    else if (url === "/api/cluster/nodes") data = {nodes:[remote, {...remote, node_id:"peer2",label:"다른 노드"}, {...remote, node_id:"self",label:"이 PC"}, {...remote, node_id:"older", capabilities:{...remote.capabilities, job_kinds:["train_group","train_single","evaluate_test"]}}]};
     else if (url === "/api/cluster/catalog") data = {assets:[...modelAssets,
+      ...[["self","source","a".repeat(64),"8"],["peer","peer-source",remoteAsset,"9"]].map(([origin,local,asset,id]) =>
+        ({kind:"test_windows", asset_id:id.repeat(64), bytes:1, replicas:[],
+          aliases:[{origin_node_id:origin, local_id:local, display_name:"TEST 창", summary:{source_asset_id:asset}}]})),
       {kind:"collection", asset_id:"a".repeat(64), bytes:1, usable_for_training:true, replicas:[],
         aliases:[{origin_node_id:"self", local_id:"source", display_name:"묶음"}]},
       {kind:"collection", asset_id:remoteAsset, bytes:1, usable_for_training:true, replicas:[],

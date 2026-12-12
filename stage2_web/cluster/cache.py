@@ -10,7 +10,8 @@ import uuid
 from tempfile import TemporaryDirectory
 
 from . import db
-from .artifacts import EVALUATION_DEPENDENCY, EVALUATION_RESULTS, TEST_RESULT, is_digest, read_asset_manifest
+from .artifacts import (EVALUATION_DEPENDENCY, EVALUATION_RESULTS, ORIGINAL_COLLECTION, TEST_RESULT,
+                        is_digest, read_asset_manifest)
 from .cache_validation import CacheValidationError, MAX_MANIFEST, check_limits, check_running, confined, verify_tree
 from .errors import ClusterError
 
@@ -29,9 +30,14 @@ CREATE TABLE cache_leases (
     PRIMARY KEY(asset_id,lease_id));
 """
 
-PROTECTED_INPUTS = """
+HOME_COPY_PINS = """SELECT asset_id FROM home_copies WHERE state='transferring' AND asset_id IS NOT NULL
+                    UNION SELECT dep.value FROM home_copies h,json_each(h.metadata,'$.dependencies') dep
+                    WHERE h.state='transferring'"""
+
+PROTECTED_INPUTS = f"""
 WITH RECURSIVE protected(id) AS (
                     SELECT asset_id FROM cache_leases UNION SELECT asset_id FROM job_inputs
+                    UNION {HOME_COPY_PINS}
                     UNION SELECT asset_id FROM cluster_imports WHERE kind IN ('dataset','collection')
                     UNION SELECT m.asset_id FROM transfer_members m JOIN transfer_requests r USING(request_id) WHERE r.state='preparing'
                     UNION SELECT input.value FROM execution_inbox i, json_each(i.spec,'$.inputs') input
@@ -128,6 +134,9 @@ class VerifiedCache:
             conn.execute("""UPDATE cache_entries SET state='invalid' WHERE kind='test_evaluation_result'
                             AND state='verified' AND schema IS NOT ?""", (TEST_RESULT,))
             active = {r[0]: self.root_for(r[1]) for r in conn.execute("SELECT asset_id,kind FROM transfer_assets")}
+            for row in conn.execute("""SELECT job_id FROM home_copies WHERE asset_id IS NOT NULL
+                    AND state IN ('pending','transferring','failed')"""):
+                active["home-" + row[0]] = self.root_for("original_copy")
             verified = {r[0]: self.root_for(r[1]) for r in conn.execute(
                 "SELECT asset_id,kind FROM cache_entries WHERE state='verified'")}
         pending = []
@@ -150,7 +159,8 @@ class VerifiedCache:
                     if self.root_for(manifest["kind"]) != root:
                         raise ValueError("unsupported_path")
                     depth = (2 if manifest["kind"] == "test_evaluation_arrays"
-                             else int(manifest["kind"] in ("collection", *EVALUATION_RESULTS)))
+                             else int(manifest["kind"] in ("collection", *EVALUATION_RESULTS)
+                                      or manifest["schema"] == ORIGINAL_COLLECTION))
                     pending.append((depth, key, obj, manifest))
                 except (OSError, ValueError, TypeError, ClusterError):
                     self._quarantine(obj, "invalid_manifest", register=key not in verified)
@@ -350,7 +360,8 @@ class VerifiedCache:
         # Keep collection dependencies pinned across the rename and DB registration.
         with ExitStack() as stack:
             for key in set(manifest["dependencies"].values()):
-                dep_kind = EVALUATION_DEPENDENCY.get(manifest["kind"], "dataset")
+                dep_kind = ("original_copy" if manifest["kind"] == "original_copy"
+                            else EVALUATION_DEPENDENCY.get(manifest["kind"], "dataset"))
                 stack.enter_context(self.lease(key, dep_kind))
             signatures, restriction = verify_tree(tree, manifest, self.lease)
             with self.lock:
@@ -377,9 +388,10 @@ class VerifiedCache:
                 result = self._acquire(asset_id, kind, stack)
                 root, info, dependencies = result
                 if dependencies and info.get("kind") != "generation_result":
-                    if info.get("kind") not in ("collection", *EVALUATION_RESULTS):
+                    if info.get("kind") not in ("collection", "original_copy", *EVALUATION_RESULTS):
                         raise FileNotFoundError
-                    dep_kind = EVALUATION_DEPENDENCY.get(info["kind"], "dataset")
+                    dep_kind = ("original_copy" if info["kind"] == "original_copy"
+                                else EVALUATION_DEPENDENCY.get(info["kind"], "dataset"))
                     if info["kind"] in EVALUATION_RESULTS and set(dependencies) != {dep_kind}:
                         raise FileNotFoundError
                     for dep in set(dependencies.values()) if members else ():
@@ -464,7 +476,7 @@ class VerifiedCache:
         with db.transaction(self.db_path, write=False) as conn:
             return [r[0] for r in conn.execute("""SELECT asset_id FROM cache_entries WHERE state='verified'
                 UNION SELECT last_asset_id FROM inventory_items WHERE last_asset_id IS NOT NULL
-                AND kind IN ('dataset','collection','trajectory','training','test_windows','test_evaluation','test_arrays')""")]
+                AND kind IN ('dataset','collection','trajectory','training','test_windows','test_evaluation','test_arrays','original_copy')""")]
 
     def local_ids(self):
         return [key for key in self.candidate_ids() if self.is_local(key)]
@@ -495,6 +507,8 @@ class VerifiedCache:
                 raise ClusterError("unknown_asset", 404)
             if reason and conn.execute(PROTECTED_INPUTS + "SELECT 1 FROM protected WHERE id=?", (asset_id,)).fetchone():
                 return
+            if conn.execute(f"SELECT 1 WHERE ? IN ({HOME_COPY_PINS})", (asset_id,)).fetchone():
+                raise ClusterError("asset_in_use", 409)
             if conn.execute("SELECT 1 FROM cache_leases WHERE asset_id=?", (asset_id,)).fetchone():
                 raise ClusterError("asset_in_use", 409)
             if conn.execute(IMPORTED + "SELECT 1 FROM imported WHERE id=?", (asset_id,)).fetchone():

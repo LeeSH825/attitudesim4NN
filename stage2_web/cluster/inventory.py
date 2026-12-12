@@ -64,7 +64,7 @@ def _bounded_item(item):
             item[key] = item[key][:PATH_PREVIEW]
     # Leave room for revision, timestamps and either protocol envelope. Use the
     # same projection for the observation, a snapshot and a replayed old event.
-    limit = MAX_COLLECTION_ITEM if item.get("kind") == "collection" else MAX_BODY
+    limit = MAX_COLLECTION_ITEM if item.get("kind") in ("collection", "original_copy") else MAX_BODY
     if (len(item["display_name"]) <= 512 and len(item["status"]) <= 512
             and len(_dump(item).encode()) <= limit - 1024):
         return item
@@ -314,6 +314,7 @@ class Inventory:
                     "SELECT kind,local_id FROM inventory_observations" + owned, params))
                 conn.execute("DELETE FROM inventory_observations" + owned, params)
                 conn.execute("DELETE FROM inventory_shares WHERE scope=? AND local_id IN " + ids_query, params)
+                conn.execute("DELETE FROM original_copy_sources WHERE scope=? AND local_id IN " + ids_query, params)
             self._materialize(conn, touched)
         self.enqueue_many(items)
 
@@ -643,6 +644,21 @@ class Inventory:
             if indexed:
                 return self.store.read_record(key)
         return nullcontext()
+
+    def original_copies(self, scope, key):
+        from . import original_assets
+
+        with db.transaction(self.path, write=False) as conn:
+            original = conn.execute("SELECT batch_id FROM original_copy_sources WHERE scope=? AND local_id=?",
+                                    (scope, key)).fetchone()
+        if not original:
+            return []
+        try:
+            return ([original_assets.scan_run(self, key)] if scope == "generation"
+                    else original_assets.scan_collection(self, key, original["batch_id"]))
+        except (OSError, KeyError, TypeError, ValueError):
+            return [dict(kind="original_copy", local_id=key, display_name=key, status="READY",
+                         reason="source_mismatch", asset=None, usable_for_training=False)]
 
     def _present(self, scope, key, labels):
         if scope in {"generation", "collection"} and hasattr(self.store, "deleting_runs"):

@@ -145,6 +145,8 @@ class Execution:
                 self._append(conn, key, state, **fields)
         if state in FINISHED:
             self.storage_errors.pop(key, None)
+            if attempt["kind"] == "collection":
+                self.runtime.wake.set()
 
     @contextmanager
     def _control_transaction(self):
@@ -286,6 +288,17 @@ class Execution:
         from . import executors
         from .artifact_scanners import _public_error
 
+        if row["kind"] == "collection":
+            from .collection_exec import advance
+            if row["state"] == "reserved":
+                with db.transaction(self.path, write=False) as conn:
+                    sent = conn.execute("SELECT sent FROM execution_outbox WHERE attempt_id=? AND event_seq=1",
+                                        (row["attempt_id"],)).fetchone()[0]
+                if not sent:
+                    return
+            advance(self, row)
+            return
+
         store, prepare, publish = executors.for_kind(self.runtime, row["kind"])
         local_id = row["local_id"]
         record = store.find_cluster(local_id)
@@ -424,7 +437,8 @@ class Execution:
                 try:
                     self.advance(row)
                 except ClusterError as err:
-                    self.event(row, "failed", reason=err.reason, summary=err.details or None)
+                    summary = err.details or ({"error": str(err)} if row["kind"] == "collection" else None)
+                    self.event(row, "failed", reason=err.reason, summary=summary)
                 except (ValueError, OSError, KeyError, sqlite3.OperationalError) as err:
                     transient = _temporary_storage_error(err)
                     key = row["attempt_id"]

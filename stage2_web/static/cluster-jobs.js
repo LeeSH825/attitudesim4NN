@@ -2,7 +2,7 @@
   "use strict";
   const root = document.getElementById("cluster-nodes");
   const labels = {
-    generate:"생성", generate_batch:"묶음 생성", generation_failed:"생성 실패", queued:"배정 대기", preparing:"준비 중", running:"실행 중", publishing:"결과 게시 중",
+    generate:"생성", generate_batch:"묶음 생성", collection:"묶음 작업", target_no_collection:"원격 묶음 미지원", generation_failed:"생성 실패", queued:"배정 대기", preparing:"준비 중", running:"실행 중", publishing:"결과 게시 중",
     failed:"실패", cancelled:"취소", succeeded:"완료", unknown:"미확정", abandoned:"포기한 시도",
     waiting_claim:"대상 노드의 수령 대기", target_offline:"대상 오프라인", target_busy:"대상 작업 슬롯 사용 중", target_resources:"대상 계산 자원 부족",
     evaluate_model:"저장된 모델 평가", train_single:"단일 필터 학습", train_group:"여러 필터 학습", training_queue:"앞선 로컬 학습 대기",
@@ -152,6 +152,7 @@
     line(part,"job-id", "작업 ID",j.job_id);
     line(part,"request-hash", "요청 해시",j.request_sha256);
     part.append(window.ClusterHelp.mark(link("결과 열기","#cluster/jobs/" + j.job_id + "/result"), "open-result"));
+    window.ClusterResults?.locationInfo(part,j);
     if (j.wait_reason) line(part,"wait", "대기 원인",label(j.wait_reason));
     if (j.kind === "generate") line(part,"orbit", "궤도 · 기간",label(j.spec.params.document.orbit_source) + " · " + j.spec.params.document.duration_s + "초");
     if (j.kind === "generate_batch") {
@@ -186,11 +187,11 @@
         cause && window.Stage9Training.errorText(cause), failure && window.Stage9Training.errorText(failure)].filter(Boolean).join(" · "));
       if (a.result) {
         line(row,"result-location", "결과 위치",a.result.node_id + " · " + a.result.local_id);
-        const kinds = {model:"선택 모델", source:"학습 입력", test_windows:"TEST 창", generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적",collection:"데이터셋 묶음"};
+        const kinds = {model:"선택 모델", source:"학습 입력", test_windows:"TEST 창", generation_result:"생성 결과",dataset:"데이터셋",trajectory:"외부 궤적",collection:"데이터셋 묶음",original_copy:"원본 사본"};
         for (const [kind,id] of Object.entries(a.result.assets || {})) line(row,"attempt-asset",kinds[kind] || kind,id);
         if (a.result.assets_reason === "inventory_pending") line(row,"published", "공유 목록","게시 확인 대기");
       }
-      if (!["generate","generate_batch"].includes(j.kind)) trainingRows(row,j,a,v.self);
+      if (!["generate","generate_batch","collection"].includes(j.kind)) trainingRows(row,j,a,v.self);
       part.append(row);
     }
     const stop = button("cancel-job", "취소", () => api(v,"jobs/" + j.job_id + "/cancel",{}));

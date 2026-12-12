@@ -13,12 +13,13 @@ from .errors import ClusterError
 FORMAT = "orbit-studio-job/1"
 MAX_SPEC = 1024 * 1024
 MAX_TRAINING_RESULT_BYTES = 65536
+MAX_COLLECTION_RESULT_BYTES = 256 * 1024
 TERMINAL = ("succeeded", "failed", "cancelled")
 ACTIVE = ("preparing", "running", "publishing")
-# Both generation kinds use a node's generation slot; everything else is training.
 GENERATION = ("generate", "generate_batch")
 TRAINING = ("train_single", "train_group", "evaluate_model")
-KINDS = (*GENERATION, *TRAINING)
+SLOTLESS = ("collection",)
+KINDS = (*GENERATION, *TRAINING, *SLOTLESS)
 STATES = ("queued", *ACTIVE, *TERMINAL, "unknown", "unreconciled")
 PHASES = ("delivered", "input_check", "input_transfer", "local_queue")
 MIGRATION = """
@@ -119,7 +120,10 @@ def validate_spec(spec):
     _fields(spec, ("format", "target_node_id", "kind", "inputs", "params"))
     _require(spec["format"] == FORMAT and grants.node_id(spec["target_node_id"]))
     inputs, params = spec["inputs"], spec["params"]
-    if spec["kind"] == "evaluate_model":
+    if spec["kind"] == "collection":
+        from .collection_exec import validate
+        validate(spec)
+    elif spec["kind"] == "evaluate_model":
         from .evaluate_model import validate
         validate(inputs, params)
     elif spec["kind"] in TRAINING:
@@ -180,7 +184,7 @@ def check_session(conn, node, session, now, interval):
 def _busy(conn, target, slot="generate"):
     return conn.execute("""SELECT count(*) FROM attempts a JOIN jobs j USING(job_id)
                         WHERE a.node_id=? AND (CASE WHEN j.kind IN ('generate','generate_batch') THEN 'generate'
-                        ELSE 'train' END)=?
+                        WHEN j.kind!='collection' THEN 'train' END)=?
                         AND (a.state='running' OR (a.state='preparing' AND
                         (a.acked_at IS NULL OR a.phase='local_queue')))""", (target, slot)).fetchone()[0]
 
@@ -195,9 +199,12 @@ def _supports_evaluation(target, kind=None):
 
 
 def _wait(conn, target, kind, now, interval, evaluate_valid=False, evaluate_test=False):
-    if target["revoked"] or "execute" not in json.loads(target["permissions"]):
+    permissions = json.loads(target["permissions"])
+    if target["revoked"] or "execute" not in permissions or (kind == "collection" and "serve" not in permissions):
         return "target_not_permitted"
     caps = json.loads(target["capabilities"] or "{}")
+    if kind == "collection" and kind not in caps.get("job_kinds", ()):
+        return "target_no_collection"
     # A node that cannot load PyTorch also drops its evaluation kinds; report that cause below instead.
     unavailable = kind in TRAINING and caps.get("training", {}).get("state") == "unavailable"
     if evaluate_test and "evaluate_test" not in caps.get("job_kinds", ()):
@@ -215,6 +222,8 @@ def _wait(conn, target, kind, now, interval, evaluate_valid=False, evaluate_test
         return "target_training_unavailable"
     if caps.get("protocol_version") != 1 or kind not in caps.get("job_kinds", ()):
         return "target_incompatible"
+    if kind in SLOTLESS:
+        return "waiting_claim"
     slot_name = "generate" if kind in GENERATION else "train"
     slot = caps["slots"][slot_name]
     if slot["used"] >= slot["total"] or _busy(conn, target["node_id"], slot_name) >= slot["total"]:
@@ -298,6 +307,11 @@ def submit(conn, node, body, now, interval):
         if target["revoked"]:
             raise ClusterError("target_revoked", 409)
         caps = json.loads(target["capabilities"] or "{}")
+        if spec["kind"] == "collection":
+            if "collection" not in caps.get("job_kinds", ()):
+                raise ClusterError("target_no_collection", 409)
+            if not {"execute", "serve"}.issubset(json.loads(target["permissions"])):
+                raise ClusterError("target_not_permitted", 409)
         # Without PyTorch the node also drops its evaluation kinds; queue it like other training instead.
         unavailable = caps.get("training", {}).get("state") == "unavailable"
         if "test_windows" in spec["inputs"] and "evaluate_test" not in caps.get("job_kinds", ()):
@@ -334,6 +348,11 @@ def _summary(conn, row, now, interval, *, spec=False):
         del doc["spec"]
     doc["cancel_requested"] = bool(doc["cancel_requested"])
     doc["result"] = json.loads(doc["result"]) if doc["result"] else None
+    if row["kind"] == "collection":
+        doc["collection_action"] = json.loads(row["spec"])["params"]["action"]
+        if not spec and doc["result"]:
+            for key in ("sources", "preview"):
+                doc["result"].pop(key, None)
     attempt = _attempt(conn, row)
     doc["status"] = _status(row, attempt, now)
     if row["kind"] != "generate" and attempt:
@@ -466,14 +485,14 @@ def claim(conn, node, body, now, interval):
                  (free["generate"], free.get("train", 0), nid))
     node = conn.execute("SELECT * FROM nodes WHERE node_id=?", (nid,)).fetchone()
     _reject_over_budget(conn, node, now, interval)
-    for slot_name, kinds in (("generate", GENERATION), ("train", TRAINING)):
-        available = free.get(slot_name, 0)
-        if not available:
-            continue
-        slot = json.loads(node["capabilities"] or "{}").get("slots", {}).get(slot_name, {})
-        limit = min(available, slot.get("total", 0) - max(slot.get("used", 0), _busy(conn, nid, slot_name)))
-        if limit <= 0:
-            continue
+    for slot_name, kinds in (("generate", GENERATION), ("train", TRAINING), (None, SLOTLESS)):
+        # Deliver a metadata request even when the generation and training workers are occupied.
+        limit = 1
+        if slot_name:
+            slot = json.loads(node["capabilities"] or "{}").get("slots", {}).get(slot_name, {})
+            limit = min(free.get(slot_name, 0), slot.get("total", 0) - max(slot.get("used", 0), _busy(conn, nid, slot_name)))
+            if limit <= 0:
+                continue
         allowed = [kind for kind in kinds if _wait(conn, node, kind, now, interval) == "waiting_claim"]
         if not allowed:
             continue
@@ -513,7 +532,7 @@ def claim(conn, node, body, now, interval):
             "stale": [e["attempt_id"] for e in notices if e["state"] in ("stale", "unknown_attempt")]}
 
 
-def _event_payload(event, kind="generate", *, evaluate_valid=False, evaluate_test=False, training=None, gyro_nominal_hz=10, mag_rate_hz=1):
+def _event_payload(event, kind="generate", *, evaluate_valid=False, evaluate_test=False, training=None, gyro_nominal_hz=10, mag_rate_hz=1, collection_action=None):
     _fields(event, ("seq", "state"), ("phase", "stage", "progress", "reason", "summary", "result"))
     _require(_uint(event["seq"]) and event["seq"] > 0 and event["state"] in ("accepted", *ACTIVE, *TERMINAL))
     if event.get("phase") is not None:
@@ -543,17 +562,28 @@ def _event_payload(event, kind="generate", *, evaluate_valid=False, evaluate_tes
                 _require(len(canonical_bytes(result)) <= MAX_TRAINING_RESULT_BYTES)
             validate_result(kind, result, event["state"], evaluate_valid=evaluate_valid, training=training,
                             gyro_nominal_hz=gyro_nominal_hz, mag_rate_hz=mag_rate_hz)
+        elif kind == "collection":
+            from .collection_exec import validate_result
+            _require(event["state"] == "succeeded")
+            validate_result(result, collection_action)
         else:
-            _fields(result, ("node_id", "local_id"), ("assets", "assets_reason"))
+            _fields(result, ("node_id", "local_id"), ("assets", "assets_reason", "original_copy_reason"))
         _require(grants.node_id(result["node_id"]) and _id(result["local_id"]))
         if kind in GENERATION and result.get("assets") is not None:
             if kind == "generate":
-                _fields(result["assets"], ("generation_result",), ("dataset", "trajectory"))
+                _fields(result["assets"], (), ("generation_result", "dataset", "trajectory", "original_copy"))
+                _require(bool(result["assets"].keys() & {"generation_result", "dataset", "original_copy"}))
             else:
-                _fields(result["assets"], ("collection",))
+                _fields(result["assets"], (), ("collection", "original_copy"))
+                _require(bool(result["assets"]))
             _require(all(grants.is_digest(v) for v in result["assets"].values()))
         if kind in GENERATION and "assets_reason" in result:
             _require(result.get("assets") is None and result["assets_reason"] == "inventory_pending")
+        if "original_copy_reason" in result:
+            _require("original_copy" not in (result.get("assets") or {}) and
+                     result["original_copy_reason"] in ("missing_input", "unsupported_original", "limit_exceeded",
+                                                        "source_mismatch", "inventory_pending", "unsupported_path",
+                                                        "not_ready", "metadata_too_large"))
     data = canonical_bytes(event)
     _require(_public(event))
     return data.decode()
@@ -583,6 +613,7 @@ def record_events(conn, node, aid, body, now, interval):
     training = spec["params"].get("training")
     source = spec["params"].get("source", {}) if training is not None else {}
     packets = [_event_payload(e, job["kind"], evaluate_valid=evaluate_valid, evaluate_test="test_windows" in spec["inputs"], training=training,
+                              collection_action=spec["params"].get("action"),
                               gyro_nominal_hz=source.get("gyro_nominal_hz", 10),
                               mag_rate_hz=source.get("mag_rate_hz", 1)) for e in batch]
     if job["status"] == "unreconciled":

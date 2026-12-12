@@ -159,6 +159,9 @@ def _batch_snapshot(runtime, body):
 
 
 def _snapshot(runtime, body):
+    if body["kind"] == "collection":
+        return jobs.validate_spec(dict(format=jobs.FORMAT, kind="collection", inputs={},
+                                       target_node_id=body["target_node_id"], params=body["params"]))
     if body["kind"] == "evaluate_model":
         from .evaluate_model import snapshot
         return snapshot(runtime, body)
@@ -241,7 +244,10 @@ def submit(runtime, body):
             if digest != row[0]:
                 raise ClusterError("request_conflict", 409, request_id=key)
         else:
-            if body.keys() - {"request_id"} != {"kind", "params", "target_node_id"}:
+            if body.keys() - {"request_id", "home_copy"} != {"kind", "params", "target_node_id"}:
+                raise ClusterError("invalid_request")
+            from .home_copy import eligible
+            if "home_copy" in body and (type(body["home_copy"]) is not bool or not eligible(body)):
                 raise ClusterError("invalid_request")
             if body["kind"] not in jobs.KINDS:
                 raise ClusterError("invalid_request")
@@ -269,6 +275,8 @@ def submit(runtime, body):
                     kind,job_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,NULL,'pending',?,?)""",
                              (key, digest, jobs.canonical_bytes(spec).decode(), jobs.request_digest(spec),
                               spec["target_node_id"], spec["kind"], stamp, stamp))
+                if eligible(body):
+                    conn.execute("INSERT INTO home_copy_choices VALUES (?,?)", (key, bool(body.get("home_copy"))))
                 if "trajectory" in spec["inputs"]:
                     conn.execute("INSERT INTO job_inputs(job_id,asset_id,kind,local_id) VALUES(?,?,'trajectory',?)",
                                  ("request:" + key, spec["inputs"]["trajectory"], scenario["upload_id"]))
@@ -322,4 +330,7 @@ def resend(runtime, request_id):
         conn.execute("UPDATE submissions SET job_id=?,state='confirmed',updated_at=? WHERE request_id=?",
                      (reply["job_id"], time.time(), request_id))
         conn.execute("UPDATE job_inputs SET job_id=? WHERE job_id=?", (reply["job_id"], "request:" + request_id))
+        conn.execute("""INSERT OR IGNORE INTO home_copies(job_id,state)
+            SELECT ?, 'pending' FROM home_copy_choices WHERE request_id=? AND requested=1""",
+                     (reply["job_id"], request_id))
     return {k: reply[k] for k in ("job_id", "request_id", "request_sha256", "created")}

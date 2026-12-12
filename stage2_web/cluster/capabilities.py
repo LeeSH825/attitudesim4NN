@@ -12,7 +12,7 @@ import sys
 from srcs.configs.paths import layout_for
 
 from ..training_readiness import node_readiness
-from .jobs import GENERATION
+from .jobs import GENERATION, SLOTLESS
 
 
 def _reference_data():
@@ -118,12 +118,11 @@ def _evaluation(manager):
     return {"used": used, "reserved": reserved}
 
 
-ADVERTISED = ("generate", "generate_batch", "train_single", "train_group", "evaluate_valid", "evaluate_model", "evaluate_test")
+ADVERTISED = ("generate", "generate_batch", "train_single", "train_group", "evaluate_valid", "evaluate_model", "evaluate_test", *SLOTLESS)
 
 
 def job_kinds(readiness):
-    # Evaluation loads PyTorch as well, so a node that cannot load it offers generation only.
-    return list(GENERATION if readiness["state"] == "unavailable" else ADVERTISED)
+    return list((*GENERATION, *SLOTLESS) if readiness["state"] == "unavailable" else ADVERTISED)
 
 
 def collect(store, training, *, start=True):

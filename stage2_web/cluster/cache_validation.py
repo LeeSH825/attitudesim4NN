@@ -9,7 +9,7 @@ import re
 import stat
 import zipfile
 
-from .artifacts import (SCHEMAS, TEST_ARRAYS, TEST_COLLECTION, TEST_DATASET, TEST_RESULT, TEST_WINDOWS_MANIFEST,
+from .artifacts import (ORIGINAL_COLLECTION, ORIGINAL_RUN, SCHEMAS, TEST_ARRAYS, TEST_COLLECTION, TEST_DATASET, TEST_RESULT, TEST_WINDOWS_MANIFEST,
                         is_digest, read_provenance, validate_path)
 from . import disturbance_files
 from .training_curve import GATE_BUNDLES, gate_artifacts
@@ -86,6 +86,20 @@ def model_origin(manifest, origin):
 
 def check_limits(manifest):
     files = manifest["files"]
+    if manifest.get("kind") == "original_copy":
+        names = {row["path"] for row in files}
+        if manifest["schema"] == ORIGINAL_COLLECTION:
+            if names not in ({"manifest.json"}, {"manifest.json", "batch.json"}) or not manifest["dependencies"]:
+                raise CacheValidationError("missing_dependency")
+        elif manifest["schema"] == ORIGINAL_RUN:
+            fixed = {"request.json", "configuration.json", "summary.json", "data/manifest.json", "data/attitude.npz",
+                     "data/environment/run.json", "data/environment/environment.npz"}
+            required = fixed | {"data/stage3/manifest.json", "data/stage3/split_lock.json"}
+            if (manifest["dependencies"] or not required <= names or any(
+                    not path.startswith("data/stage3/") for path in names - fixed - {"data/wheels.npz"})):
+                raise CacheValidationError("unsupported_path")
+        else:
+            raise CacheValidationError("protocol_error")
     if manifest.get("kind") == "test_windows":
         names = {row["path"] for row in files}
         if manifest["schema"] == TEST_DATASET:
@@ -278,7 +292,7 @@ def _check_entries(record, hashes, *, optional=False, disturbed=False):
     return names
 
 
-def _dataset(root, doc, hashes, schema):
+def _dataset(root, doc, hashes, schema, *, full=False):
     if schema not in SCHEMAS["dataset"] or doc.get("schema") != schema or doc.get("status") != "READY":
         raise CacheValidationError("protocol_error")
     disturbed = "disturbances" in doc
@@ -300,7 +314,7 @@ def _dataset(root, doc, hashes, schema):
         idx = record["id"]
         if type(idx) is not int or idx < 0:
             raise CacheValidationError("protocol_error")
-        if record["split"] == "TEST":
+        if record["split"] == "TEST" and not full:
             withheld = {path for path, _ in _entries(record, True, disturbed)}
             withheld.add(record.get("receipt", f"windows/{idx:04d}/receipt.json"))
             if withheld.intersection(hashes) or any(path.startswith(f"windows/{idx:04d}/") for path in hashes):
@@ -312,7 +326,7 @@ def _dataset(root, doc, hashes, schema):
             raise CacheValidationError("source_mismatch")
         receipt = record.get("receipt", f"windows/{idx:04d}/receipt.json")
         validate_path(receipt)
-        if (disturbed and not guard) or "receipt" in record or "receipt_sha256" in record or receipt in hashes:
+        if ((disturbed or full) and not guard) or "receipt" in record or "receipt_sha256" in record or receipt in hashes:
             if receipt not in hashes or receipt in seen or receipt in names:
                 raise CacheValidationError("unsupported_path")
             if record.get("receipt_sha256") is not None and record["receipt_sha256"] != hashes[receipt]:
@@ -323,6 +337,13 @@ def _dataset(root, doc, hashes, schema):
                 raise CacheValidationError("source_mismatch")
             seen.add(receipt)
         seen.update(names)
+    if full:
+        metadata = {"manifest.json", "split_lock.json", "protocol.json", "profiles.json", "generation_source.json"}
+        if disturbed:
+            metadata.add(disturbance_files.summary_entry(doc)[0])
+        if hashes.keys() - metadata != seen:
+            raise CacheValidationError("unsupported_path")
+        return None
     try:
         provenance = read_provenance((root / "orbit_export/provenance.json").read_bytes())
         return next(iter(provenance["restrictions"]), None)
@@ -581,6 +602,20 @@ def verify_tree(root, manifest, lease):
                 check_evaluation_source(doc, evaluation_source(json.loads((folder / "config.json").read_bytes())))
                 if doc.get("checkpoint_sha256") != model["origin"]["sha256"]:
                     raise CacheValidationError("source_mismatch")
+        elif manifest["schema"] == ORIGINAL_RUN and manifest["kind"] == "original_copy":
+            prefix = "data/stage3/"
+            folder = root / prefix
+            raw = json.loads((folder / "manifest.json").read_bytes())
+            _dataset(folder, raw, {p[len(prefix):]: h for p, h in hashes.items() if p.startswith(prefix)},
+                     raw["schema"], full=True)
+            parent = json.loads((root / "data/manifest.json").read_bytes())
+            if ("wheels" in parent) != ("data/wheels.npz" in hashes):
+                raise CacheValidationError("source_mismatch")
+            if raw.get("source_manifest_sha256") and raw["source_manifest_sha256"] != hashes["data/manifest.json"]:
+                raise CacheValidationError("source_mismatch")
+            environment = json.loads((root / "data/environment/run.json").read_bytes())
+            if environment.get("environment_npz_sha256", hashes["data/environment/environment.npz"]) != hashes["data/environment/environment.npz"]:
+                raise CacheValidationError("source_mismatch")
         elif manifest["kind"] == "dataset" and not deps:
             restriction = _dataset(root, json.loads((root / "manifest.json").read_bytes()), hashes, manifest["schema"])
         elif manifest["kind"] == "test_windows":
@@ -596,8 +631,17 @@ def verify_tree(root, manifest, lease):
                 doc = json.loads((folder / "result.json").read_bytes())
                 if test_output_hashes(doc) != hashes:
                     raise CacheValidationError("source_mismatch")
-        elif manifest["kind"] == "collection":
-            members = [m for m in collection_document(root)["members"] if m["split"] != "TEST"]
+        elif manifest["kind"] == "collection" or manifest["schema"] == ORIGINAL_COLLECTION:
+            original = manifest["schema"] == ORIGINAL_COLLECTION
+            doc = collection_document(root)
+            if original and ("source_batch_id" in doc) != ("batch.json" in hashes):
+                raise CacheValidationError("source_mismatch")
+            if original and "batch.json" in hashes:
+                batch = json.loads((root / "batch.json").read_bytes())
+                if ("cluster" in batch or batch.get("status") != "done" or batch.get("id") != doc["source_batch_id"]
+                        or batch.get("collection_id") != doc["id"]):
+                    raise CacheValidationError("source_mismatch")
+            members = [m for m in doc["members"] if original or m["split"] != "TEST"]
             if not deps or len(members) != len(deps) or {m["id"] for m in members} != deps.keys():
                 raise CacheValidationError("missing_dependency")
             for member in members:
@@ -606,7 +650,11 @@ def verify_tree(root, manifest, lease):
                 if "/" in name:
                     raise CacheValidationError("unsupported_path")
                 try:
-                    with lease(deps[name], "dataset") as (member_root, _, _):
+                    with lease(deps[name], "original_copy" if original else "dataset") as (member_root, _, subdeps):
+                        if original:
+                            if subdeps:
+                                raise CacheValidationError("missing_dependency", name)
+                            member_root = confined(member_root, "data/stage3")
                         for key, path in (("manifest_sha256", "manifest.json"), ("protocol_sha256", "protocol.json"),
                                           ("split_sha256", "split_lock.json")):
                             if key != "manifest_sha256" and member.get(key) is None:

@@ -20,6 +20,7 @@ from .runs import inventory_changed, read_json, saved_settings
 
 
 _VERSION_ID = re.compile(r"[0-9a-f]{32}")
+_PUBLISH_LOCK = Lock()
 
 
 class CollectionConflictError(ValueError):
@@ -184,7 +185,7 @@ def _sources(store):
     return sources
 
 
-def _preview(store, payload, stack, disturbance_counts=None):
+def _preview(store, payload, stack, disturbance_counts=None, check_member=None):
     if not isinstance(payload, dict):
         raise ValueError("데이터셋 묶음 설정을 확인하세요.")
     name = payload.get("name", "")
@@ -202,6 +203,8 @@ def _preview(store, payload, stack, disturbance_counts=None):
     for key in sorted(dataset_ids):
         opened = stack.enter_context(open_dataset(store, key))
         members.append(_read_member(*opened))
+        if check_member is not None:
+            check_member(members[-1], opened[1])
         if opened[1].get("schema") == "bee-profile-data-v2":
             fixed.add(key)
         if disturbance_counts is not None and opened[1].get("disturbances"):
@@ -254,17 +257,18 @@ def _preview(store, payload, stack, disturbance_counts=None):
     return {**result, "name": name.strip(), "preview_token": fingerprint(result)}
 
 
-def preview_collection(store, payload, *, display=False):
+def preview_collection(store, payload, *, display=False, check_member=None):
     with getattr(store, "registration", nullcontext)(), ExitStack() as stack:
         counts = {} if display else None
-        version = _preview(store, payload, stack, counts)
+        version = _preview(store, payload, stack, counts, check_member)
         return collection_display(store, version, counts) if display else version
 
 
-def create_collection(store, payload, *, source_batch_id=None, display=False):
+def create_collection(store, payload, *, source_batch_id=None, display=False, check_member=None,
+                      publication_id=None, check_version=None):
     with getattr(store, "registration", nullcontext)(), ExitStack() as stack:
         counts = {} if display else None
-        preview = _preview(store, payload, stack, counts)
+        preview = _preview(store, payload, stack, counts, check_member)
         if not preview["name"]:
             raise ValueError("확정할 데이터셋 묶음의 이름을 입력하세요.")
         if "preview_token" in payload and payload["preview_token"] != preview["preview_token"]:
@@ -286,7 +290,12 @@ def create_collection(store, payload, *, source_batch_id=None, display=False):
                         continue
                     if old.get("name") == preview["name"]:
                         raise CollectionConflictError("삭제 중인 묶음입니다")
-        version = publish_version(layout, preview, source_batch_id=source_batch_id)
+        if publication_id is not None:
+            preview = dict(preview, publication_id=publication_id)
+        with _PUBLISH_LOCK:
+            if check_version is not None:
+                check_version(preview)
+            version = publish_version(layout, preview, source_batch_id=source_batch_id)
     inventory_changed(store, "collection", version["id"])
     return collection_display(store, version, counts) if display else version
 
@@ -298,6 +307,11 @@ _LISTED_LOCK = Lock()
 def collection_display(store, version, counts=None):
     """Add live display fields to a response without changing the saved split or its digest."""
     from .filter_data import gracefo_metadata
+
+    publication = version.get("publication_id")
+    if (isinstance(publication, str) and _VERSION_ID.fullmatch(publication)
+            and (layout_for(store).collections / ".requests" / publication).is_file()):
+        version = dict(version, remote=True)
 
     members = []
     by_split = {}
@@ -360,6 +374,8 @@ def list_collections(store):
                         item.update(disturbance_windows=version["disturbance_windows"],
                                     disturbance_windows_by_split=version["disturbance_windows_by_split"])
                     item["source_batch_id"] = version.get("source_batch_id")
+                    if version.get("remote"):
+                        item["remote"] = True
                     cached = signature, item
                     with _LISTED_LOCK:
                         _LISTED[manifest] = cached

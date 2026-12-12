@@ -181,26 +181,48 @@ def prepare(runtime, attempt):
     return None
 
 
+def _share_original(inventory, scope, key, batch_id=None):
+    with db.transaction(inventory.path) as conn:
+        selected = conn.execute("INSERT OR IGNORE INTO inventory_shares VALUES(?,?,1)", (scope, key)).rowcount
+        original = conn.execute("INSERT OR IGNORE INTO original_copy_sources VALUES(?,?,?)",
+                                (scope, key, batch_id)).rowcount
+    if selected or original:
+        inventory.enqueue(scope, key)
+
+
+def _attach_original(inventory, key, result, expired):
+    item = inventory.lookup_item("original_copy", key) or {}
+    if item.get("availability") == "confirmed":
+        if item.get("asset"):
+            result["assets"]["original_copy"] = item["asset"]["asset_id"]
+        else:
+            result["original_copy_reason"] = item.get("reason") or "missing_input"
+    elif expired:
+        result["original_copy_reason"] = "inventory_pending"
+    else:
+        return False
+    return True
+
+
 def publish(runtime, attempt):
     local_id = attempt["local_id"]
     inventory = runtime.inventory
-    now = time.time()
-    with db.transaction(inventory.path) as conn:
-        inserted = conn.execute("INSERT OR IGNORE INTO inventory_shares VALUES('generation',?,1)", (local_id,)).rowcount
-    if inserted:
-        inventory.enqueue("generation", local_id)
+    _share_original(inventory, "generation", local_id)
     item = inventory.lookup_item("generation", local_id) or {}
-    result = dict(node_id=runtime.agent.store.read()["node_id"], local_id=local_id)
+    result = dict(node_id=runtime.agent.store.read()["node_id"], local_id=local_id, assets={})
+    expired = time.time() - attempt["updated_at"] >= 600
     if item.get("availability") == "confirmed" and item.get("asset"):
         asset = item["asset"]
         result["assets"] = {"generation_result": asset["asset_id"], **asset["dependencies"]}
-        dataset = inventory.lookup_item("dataset", local_id) or {}
-        if dataset.get("availability") == "confirmed" and dataset.get("asset"):
-            result["assets"]["dataset"] = dataset["asset"]["asset_id"]
-    elif now - attempt["updated_at"] >= 600:
-        result.update(assets=None, assets_reason="inventory_pending")
-    else:
+    elif item.get("availability") != "confirmed" and not expired:
         return None
+    dataset = inventory.lookup_item("dataset", local_id) or {}
+    if dataset.get("availability") == "confirmed" and dataset.get("asset"):
+        result["assets"]["dataset"] = dataset["asset"]["asset_id"]
+    if not _attach_original(inventory, local_id, result, expired):
+        return None
+    if not result["assets"]:
+        result.update(assets=None, assets_reason="inventory_pending")
     summary = json.loads((runtime.store.jobs / local_id / "summary.json").read_bytes())
     return dict(result=result, summary={k: summary[k] for k in
                 ("duration_s", "environment_samples", "attitude_samples", "archive_bytes")
@@ -247,19 +269,28 @@ def publish_batch(runtime, attempt):
     local_id = attempt["local_id"]
     record = runtime.store.batches.find_cluster(local_id)
     collection = record["collection_id"]
-    inventory = runtime.inventory
-    with db.transaction(inventory.path) as conn:
-        inserted = conn.execute("INSERT OR IGNORE INTO inventory_shares VALUES('collection',?,1)",
-                                (collection,)).rowcount
-    if inserted:
-        inventory.enqueue("collection", collection)
-    item = inventory.lookup_item("collection", collection) or {}
-    result = dict(node_id=runtime.agent.store.read()["node_id"], local_id=local_id)
-    if item.get("availability") == "confirmed" and item.get("asset"):
-        result["assets"] = {"collection": item["asset"]["asset_id"]}
-    elif time.time() - attempt["updated_at"] >= 600 + record["plan"]["total_runs"]:
-        # Hashing every member takes longer for a larger batch.
-        result.update(assets=None, assets_reason="inventory_pending")
-    else:
+    result = publish_collection(runtime, attempt, collection, batch=record)
+    if result is None:
         return None
+    result["local_id"] = local_id
     return dict(result=result, summary={"batch": batch_counts(record)})
+
+
+def publish_collection(runtime, attempt, collection, *, batch=None):
+    inventory = runtime.inventory
+    _share_original(inventory, "collection", collection, batch["id"] if batch else None)
+    item = inventory.lookup_item("collection", collection) or {}
+    result = dict(node_id=runtime.agent.store.read()["node_id"], local_id=collection, assets={})
+    expired = time.time() - attempt["updated_at"] >= 600 + (batch["plan"]["total_runs"] if batch else 0)
+    if item.get("availability") == "confirmed" and item.get("asset"):
+        result["assets"]["collection"] = item["asset"]["asset_id"]
+    elif batch is None and item.get("availability") == "confirmed" and item.get("reason"):
+        raise ClusterError("collection_invalid", error="만든 묶음 자산을 공유할 수 없습니다.",
+                           cause=item["reason"])
+    elif not expired:
+        return None
+    if not _attach_original(inventory, collection, result, expired):
+        return None
+    if not result["assets"]:
+        result.update(assets=None, assets_reason="inventory_pending")
+    return result

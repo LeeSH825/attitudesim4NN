@@ -8,7 +8,7 @@ window.ClusterResults = (() => {
     succeeded:"완료",done:"완료",cancelled:"취소",failed:"실패",unknown:"미확정"};
   const parts = {settings:["settings", "생성 설정"], summary:["graph", "생성 그래프"], download:["zip", "생성 ZIP 다운로드"],
     model:["model", "모델 다운로드"], config:["config", "학습 설정"], curve:["curve", "학습 곡선"]};
-  const kinds = {generation_result:"생성 결과",training_result:"선택 모델",test_evaluation_result:"TEST 결과",test_evaluation_arrays:"TEST 그래프 자료",evaluation_result:"평가 결과",training_curve:"학습 곡선",collection:"데이터셋 묶음"};
+  const kinds = {generation_result:"생성 결과",training_result:"선택 모델",test_evaluation_result:"TEST 결과",test_evaluation_arrays:"TEST 그래프 자료",evaluation_result:"평가 결과",training_curve:"학습 곡선",collection:"데이터셋 묶음",original_copy:"원본 사본"};
   function el(tag, text) {
     const node = document.createElement(tag);
     if (text != null) node.textContent = text;
@@ -25,6 +25,51 @@ window.ClusterResults = (() => {
     if (!response.ok) throw new Error(reasons[data.supply_reason] || reasons[data.reason] || data.error || "결과 열람에 실패했습니다.");
     return data;
   }
+  function locationInfo(card, job) {
+    if (!["generate","generate_batch"].includes(job.kind) && !(job.kind === "collection" && job.spec?.params?.action === "create")) return;
+    const copy = job.home_copy || {};
+    const target = job.target_node_id || job.attempts?.at(-1)?.node_id;
+    const caption = name => "생성 자료 위치: " + name + "에 보관" + (copy.requested ? ", 끝나면 이 PC로 가져옴" : "");
+    const location = el("p",caption(target || "대상 노드"));
+    card.append(location);
+    if (target) window.ModelEvaluation.nodeName(target).then(name => { location.textContent = caption(name); });
+    const result = job.result || job.attempts?.at(-1)?.result;
+    const reasons = {missing_input:"원본 실행 파일 누락", unsupported_original:"실행 폴더가 없는 원본",
+      limit_exceeded:"전송 크기 한도 초과",source_mismatch:"원본 해시 불일치", inventory_pending:"공유 확인 대기"};
+    if (result?.original_copy_reason) card.append(el("p","원본 사본 · " + (reasons[result.original_copy_reason] || result.original_copy_reason)));
+    if (job.status !== "succeeded" || !result?.assets?.original_copy) {
+      if (copy.requested && copy.state === "failed") card.append(el("p","이 PC로 가져오기 실패 · " + copy.detail));
+      return;
+    }
+    const panel = el("div");
+    card.append(panel);
+    function draw(status) {
+      panel.replaceChildren();
+      const progress = `${(status.received_bytes || 0).toLocaleString("ko-KR")} / ${(status.total_bytes || 0).toLocaleString("ko-KR")} 바이트`;
+      if (status.state === "complete") { panel.append(el("p","이 PC로 가져오기 완료 · " + progress)); return; }
+      if (["pending","transferring"].includes(status.state)) {
+        panel.append(el("p",(status.state === "pending" ? "가져오기 대기 중" : "이 PC로 가져오는 중") + " · " + progress));
+        return;
+      }
+      const failed = status.state === "failed";
+      if (failed) panel.append(el("p","이 PC로 가져오기 실패 · " + (status.detail || "") + " · " + progress));
+      const start = el("button",failed ? "다시 시도" : "이 PC로 가져오기");
+      start.type = "button"; start.className = "button secondary";
+      start.onclick = async () => {
+        start.disabled = true;
+        try {
+          const {csrf} = await fetchPart("/api/cluster/session");
+          const res = await fetch("/api/cluster/jobs/" + encodeURIComponent(job.job_id) + "/home-copy", {method:"POST",
+            headers:{"Content-Type":"application/json","X-Orbit-CSRF":csrf},body:"{}",credentials:"same-origin",redirect:"error"});
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "가져오기를 시작할 수 없습니다.");
+          draw(data);
+        } catch (error) { panel.append(el("p",error.message)); start.disabled = false; }
+      };
+      panel.append(start);
+    }
+    draw(copy);
+  }
   function central(job, stale, saved, self, assets) {
     const card = section("summary", "중앙 요약");
     const info = (key, value) => window.ClusterHelp.mark(el("p", value), key);
@@ -38,7 +83,8 @@ window.ClusterResults = (() => {
       card.append(info("last-progress", "마지막 진행 · " + [states[latest.state] || latest.state,latest.stage,
         latest.progress == null ? null : latest.progress + "%"].filter(Boolean).join(" · ")));
     }
-    if (job.kind === "generate") return card;
+    locationInfo(card,job);
+    if (job.kind === "generate" || job.kind === "collection") return card;
     const result = latest?.result || {}, progress = job.summary || events.at(-1)?.summary || {};
     if (job.kind === "generate_batch") {
       const counts = progress.batch;
@@ -173,5 +219,5 @@ window.ClusterResults = (() => {
     }
     await refresh();
   }
-  return {open};
+  return {open,locationInfo};
 })();

@@ -14,7 +14,8 @@ from .transfer import _length, _response_error, record_bytes
 PARTS = {"generation_result": ("settings", "summary", "download"),
          "training_result": ("model", "config"), "training_curve": ("curve",),
          # A batch's collection is fetched whole through a transfer, not opened part by part.
-         "collection": (), "evaluation_result": (), "test_evaluation_result": (), "test_evaluation_arrays": ()}
+         "collection": (), "evaluation_result": (), "test_evaluation_result": (), "test_evaluation_arrays": (),
+         "original_copy": ()}
 NAMES = {"settings": ("request.json", "configuration.json"), "summary": ("summary.json",),
          "download": ("results.zip",), "config": ("config.json", "web_result.json"), "curve": ("curve.json",)}
 CHUNK = 64 * 1024
@@ -74,11 +75,12 @@ def attach_late_curves(conn, history):
 def _job_assets(conn, job):
     result = job.get("result") or {}
     local = result.get("local_id")
-    if job["kind"] == "generate":
-        yield "generation_result", local, (result.get("assets") or {}).get("generation_result")
-        return
-    if job["kind"] == "generate_batch":
-        yield "collection", local, (result.get("assets") or {}).get("collection")
+    if job["kind"] in ("generate", "generate_batch", "collection"):
+        kind = "generation_result" if job["kind"] == "generate" else "collection"
+        assets = result.get("assets") or {}
+        yield kind, result.get("collection_id", local), assets.get(kind)
+        if "original_copy" in assets:
+            yield "original_copy", result.get("collection_id", local), assets["original_copy"]
         return
     for run in result.get("children", [result.get("run") or {}]):
         local_id = run.get("local_id", local)
@@ -409,6 +411,9 @@ def handle(handler, runtime, route):
     identity = _identity(runtime)
     doc = _summary(runtime, job_id, identity, allow_stale=len(route) == 3)
     if len(route) == 3:
+        from . import home_copy
+        if "job" in doc:
+            home_copy.annotate(runtime, doc["job"])
         return doc
     part = route[-1]
     local_id = route[3] if len(route) == 5 else (doc["job"].get("result") or {}).get("local_id")

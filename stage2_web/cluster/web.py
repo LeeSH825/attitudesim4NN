@@ -174,7 +174,7 @@ def _dispatch(handler, cluster, name):
     elif method == "GET" and (name == "execution" or re.fullmatch(r"jobs/[0-9a-f]{32}", name)):
         body = {}
     elif method == "POST" and (name in ("clone/rejoin", "clone/confirm-original", "previous-workers/terminate",
-                                        "clear_session_warning") or re.fullmatch(r"jobs/[0-9a-f]{32}/(retry|cancel)", name)
+                                        "clear_session_warning") or re.fullmatch(r"jobs/[0-9a-f]{32}/(retry|cancel|home-copy)", name)
                                or re.fullmatch(r"submissions/[0-9a-f]{32}/resend", name)):
         body = _body(handler)
     elif method == "GET" and name in ("nodes", "enrollments", "inventory", "shares", "provider", "transfers", "cache",

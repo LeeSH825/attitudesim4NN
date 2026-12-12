@@ -340,7 +340,7 @@ class TransferManager:
                     or item["asset_id"] in seen or item.get("state") not in ("local", "granted", "waiting")
                     or not isinstance(item.get("dependencies"), dict)):
                 raise ClusterError("invalid_response", 502)
-            if purpose == "input" and item.get("kind") in ("collection", *artifacts.EVALUATION_RESULTS) and any(
+            if purpose == "input" and item.get("kind") in ("collection", "original_copy", *artifacts.EVALUATION_RESULTS) and any(
                     not artifacts.is_digest(dep) or dep not in seen for dep in item["dependencies"].values()):
                 raise ClusterError("invalid_response", 502)
             seen.add(item["asset_id"])
@@ -364,6 +364,8 @@ class TransferManager:
             if len(known) == 1:
                 # Ask for this one collection; a dataset or model root finds none and needs only itself.
                 page = self.agent.relay(f"/v1/catalog?kind=collection&asset={root}&limit=1")
+                if not page["assets"]:
+                    page = self.agent.relay(f"/v1/catalog?kind=original_copy&asset={root}&limit=1")
                 if not page["assets"] and self.agent.store.read().get("evaluation_version") == 1:
                     for kind in artifacts.EVALUATION_RESULTS:
                         page = self.agent.relay(f"/v1/catalog?kind={kind}&asset={root}&limit=1")
@@ -593,7 +595,7 @@ class TransferManager:
                         or sum(f["bytes"] for f in manifest["files"]) != item["bytes"]):
                     raise ValueError
             except (ValueError, TypeError, KeyError):
-                if (item["kind"] in ("test_evaluation_result", "test_evaluation_arrays")
+                if (item["kind"] in ("test_evaluation_result", "test_evaluation_arrays", "original_copy")
                         and hashlib.sha256(wire).hexdigest() == asset):
                     # Every replica of this content address has the same invalid manifest.
                     raise CacheValidationError("protocol_error") from None
@@ -700,17 +702,17 @@ class TransferManager:
                     ON CONFLICT(direction,kind,peer_node_id,asset_id) DO UPDATE SET bytes=bytes+excluded.bytes""",
                              (peer,asset,received))
 
-    def _file(self, item, index, spec, path, offset):
+    def _file(self, item, index, spec, path, offset, *, checkpoint=None):
         size, digest = spec["bytes"], spec["sha256"]
         tag = f'"{digest}"'
         try:
-            self._receive_file(item, index, path, offset, size, digest, tag)
+            self._receive_file(item, index, path, offset, size, digest, tag, checkpoint)
         except ClusterError as error:
             if error.reason == "hash_mismatch":
                 path.unlink(missing_ok=True)
             raise
 
-    def _receive_file(self, item, index, path, offset, size, digest, tag):
+    def _receive_file(self, item, index, path, offset, size, digest, tag, report=None):
         asset, node = item["asset_id"], item["provider"]["node_id"]
         received = 0
         with path.open("r+b" if path.exists() else "w+b", buffering=0) as output:
@@ -720,7 +722,10 @@ class TransferManager:
                 nonlocal received
                 output.flush()
                 os.fsync(output.fileno())
-                self._save(asset,index,digest,output.tell(),verified,node,received)
+                if report is None:
+                    self._save(asset,index,digest,output.tell(),verified,node,received)
+                else:
+                    report(output.tell(), received)
                 received = 0
             def reset():
                 output.seek(0)
@@ -748,7 +753,7 @@ class TransferManager:
                                 or response.headers.get("ETag") != tag or _length(response) != size-offset):
                             reset()
                             raise ClusterError("protocol_error", 502)
-                        if offset:
+                        if offset and report is None:
                             with db.transaction(self.path) as conn:
                                 conn.execute("UPDATE transfer_assets SET resume_count=resume_count+1 WHERE asset_id=?",
                                              (asset,))

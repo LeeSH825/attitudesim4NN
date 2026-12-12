@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from . import db, grants, pki, transport
-from .artifacts import TEST_COLLECTION, is_digest, read_asset_manifest
+from .artifacts import ORIGINAL_COLLECTION, ORIGINAL_RUN, TEST_COLLECTION, is_digest, read_asset_manifest
 from .errors import ClusterError
 from .keys import read_secret
 
@@ -63,13 +63,13 @@ def _source(inventory, item, aid, service=None):
     from .cache_validation import MAX_MANIFEST
     key = item["local_id"]
     if (item["kind"] in {"trajectory", "collection", "generation", "training_curve", "evaluation", "test_evaluation",
-                        "test_arrays"} and not re.fullmatch("[0-9a-f]{32}", key)):
+                        "test_arrays", "original_copy"} and not re.fullmatch("[0-9a-f]{32}", key)):
         raise ClusterError("unknown_asset", 404)
     root = (_dataset_path(inventory, key) if item["kind"] == "dataset" else
             inventory.layout.collections / key)
     if item["kind"] == "trajectory":
         root = inventory.store.uploads
-    elif item["kind"] == "generation":
+    elif item["kind"] == "generation" or (item["kind"] == "original_copy" and item["asset"]["schema"] == ORIGINAL_RUN):
         root = inventory.store.jobs / key
     elif item["kind"] == "training_curve":
         root = inventory.exports / "training_curve" / key
@@ -136,6 +136,8 @@ def _file_path(inventory, root, item, row):
         if _generation_withheld(inventory, root, item["local_id"]):
             raise ClusterError("asset_changed", 409)
     path = root / row["path"]
+    if item["kind"] == "original_copy" and item["asset"]["schema"] == ORIGINAL_COLLECTION and row["path"] == "batch.json":
+        path = inventory.exports / "original_copy" / item["local_id"] / "batch.json"
     if item["kind"] == "test_windows" and item["asset"]["schema"] == TEST_COLLECTION:
         if row["path"] == "collection.json":
             path = root / "manifest.json"
@@ -163,10 +165,11 @@ def _matches(inventory, conn, path, st, row):
 def _source_lease(store, item):
     local_id = item["local_id"]
     windows = item["kind"] == "test_windows"
-    if item["kind"] == "collection" or windows and item["asset"]["schema"] == TEST_COLLECTION:
+    if (item["kind"] == "collection" or (windows and item["asset"]["schema"] == TEST_COLLECTION)
+            or (item["kind"] == "original_copy" and item["asset"]["schema"] == ORIGINAL_COLLECTION)):
         from ..collections import collection_lease
         return collection_lease(store, local_id)
-    if (item["kind"] in ("dataset", "generation") or windows) and re.fullmatch("[a-f0-9]{32}", local_id):
+    if (item["kind"] in ("dataset", "generation", "original_copy") or windows) and re.fullmatch("[a-f0-9]{32}", local_id):
         return store.read_record(local_id)
     return nullcontext()
 

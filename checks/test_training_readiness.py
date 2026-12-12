@@ -200,14 +200,14 @@ class ProbeCases(unittest.TestCase):
 
 def healthy_capabilities():
     return dict(protocol_version=1, app_version="test", job_kinds=["generate", "generate_batch", "train_single", "train_group",
-                                                                  "evaluate_valid", "evaluate_model"],
+                                                                  "evaluate_valid", "evaluate_model", "evaluate_test", "collection"],
                 slots={"generate": {"total": 1, "used": 0}, "train": {"total": 1, "used": 0}},
                 evaluation={"used": 0, "reserved": 0}, cpu_count=4, cpu_percent=12.5,
                 memory_available=32, disk_free=64, reference_data={"state": "ready", "reason": ""})
 
 
 def failed_capabilities():
-    return dict(healthy_capabilities(), job_kinds=["generate", "generate_batch"],
+    return dict(healthy_capabilities(), job_kinds=["generate", "generate_batch", "collection"],
                 training={"state": "unavailable", "reason": "torch_dll_failed"})
 
 

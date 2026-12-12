@@ -14,6 +14,8 @@ TEST_COLLECTION = "orbit-studio-test-windows-collection/1"
 TEST_WINDOWS_MANIFEST = "test_windows.asset.json"
 TEST_RESULT = "orbit-studio-test-evaluation/2"
 TEST_ARRAYS = "orbit-studio-test-arrays/1"
+ORIGINAL_RUN = "orbit-studio-original-run/1"
+ORIGINAL_COLLECTION = "orbit-studio-original-collection/1"
 EVALUATION_DEPENDENCY = {"evaluation_result": "training_result", "test_evaluation_result": "training_result",
                          "test_evaluation_arrays": "test_evaluation_result"}
 EVALUATION_RESULTS = tuple(EVALUATION_DEPENDENCY)
@@ -23,6 +25,7 @@ SCHEMAS = {
     "training_result": {"stage9-sensor/1", "stage9-split/1"},
     "evaluation_result": {"orbit-studio-evaluation/1"},
     "test_windows": {TEST_DATASET, TEST_COLLECTION},
+    "original_copy": {ORIGINAL_RUN, ORIGINAL_COLLECTION},
     "test_evaluation_result": {TEST_RESULT},
     "test_evaluation_arrays": {TEST_ARRAYS},
     "training_curve": {"orbit-studio-training-curve/1"},
@@ -49,6 +52,9 @@ def validate_path(path):
     if not isinstance(path, str) or len(path) > 512:
         raise UnsupportedPath("unsupported_path")
     parts = path.split("/")
+    if len(parts) == 5 and parts[:3] == ["data", "stage3", "windows"]:
+        validate_path("/".join(parts[2:]))
+        return path
     if len(parts) == 5 and parts[0] == "members":
         validate_path(parts[1])
         validate_path("/".join(parts[2:]))

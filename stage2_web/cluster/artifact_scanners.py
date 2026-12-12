@@ -1008,6 +1008,8 @@ def scan_item(ctx, scope, local_id):
     token = _read_signatures.set(seen)
     try:
         result = _scan_item(ctx, scope, local_id)
+        if scope in ("generation", "collection") and hasattr(ctx, "original_copies"):
+            result.extend(ctx.original_copies(scope, local_id))
         for path, signature in seen.items():
             if _signature(path) != signature:
                 raise ChangedDuringScan

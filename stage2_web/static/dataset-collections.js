@@ -5,6 +5,10 @@ window.DatasetCollections = (() => {
   const el = (id) => document.getElementById("dc-" + id);
   const selected = new Set();
   let sources = [];
+  let localSources = [];
+  let originNode = null;
+  let originNodes = [];
+  let originRequest = 0;
   let versions = [];
   let batches = [];
   const groups = new Map();
@@ -55,6 +59,7 @@ window.DatasetCollections = (() => {
       <fieldset id="dc-builder" class="dc-builder" aria-label="데이터셋 분할 설정">
         <section class="card dc-card">
           <div class="section-bar"><h2>원본 실행</h2><span id="dc-selected" class="dc-total"></span></div>
+          <label class="field" id="dc-origin-field" hidden><span>원본 노드</span><select id="dc-origin"></select></label>
           <div id="dc-source-tools" class="dc-source-tools" hidden>
             <label><input type="checkbox" id="dc-all"> 전체 선택</label><span id="dc-source-count"></span>
           </div>
@@ -68,6 +73,8 @@ window.DatasetCollections = (() => {
             <label class="field"><span>${split} (%)</span><input type="number" id="dc-${split}"
               value="${[70, 15, 15][index]}" min="0" max="100" step="any" required></label>`).join("")}</div>
           <label class="field dc-seed"><span>분할 시드</span><input type="number" id="dc-seed" value="42" min="0" max="4294967295" step="1" required></label>
+          <label class="field" id="dc-order-field" hidden><span>분할 순서</span><select id="dc-order">
+            <option value="seeded">시드로 섞기</option><option value="chronological">UTC 시간순</option></select></label>
           <label class="dc-check"><input type="checkbox" id="dc-overlap" checked><span>같은 위성에서 UTC 구간이 겹치는 실행도 묶기</span></label>
           <button class="run" type="button" id="dc-preview-button" disabled>분할 미리보기</button>
         </section>
@@ -90,6 +97,7 @@ window.DatasetCollections = (() => {
       </section>`;
 
     el("refresh").addEventListener("click", () => open());
+    el("origin").addEventListener("change", chooseOrigin);
     el("replay-source").addEventListener("change", resetReplay);
     el("replay-open").addEventListener("click", () => {
       el("replay-form").hidden = false;
@@ -137,8 +145,8 @@ window.DatasetCollections = (() => {
       if (checked) sources.forEach(source => selected.add(source.id));
       invalidate();
     });
-    for (const key of [...splits, "seed", "overlap"]) el(key).addEventListener("input", invalidate);
-    el("name").addEventListener("input", sync);
+    for (const key of [...splits, "seed", "overlap", "order"]) el(key).addEventListener("input", invalidate);
+    el("name").addEventListener("input", () => originNode ? invalidate() : sync());
     el("preview-button").addEventListener("click", createPreview);
     el("save").addEventListener("click", saveVersion);
     el("versions").addEventListener("change", () => showVersion(el("versions").value));
@@ -162,7 +170,7 @@ window.DatasetCollections = (() => {
     el("all").checked = sources.length > 0 && selected.size === sources.length;
     el("all").indeterminate = selected.size > 0 && selected.size < sources.length;
     el("preview-button").disabled = !sources.length || !selected.size || previewing || saving;
-    el("preview-button").textContent = previewing ? "분할 계산 중…" : "분할 미리보기";
+    el("preview-button").textContent = previewing ? (originNode ? "노드에서 계산 중…" : "분할 계산 중…") : "분할 미리보기";
     el("save").disabled = !preview?.can_save || !el("name").value.trim() || saving;
     el("save").textContent = saving ? "저장 중…" : "버전 저장";
     el("builder").disabled = saving;
@@ -202,13 +210,13 @@ window.DatasetCollections = (() => {
   }
 
   function replayContext() {
-    return {source:sources.find(s => s.id === el("replay-source").value), profile:el("replay-profile").value,
+    return {source:localSources.find(s => s.id === el("replay-source").value), profile:el("replay-profile").value,
       seed:el("replay-seed").valueAsNumber, realizations:el("replay-count").valueAsNumber,
       no_temperature_terms:!el("replay-off-field").hidden && el("replay-off").checked};
   }
 
   function resetReplay() {
-    const source = sources.find(s => s.id === el("replay-source").value);
+    const source = localSources.find(s => s.id === el("replay-source").value);
     el("replay-form").reset();
     el("replay-form").hidden = true;
     el("replay-open").disabled = !source;
@@ -220,7 +228,7 @@ window.DatasetCollections = (() => {
   }
 
   function syncReplay() {
-    const source = sources.find(s => s.id === el("replay-source").value);
+    const source = localSources.find(s => s.id === el("replay-source").value);
     const profile = source?.replay_profiles?.find(p => p.name === el("replay-profile").value);
     const off = profile?.requires_temperature_off;
     el("replay-off-field").hidden = !off;
@@ -290,6 +298,10 @@ window.DatasetCollections = (() => {
 
   function selectBatch(id) {
     if (saving) return;
+    if (originNode) {
+      notice("이 PC의 배치를 선택하려면 원본 노드를 이 PC로 바꾸세요.", true);
+      return;
+    }
     selected.clear();
     for (const source of groups.get(id) || []) selected.add(source.id);
     invalidate();
@@ -362,6 +374,63 @@ window.DatasetCollections = (() => {
     return api(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   }
 
+  function showSources(rows) {
+    sources = rows;
+    groups.clear();
+    for (const source of rows) {
+      if (!source.batch_id) continue;
+      if (!groups.has(source.batch_id)) groups.set(source.batch_id, []);
+      groups.get(source.batch_id).push(source);
+    }
+    for (const members of groups.values()) members.sort((a,b) => a.batch_index - b.batch_index);
+    renderSources();
+  }
+
+  function sourceSettings() {
+    el("order-field").hidden = !originNode;
+    const name = el("name").closest("label");
+    if (originNode) el("preview-button").before(name);
+    else el("save-area").prepend(name);
+  }
+
+  async function chooseOrigin() {
+    const next = originNodes.find(n => n.node_id === el("origin").value);
+    if (selected.size) {
+      el("origin").value = originNode?.node_id || "";
+      notice("다른 노드 또는 이 PC의 원본을 섞을 수 없습니다. 현재 선택을 해제한 뒤 원본 노드를 바꾸세요.", true);
+      return;
+    }
+    const ticket = ++originRequest, route = location.hash;
+    const active = () => ticket === originRequest && location.hash === route;
+    originNode = next || null;
+    invalidate();
+    sourcePages.clear();
+    sourceSettings();
+    if (!next) { showSources(localSources); return; }
+    showSources([]);
+    el("sources").textContent = next.label + "에서 원본 목록을 읽는 중…";
+    try {
+      const response = await ClusterPlacement.collectionJob(next, {action:"list"}, active);
+      if (!active() || !response) return;
+      showSources(response.result.sources.map(row => ({...row, batch_name:row.batch_name || row.batch_id,
+        label:row.label || (row.batch_id && row.batch_index != null ? (row.batch_name || row.batch_id) + " · " + row.batch_index : row.id)})));
+    } catch (error) { if (active()) el("sources").textContent = error.message; }
+  }
+
+  function remoteParams(action, body) {
+    const {dataset_ids, ...settings} = body;
+    const rows = new Map(sources.map(s => [s.id,s]));
+    const members = dataset_ids.map(id => {
+      const row = rows.get(id);
+      if (!row || row.origin_node_id !== originNode.node_id)
+        throw new Error("멤버가 모두 선택한 노드의 원본이어야 합니다.");
+      const member = {origin_node_id:row.origin_node_id,local_id:id,manifest_sha256:row.manifest_sha256,split_sha256:row.split_sha256};
+      if (row.asset_id) member.asset_id = row.asset_id;
+      return member;
+    });
+    return {action, ...settings, members, split_order:el("order").value};
+  }
+
   async function createPreview() {
     const body = payload();
     if (!body || saving || previewing) return;
@@ -370,8 +439,10 @@ window.DatasetCollections = (() => {
     previewing = true;
     sync();
     try {
-      const result = await post("/api/collections/preview", body);
-      if (ticket !== revision) return;
+      const route = location.hash;
+      const result = originNode ? (await ClusterPlacement.collectionJob(originNode, remoteParams("preview", body),
+        () => ticket === revision && location.hash === route))?.result.preview : await post("/api/collections/preview", body);
+      if (ticket !== revision || !result) return;
       preview = result;
       el("preview").innerHTML = manifestSummary(result);
       el("save-area").hidden = !result.can_save;
@@ -386,7 +457,7 @@ window.DatasetCollections = (() => {
 
   function renderVersions(id) {
     el("versions-field").hidden = !versions.length;
-    el("versions").innerHTML = versions.map((version) => `<option value="${esc(version.id)}">${esc(version.name)} · v${esc(version.version)}${version.source_batch_id ? " · 일괄 생성" : ""}${Disturbances.badge(version.disturbance_windows)}</option>`).join("");
+    el("versions").innerHTML = versions.map((version) => `<option value="${esc(version.id)}">${esc(version.name)} · v${esc(version.version)}${version.source_batch_id ? " · 일괄 생성" : ""}${version.remote ? " · 다른 PC가 맡긴 묶음" : ""}${Disturbances.badge(version.disturbance_windows)}</option>`).join("");
     if (versions.some((version) => version.id === id)) el("versions").value = id;
   }
 
@@ -394,6 +465,7 @@ window.DatasetCollections = (() => {
     const order = version.split_order === "chronological" ? "UTC 시간순" : `시드로 섞기 · 시드 ${esc(version.seed)}`;
     const origin = batches.find(batch => batch.id === version.source_batch_id);
     el("detail").innerHTML = `
+      ${version.remote ? "<p>다른 PC가 맡긴 묶음</p>" : ""}
       ${version.source_batch_id ? (origin ? `<a href="${BatchRecords.managementLink(origin.id)}">원본: 일괄 생성 ${esc(origin.name)}</a>` : "<p>원본: 일괄 생성 (삭제됨)</p>") : ""}
       <div class="dc-saved-meta"><p>${esc(utc(version.created_at))} · ${order} · UTC 구간 겹침 ${version.group_overlaps ? "묶음" : "허용"}</p>
         <div class="dc-actions"><a class="button secondary" href="/api/collections/${encodeURIComponent(version.id)}/training-index.csv" download>학습 인덱스 CSV</a>
@@ -443,6 +515,19 @@ window.DatasetCollections = (() => {
     notice("");
     sync();
     try {
+      if (originNode) {
+        const route = location.hash;
+        notice("노드에서 묶음 저장을 기다리는 중…");
+        const result = await ClusterPlacement.collectionJob(originNode, {...remoteParams("create",body),preview_token:preview.preview_token},
+          () => location.hash === route);
+        if (!result) { notice(""); return; }
+        invalidate();
+        notice(originNode.label + "에 묶음을 저장했습니다. ");
+        const link = document.createElement("a");
+        link.href = "#cluster/jobs/" + result.id + "/result"; link.textContent = "작업 결과 열기";
+        el("status").append(link);
+        return;
+      }
       const version = await post("/api/collections", {...body, preview_token: preview.preview_token});
       ++detailRequest;
       versions = [version, ...versions.filter((item) => item.id !== version.id)];
@@ -465,6 +550,13 @@ window.DatasetCollections = (() => {
     if (saving) return;
     const previousId = wantedVersion || el("versions").value;
     const ticket = ++listRequest;
+    ++originRequest;
+    if (originNode) selected.clear();
+    originNode = null;
+    originNodes = [];
+    localSources = [];
+    el("origin-field").hidden = true;
+    sourceSettings();
     ++detailRequest;
     invalidate();
     sources = [];
@@ -483,6 +575,12 @@ window.DatasetCollections = (() => {
       (reason) => ({status: "rejected", reason}));
     const sourceRequest = settle(api("/api/collections/sources"));
     const versionRequest = settle(api("/api/collections"));
+    window.ClusterPlacement?.collectionNodes().then(nodes => {
+      if (ticket !== listRequest) return;
+      originNodes = nodes;
+      el("origin").replaceChildren(new Option("이 PC",""), ...nodes.map(n => new Option(n.label + " · " + n.display_no + "번",n.node_id)));
+      el("origin-field").hidden = !nodes.length;
+    }).catch(error => { if (ticket === listRequest) notice(error.message,true); });
     // The batch list is short; draw it without waiting for the source list, which reads every run.
     // It stays inert until the sources are in, as the source request holds the runs' read leases.
     const batchResult = await settle(api("/api/batches"));
@@ -499,27 +597,20 @@ window.DatasetCollections = (() => {
     if (ticket !== listRequest) return;
     batchList.inert = false;
     batchList.removeAttribute("aria-busy");
-    groups.clear();
     if (sourceResult.status === "fulfilled") {
-      sources = sourceResult.value.sources;
+      localSources = sourceResult.value.sources;
       const collections = versionResult.status === "fulfilled" ? versionResult.value.collections : [];
-      GracefoTestEvaluation.mount(el("test-evaluation"), [...sources,
+      GracefoTestEvaluation.mount(el("test-evaluation"), [...localSources,
         ...collections.map(c => ({kind:"collection", id:c.id, label:c.name}))], renderSources);
-      const measured = sources.filter(s => s.replay_profiles?.length);
+      const measured = localSources.filter(s => s.replay_profiles?.length);
       el("replay-source").innerHTML = '<option value="">실측 묶음 선택</option>' + measured.map(s =>
         `<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("");
       el("replay-card").hidden = !measured.length;
       resetReplay();
-      for (const source of sources) {
-        if (!source.batch_id) continue;
-        if (!groups.has(source.batch_id)) groups.set(source.batch_id, []);
-        groups.get(source.batch_id).push(source);
-      }
-      for (const members of groups.values()) members.sort((a, b) => a.batch_index - b.batch_index);
-      const valid = new Set(sources.map((source) => source.id));
+      const valid = new Set((originNode ? sources : localSources).map((source) => source.id));
       for (const id of selected) if (!valid.has(id)) selected.delete(id);
-      renderSources();
-    } else {
+      if (!originNode) showSources(localSources);
+    } else if (!originNode) {
       el("sources").textContent = sourceResult.reason.message;
     }
     if (versionResult.status === "fulfilled") {

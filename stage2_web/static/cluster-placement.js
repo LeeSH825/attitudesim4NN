@@ -61,6 +61,7 @@ window.ClusterPlacement = (() => {
   }
   function waitReason(node, kind, evaluate = false) {
     if (!node?.permissions?.includes("execute")) return "target_not_permitted";
+    if (kind === "collection" && !node.permissions.includes("serve")) return "target_not_permitted";
     // A node that cannot load PyTorch also drops its evaluation kinds; name the real cause.
     const unavailable = node.train_wait_reason === "target_training_unavailable";
     if (kind.startsWith("train_") && !unavailable && !node.capabilities?.job_kinds?.includes("evaluate_test")) return "target_no_test_evaluation";
@@ -74,6 +75,7 @@ window.ClusterPlacement = (() => {
     if (node.compatible === false || (caps && (caps.protocol_version !== 1 || !caps.job_kinds?.includes(kind)))) return "target_incompatible";
     if (node.state !== "online") return "target_offline";
     if (!caps) return "target_incompatible";
+    if (kind === "collection") return null;
     const generation = kind === "generate" || kind === "generate_batch";
     const slots = caps.slots[generation ? "generate" : "train"];
     const wait = generation ? node.generate_wait_reason : node.train_wait_reason;
@@ -275,7 +277,7 @@ window.ClusterPlacement = (() => {
       dialog.showModal();
     });
   }
-  function confirmation(data, plans, reason) {
+  function confirmation(data, plans, reason, onClose) {
     const plan = plans[0];
     const dialog = element("dialog");
     data.dialog?.remove(); data.dialog = dialog;
@@ -286,9 +288,25 @@ window.ClusterPlacement = (() => {
     const targetLine = info("confirm-target", "p","대상 노드 · " + nodeLabel(data.nodes.get(target)) + " · " + target.slice(0,8));
     targetLine.title = target;
     dialog.append(element("h2","분산 작업 제출 확인"),targetLine);
+    const storesData = ["generate","generate_batch","collection"].includes(data.kind);
+    if (storesData) {
+      const check = element("input"), label = element("label"), locationLine = element("p");
+      check.type = "checkbox";
+      check.name = "home_copy";
+      const update = () => {
+        plan.body.home_copy = check.checked;
+        locationLine.textContent = "생성 자료 위치: " + data.nodes.get(target).label + "에 보관"
+          + (check.checked ? ", 끝나면 이 PC로 가져옴" : "");
+      };
+      update();
+      check.onchange = update;
+      label.append(check, " 이 PC로 가져오기");
+      dialog.append(locationLine, label);
+    }
     if (waiting(reason)) dialog.append(element("p",waiting(reason)));
     dialog.append(info("confirm-input","h3","입력 버전"));
-    if (!plan.refs.length) dialog.append(element("p","외부 입력 없음"));
+    if (data.kind === "collection") dialog.append(element("p", `원본 실행 ${params.members.length}개 · ${params.name}`));
+    else if (!plan.refs.length) dialog.append(element("p","외부 입력 없음"));
     for (const {asset,alias} of plan.refs) {
       const id = element("code",asset.asset_id.slice(0,16));
       id.title = asset.asset_id;
@@ -308,7 +326,7 @@ window.ClusterPlacement = (() => {
       const r = params.request, runs = r.count * r.replicas;
       dialog.append(info("confirm-generate","p",`생성 설정 · ${r.base_config.orbit_source} · ${r.duration_s}초 · `
         + `실행 ${runs.toLocaleString("ko-KR")}개 (시나리오 ${r.count.toLocaleString("ko-KR")}개 × 반복 ${r.replicas}회)`));
-    } else {
+    } else if (data.kind !== "collection") {
       const methods = params.methods?.map(m => m.toUpperCase());
       if (methods && !methods.includes("C2") && methods.some(m => !["C2","C3"].includes(m))) methods.push("의존 C2");
       dialog.append(info("confirm-method","p","선택 기법 · " + (methods?.join(", ") || (modeLabel[params.mode] + " · FiLM " + (params.features ? "켬" : "끔"))) + " · " + params.profile),
@@ -334,7 +352,7 @@ window.ClusterPlacement = (() => {
           if (plans.length > 1) feedback.textContent = `${plans.length}개 중 ${accepted.length}개 접수`;
         }
         dialog.close();
-        location.hash = "#cluster/jobs/" + accepted[0];
+        if (!onClose) location.hash = "#cluster/jobs/" + accepted[0];
       } catch (error) {
         const pending = plans[accepted.length].body;
         feedback.textContent = plans.length === 1 ? error.message :
@@ -352,7 +370,7 @@ window.ClusterPlacement = (() => {
     dialog.append(feedback,cancel,send);
     const leave = () => { if (dialog.open) dialog.close(); };
     window.addEventListener("hashchange",leave,{once:true});
-    dialog.onclose = () => { window.removeEventListener("hashchange",leave); dialog.remove(); };
+    dialog.onclose = () => { window.removeEventListener("hashchange",leave); dialog.remove(); onClose?.(accepted[0]); };
     document.body.append(dialog);
     dialog.showModal();
   }
@@ -386,5 +404,35 @@ window.ClusterPlacement = (() => {
     })().finally(() => { data.preparing = null; });
     return data.preparing;
   }
-  return {mount, sources, intercept, confirmLocal, estimatedBytes, waitReason, catalog};
+  async function collectionNodes() {
+    if (!(await window.ClusterNodes?.initialStatus)?.enabled) return [];
+    const current = await api("status");
+    if (!current.enabled || !current.network || !current.session) return [];
+    return (await api("nodes")).nodes.filter(n => n.node_id !== current.node_id &&
+      n.permissions?.includes("execute") && n.permissions.includes("serve") &&
+      n.capabilities?.job_kinds?.includes("collection") && !blocked.has(waitReason(n, "collection")));
+  }
+  async function collectionJob(node, params, active) {
+    const body = {kind:"collection", target_node_id:node.node_id, params, request_id:crypto.randomUUID().replaceAll("-","")};
+    let id;
+    if (params.action === "create") {
+      const data = {kind:"collection", nodes:new Map([[node.node_id,node]])};
+      id = await new Promise(resolve => confirmation(data, [{body,refs:[],bytes:0}], waitReason(node, "collection"), resolve));
+      if (!id) return null;
+    } else {
+      const {csrf} = await api("session");
+      if (!active()) return null;
+      id = (await api("jobs",{method:"POST",headers:{"Content-Type":"application/json","X-Orbit-CSRF":csrf},
+        body:JSON.stringify(body)})).job_id;
+    }
+    while (active()) {
+      const job = await api("jobs/" + encodeURIComponent(id));
+      if (job.status === "succeeded") return {id, result:job.result};
+      if (["failed","cancelled","unknown"].includes(job.status))
+        throw new Error(job.summary?.error || job.events?.at(-1)?.summary?.error || "노드가 묶음 요청을 완료하지 못했습니다.");
+      await new Promise(resolve => setTimeout(resolve, 900));
+    }
+    return null;
+  }
+  return {mount, sources, intercept, confirmLocal, estimatedBytes, waitReason, catalog, collectionNodes, collectionJob};
 })();

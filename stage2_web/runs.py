@@ -649,7 +649,8 @@ class RunStore:
         if record["status"] == "running" and (directory / "progress.json").is_file():
             record.update(_read_progress(directory / "progress.json") or {})
         if record["status"] == "done":
-            record["download_url"] = f"/api/jobs/{job_id}/download"
+            if not record.get("imported_from") or (directory / "results.zip").is_file():
+                record["download_url"] = f"/api/jobs/{job_id}/download"
             if summary:
                 record["summary"] = read_json(directory / "summary.json")
                 if "attitude_preview" not in record["summary"]:

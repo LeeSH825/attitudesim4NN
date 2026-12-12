@@ -226,5 +226,5 @@ window.ModelEvaluation = (() => {
       load();
     }
   }
-  return {forJob, actions, settingsText, evaluator, progress, testStatus, arraysControl, tableTests};
+  return {forJob, actions, settingsText, evaluator, progress, testStatus, arraysControl, tableTests, nodeName};
 })();
