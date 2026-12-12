@@ -357,7 +357,9 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
 
     def test_remote_source_preview_checks_catalog_batch_shape(self):
         digest = "e" * 64
-        payload = dict(GROUP, start="raw60", name="", source_id="asset:" + digest, filter_variants=SIX_VARIANTS)
+        # calibrator 특징에는 상한 있는 자이로 방식이 필요하므로 legacy를 직접 적는다.
+        payload = dict(GROUP, start="raw60", gyro_nn="legacy", name="", source_id="asset:" + digest,
+                       filter_variants=SIX_VARIANTS)
         alias = dict(kind="dataset", usable_for_training=True, display_name="원격 자료", summary=dict(SOURCE))
         asset = dict(usable_for_training=True, aliases=[alias], asset_id=digest)
         cluster = object()
@@ -475,7 +477,8 @@ with patch('stage2_web.stage9_jobs.uuid4', side_effect=[SimpleNamespace(hex=str(
                 _, single = post("", group_request)
                 self.assertIn("jobs", single)
                 self.assertNotIn("groups", single)
-                self.assertEqual(single["options"], {"start": "raw60", "gyro_nn": "legacy"})
+                # 자이로 방식을 적지 않은 새 요청에는 brossard가 기록된다.
+                self.assertEqual(single["options"], {"start": "raw60", "gyro_nn": "brossard"})
                 unnamed = dict(group_request, name="  ", request_id="3" * 32)
                 proposed = post("/expand", unnamed)[1]["groups"][0]
                 saved = post("", proposed["payload"])[1]

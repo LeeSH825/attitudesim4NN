@@ -74,13 +74,16 @@ class RemoteOptions(unittest.TestCase):
             params["start"] = "raw60"
             spec = deepcopy(spec)
             spec["inputs"]["test_windows"] = windows["asset_id"]
-            spec["params"]["training"].update(start="raw60", gyro_nn="legacy")
+            # 자이로 방식을 적지 않은 새 요청: 보정 NN을 쓰면 brossard, 원시 센서 학습은 기존 legacy로 기록된다.
+            omitted = "legacy" if pinned["training"].get("mode") == "raw" else "brossard"
+            spec["params"]["training"].update(start="raw60", gyro_nn=omitted)
             spec["params"]["source"].update(gyro_nominal_hz=10, mag_rate_hz=1)
             self.assertEqual(training_spec.snapshot(runtime, body), spec)
             defaults = {"injection": "film"} if spec["kind"] == "train_single" else {
                 "filter_variants": [{"injection": "film"}]}
             self.assertEqual(training_spec.snapshot(runtime, dict(body, params=dict(params, **defaults))), spec)
             params.update(DEFAULTS)
+            spec["params"]["training"]["gyro_nn"] = DEFAULTS["gyro_nn"]
             self.assertEqual(training_spec.snapshot(runtime, body), spec)
             if spec["kind"] == "train_single":
                 params.update(mode="joint", pretrain_updates=1)
@@ -377,7 +380,7 @@ class RemoteWorkers(unittest.TestCase):
                        aliases=[dict(usable_for_training=True, summary=dict(profile="common", sha256=model[1],
                                                                             input_asset_id=source))])]
         issuer = SimpleNamespace(agent=SimpleNamespace(relay=lambda _: dict(assets=assets, next_cursor=None)))
-        for options in ({"gyro_nn": "affine"}, {"mag_nn": "direction"}):
+        for options in ({"gyro_nn": "affine"}, {"gyro_nn": "legacy", "mag_nn": "direction"}):
             attempt = self.harness.attempt(model=model)
             cfg = attempt["spec"]["params"]["training"]
             params = dict(cfg, **options, start="raw60", name="센서 재사용", source=dict(kind="dataset", asset_id=source),

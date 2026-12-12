@@ -345,3 +345,25 @@ class ExistingModesUnchanged(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NewRequestDefault(unittest.TestCase):
+    """새 학습 요청에서 자이로 방식을 생략하면 brossard를 넣고, 저장된 기록의 빈 값은 legacy로 읽는다."""
+
+    def test_new_requests_get_brossard(self):
+        from srcs.training.options import FIELDS
+        from stage2_web.stage9_jobs import NEW_REQUEST_GYRO_NN, with_new_request_gyro
+        self.assertEqual(NEW_REQUEST_GYRO_NN, MODE)
+        self.assertEqual(FIELDS["gyro_nn"][0], "legacy")
+        for payload, expected in ((dict(mode="sensor"), MODE), (dict(mode="frozen"), MODE), (dict(mode="joint"), MODE),
+                                  (dict(methods=["c2", "c3", "c4"]), MODE),
+                                  (dict(mode="frozen", gyro_nn="legacy_uncapped"), "legacy_uncapped"),
+                                  (dict(methods=["c4"], gyro_nn=["legacy", MODE]), ["legacy", MODE])):
+            with self.subTest(payload=payload):
+                self.assertEqual(with_new_request_gyro(payload)["gyro_nn"], expected)
+        for payload in (dict(mode="raw"), dict(methods=["c3"])):
+            with self.subTest(payload=payload):
+                self.assertNotIn("gyro_nn", with_new_request_gyro(payload))
+        original = dict(mode="sensor")
+        with_new_request_gyro(original)
+        self.assertNotIn("gyro_nn", original)

@@ -143,7 +143,7 @@ class MagGateWeb(unittest.TestCase):
         children = group["jobs"]
         self.assertEqual([row["method"] for row in children], ["c2", "c4", "c5", "c5", "c7", "c7"])
         self.assertEqual([option_fields(row["request"], keep_start=True) for row in children],
-                         [dict(start="raw60", gyro_nn="legacy", **v) for v in ({}, {}, {}, OPTIONS, {}, OPTIONS)])
+                         [dict(start="raw60", gyro_nn="brossard", **v) for v in ({}, {}, {}, OPTIONS, {}, OPTIONS)])
         for child in (children[3], children[5]):
             self.assertIn("특징 자력계 검사", child["name"])
             self.assertIn("전달 이득", child["name"])

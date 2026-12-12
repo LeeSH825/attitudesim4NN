@@ -346,7 +346,7 @@ def _test_windows(runtime, source_id, origin):
 
 
 def snapshot(runtime, body):
-    from ..stage9_jobs import _group_plan, _settings, require_web_start
+    from ..stage9_jobs import _group_plan, _settings, require_web_start, with_new_request_gyro
     from . import jobs
 
     kind, params = body["kind"], body["params"]
@@ -354,6 +354,7 @@ def snapshot(runtime, body):
     optional = ("mode", "features", "pretrained") if single else ("methods", "pretrained", "filter_variants")
     jobs._fields(params, ("source",), ("name", "profile", *BUDGET, *optional, *FIELDS, *MAG_GATE_FIELDS, "evaluate_valid"))
     require_web_start(params)
+    params = with_new_request_gyro(params)
     ref = params["source"]
     source, alias = catalog_training_source(runtime, ref)
     inputs = {"source": ref["asset_id"], "test_windows": _test_windows(runtime, ref["asset_id"], alias)}

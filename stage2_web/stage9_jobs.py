@@ -59,6 +59,23 @@ def require_web_start(payload):
         raise ValueError("초기화 방식을 선택하세요.")
 
 
+# 새 학습 요청에서 자이로 방식을 적지 않았을 때 쓰는 방식. 저장된 기록·체크포인트에서 빠진 값은
+# 지금처럼 FIELDS의 legacy로 읽고, 새 요청에는 이 값을 직접 적어 기록에 남긴다.
+NEW_REQUEST_GYRO_NN = "brossard"
+
+
+def with_new_request_gyro(payload):
+    """보정 NN을 쓰는 새 요청에 gyro_nn이 없으면 NEW_REQUEST_GYRO_NN을 넣은 사본을 돌려준다."""
+    if not isinstance(payload, dict) or "gyro_nn" in payload:
+        return payload
+    methods = payload.get("methods")
+    if "mode" in payload:
+        uses_sensor_nn = payload["mode"] in ("joint", "frozen", "sensor")
+    else:
+        uses_sensor_nn = isinstance(methods, list) and any(method != "c3" for method in methods)
+    return dict(payload, gyro_nn=NEW_REQUEST_GYRO_NN) if uses_sensor_nn else payload
+
+
 def _validate_training_options(options, *, features, frozen, joint, raw_only, sensor_only=False):
     values = validate_feature_options(options, features=features, joint=joint)
     if not frozen and values["start"] == "trusted60":
@@ -358,6 +375,7 @@ def expand_group_payload(payload):
 
 def preview_group_payload(store, payload, *, cluster=None):
     require_web_start(payload)
+    payload = with_new_request_gyro(payload)
     entries = expand_group_payload(payload)
     kind, key = payload.get("source_kind"), payload.get("source_id")
     groups = []
@@ -762,6 +780,7 @@ class TrainingJobs:
     def _create_group(self, payload, *, cluster=None):
         if cluster is None:
             require_web_start(payload)
+            payload = with_new_request_gyro(payload)
         multiple = bool(_option_lists(payload))
         if multiple and cluster is not None:
             raise ValueError("원격 학습 요청 하나에는 조합 하나만 지정하세요.")
@@ -1114,6 +1133,7 @@ class TrainingJobs:
     def _submit(self, payload, *, job_id=None, cluster=None, pretrained_asset=None):
         if cluster is None:
             require_web_start(payload)
+            payload = with_new_request_gyro(payload)
         if job_id is not None or cluster is not None:
             if not isinstance(job_id, str) or not IDENTIFIER.fullmatch(job_id):
                 raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")
