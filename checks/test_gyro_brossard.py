@@ -367,3 +367,36 @@ class NewRequestDefault(unittest.TestCase):
         original = dict(mode="sensor")
         with_new_request_gyro(original)
         self.assertNotIn("gyro_nn", original)
+
+
+class CommandLineDefault(unittest.TestCase):
+    """명령줄 학습도 보정 NN을 쓰면서 자이로 방식을 생략하면 brossard를 쓴다."""
+
+    def run_cli(self, *argv):
+        from io import StringIO
+        from srcs.training import __main__ as cli
+        calls = {}
+
+        def fake_pretrain(ds, out, **kwargs):
+            calls["options"] = kwargs["options"]
+            return "selected.pt"
+
+        def fake_train(ds, out, sensor_nn, features, joint, **kwargs):
+            calls["options"] = kwargs["options"]
+            return dict(rounds=0, best_round=None, best_rms_deg=None)
+
+        with patch.object(sys, "argv", ["training", *argv]), patch.dict(os.environ), \
+                patch("srcs.training.data.TrainingData") as data, patch("srcs.training.runner.pretrain", fake_pretrain), \
+                patch("srcs.training.runner.train", fake_train), \
+                patch("stage2_web.heldout_evaluation.evaluate_standalone", return_value={}), \
+                patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            data.return_value.cache_windows = 0
+            cli.main()
+        return calls["options"]
+
+    def test_default(self):
+        self.assertEqual(self.run_cli("pretrain", "data", "out")["gyro_nn"], MODE)
+        self.assertEqual(self.run_cli("train", "data", "out", "--sensor-nn")["gyro_nn"], MODE)
+        self.assertNotIn("gyro_nn", self.run_cli("train", "data", "out"))
+        self.assertEqual(self.run_cli("pretrain", "data", "out", "--gyro-nn", "legacy_uncapped")["gyro_nn"],
+                         "legacy_uncapped")

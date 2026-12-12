@@ -17,6 +17,9 @@ def _choice(*values):
 GYRO_MODES = ("legacy", "affine", "affine_cnn", "legacy_uncapped", "brossard")
 # CNN 잔차에 상한이 없어 보정 상한 비율(calibrator 특징)을 만들 수 없는 방식.
 UNCAPPED_GYRO_MODES = ("legacy_uncapped", "brossard")
+# 새 학습 요청(웹·명령줄)에서 보정 NN을 쓰면서 자이로 방식을 적지 않았을 때 쓰는 방식.
+# 저장된 기록·체크포인트에서 빠진 값은 FIELDS의 legacy로 읽는다.
+NEW_REQUEST_GYRO_NN = "brossard"
 MAG_MODES = ("legacy", "direction")
 RECORDED_STARTS = ("nominal", "reference_first")
 START_MODES = ("raw60", "direct", "calibrated60", "trusted60", *RECORDED_STARTS)

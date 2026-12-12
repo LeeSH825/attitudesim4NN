@@ -17,6 +17,7 @@ from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import (
+    NEW_REQUEST_GYRO_NN,
     RECORDED_STARTS, SCALE_FIELDS, START_LABELS, scale_values, FEATURE_FIELDS, FIELDS, GYRO_MODES, GyroTimeInputNeedsCNN, MAG_DISTURBANCE_LOSSES, MAG_GATE_FIELDS, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
     given_mag_gate_settings, mag_gate_settings, nondefault_options, option_fields, resolve_options, validate_feature_options, validate_start_control,
 )
@@ -57,11 +58,6 @@ def _integer(params, key, minimum):
 def require_web_start(payload):
     if "start" not in payload:
         raise ValueError("초기화 방식을 선택하세요.")
-
-
-# 새 학습 요청에서 자이로 방식을 적지 않았을 때 쓰는 방식. 저장된 기록·체크포인트에서 빠진 값은
-# 지금처럼 FIELDS의 legacy로 읽고, 새 요청에는 이 값을 직접 적어 기록에 남긴다.
-NEW_REQUEST_GYRO_NN = "brossard"
 
 
 def with_new_request_gyro(payload):

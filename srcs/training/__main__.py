@@ -8,8 +8,8 @@ from pathlib import Path
 import sys
 
 from .options import (FEATURE_CONTROLS, FEATURE_NORMS, FEATURE_SOURCES, FIELDS, GYRO_MODES, INJECTIONS, GyroTimeInputNeedsCNN,
-                      MAG_DISTURBANCE_LOSSES, MAG_MODES, RECORDED_STARTS, START_MODES, canonical_feature_sources,
-                      option_fields, resolve_options)
+                      MAG_DISTURBANCE_LOSSES, MAG_MODES, NEW_REQUEST_GYRO_NN, RECORDED_STARTS, START_MODES,
+                      canonical_feature_sources, option_fields, resolve_options)
 
 
 def _parse_sources(text):
@@ -49,7 +49,8 @@ def main():
         sub.add_argument("--cache-mib", type=int, help="메모리에 유지할 창 배열의 상한 [MiB], 0이면 캐시 끔")
         sub.add_argument("--pretrain-updates", type=int, help="이 실행에서 센서를 사전학습할 횟수 (기본 300)")
         sub.add_argument("--seed", type=int, default=FIELDS["seed"][0], help="학습 난수 시드 (기본 %(default)s)")
-        sub.add_argument("--gyro-nn", choices=GYRO_MODES, default=FIELDS["gyro_nn"][0], help="자이로 보정 방식")
+        sub.add_argument("--gyro-nn", choices=GYRO_MODES, default=argparse.SUPPRESS,
+                         help=f"자이로 보정 방식 (보정 NN을 쓰면 기본 {NEW_REQUEST_GYRO_NN})")
         sub.add_argument("--gyro-cnn-scale-deg-s", type=float, nargs=3, default=argparse.SUPPRESS,
                          help="자이로 CNN 출력 크기 세 축 (°/s)")
         sub.add_argument("--attitude-scale-deg", type=float, default=argparse.SUPPRESS,
@@ -82,6 +83,9 @@ def main():
             sub.add_argument("--warmup", type=int, help="연계 학습의 이득 전용 round 수 (기본 100)")
             sub.add_argument("--validate-every", type=int, default=200, help="VAL 계산 간격 (기본 %(default)s round)")
     args = parser.parse_args()
+    # 보정 NN을 쓰는 새 실행에서 자이로 방식을 생략하면 웹 서버와 같은 방식을 쓴다. 원시 센서 학습은 그대로 둔다.
+    if args.command != "resume" and not hasattr(args, "gyro_nn") and (args.command == "pretrain" or args.sensor_nn):
+        args.gyro_nn = NEW_REQUEST_GYRO_NN
     if any(hasattr(args, name) for name in ("gyro_dt_input", "initial_state", "start", "gyro_cnn_scale_deg_s", "attitude_scale_deg")):
         try:
             resolve_options(option_fields(vars(args)))
