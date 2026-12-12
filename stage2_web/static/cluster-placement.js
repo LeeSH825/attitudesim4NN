@@ -293,6 +293,7 @@ window.ClusterPlacement = (() => {
       const check = element("input"), label = element("label"), locationLine = element("p");
       check.type = "checkbox";
       check.name = "home_copy";
+      window.ClusterHelp.mark(check, "confirm-home-copy");
       const update = () => {
         plan.body.home_copy = check.checked;
         locationLine.textContent = "생성 자료 위치: " + data.nodes.get(target).label + "에 보관"

@@ -55,6 +55,7 @@ window.ClusterResults = (() => {
       if (failed) panel.append(el("p","이 PC로 가져오기 실패 · " + (status.detail || "") + " · " + progress));
       const start = el("button",failed ? "다시 시도" : "이 PC로 가져오기");
       start.type = "button"; start.className = "button secondary";
+      window.ClusterHelp.mark(start, "home-copy");
       start.onclick = async () => {
         start.disabled = true;
         try {

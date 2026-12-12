@@ -166,6 +166,28 @@ def _defaults(catalog_path, station_catalog, spacecraft_profile=None, ground_sta
     })
 
 
+# 웹 생성 화면의 처음값. 기준 BEE 데이터(태양 지향, 지상국 통과 중 지상국 지향)와 같게 둔다.
+# 화면에 처음 채우는 값만 바꾸며, 값을 빼고 보낸 API·명령줄 요청의 기본값(srcs/configs)은 그대로다.
+WEB_SCREEN_DEFAULTS = {
+    "third_bodies": ["sun", "moon"],
+    "station_visibility": {"min_elevation_deg": 5.0, "slew_s": 63.0, "min_contact_s": 126.0},
+    "window_s": 5400,
+    "use_temperature": False,
+}
+
+
+def _apply_screen_defaults(defaults, types, selection):
+    defaults["dynamics"]["third_bodies"] = list(WEB_SCREEN_DEFAULTS["third_bodies"])
+    station_id = next(iter(defaults["attitude"]["ground_stations"]))
+    defaults["attitude"]["station_visibility"] = {"station_id": station_id, **WEB_SCREEN_DEFAULTS["station_visibility"]}
+    defaults["stage3"]["window_s"] = WEB_SCREEN_DEFAULTS["window_s"]
+    for sensor in types:
+        if sensor["supports_temperature"]:
+            sensor["default_selection"]["use_temperature"] = WEB_SCREEN_DEFAULTS["use_temperature"]
+    for _, choice in sensor_choices(selection):
+        choice["use_temperature"] = WEB_SCREEN_DEFAULTS["use_temperature"]
+
+
 # Published nominal orbits offered as buttons in the orbit-elements form. A button only fills the
 # visible fields; the run records whatever values the fields hold when it starts.
 ORBIT_ELEMENT_PRESETS = (
@@ -220,6 +242,7 @@ def options(*, catalog_path=SPACECRAFT_CATALOG_PATH, ground_station_catalog_path
     selected_names = list(dict.fromkeys(choice["profile"] for _, choice in sensor_choices(selection)))
     defaults["stage3"] = {**_stage3_defaults(selected_names), "sensors": selection,
                           "enabled": bool(selection), "include_in_zip": bool(selection) and stage3.WEB_DATASET_ENABLED}
+    _apply_screen_defaults(defaults, types, selection)
     choices.update(stage3_profiles=profiles.copy(), stage3_sensor_types=types)
     try:
         wheels = load_reaction_wheel_catalog()

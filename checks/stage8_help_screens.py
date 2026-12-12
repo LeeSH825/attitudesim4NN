@@ -373,6 +373,8 @@ class Screens:
             page.locator("#sensor-list-cancel").click()
             page.locator("#gyro").fill("10")
             page.locator("#mag").fill("1")
+            # 창 길이 처음값(5,400초)이 아래에서 고르는 실행 길이(600초)보다 길므로 함께 줄인다.
+            page.locator("#stage3-window").fill("600")
             page.locator("#tab-orbit").click()
             target = page.locator("select[name=cluster_target]")
             target.select_option(self.cfg["target"])

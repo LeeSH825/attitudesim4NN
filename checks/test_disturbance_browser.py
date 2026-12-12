@@ -177,7 +177,14 @@ def drive(port):
             page.set_default_timeout(15000)
             origin = f"http://localhost:{port}/"
             page.goto(origin + "#workspace")
+            # 생성 화면 처음값은 기준 BEE 설정(5,400초, 지상국 지향 켬)이다.
+            # 이 시험은 예전 처음값(600초 실행·창, 지상국 지향 끔)에서 교란 설정만 본다.
+            page.locator("#tab-orbit").click()
+            page.locator("#duration-preset").select_option("600")
+            page.locator("#tab-attitude").click()
+            page.locator("#station-visibility-enabled").set_checked(False)
             page.locator("#tab-truth").click()
+            page.locator("#stage3-window").fill("600")
             page.locator("#gyro").fill("10")
             page.locator("#mag").fill("1")
             editor = page.locator("#dist-editor")

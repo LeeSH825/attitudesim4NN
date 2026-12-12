@@ -1,6 +1,8 @@
 "use strict";
 
 const get = (id) => document.getElementById(id);
+// 시뮬레이션 기간 처음값(초). 기준 BEE 데이터와 같은 1시간 30분이다.
+const INITIAL_DURATION_S = 5400;
 const esc = (value) =>
   String(value ?? "").replace(
     /[&<>"']/g,
@@ -257,6 +259,7 @@ function renderForms() {
   const durationOptions = [
     [600, "10분 · 빠른 실행"],
     [3600, "1시간"],
+    [5400, "1시간 30분"],
     [86400, "1일"],
     [d.duration_s, durationText(d.duration_s) + " · BEE 기본"],
     ["custom", "직접 입력"],
@@ -298,7 +301,7 @@ function renderForms() {
           new Date(d.epoch_utc_iso).toISOString().slice(0, 19),
           "datetime-local",
           'step="1" required'
-        ) + select("duration-preset", "시뮬레이션 기간", durationOptions, 600)
+        ) + select("duration-preset", "시뮬레이션 기간", durationOptions, INITIAL_DURATION_S)
       ) +
         sub("custom-duration", number("duration", "직접 설정 (초)", 600, 1, 1)) +
         sub(
@@ -1940,7 +1943,7 @@ function installListeners() {
   get("run").addEventListener("click", submitJob);
   get("reset").addEventListener("click", () => {
     renderForms();
-    get("duration-preset").value = String(state.settings.duration_s);
+    get("duration-preset").value = String(INITIAL_DURATION_S);
     sync();
     artForSettings();
     setError("submit-error", "");

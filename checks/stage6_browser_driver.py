@@ -330,6 +330,8 @@ class Driver:
         page.locator("#tab-truth").click()
         page.locator("#gyro").fill("10")
         page.locator("#mag").fill("1")
+        # 창 길이 처음값(5,400초)이 고른 실행 길이(600초)보다 길므로 함께 줄인다.
+        page.locator("#stage3-window").fill("600")
         target.select_option(self.cfg["node2"])
         submit.click()
         return self.confirm(page,"1","generation")
@@ -668,11 +670,11 @@ def off_forms(browser, config, *, observations=None):
                 posts.append((url.path, req.post_data_json))
                 route.fulfill(status=400,json={"error":"로컬 제출 경로 확인 완료"})
             elif url.path == "/api/stage9":
-                route.fulfill(json={"sources":[source],"jobs":[]})
+                route.fulfill(json={"sources":[source],"jobs":[],"cpu_count":3})
             elif url.path == "/api/stage9/groups":
                 route.fulfill(json={"methods":[{"id":"c3","label":"C3"}],"groups":[]})
             elif url.path == "/api/stage9/sources":
-                route.fulfill(json={"sources":[source]})
+                route.fulfill(json={"sources":[source],"cpu_count":3})
             elif url.path == "/api/stage9/source":
                 route.fulfill(json=source)
             else:
@@ -715,8 +717,11 @@ def off_forms(browser, config, *, observations=None):
         form.get_by_role("button", name="학습 시작").click()
         page.get_by_role("dialog", name="학습 요청 확인").get_by_role("button", name="학습 시작").click()
         expect(form.locator("[data-role=notice]")).to_contain_text("로컬 제출")
+        # 처음값: CPU 스레드는 이 PC의 논리 CPU 수(위 /api/stage9 응답의 3), 창 캐시 상한은 2048 MiB.
+        if form.locator("[name=threads]").input_value() != "3":
+            raise AssertionError("single_training_threads_default")
         fixed = dict(source_kind="dataset",source_id="sample",profile="MTI2_COMMON_SPEC",name="",
-                     batch=128,threads=1,cache_mib=1024,passes=1,validate_every=200,start="raw60")
+                     batch=128,threads=3,cache_mib=2048,passes=1,validate_every=200,start="raw60")
         if enabled != posts[-1][1] or posts[-1] != (
                 "/api/stage9/jobs",dict(fixed,rounds=1,mode="raw",features=False)):
             raise AssertionError("single_training_post_changed")
@@ -740,7 +745,7 @@ def off_forms(browser, config, *, observations=None):
         path, request = posts[-1]
         if path != "/api/stage9/groups" or not JOB.fullmatch(request.pop("request_id", "")):
             raise AssertionError("group_training_route_changed")
-        if enabled != request or request != dict(fixed,rounds=None,methods=["c3"]):
+        if enabled != request or request != dict(fixed,rounds=None,methods=["c3"],seed=[11, 12, 13]):
             raise AssertionError("group_training_post_changed")
         ctx.close()
     if len(posts) != (10 if observations is None else 5):
