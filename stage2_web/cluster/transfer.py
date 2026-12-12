@@ -205,8 +205,12 @@ class TransferManager:
                     raise ClusterError("unsupported_kind", 403)
                 # The coordinator rechecks current read permission. The local lease also pins
                 # each member, so this plan needs no member grants or provider connections.
-                local = sorted({asset_id, *dependencies.values()})
-                plan = self._plan(asset_id, local, [])
+                local = {asset_id, *dependencies.values()}
+                if info["kind"] == "test_evaluation_arrays":
+                    summary = dependencies["test_evaluation_result"]
+                    with self.cache.lease(summary, "test_evaluation_result", members=False) as (_, _, models):
+                        local.update(models.values())
+                plan = self._plan(asset_id, sorted(local), [])
                 return self._add_request(asset_id, plan)
         except FileNotFoundError:
             return self._add_request(asset_id, None)
@@ -361,12 +365,18 @@ class TransferManager:
                 # Ask for this one collection; a dataset or model root finds none and needs only itself.
                 page = self.agent.relay(f"/v1/catalog?kind=collection&asset={root}&limit=1")
                 if not page["assets"] and self.agent.store.read().get("evaluation_version") == 1:
-                    page = self.agent.relay(f"/v1/catalog?kind=evaluation_result&asset={root}&limit=1")
-                    if not page["assets"]:
-                        page = self.agent.relay(f"/v1/catalog?kind=test_evaluation_result&asset={root}&limit=1")
+                    for kind in artifacts.EVALUATION_RESULTS:
+                        page = self.agent.relay(f"/v1/catalog?kind={kind}&asset={root}&limit=1")
+                        if page["assets"]:
+                            break
                 match = next((a for a in page["assets"] if a["asset_id"] == root), None)
                 if match is not None:
                     known.update(match["dependencies"].values())
+                    if match.get("kind") == "test_evaluation_arrays":
+                        summary = match["dependencies"]["test_evaluation_result"]
+                        page = self.agent.relay(f"/v1/catalog?kind=test_evaluation_result&asset={summary}&limit=1")
+                        known.update(dep for item in page["assets"] if item["asset_id"] == summary
+                                     for dep in item["dependencies"].values())
                     if len(known) > MAX_PLAN_ASSETS:
                         raise ClusterError("limit_exceeded")
             candidates.intersection_update(known)
@@ -559,7 +569,7 @@ class TransferManager:
             raise ClusterError("provider_unreachable", 503) from None
 
     def _manifest(self, item):
-        from .cache_validation import MAX_MANIFEST, check_limits
+        from .cache_validation import CacheValidationError, MAX_MANIFEST, check_limits
 
         asset = item["asset_id"]
         with self._response(item, "manifest") as response:
@@ -583,6 +593,10 @@ class TransferManager:
                         or sum(f["bytes"] for f in manifest["files"]) != item["bytes"]):
                     raise ValueError
             except (ValueError, TypeError, KeyError):
+                if (item["kind"] in ("test_evaluation_result", "test_evaluation_arrays")
+                        and hashlib.sha256(wire).hexdigest() == asset):
+                    # Every replica of this content address has the same invalid manifest.
+                    raise CacheValidationError("protocol_error") from None
                 raise ClusterError("protocol_error", 502) from None
             check_limits(manifest)
             return wire, manifest

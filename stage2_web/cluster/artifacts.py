@@ -11,8 +11,12 @@ FORMAT = "orbit-studio-asset/1"
 PROVENANCE = "orbit-studio-provenance/1"
 TEST_DATASET = "orbit-studio-test-windows-dataset/1"
 TEST_COLLECTION = "orbit-studio-test-windows-collection/1"
-TEST_RESULT = "orbit-studio-test-evaluation/1"
-EVALUATION_RESULTS = ("evaluation_result", "test_evaluation_result")
+TEST_WINDOWS_MANIFEST = "test_windows.asset.json"
+TEST_RESULT = "orbit-studio-test-evaluation/2"
+TEST_ARRAYS = "orbit-studio-test-arrays/1"
+EVALUATION_DEPENDENCY = {"evaluation_result": "training_result", "test_evaluation_result": "training_result",
+                         "test_evaluation_arrays": "test_evaluation_result"}
+EVALUATION_RESULTS = tuple(EVALUATION_DEPENDENCY)
 SCHEMAS = {
     "dataset": {"bee-profile-data-v1", "bee-profile-data-v2"},
     "collection": {"scenario-collection-v1"},
@@ -20,6 +24,7 @@ SCHEMAS = {
     "evaluation_result": {"orbit-studio-evaluation/1"},
     "test_windows": {TEST_DATASET, TEST_COLLECTION},
     "test_evaluation_result": {TEST_RESULT},
+    "test_evaluation_arrays": {TEST_ARRAYS},
     "training_curve": {"orbit-studio-training-curve/1"},
     "generation_result": {"orbit-studio-generation/1"},
     "trajectory": {"orbit-studio-trajectory-npy/1"},

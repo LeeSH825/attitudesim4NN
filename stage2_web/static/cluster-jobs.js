@@ -109,7 +109,7 @@
     }
     section.append(t); return section;
   }
-  function trainingRows(part, job, attempt) {
+  function trainingRows(part, job, attempt, self) {
     const result = attempt.result || {};
     const events = attempt.number === job.current_attempt ? job.events : [];
     const summary = [...events].reverse().find(e => e.summary?.children || e.summary?.training)?.summary || {};
@@ -130,7 +130,8 @@
       ["chosen", "선택 스텝 / 라운드"], ["weights", "체크포인트 SHA"], ["result-id", "결과 자산 ID"],
       ["error", "오류"],
     ];
-    const showTest = rows.some(r => r.test || r.test_total != null);
+    const showTest = rows.some(r => r.test || r.test_total != null || (r.result_asset_id && job.spec.inputs?.test_windows));
+    const localTest = showTest && window.ModelEvaluation.tableTests(attempt.node_id, self, attempt.local_id);
     if (showTest) columns.push(["progress","TEST 평가"]);
     for (const [key, name] of columns) header.append(window.ClusterHelp.mark(el("th", name), key));
     const titles = window.Stage9Training.trainingRowLabels(rows, settings, r => methods[r.method || method] || "저장된 모델");
@@ -142,7 +143,7 @@
                            r.checkpoint_sha256?.slice(0,16), r.result_asset_id, window.Stage9Training.errorText(r.error)]) {
         row.insertCell().textContent = value ?? "—";
       }
-      if (showTest) window.ModelEvaluation.testStatus(row.insertCell(), r);
+      if (showTest) window.ModelEvaluation.testStatus(row.insertCell(), r, localTest);
     }
     part.append(table);
   }
@@ -189,7 +190,7 @@
         for (const [kind,id] of Object.entries(a.result.assets || {})) line(row,"attempt-asset",kinds[kind] || kind,id);
         if (a.result.assets_reason === "inventory_pending") line(row,"published", "공유 목록","게시 확인 대기");
       }
-      if (!["generate","generate_batch"].includes(j.kind)) trainingRows(row,j,a);
+      if (!["generate","generate_batch"].includes(j.kind)) trainingRows(row,j,a,v.self);
       part.append(row);
     }
     const stop = button("cancel-job", "취소", () => api(v,"jobs/" + j.job_id + "/cancel",{}));
@@ -263,11 +264,12 @@
     try {
       const status = await api(v, "status");
       if (view !== v) return;
+      v.self = status.node_id;
       if (!status.network) { window.ClusterHelp.networkNotice(v.warning); return; }
     } catch (error) { if (view === v) v.warning.textContent = error.message; return; }
     if (/^#cluster\/jobs\/[0-9a-f]{32}\/result$/.test(location.hash)) {
       root.replaceChildren(el("h1","노드 네트워크"),tabs,v.warning,v.detail);
-      try { await window.ClusterResults.open(v.detail,id,v.abort.signal); }
+      try { await window.ClusterResults.open(v.detail,id,v.abort.signal,v.self); }
       catch (error) { if (view === v) v.warning.textContent = error.message; }
       return;
     }

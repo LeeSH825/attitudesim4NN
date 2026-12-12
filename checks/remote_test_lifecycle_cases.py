@@ -193,6 +193,8 @@ class RemoteTestLifecycle(unittest.TestCase):
         summary = recovered.get(key)["test_evaluation"]
         self.assertEqual(summary["state"], "complete", summary)
         self.assertEqual(summary["checkpoint_sha256"], sha256_file(output / "best.pt"))
+        identity = journal.parent / summary["id"] / "identity" / artifacts.TEST_WINDOWS_MANIFEST
+        self.assertEqual(sha256_file(identity), attempt["spec"]["inputs"]["test_windows"])
         self.assertNotIn(key, recovered.input_leases)
         self.assertEqual(first_result.read_bytes(), first_state)
         full = journal.read_bytes()

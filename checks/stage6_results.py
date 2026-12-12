@@ -88,6 +88,7 @@ def _training_assets(net, done):
             CHECK.assertEqual(test["node_id"], done["target_node_id"])
             CHECK.assertRegex(test["asset_id"], r"^[0-9a-f]{64}$")
             expected[key, "test_evaluation_result"] = test["asset_id"]
+            expected[key, "test_evaluation_arrays"] = None
         else:
             CHECK.assertNotIn("test", run)
     path = "jobs/" + done["job_id"] + "/result"
@@ -103,6 +104,8 @@ def _training_assets(net, done):
             CHECK.assertEqual(asset["asset_id"], asset_id)
         if entry[1] == "test_evaluation_result":
             CHECK.assertEqual(asset["summary"]["training_result"], expected[entry[0], "training_result"])
+        if entry[1] == "test_evaluation_arrays":
+            CHECK.assertEqual(asset["summary"]["test_evaluation_result"], expected[entry[0], "test_evaluation_result"])
     return indexed
 
 

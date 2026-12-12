@@ -26,7 +26,7 @@ SCHEMA = """
 CREATE TABLE cluster_imports(asset_id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_id TEXT,
     local_id TEXT, created_at REAL NOT NULL);
 """
-KINDS = ("collection", "training_result", "evaluation_result", "test_evaluation_result", "dataset")
+KINDS = ("collection", "training_result", "evaluation_result", "test_evaluation_result", "test_evaluation_arrays", "dataset")
 _SUFFIX = " · 가져옴"
 _evaluation_lock = threading.RLock()
 _COORDINATOR_OFFLINE = ("coordinator_unreachable", "coordinator_unavailable", "coordinator_reconnecting")
@@ -206,7 +206,8 @@ def _evaluation(runtime, asset_id, root, info, deps):
 
 
 def _latest_evaluation(runtime, model, kind="evaluation_result"):
-    query = dict(kind=kind, training_result=model, limit=200)
+    dependency = "test_evaluation_result" if kind == "test_evaluation_arrays" else "training_result"
+    query = {dependency: model, "kind": kind, "limit": 200}
     choice, rank = None, None
     while True:
         page = runtime.action("catalog", {"query": urlencode(query)})
@@ -220,10 +221,10 @@ def _latest_evaluation(runtime, model, kind="evaluation_result"):
         query["cursor"] = page["next_cursor"]
 
 
-def _trained_without_test(runtime, model, origin):
+def _training_job(runtime, model, origin):
     prefix = "web_stage9/"
     if not origin["run_id"].startswith(prefix):
-        return False
+        return None
     local_id = origin["run_id"][len(prefix):]
     query = dict(target=origin["node_id"], limit=20)
     while True:
@@ -231,7 +232,7 @@ def _trained_without_test(runtime, model, origin):
             page = runtime.action("list_jobs", {"query": urlencode(query)})
         except ClusterError as exc:
             if exc.reason in _CATALOG_UNAVAILABLE:
-                return False
+                return None
             raise
         for job in page["jobs"]:
             result = job.get("result") or {}
@@ -240,12 +241,29 @@ def _trained_without_test(runtime, model, origin):
             runs = result.get("children", [result.get("run") or {}])
             if any(run.get("local_id", result.get("local_id")) == local_id and run.get("result_asset_id") == model
                    for run in runs):
-                # The coordinator verifies terminal result.assets equals the submitted spec.inputs.
-                inputs = result.get("assets") or {}
-                return artifacts.is_digest(inputs.get("source")) and "test_windows" not in inputs
+                return job
         if not page.get("next_cursor"):
-            return False
+            return None
         query["cursor"] = page["next_cursor"]
+
+
+def _trained_without_test(job):
+    # The coordinator verifies terminal result.assets equals the submitted spec.inputs.
+    if job is None:
+        return False
+    inputs = job["result"].get("assets") or {}
+    return artifacts.is_digest(inputs.get("source")) and "test_windows" not in inputs
+
+
+def _job_test_spec(runtime, job):
+    if job is None:
+        return None
+    try:
+        return runtime.action("jobs/" + job["job_id"], {})["spec"]
+    except ClusterError as exc:
+        if exc.reason in (*_CATALOG_UNAVAILABLE, "unknown_job"):
+            return None
+        raise
 
 
 def _missing_test(runtime, model, origin):
@@ -262,7 +280,7 @@ def _missing_test(runtime, model, origin):
     return dict(reason="no_result", detail="노드 TEST 결과 없음")
 
 
-def _accept_test(runtime, aid, model, run_id):
+def _accept_test(runtime, aid, model, run_id, training_job):
     from ..heldout_evaluation import accept_node_result
 
     with runtime.cache.lease(aid, "test_evaluation_result") as (root, info, deps):
@@ -275,7 +293,20 @@ def _accept_test(runtime, aid, model, run_id):
         else:
             wire = runtime.cache._read_manifest(aid, runtime.cache.root_for("test_evaluation_result"))
             manifest = artifacts.read_asset_manifest(wire, expected_asset_id=aid)
-        return accept_node_result(runtime.training, run_id, root, manifest)
+        kwargs = dict(summary_asset_id=aid, training_spec=lambda: _job_test_spec(runtime, training_job))
+        if info["source"] == "cluster_origin":
+            # A provider serves both manifests from the same output directory.
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+            from .cache_validation import confined
+            with TemporaryDirectory(dir=runtime.cache.root_for("test_evaluation_result")) as tmp:
+                staged = Path(tmp)
+                for row in manifest["files"]:
+                    path = staged / row["path"]
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(confined(root, row["path"]), path)
+                return accept_node_result(runtime.training, run_id, staged, manifest, **kwargs)
+        return accept_node_result(runtime.training, run_id, root, manifest, **kwargs)
 
 
 def _receive_test(runtime, body, model):
@@ -284,7 +315,8 @@ def _receive_test(runtime, body, model):
     aid = body["asset_id"]
     with runtime.cache.lease(aid, "training_result") as (_, info, _):
         origin = info["origin"]
-    if _trained_without_test(runtime, aid, origin):
+    job = _training_job(runtime, aid, origin)
+    if _trained_without_test(job):
         returned_model(runtime, model["local_id"], fallback=None)
         return
     fallback = None
@@ -300,9 +332,17 @@ def _receive_test(runtime, body, model):
     if test:
         other = _bring(runtime, {**body, "kind": "test_evaluation_result", "asset_id": test})
         if other["state"] not in ("local", "imported"):
+            invalid = {"source_mismatch", "split_mismatch", "unsupported_path", "protocol_error", "hash_mismatch",
+                       "limit_exceeded"}
+            if (other.get("reason") in invalid and
+                    (other["state"] == "failed" or other.get("transfer_state") == "failed")):
+                from .errors import MESSAGES
+                detail = MESSAGES.get(other["reason"], "노드 TEST 요약 자산의 파일 또는 기록이 다릅니다.")
+                returned_model(runtime, model["local_id"], fallback=dict(reason="rejected", detail=detail))
+                return
             return {**other, "kind": body["kind"]}
         try:
-            _accept_test(runtime, test, aid, model["local_id"])
+            _accept_test(runtime, test, aid, model["local_id"], job)
         except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
             detail = str(exc) if isinstance(exc, NodeResultMismatch) else "노드 TEST 결과의 파일과 기록을 확인할 수 없습니다."
             fallback = dict(reason="rejected", detail=detail)
@@ -402,6 +442,8 @@ def _import_curve(runtime, model):
 
 
 def bring(runtime, body):
+    if isinstance(body, dict) and body.get("kind") == "test_evaluation_arrays":
+        raise ClusterError("invalid_request")
     if isinstance(body, dict) and "curve_only" in body:
         if (set(body) != {"asset_id", "kind", "curve_only"} or body["curve_only"] is not True
                 or body["kind"] != "training_result" or not artifacts.is_digest(body["asset_id"])):
@@ -471,7 +513,7 @@ def _bring(runtime, body):
                 _save(runtime, asset_id, kind)
                 if kind == "evaluation_result":
                     local = _evaluation(runtime, asset_id, root, info, dependencies)
-                elif kind == "test_evaluation_result":
+                elif kind in ("test_evaluation_result", "test_evaluation_arrays"):
                     local = info["origin"]["local_id"]
                 elif kind == "dataset":
                     local = "asset:" + asset_id

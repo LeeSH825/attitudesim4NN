@@ -17,7 +17,7 @@ window.GracefoData = (() => {
     if (info.data_kind === "합성") rows.push(["원본 실측 묶음 SHA-256", info.source_manifest_sha256],
       ["시드", info.seed], ["실현", info.realization], ["온도·태양전지·히터 항", info.temperature_terms_status]);
     return '<dl class="fw-settings-list">' + rows.filter(([,v]) => v != null).map(([k,v,opening]) =>
-      `<div><dt>${esc(k)}</dt><dd>${esc(String(v))}${opening ? " · " + window.ModelEvaluation.evaluator(opening).outerHTML : ""}</dd></div>`).join("") + "</dl>";
+      `<div><dt>${esc(k)}</dt><dd>${esc(String(v))}${opening ? " · " + window.ModelEvaluation.evaluator(opening).outerHTML : ""}${opening?.arrays ? " · " + window.ModelEvaluation.arraysControl(opening).outerHTML : ""}</dd></div>`).join("") + "</dl>";
   }
 
   const noiseRms = {

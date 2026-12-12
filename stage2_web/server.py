@@ -359,6 +359,7 @@ class Handler(BaseHTTPRequestHandler):
             for prefix, name in (("/api/cluster/transfers", "자료 전송"), ("/api/cluster/jobs", "원격 작업"),
                                  ("/api/cluster/cache/settings", "캐시 정리"), ("/api/cluster/cache/remove", "캐시 정리"),
                                  ("/api/cluster/import", "자료 가져오기"), ("/api/cluster/import/remove", "자료 가져오기"),
+                                 ("/api/cluster/test_arrays", "TEST 그래프 자료 가져오기"),
                                  ("/api/jobs", "생성 작업"), ("/api/uploads", "궤적 업로드"),
                                  ("/api/batches", "일괄 생성"), ("/api/batches/gracefo-replay", "같은 구간 합성 생성"),
                                  ("/api/stage9/jobs", "학습 작업"),

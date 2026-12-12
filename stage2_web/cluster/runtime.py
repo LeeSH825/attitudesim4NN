@@ -661,6 +661,9 @@ class Runtime:
                 result = self.cache.settings(body[key])
             self.transfers.wake()
             return result
+        if name == "test_arrays" and self.transfers:
+            from ..test_arrays import fetch_arrays
+            return fetch_arrays(self, body)
         if name in {"import", "import/remove", "imports"} and self.transfers:
             from . import imports
             if name == "import/remove":

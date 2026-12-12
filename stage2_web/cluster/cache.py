@@ -10,7 +10,7 @@ import uuid
 from tempfile import TemporaryDirectory
 
 from . import db
-from .artifacts import EVALUATION_RESULTS, is_digest, read_asset_manifest
+from .artifacts import EVALUATION_DEPENDENCY, EVALUATION_RESULTS, TEST_RESULT, is_digest, read_asset_manifest
 from .cache_validation import CacheValidationError, MAX_MANIFEST, check_limits, check_running, confined, verify_tree
 from .errors import ClusterError
 
@@ -125,6 +125,8 @@ class VerifiedCache:
     def start(self):
         with db.transaction(self.db_path) as conn:
             conn.execute("DELETE FROM cache_leases")
+            conn.execute("""UPDATE cache_entries SET state='invalid' WHERE kind='test_evaluation_result'
+                            AND state='verified' AND schema IS NOT ?""", (TEST_RESULT,))
             active = {r[0]: self.root_for(r[1]) for r in conn.execute("SELECT asset_id,kind FROM transfer_assets")}
             verified = {r[0]: self.root_for(r[1]) for r in conn.execute(
                 "SELECT asset_id,kind FROM cache_entries WHERE state='verified'")}
@@ -147,7 +149,9 @@ class VerifiedCache:
                     check_limits(manifest)
                     if self.root_for(manifest["kind"]) != root:
                         raise ValueError("unsupported_path")
-                    pending.append((manifest["kind"] in ("collection", *EVALUATION_RESULTS), key, obj, manifest))
+                    depth = (2 if manifest["kind"] == "test_evaluation_arrays"
+                             else int(manifest["kind"] in ("collection", *EVALUATION_RESULTS)))
+                    pending.append((depth, key, obj, manifest))
                 except (OSError, ValueError, TypeError, ClusterError):
                     self._quarantine(obj, "invalid_manifest", register=key not in verified)
         if missing:
@@ -346,7 +350,7 @@ class VerifiedCache:
         # Keep collection dependencies pinned across the rename and DB registration.
         with ExitStack() as stack:
             for key in set(manifest["dependencies"].values()):
-                dep_kind = "training_result" if manifest["kind"] in EVALUATION_RESULTS else "dataset"
+                dep_kind = EVALUATION_DEPENDENCY.get(manifest["kind"], "dataset")
                 stack.enter_context(self.lease(key, dep_kind))
             signatures, restriction = verify_tree(tree, manifest, self.lease)
             with self.lock:
@@ -375,10 +379,10 @@ class VerifiedCache:
                 if dependencies and info.get("kind") != "generation_result":
                     if info.get("kind") not in ("collection", *EVALUATION_RESULTS):
                         raise FileNotFoundError
-                    if info["kind"] in EVALUATION_RESULTS and set(dependencies) != {"training_result"}:
+                    dep_kind = EVALUATION_DEPENDENCY.get(info["kind"], "dataset")
+                    if info["kind"] in EVALUATION_RESULTS and set(dependencies) != {dep_kind}:
                         raise FileNotFoundError
                     for dep in set(dependencies.values()) if members else ():
-                        dep_kind = "training_result" if info["kind"] in EVALUATION_RESULTS else "dataset"
                         stack.enter_context(self.lease(dep, dep_kind))
             yield result
 
@@ -460,7 +464,7 @@ class VerifiedCache:
         with db.transaction(self.db_path, write=False) as conn:
             return [r[0] for r in conn.execute("""SELECT asset_id FROM cache_entries WHERE state='verified'
                 UNION SELECT last_asset_id FROM inventory_items WHERE last_asset_id IS NOT NULL
-                AND kind IN ('dataset','collection','trajectory','training','test_windows','test_evaluation')""")]
+                AND kind IN ('dataset','collection','trajectory','training','test_windows','test_evaluation','test_arrays')""")]
 
     def local_ids(self):
         return [key for key in self.candidate_ids() if self.is_local(key)]

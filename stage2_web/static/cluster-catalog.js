@@ -3,6 +3,7 @@
   const container = document.getElementById("cluster-nodes");
   const kinds = {dataset: "데이터셋", collection: "묶음 버전", training_result: "학습 결과",
     test_windows: "TEST 창", test_evaluation_result: "TEST 결과", test_evaluation: "TEST 결과",
+    test_evaluation_arrays: "TEST 그래프 자료", test_arrays: "TEST 그래프 자료",
     evaluation_result: "평가 결과", evaluation: "평가", training_curve: "학습 곡선", generation_result: "생성 결과", trajectory: "궤적", training: "학습 이력", generation: "생성 이력"};
   const scopes = {generation: "웹 생성", project_dataset: "프로젝트 데이터", sample_dataset: "예제 데이터",
     collection: "묶음 버전", training: "웹 학습", stage9_model: "기존 모델"};
@@ -114,8 +115,10 @@
       showDetails(row, a);
     }
     if (v.supportsEvaluation && value.kind === "training_result") {
-      const alias = value.aliases.find(a => a.kind === "training");
+      const alias = value.aliases.find(a => a.kind === "training" && a.origin_node_id === v.self)
+        || value.aliases.find(a => a.kind === "training");
       if (alias) window.ModelEvaluation.actions(row, [{asset:value.asset_id, origin:alias.origin_node_id, label:alias.display_name,
+        run:alias.scope === "training" && alias.origin_node_id === v.self ? "web_stage9/" + alias.local_id : null,
         summary:alias.summary, settings:alias.summary, gracefo:alias.summary?.gracefo}]);
     }
     for (const r of value.replicas) row.append(el("p", [nodeName(v, r.node_id), states[r.node_state], states[r.availability],
@@ -234,7 +237,7 @@
     if (v.supportsEvaluation !== supportsEvaluation) {
       v.supportsEvaluation = supportsEvaluation;
       options(v.fields.kind, Object.fromEntries(Object.entries(kinds).filter(([kind]) =>
-        !["evaluation", "test_evaluation"].includes(kind) && (supportsEvaluation || kind !== "evaluation_result"))));
+        !["evaluation", "test_evaluation", "test_arrays"].includes(kind) && (supportsEvaluation || kind !== "evaluation_result"))));
       if (!v.fields.kind.value) v.fields.kind.value = "";
     }
     v.self = status.node_id;

@@ -38,6 +38,7 @@ window.FilterExperiments = (() => {
       <p class="history-notice" id="exp-notice" role="status" aria-live="polite"></p>
       <section class="card dc-card exp-section"><div class="exp-saved">
         ${field("saved", "저장된 실험")}${button("refresh", "새로고침")}
+        <test-graph-arrays data-id="all"></test-graph-arrays>
         ${isRun ? '<button type="button" id="exp-delete" class="delete-trigger" disabled>실험 삭제</button>' : ""}</div></section>
       <div id="exp-gracefo-pairs" class="card dc-card exp-section"></div>
       <div id="exp-content"></div>`;

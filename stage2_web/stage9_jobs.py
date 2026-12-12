@@ -940,7 +940,10 @@ class TrainingJobs:
             return None
         if (summary.get("state") == "complete" and summary.get("node_id")
                 and isinstance(summary.get("id"), str) and IDENTIFIER.fullmatch(summary["id"])):
-            return summary
+            from .cluster.artifacts import TEST_WINDOWS_MANIFEST
+            from .heldout_evaluation import _directory
+            if (_directory(self.store) / summary["id"] / "identity" / TEST_WINDOWS_MANIFEST).is_file():
+                return summary
         if summary.get("state") == "skipped":
             return dict(state="skipped", split="TEST")
         if summary.get("state") == "failed":
@@ -1262,6 +1265,8 @@ class TrainingJobs:
             self._end_evaluation(key, "failed", reason or "평가 프로세스가 정상적으로 끝나지 않았습니다.")
 
     def _node_test(self, key, leases):
+        from hashlib import sha256
+        from .cluster.artifacts import TEST_WINDOWS_MANIFEST
         from .evaluation_process import evaluation_process
         from .heldout_evaluation import _directory
         with self.lock:
@@ -1270,7 +1275,11 @@ class TrainingJobs:
                     or job.get("test_evaluation", {}).get("state") != "queued"):
                 return
         resolver = self.store.asset_resolver
-        root, _, _ = leases.enter_context(resolver.lease_test_windows(job["cluster"]["test_windows"]))
+        test_windows = job["cluster"]["test_windows"]
+        root, _, _ = leases.enter_context(resolver.lease_test_windows(test_windows))
+        wire = resolver._read_manifest(test_windows, resolver.root_for("test_windows"))
+        if sha256(wire).hexdigest() != test_windows:
+            raise ValueError("TEST 창 자산 manifest의 SHA-256이 학습 작업과 다릅니다.")
         source = dict(job["source"], origin_local_id=job["cluster"]["origin"]["local_id"])
         source_root = None
         if source["kind"] == "collection":
@@ -1281,6 +1290,10 @@ class TrainingJobs:
                         key=key, checkpoint_sha256=checkpoint, run=str(self.output / key), output=str(_directory(self.store)),
                         node_id=resolver.agent.store.read()["node_id"])
         with ExitStack() as owned:
+            manifest_path = directory / TEST_WINDOWS_MANIFEST
+            owned.callback(manifest_path.unlink, missing_ok=True)
+            manifest_path.write_bytes(wire)
+            del wire
             with self.lock:
                 if self.closing or self.records[key]["status"] != "running":
                     return

@@ -9,7 +9,8 @@ import re
 import stat
 import zipfile
 
-from .artifacts import SCHEMAS, TEST_COLLECTION, TEST_DATASET, TEST_RESULT, is_digest, read_provenance, validate_path
+from .artifacts import (SCHEMAS, TEST_ARRAYS, TEST_COLLECTION, TEST_DATASET, TEST_RESULT, TEST_WINDOWS_MANIFEST,
+                        is_digest, read_provenance, validate_path)
 from . import disturbance_files
 from .training_curve import GATE_BUNDLES, gate_artifacts
 
@@ -98,8 +99,14 @@ def check_limits(manifest):
         names = {row["path"] for row in files}
         if (manifest["schema"] != TEST_RESULT or "result.json" not in names or len(names) < 2
                 or set(manifest["dependencies"]) != {"training_result"}
-                or any(not re.fullmatch(r"(?:member-(?:0|[1-9][0-9]*)/)?(?:attitude|sensor)\.npz", path)
-                       for path in names - {"result.json"})):
+                or any(not re.fullmatch(r"identity/(?:(?:manifest|split_lock|collection)\.json|"
+                                        r"members/[^/]+/(?:manifest|split_lock|protocol)\.json)", path)
+                       for path in names - {"result.json", f"identity/{TEST_WINDOWS_MANIFEST}"})):
+            raise CacheValidationError("protocol_error")
+    if manifest.get("kind") == "test_evaluation_arrays":
+        if (manifest["schema"] != TEST_ARRAYS or not files or set(manifest["dependencies"]) != {"test_evaluation_result"}
+                or any(not re.fullmatch(r"(?:member-(?:0|[1-9][0-9]*)/)?(?:attitude|sensor)\.npz", row["path"])
+                       for row in files)):
             raise CacheValidationError("protocol_error")
     if manifest.get("kind") == "evaluation_result":
         names = {row["path"] for row in files}
@@ -457,6 +464,7 @@ def test_output_hashes(doc):
         folder = "." if doc["source_kind"] == "dataset" else f"member-{index}"
         arrays = member["output_sha256"]
         if (member.get("directory") != folder or (folder == "." and index != 0)
+                or not isinstance(arrays, dict) or not all(is_digest(digest) for digest in arrays.values())
                 or set(arrays) not in ({"attitude.npz"}, {"attitude.npz", "sensor.npz"})):
             raise CacheValidationError("source_mismatch")
         if len(doc["members"]) == 1 and any(k in doc and doc[k] != member[k] for k in ("directory", "output_sha256")):
@@ -478,7 +486,15 @@ def check_test_result(doc, hashes):
             continue
         if type(value) not in (int, float) or not 0 <= value < math.inf:
             raise CacheValidationError("source_mismatch")
-    if test_output_hashes(doc) != {p: d for p, d in hashes.items() if p != "result.json"} or "result.json" not in hashes:
+    test_output_hashes(doc)
+    names = hashes.keys() - {f"identity/{TEST_WINDOWS_MANIFEST}"}
+    if doc["source_kind"] == "dataset":
+        valid = names == {"result.json", "identity/manifest.json", "identity/split_lock.json"}
+    else:
+        valid = ("identity/collection.json" in names and "result.json" in names
+                 and all(path.startswith("identity/members/") for path in names - {"result.json", "identity/collection.json"})
+                 and any(path.endswith("/manifest.json") for path in names))
+    if not valid:
         raise CacheValidationError("source_mismatch")
 
 
@@ -574,6 +590,11 @@ def verify_tree(root, manifest, lease):
             check_test_result(doc, hashes)
             with lease(deps["training_result"], "training_result") as (_, model, _):
                 if doc.get("checkpoint_sha256") != model["origin"]["sha256"]:
+                    raise CacheValidationError("source_mismatch")
+        elif manifest["kind"] == "test_evaluation_arrays":
+            with lease(deps["test_evaluation_result"], "test_evaluation_result") as (folder, _, _):
+                doc = json.loads((folder / "result.json").read_bytes())
+                if test_output_hashes(doc) != hashes:
                     raise CacheValidationError("source_mismatch")
         elif manifest["kind"] == "collection":
             members = [m for m in collection_document(root)["members"] if m["split"] != "TEST"]

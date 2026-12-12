@@ -62,7 +62,8 @@ def _source(inventory, item, aid, service=None):
     from .artifact_scanners import _dataset_path
     from .cache_validation import MAX_MANIFEST
     key = item["local_id"]
-    if item["kind"] in {"trajectory", "collection", "generation", "training_curve", "evaluation", "test_evaluation"} and not re.fullmatch("[0-9a-f]{32}", key):
+    if (item["kind"] in {"trajectory", "collection", "generation", "training_curve", "evaluation", "test_evaluation",
+                        "test_arrays"} and not re.fullmatch("[0-9a-f]{32}", key)):
         raise ClusterError("unknown_asset", 404)
     root = (_dataset_path(inventory, key) if item["kind"] == "dataset" else
             inventory.layout.collections / key)
@@ -75,7 +76,7 @@ def _source(inventory, item, aid, service=None):
     elif item["kind"] == "evaluation":
         stored = inventory.training.folder / key / "evaluation"
         root = stored if stored.is_dir() else inventory.training.output / key / "evaluation"
-    elif item["kind"] == "test_evaluation":
+    elif item["kind"] in ("test_evaluation", "test_arrays"):
         from ..heldout_evaluation import _directory
         root = _directory(inventory.store) / key
     elif item["kind"] == "test_windows" and item["asset"]["schema"] != TEST_COLLECTION:
@@ -108,7 +109,8 @@ def _source(inventory, item, aid, service=None):
             else:
                 _, data, doc = service.last_manifest
     expected_kind = {"training": "training_result", "generation": "generation_result",
-                     "evaluation": "evaluation_result", "test_evaluation": "test_evaluation_result"}.get(item["kind"], item["kind"])
+                     "evaluation": "evaluation_result", "test_evaluation": "test_evaluation_result",
+                     "test_arrays": "test_evaluation_arrays"}.get(item["kind"], item["kind"])
     if doc["kind"] != expected_kind or doc["kind"] != item["asset"]["kind"]:
         raise ClusterError("unknown_asset", 404)
     return root, data, doc

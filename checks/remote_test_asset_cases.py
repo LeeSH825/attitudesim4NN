@@ -40,6 +40,9 @@ class RemoteTestAssetCases(unittest.TestCase):
 
     def verify(self, manifest):
         def lease(key, kind):
+            if kind == "test_evaluation_result":
+                self.assertEqual(key, self.summary_id)
+                return nullcontext((self.summary_root, {}, {}))
             self.assertEqual((key, kind), (self.model, "training_result"))
             return nullcontext((None, {"origin": {"sha256": self.checkpoint}}, {}))
         return validation.verify_tree(self.receiver, manifest, lease)
@@ -373,28 +376,66 @@ class RemoteTestAssetCases(unittest.TestCase):
 
     def test_result_output_hashes_and_model_dependency(self):
         import numpy as np
+        from stage2_web.test_evaluation_worker import _save_identity
 
         key = "8" * 32
         root = _directory(self.ctx.store) / key
         (root / "member-0").mkdir(parents=True)
         np.savez(root / "member-0/attitude.npz", window_id=np.array([1]))
         node = str(UUID(int=1))
-        member = dict(directory="member-0", window_ids=[1],
+        member_id = "1" * 32
+        member = dict(directory="member-0", dataset_id=member_id, window_ids=[1],
                       output_sha256={"attitude.npz": digest(root / "member-0/attitude.npz")})
+        cache = self.base / "test-windows"
+        collection = dict(id="4" * 32, schema="scenario-collection-v1", members=[dict(id=member_id, split="TEST")])
+        json_file(cache / "collection.json", collection)
+        prefix = "members/" + member_id + "/"
+        for name in ("manifest.json", "split_lock.json", "protocol.json", "profiles.json"):
+            json_file(cache / (prefix + name), {})
+        rows = [dict(path=p.relative_to(cache).as_posix(), bytes=p.stat().st_size, sha256=digest(p))
+                for p in cache.rglob("*.json")]
+        wire = artifacts.asset_manifest("test_windows", artifacts.TEST_COLLECTION, rows)
+        saved_manifest = self.base / "cached-manifest.json"
+        saved_manifest.write_bytes(wire)
+        _save_identity(cache, "collection", root, saved_manifest)
+        shutil.rmtree(cache)
         doc = dict(id=key, state="complete", split="TEST", source_kind="collection", members=[member],
                    evaluated_by=dict(node_id=node), windows=1, manifest_sha256="c" * 64,
                    checkpoint_sha256=self.checkpoint, rms_deg=1., split_rms_deg=1., mekf_rms_deg=2.)
         json_file(root / "result.json", doc)
         model = dict(summary=dict(sha256=self.checkpoint), asset=dict(asset_id=self.model), display_name="시험")
-        item, = artifact_scanners._test_result(self.ctx, dict(id=key), model)
-        manifest = self.stage(item, root)
+        summary, arrays = artifact_scanners._test_result(self.ctx, dict(id=key), model)
+        self.assertEqual(summary["asset"]["schema"], artifacts.TEST_RESULT)
+        self.assertEqual(summary["asset"]["dependencies"], {"training_result": self.model})
+        self.summary_id = summary["asset"]["asset_id"]
+        self.assertEqual(arrays["asset"]["dependencies"], {"test_evaluation_result": self.summary_id})
+        self.summary_root = self.receiver
+        manifest = self.stage(summary, root)
+        self.assertEqual({r["path"] for r in manifest["files"]}, {"result.json", "identity/collection.json",
+                         "identity/test_windows.asset.json",
+                         *("identity/" + prefix + n for n in ("manifest.json", "split_lock.json", "protocol.json"))})
+        self.assertEqual((self.receiver / "identity/test_windows.asset.json").read_bytes(), wire)
         self.verify(manifest)
         self.reject(manifest, "unexpected.json", {})
-        self.reject(manifest, "member-0/attitude.npz", None)
+        self.reject(manifest, "member-0/attitude.npz", (root / "member-0/attitude.npz").read_bytes())
+        self.reject(manifest, "identity/collection.json", None)
         self.reject(manifest, "result.json", dict(doc, checkpoint_sha256="c"*64))
         self.reject(manifest, "result.json", dict(doc, state="running"))
         self.reject(manifest, "result.json", dict(doc, members=[dict(member, directory="member-1")]))
+        self.reject(manifest, "result.json", dict(doc, members=[dict(member, output_sha256={"attitude.npz": "bad"})]))
+        old = dict(manifest, schema="orbit-studio-test-evaluation/1")
+        with self.assertRaisesRegex(validation.CacheValidationError, "protocol_error"):
+            validation.check_limits(old)
+        with self.assertRaisesRegex(ValueError, "asset_schema"):
+            artifacts.asset_manifest(old["kind"], old["schema"], manifest["files"], old["dependencies"])
+        self.receiver = self.base / "receiver-arrays"
+        array_manifest = self.stage(arrays, root)
+        self.assertEqual([r["path"] for r in array_manifest["files"]], ["member-0/attitude.npz"])
+        self.verify(array_manifest)
+        self.reject(array_manifest, "result.json", {})
         wrong = dict(doc, members=[dict(member, output_sha256={"attitude.npz": "0"*64})])
-        self.reject(manifest, "result.json", wrong)
+        json_file(self.summary_root / "result.json", wrong)
+        with self.assertRaisesRegex(validation.CacheValidationError, "source_mismatch"):
+            self.verify(array_manifest)
         json_file(root / "result.json", wrong)
         self.assertEqual(artifact_scanners._test_result(self.ctx, dict(id=key), model), [])

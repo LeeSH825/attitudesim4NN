@@ -21,17 +21,41 @@ from srcs.datasets.metadata import sha256_file
 from srcs.datasets.windows import profile_filename
 from .filter_data import (dataset_candidates, open_dataset, recorded_start_metadata, saved_file,
                           validate_input_profiles)
-from .collections import list_collections, read_collection, verify_member
-from .stage9_sources import matches_collection_fingerprint
+from .collections import CollectionConflictError, list_collections, read_collection, verify_member
+from .stage9_sources import matches_collection_fingerprint, matches_collection_metadata
 from .model_evaluation import model
 from .runs import IDENTIFIER, read_json, write_json
 
 _journal_lock = Lock()
 _evaluation_lock = RLock()
+_results_lock = RLock()
 
 
 def _directory(store):
     return saved_file(layout_for(store).runtime / "test-evaluations")
+
+
+def result_folder(store, key):
+    if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
+        raise ValueError("저장된 TEST 평가를 선택하세요.")
+    folder = saved_file(_directory(store) / key)
+    previous = saved_file(folder.with_name(".arrays-previous-" + key))
+    with _results_lock:
+        if previous.exists():
+            if folder.exists():
+                shutil.rmtree(previous)
+            else:
+                previous.rename(folder)
+    return folder
+
+
+def test_arrays_folder(store, test_id):
+    """창별 그래프 자료가 모두 게시된 결과 폴더를 연다."""
+    with _results_lock:
+        result = saved_result(store, test_id)
+        if result.get("state") != "complete" or result.get("arrays", {}).get("state", "local") != "local":
+            raise ValueError(result.get("arrays", {}).get("detail") or "그래프 자료를 먼저 가져오세요.")
+        return result_folder(store, test_id)
 
 
 def _read_history(store, digest):
@@ -48,13 +72,23 @@ def opened_history(store, root, digest=None):
     records = _read_history(store, digest or sha256_file(saved_file(root / "manifest.json")))
     fields = ("id", "opened_at", "run_id", "checkpoint_sha256", "result_path", "collection_id", "window_id",
               "evaluated_by", "received_at")
-    return [{key: row[key] for key in fields if key in row} for row in records]
+    history = [{key: row[key] for key in fields if key in row} for row in records]
+    for row in history:
+        try:
+            result = saved_result(store, row["id"])
+        except (FileNotFoundError, ValueError, KeyError):
+            continue
+        if result.get("state") == "complete":
+            row["arrays"] = result["arrays"]
+    return history
 
 
 def saved_result(store, key):
-    if not IDENTIFIER.fullmatch(key):
-        raise ValueError("저장된 TEST 평가를 선택하세요.")
-    return read_json(saved_file(_directory(store) / key / "result.json"))
+    with _results_lock:
+        result = read_json(saved_file(result_folder(store, key) / "result.json"))
+    if result.get("state") == "complete":
+        result.setdefault("arrays", {"state": "local"})
+    return result
 
 
 def _append_opening(directory, record):
@@ -92,6 +126,26 @@ def _collection_member(doc, member, root, manifest):
             raise ValueError("선택한 TEST 창의 경계와 원본 저장 기록이 다릅니다.")
         chosen.append(row)
     return dataset, root, manifest, chosen, member["epoch_utc"]
+
+
+def _cached_member_folder(root, member):
+    from .cluster.artifacts import validate_path
+
+    dataset = validate_path(member["id"])
+    if "/" in dataset:
+        raise ValueError("TEST 멤버 경로를 확인하세요.")
+    return saved_file(root / "members" / dataset)
+
+
+def _cached_test_members(root, doc):
+    members = []
+    for member in doc["members"]:
+        if member["split"] == "TEST":
+            folder = _cached_member_folder(root, member)
+            part = _collection_member(doc, member, folder, read_json(saved_file(folder / "manifest.json")))
+            if part[3]:
+                members.append(part)
+    return members
 
 
 @contextmanager
@@ -147,17 +201,7 @@ def cached_source(test_root, source, *, source_root=None):
         if digest != sha256_file(saved_file(Path(source_root) / "manifest.json")):
             raise ValueError("노드 TEST 묶음이 학습에 사용한 묶음과 다릅니다.")
         doc = read_json(path)
-        name, members = doc["name"], []
-        for member in doc["members"]:
-            if member["split"] == "TEST":
-                from .cluster.artifacts import validate_path
-                dataset = validate_path(member["id"])
-                if "/" in dataset:
-                    raise ValueError("TEST 멤버 경로를 확인하세요.")
-                folder = saved_file(root / "members" / dataset)
-                part = _collection_member(doc, member, folder, read_json(saved_file(folder / "manifest.json")))
-                if part[3]:
-                    members.append(part)
+        name, members = doc["name"], _cached_test_members(root, doc)
     else:
         raise ValueError("TEST 자료 종류를 확인하세요.")
     if not any(part[3] for part in members):
@@ -320,8 +364,10 @@ def _model_parts(run):
 
 def _summary(result):
     fields = ("id", "state", "split", "run_id", "checkpoint_sha256", "windows", "opened_at",
-              "result_path", "rms_deg", "split_rms_deg", "mekf_rms_deg", "error", "fallback")
+              "result_path", "rms_deg", "split_rms_deg", "mekf_rms_deg", "error", "fallback", "arrays")
     summary = {k: result[k] for k in fields if k in result}
+    if result.get("state") == "complete":
+        summary.setdefault("arrays", {"state": "local"})
     if result.get("evaluated_by"):
         summary["node_id"] = result["evaluated_by"]["node_id"]
     return summary
@@ -340,6 +386,20 @@ def latest(manager, run_id):
     status = read_json(marker)
     if status.get("checkpoint_sha256") != run.checkpoint_sha256:
         return empty
+    if run_id.startswith("cluster/") and status.get("node_id") and status.get("state") == "complete":
+        # 결과 폴더를 게시한 직후 앱이 종료됐으면 조회할 때 모델 표식도 갱신한다.
+        with _results_lock:
+            status = read_json(marker)
+            if status.get("checkpoint_sha256") != run.checkpoint_sha256:
+                return empty
+            if status.get("state") == "complete" and status.get("node_id"):
+                result = saved_result(manager.store, status["id"])
+                if (result.get("local_run_id") == run_id and result["checkpoint_sha256"] == run.checkpoint_sha256
+                        and status.get("arrays") != result["arrays"]):
+                    status = dict(status, arrays=result["arrays"])
+                    write_json(marker, status)
+    if status.get("state") == "complete":
+        status.setdefault("arrays", {"state": "local"})
     return status
 
 
@@ -356,7 +416,7 @@ def _cpu_budget():
             torch.set_num_threads(before)
 
 
-def _inputs(request, run, saved, options, members):
+def _inputs(request, run, saved, options, members, *, check_paths=True):
     from srcs.training.options import RECORDED_STARTS, validate_checkpoint_timing
     from .evaluation_noise import resolve_noise
 
@@ -374,7 +434,8 @@ def _inputs(request, run, saved, options, members):
         if start in RECORDED_STARTS and start not in recorded_start_metadata([manifest]).get("recorded_starts", []):
             raise ValueError("이 자료에서는 선택한 시작 자세를 사용할 수 없습니다.")
         noise = profiles[profile] if run else resolve_noise(request.get("raw_noise"), profiles, profile, profile)
-        _check_paths(root, rows, profile)
+        if check_paths:
+            _check_paths(root, rows, profile)
         inputs.append((dataset, root, manifest, rows, epoch, profile, noise))
         windows.append([r["id"] for r in rows])
     identity = dict(member_manifests={m[0]: sha256_file(m[1] / "manifest.json") for m in inputs},
@@ -479,6 +540,12 @@ def _calculate(request, run, kind, key, digest, *, source, directory, marker=Non
         return result
 
 
+def _local_result(result):
+    result["arrays"] = {"state": "local"}
+    write_json(Path(result["result_path"]), result)
+    return result
+
+
 def evaluate_standalone(dataset, out):
     """명령줄이 끝난 뒤 원본 고정 분할과 최종 체크포인트를 대조하여 출력 폴더 안에서 평가한다."""
     from .stage9_checkpoints import inspect_checkpoint
@@ -506,7 +573,7 @@ def evaluate_standalone(dataset, out):
     with _evaluation_lock, _cpu_budget():
         result = _calculate({}, run, "dataset", key, key, source=source, directory=out / "test-evaluations",
                             marker=out / "test-evaluation.json")
-    return _summary(result)
+        return _summary(_local_result(result))
 
 
 def evaluate(manager, request):
@@ -524,37 +591,147 @@ def evaluate(manager, request):
         raise ValueError("학습이 끝난 모델의 체크포인트 SHA-256을 지정하세요.")
     run = None if raw else _trained(manager, request.get("run_id"), request["checkpoint_sha256"])
     with _evaluation_lock, _cpu_budget():
-        return _calculate(request, run, kind, key, digest, source=_source(manager.store, kind, key),
-                          directory=_directory(manager.store))
+        result = _calculate(request, run, kind, key, digest, source=_source(manager.store, kind, key),
+                            directory=_directory(manager.store))
+        return _local_result(result)
 
 
 class NodeResultMismatch(ValueError):
     """원본 PC의 결과 기록에 남길 수 있는 대조 사유."""
 
 
-def _check_node_identity(result, manager, run):
+def _pinned_identity(root, kind, asset_id):
+    from .cluster.artifacts import TEST_COLLECTION, TEST_DATASET, TEST_WINDOWS_MANIFEST, read_asset_manifest
+    from .cluster.cache_validation import confined, tree_files
+
+    try:
+        wire = confined(root, TEST_WINDOWS_MANIFEST).read_bytes()
+    except FileNotFoundError:
+        raise NodeResultMismatch("학습 작업에 고정한 TEST 창 자산 manifest가 없습니다.") from None
+    if sha256(wire).hexdigest() != asset_id:
+        raise NodeResultMismatch("TEST 창 자산 manifest의 해시가 학습 작업의 자산 ID와 다릅니다.")
+    try:
+        manifest = read_asset_manifest(wire, expected_asset_id=asset_id)
+    except (ValueError, TypeError):
+        raise NodeResultMismatch("고정한 TEST 창 자산 manifest의 형식이 올바르지 않습니다.") from None
+    schema = {"dataset": TEST_DATASET, "collection": TEST_COLLECTION}.get(kind)
+    if manifest["kind"] != "test_windows" or manifest["schema"] != schema:
+        raise NodeResultMismatch("고정한 TEST 창 자산 manifest의 종류 또는 스키마가 학습 원본과 다릅니다.")
+    declared = {row["path"]: row["sha256"] for row in manifest["files"]}
+    checked = {}
+    for name in tree_files(root) - {TEST_WINDOWS_MANIFEST}:
+        if name not in declared:
+            raise NodeResultMismatch("고정한 TEST 창 자산에 없는 신원 파일이 포함되었습니다.")
+        checked[name] = sha256_file(confined(root, name))
+        if checked[name] != declared[name]:
+            raise NodeResultMismatch("신원 파일의 해시가 고정한 TEST 창 자산의 기록과 다릅니다.")
+    required = {"manifest.json", "split_lock.json"} if kind == "dataset" else {"collection.json"}
+    if not required.issubset(checked):
+        raise NodeResultMismatch("고정한 TEST 자료 대조에 필요한 신원 파일이 없습니다.")
+    return checked
+
+
+def _frozen_members(root, source, result, test_windows_id):
+    from .cluster.cache_validation import collection_document
+
+    kind, key = source["kind"], source["origin_local_id"]
+    if result.get("source_kind") != kind or result.get("dataset_id") != key:
+        raise NodeResultMismatch("노드 TEST 자료 종류 또는 원본 ID가 학습 작업과 다릅니다.")
+    hashes = _pinned_identity(root, kind, test_windows_id)
+    if kind == "dataset":
+        manifest_hash = hashes["manifest.json"]
+        if manifest_hash != source["manifest_sha256"] or manifest_hash != result.get("manifest_sha256"):
+            raise NodeResultMismatch("노드 TEST manifest 해시가 학습 작업과 다릅니다.")
+        lock = saved_file(root / "split_lock.json")
+        split_hash = hashes["split_lock.json"]
+        if split_hash != source["split_sha256"] or split_hash != result.get("split_sha256"):
+            raise NodeResultMismatch("노드 TEST 분할 해시가 학습 작업과 다릅니다.")
+        manifest = read_json(root / "manifest.json")
+        return [(key, root, manifest, _bundle(root, manifest), read_json(lock).get("epoch_utc"))]
+    elif kind == "collection":
+        if hashes["collection.json"] != result.get("manifest_sha256"):
+            raise NodeResultMismatch("노드 TEST 묶음 manifest 해시가 결과와 다릅니다.")
+        doc = collection_document(root, key, filename="collection.json")
+        if any(f"members/{m['id']}/manifest.json" not in hashes for m in doc["members"] if m["split"] == "TEST"):
+            raise NodeResultMismatch("고정한 묶음의 TEST 멤버 manifest가 없습니다.")
+
+        def member_schema(member):
+            path = saved_file(_cached_member_folder(root, member) / "manifest.json")
+            if sha256_file(path) != member["manifest_sha256"]:
+                raise NodeResultMismatch("노드 TEST 묶음의 VALID 멤버 manifest 해시가 다릅니다.")
+            return read_json(path).get("schema")
+
+        match = matches_collection_metadata(doc, source["fingerprint"], member_schema, current_from_counts=True)
+        if match is False:
+            raise NodeResultMismatch("노드 TEST 묶음 지문이 학습 작업과 다릅니다.")
+        try:
+            members = _cached_test_members(root, doc)
+        except CollectionConflictError as exc:
+            raise NodeResultMismatch(str(exc)) from exc
+        by_id = {m["id"]: m for m in doc["members"]}
+        for dataset, folder, manifest, _, _ in members:
+            split_hashes = {h for h in (by_id[dataset].get("split_sha256"), manifest.get("split_sha256")) if h}
+            if split_hashes and split_hashes != {sha256_file(saved_file(folder / "split_lock.json"))}:
+                raise NodeResultMismatch("노드 TEST 묶음 멤버의 분할 해시가 다릅니다.")
+        return members
+    else:
+        raise NodeResultMismatch("학습 작업의 원본 자료 종류를 확인할 수 없습니다.")
+
+
+def _check_node_identity(result, manager, run, root, training_spec):
+    from .cluster.artifacts import is_digest
+
     if result.get("checkpoint_sha256") != run.checkpoint_sha256:
         raise NodeResultMismatch("노드 TEST 체크포인트가 가져온 모델과 다릅니다.")
-    kind, key, digest = _origin(manager, run)
-    with _source(manager.store, kind, key) as (_, actual, members):
-        if actual != digest or result.get("manifest_sha256") != digest or result.get("source_kind") != kind:
-            raise NodeResultMismatch("노드 TEST 자료의 manifest가 원본과 다릅니다.")
-        saved, _, options, _, _ = _model_parts(run)
-        inputs, windows, identity = _inputs({}, run, saved, options, members)
+    try:
+        kind, key, digest = _origin(manager, run)
+    except _OriginalUnavailable:
+        spec = training_spec() if training_spec else None
+        if not spec or not is_digest(spec.get("inputs", {}).get("test_windows")):
+            raise NodeResultMismatch("이 모델에 대응하는 조정자의 TEST 학습 작업 명세를 찾을 수 없습니다.")
+        params = spec["params"]
+        source = params["source"]
+        kind, key = source["kind"], source["origin_local_id"]
+        profile = params["training"]["profile"] if spec["kind"] == "train_single" else params["profile"]
+        if result.get("profile") != profile:
+            raise NodeResultMismatch("노드 TEST 프로파일이 학습 작업과 다릅니다.")
+        if result["evaluated_by"]["node_id"] != spec["target_node_id"]:
+            raise NodeResultMismatch("TEST를 평가한 노드가 학습 작업과 다릅니다.")
+        try:
+            members = _frozen_members(root, source, result, spec["inputs"]["test_windows"])
+            saved, _, options, _, _ = _model_parts(run)
+            inputs, windows, identity = _inputs({}, run, saved, options, members, check_paths=False)
+        except NodeResultMismatch:
+            raise
+        except (KeyError, TypeError, OSError, ValueError, IndexError) as exc:
+            raise NodeResultMismatch("노드 TEST 신원 파일의 멤버·창·고정 기록을 확인할 수 없습니다.") from exc
+        original = False
+    else:
+        with _source(manager.store, kind, key) as (_, actual, members):
+            if actual != digest or result.get("manifest_sha256") != digest or result.get("source_kind") != kind:
+                raise NodeResultMismatch("노드 TEST 자료의 manifest가 원본과 다릅니다.")
+            saved, _, options, _, _ = _model_parts(run)
+            inputs, windows, identity = _inputs({}, run, saved, options, members)
+        original = True
     parts = result["members"]
     if not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts):
         raise NodeResultMismatch("노드 TEST 멤버 기록을 확인하세요.")
     expected_ids = [m[0] for m in inputs]
-    if kind == "dataset" and len(parts) == 1:
+    if original and kind == "dataset" and len(parts) == 1:
         # 같은 manifest를 다른 로컬 ID로 등록한 소유 PC도 받을 수 있다.
         expected_ids = [parts[0]["dataset_id"]]
         for field in ("member_manifests", "noise_by_dataset"):
             identity[field] = {expected_ids[0]: identity[field][key]}
     keys = ["profile", "windows", "member_manifests", "noise_by_dataset"]
-    if kind == "dataset":
+    if kind == "dataset" or (not original and len(inputs) == 1):
         keys.append("split_sha256")
-    if any(result.get(k) != identity[k] for k in keys):
-        raise NodeResultMismatch("노드 TEST 분할·프로파일·잡음 또는 멤버 자료가 원본과 다릅니다.")
+    for key in keys:
+        if result.get(key) != identity[key]:
+            if original:
+                raise NodeResultMismatch("노드 TEST 분할·프로파일·잡음 또는 멤버 자료가 원본과 다릅니다.")
+            fields = dict(profile="프로파일", windows="창 개수", member_manifests="멤버 manifest",
+                          noise_by_dataset="잡음", split_sha256="분할 해시")
+            raise NodeResultMismatch(f"노드 TEST {fields[key]} 값이 고정 기록과 다릅니다.")
     if ([part["dataset_id"] for part in parts] != expected_ids
             or [part["window_ids"] for part in parts] != windows
             or [part["windows"] for part in parts] != list(map(len, windows))
@@ -562,19 +739,23 @@ def _check_node_identity(result, manager, run):
         raise NodeResultMismatch("노드 TEST 창 목록이 원본과 다릅니다.")
 
 
-def accept_node_result(manager, run_id, root, manifest):
-    """전송 자산의 배열과 원본 평가 조건을 대조한 뒤 소유 PC의 결과로 등록한다."""
-    from .cluster.cache_validation import check_test_result, confined, tree_files
+def accept_node_result(manager, run_id, root, manifest, *, summary_asset_id, training_spec=None):
+    """요약 자산과 모델의 평가 조건을 대조한 뒤 받은 PC에 등록한다."""
+    from .cluster.cache_validation import check_limits, check_test_result, confined, tree_files
     from .jobs import _publish_output
 
-    with _evaluation_lock:
+    with _evaluation_lock, _results_lock:
         run = _trained(manager, run_id)
+        check_limits(manifest)
         hashes = {row["path"]: row["sha256"] for row in manifest["files"]}
         if tree_files(root) != hashes.keys():
             raise NodeResultMismatch("노드 TEST 결과의 파일 목록이 다릅니다.")
         raw = confined(root, "result.json").read_bytes()
         if sha256(raw).hexdigest() != hashes["result.json"]:
             raise NodeResultMismatch("노드 TEST 결과 기록의 해시가 다릅니다.")
+        for name, digest in hashes.items():
+            if name != "result.json" and sha256_file(confined(root, name)) != digest:
+                raise NodeResultMismatch("노드 TEST 신원 파일의 해시가 다릅니다.")
         result = json.loads(raw)
         if not isinstance(result, dict):
             raise ValueError("노드 TEST 결과 기록을 확인하세요.")
@@ -588,35 +769,25 @@ def accept_node_result(manager, run_id, root, manifest):
                 or author["seconds"] < 0 or not isinstance(result.get("opened_at"), str)
                 or datetime.fromisoformat(result["opened_at"]).tzinfo is None):
             raise NodeResultMismatch("노드 TEST 실행 환경과 개봉 기록을 확인하세요.")
-        _check_node_identity(result, manager, run)
+        _check_node_identity(result, manager, run, root / "identity", training_spec)
         directory = _directory(manager.store)
         directory.mkdir(parents=True, exist_ok=True)
-        folder = saved_file(directory / ident)
+        folder = result_folder(manager.store, ident)
         target = saved_file(folder / "result.json")
         marker = saved_file(run.path.parent / "test-evaluation.json")
-        received = dict(result, result_path=str(target), received_at=datetime.now(timezone.utc).isoformat())
+        received = dict(result, result_path=str(target), received_at=datetime.now(timezone.utc).isoformat(),
+                        arrays=dict(state="remote", node_id=author["node_id"]),
+                        summary_asset_id=summary_asset_id, local_run_id=run.id)
         if folder.exists():
             previous = read_json(target)
-            if not previous.get("received_at") or previous != dict(received, received_at=previous["received_at"]):
+            if (not previous.get("received_at") or not previous.get("arrays")
+                    or previous != dict(received, received_at=previous["received_at"], arrays=previous["arrays"])):
                 raise ValueError("같은 ID로 다른 TEST 결과가 이미 등록되었습니다.")
             received = previous
-            for name, digest in hashes.items():
-                if name != "result.json":
-                    if sha256_file(confined(root, name)) != digest:
-                        raise NodeResultMismatch("노드 TEST 배열의 해시가 다릅니다.")
-                    if sha256_file(confined(folder, name)) != digest:
-                        raise NodeResultMismatch("등록된 노드 TEST 배열의 해시가 다릅니다.")
         else:
             with TemporaryDirectory(dir=directory) as tmp:
                 staged = Path(tmp) / ident
                 staged.mkdir()
-                for name, digest in hashes.items():
-                    if name != "result.json":
-                        path = staged / name
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(confined(root, name), path)
-                        if sha256_file(path) != digest:
-                            raise NodeResultMismatch("노드 TEST 배열의 해시가 다릅니다.")
                 write_json(staged / "result.json", received)
                 _publish_output(staged, folder)
         history = _read_history(manager.store, received["manifest_sha256"])
@@ -626,7 +797,7 @@ def accept_node_result(manager, run_id, root, manifest):
                       "dataset_id", "source_kind", "result_path", "evaluated_by", "received_at")
             _append_opening(directory, dict(run_id=run.id, **{k: received[k] for k in fields}))
         summary = _summary(received)
-        if not seen or not marker.exists() or read_json(marker).get("state") != "complete":
+        if not marker.exists() or read_json(marker) != summary:
             write_json(marker, summary)
         return summary
 
@@ -648,8 +819,12 @@ def evaluate_run(manager, run_id, digest, *, automatic=False, fallback=None):
             with _cpu_budget():
                 result = _calculate({}, run, kind, key, manifest, source=_source(manager.store, kind, key),
                                     directory=_directory(manager.store), marker=marker, fallback=fallback)
-            return _summary(result)
+            return _summary(_local_result(result))
         except Exception as exc:
+            if isinstance(exc, _OriginalUnavailable) and not automatic and run_id.startswith("cluster/"):
+                previous = latest(manager, run_id)
+                if previous["state"] == "complete" or previous.get("fallback"):
+                    raise ValueError(previous.get("error") or str(exc)) from exc
             failure = dict(state="failed", split="TEST", checkpoint_sha256=run.checkpoint_sha256, error=str(exc))
             if fallback is not None:
                 failure["fallback"] = fallback
@@ -667,13 +842,21 @@ def returned_model(runtime, run_id, *, fallback=None):
     with _evaluation_lock:
         run = _trained(manager, run_id)
         cfg = read_json(run.path.parent / "config.json")
-        if "run_settings" not in cfg:
+        if "run_settings" not in cfg and fallback is None:
+            return
+        if latest(manager, run_id)["state"] in ("complete", "running", "queued"):
             return
         try:
             _origin(manager, run)
+        except _OriginalUnavailable:
+            if fallback is not None:
+                write_json(run.path.parent / "test-evaluation.json",
+                           dict(state="failed", split="TEST", checkpoint_sha256=run.checkpoint_sha256,
+                                fallback=fallback, error="이 PC에 원본 데이터가 없어 TEST를 계산할 수 없습니다."))
+            return
         except ValueError:
             return
-        if latest(manager, run_id)["state"] in ("complete", "running", "queued"):
+        if "run_settings" not in cfg:
             return
         args = {"fallback": fallback} if fallback is not None else {}
         if manager.pool is None:

@@ -23,6 +23,7 @@ def compare(dataset, run_dir, output):
     from srcs.configs.paths import StorageLayout
     from srcs.datasets.metadata import sha256_file
     from stage2_web import filter_data, heldout_evaluation as heldout
+    from stage2_web.cluster import artifacts
     from stage2_web.cluster.cache_validation import confined, test_window_entries
     from stage2_web.runs import read_json, write_json
     from stage2_web.stage9_checkpoints import inspect_checkpoint
@@ -44,12 +45,15 @@ def compare(dataset, run_dir, output):
     manifest = read_json(confined(root, "manifest.json"))
     entries = test_window_entries(manifest, None, lambda name: read_json(confined(root, name)),
                                   lambda name: confined(root, name).is_file())
+    files = []
     for name, digest in entries.items():
         target = cache / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(confined(root, name), target)
-        if digest and sha256_file(target) != digest:
+        actual = sha256_file(target)
+        if digest and actual != digest:
             raise ValueError("원본 TEST 파일이 manifest와 다릅니다.")
+        files.append(dict(path=name, bytes=target.stat().st_size, sha256=actual))
 
     local_run = layout.runs / "web_stage9" / KEY
     node_run = workspace / "node/run"
@@ -67,6 +71,8 @@ def compare(dataset, run_dir, output):
         local = heldout.evaluate_run(manager, selected.id, selected.checkpoint_sha256)
     job = workspace / "node/job"
     job.mkdir()
+    (job / artifacts.TEST_WINDOWS_MANIFEST).write_bytes(
+        artifacts.asset_manifest("test_windows", artifacts.TEST_DATASET, files))
     node = StorageLayout(workspace / "node/runtime", workspace / "node")
     write_json(job / "test_evaluation.json", dict(run=str(node_run), key=KEY,
                checkpoint_sha256=selected.checkpoint_sha256, source=source, dataset=str(cache),

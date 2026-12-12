@@ -416,6 +416,7 @@ window.Stage9Training = (() => {
       <div class="s9-history">
         ${select("job","학습 기록")}
         <div class="dc-actions"><button type="button" class="button secondary" data-action="refresh">목록 새로고침</button>
+        ${single ? '<test-graph-arrays data-id="all"></test-graph-arrays>' : ""}
         <button type="button" class="button secondary" data-action="cancel" hidden>학습 중단</button></div>
         <p role="status" class="hint" data-role="progress"></p><div class="dc-actions" data-role="evaluation-actions"></div>
 

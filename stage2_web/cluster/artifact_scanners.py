@@ -894,8 +894,8 @@ def _training_job(ctx, job):
 
 def _test_result(ctx, test, model):
     from ..heldout_evaluation import _directory
-    from .artifacts import TEST_RESULT
-    from .cache_validation import check_test_result, test_output_hashes
+    from .artifacts import TEST_ARRAYS, TEST_RESULT
+    from .cache_validation import check_limits, check_test_result, test_output_hashes, tree_files
     from .grants import node_id
 
     try:
@@ -908,18 +908,28 @@ def _test_result(ctx, test, model):
                 or not node_id(doc["evaluated_by"]["node_id"])):
             return []
         _track(ctx, "test_evaluation", key)
-        outputs = test_output_hashes(doc)
-        if {p.relative_to(root).as_posix() for p in root.rglob("*.npz")} != outputs.keys():
-            return []
-        files = [_file(ctx, name, root / name) for name in ("result.json", *outputs)]
+        names = ["result.json", *("identity/" + name for name in tree_files(root / "identity"))]
+        files = [_file(ctx, name, root / name) for name in names]
         check_test_result(doc, {r["path"]: r["sha256"] for r in files})
         dependency = {"training_result": model["asset"]["asset_id"]}
+        check_limits(dict(kind="test_evaluation_result", schema=TEST_RESULT, files=files, dependencies=dependency))
         item = _item("test_evaluation", key, model["display_name"] + " · TEST 결과", "done")
         item["summary"] = dict(dependency, **{k: doc.get(k) for k in (
             "windows", "rms_deg", "split_rms_deg", "mekf_rms_deg", "checkpoint_sha256", "manifest_sha256")},
             node_id=doc["evaluated_by"]["node_id"])
         item["asset"] = _asset(ctx, "test_evaluation_result", TEST_RESULT, files, dependency)
-        return [item]
+        _track(ctx, "test_arrays", key)
+        outputs = test_output_hashes(doc)
+        if {p.relative_to(root).as_posix() for p in root.rglob("*.npz")} != outputs.keys():
+            return []
+        files = [_file(ctx, name, root / name) for name in outputs]
+        if {r["path"]: r["sha256"] for r in files} != outputs:
+            return []
+        dependency = {"test_evaluation_result": item["asset"]["asset_id"]}
+        arrays = _item("test_arrays", key, model["display_name"] + " · TEST 그래프 자료", "done")
+        arrays["summary"] = dependency
+        arrays["asset"] = _asset(ctx, "test_evaluation_arrays", TEST_ARRAYS, files, dependency)
+        return [item, arrays]
     except (KeyError, OSError, TypeError, ValueError):
         return []
 

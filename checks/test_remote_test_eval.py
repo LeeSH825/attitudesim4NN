@@ -17,6 +17,7 @@ from checks.remote_test_asset_cases import RemoteTestAssetCases
 from checks.remote_test_browser_cases import RemoteTestBrowser
 from checks.remote_test_lifecycle_cases import RemoteTestLifecycle
 from checks.remote_test_origin_cases import RemoteTestOriginCases
+from checks.remote_test_arrays_cases import RemoteTestArrays
 from checks.stage0_runtime import PROJECT, safe_state
 from checks.stage8_preview import LOOPBACK
 from checks.test_stage1_cluster_e2e import Node, wait_for
@@ -138,14 +139,22 @@ class RemoteTestRoundTrip(unittest.TestCase):
         return publish_version(runtime, dict(doc, preview_token="b"*64))["id"]
 
     def test_two_apps_and_baseline(self):
+        self.round_trip(node_owns_data=False)
+
+    def test_two_apps_without_original(self):
+        self.round_trip(node_owns_data=True)
+
+    def round_trip(self, *, node_owns_data):
         with TemporaryDirectory(dir=safe_state(os.environ["TEMP"])) as tmp, ExitStack() as stack:
             parent = Path(tmp)
             origin, target = [Node(parent, n, set()) for n in (1, 2)]
+            owner = target if node_owns_data else origin
             dataset = "project-600s"
-            dataset_root = make_dataset(origin.state / "data/sensor_600s", duration=70)
+            dataset_root = make_dataset(owner.state / "data/sensor_600s", duration=70)
+            source_runtime = owner.state / "runtime"
+            collection = self.collection_fixture(source_runtime)
             runtime = origin.state / "runtime"
-            collection = self.collection_fixture(runtime)
-            for path in (runtime / "jobs").glob("*/job.json"):
+            for path in (source_runtime / "jobs").glob("*/job.json"):
                 write_json(path, dict(json.loads(path.read_bytes()), created_at="2026-01-01T00:00:00Z"))
             with (origin.temp / "sitecustomize.py").open("a", encoding="utf8") as setup:
                 setup.write("""
@@ -178,15 +187,15 @@ if "stage2_web.test_evaluation_worker" in sys.orig_argv:
             network = origin.ok("network", dict(LOOPBACK, name="합성 자료 평가", label="원본"))
             enrollment = target.ok("join", dict(label="학습 PC", endpoint=network["endpoint"],
                                    invite_code=origin.invite()["invite_code"], ca_fingerprint=network["ca_fingerprint"]))
-            origin.ok("approve", dict(enrollment_id=enrollment["enrollment_id"], permissions=["read", "execute", "serve"]))
+            origin.ok("approve", dict(enrollment_id=enrollment["enrollment_id"], permissions=["read", "execute", "serve", "submit"]))
             node = wait_for("노드 등록", lambda: target.ok("status").get("node_id"), 45)
             for app in (origin, target):
                 app.ok("provider", LOOPBACK)
             wait_for("노드 기능", lambda: any(n["node_id"] == node and "evaluate_test" in
                      (n.get("capabilities") or {}).get("job_kinds", ()) for n in origin.ok("nodes")["nodes"]), 60)
-            origin.ok("shares", dict(selected=[dict(scope="project_dataset", local_id=dataset),
-                                               dict(scope="collection", local_id=collection)]))
-            origin.ok("rescan", {})
+            owner.ok("shares", dict(selected=[dict(scope="project_dataset", local_id=dataset),
+                                              dict(scope="collection", local_id=collection)]))
+            owner.ok("rescan", {})
             for kind, key in (("dataset", dataset), ("collection", collection)):
                 with self.subTest(kind=kind):
                     def asset():
@@ -194,13 +203,13 @@ if "stage2_web.test_evaluation_worker" in sys.orig_argv:
                                      if any(x["local_id"] == key for x in a["aliases"])), None)
                     windows = wait_for(kind + " TEST 창 공유", asset, 90)
                     source_id = next(a["summary"]["source_asset_id"] for a in windows["aliases"] if a["local_id"] == key)
-                    if kind == "dataset":
+                    if kind == "dataset" and not node_owns_data:
                         (target.root / "hold-test").touch()
-                    job = origin.ok("jobs", dict(kind="train_single", target_node_id=node, request_id=secrets.token_hex(16),
+                    job = owner.ok("jobs", dict(kind="train_single", target_node_id=node, request_id=secrets.token_hex(16),
                                     params=dict(source=dict(kind=kind, asset_id=source_id), profile=PROFILE, mode="raw",
                                                 features=False, start="raw60", threads=1, batch=1, cache_mib=0,
                                                 passes=1, rounds=1, warmup=0, validate_every=1)))
-                    if kind == "dataset":
+                    if kind == "dataset" and not node_owns_data:
                         self.restart_after_open(target, job["job_id"], {source_id, windows["asset_id"]})
                     def finished():
                         doc = origin.ok("jobs/" + job["job_id"])
@@ -213,7 +222,6 @@ if "stage2_web.test_evaluation_worker" in sys.orig_argv:
                     shared = next(a for a in origin.ok("catalog?kind=test_evaluation_result")["assets"]
                                   if a["asset_id"] == test["asset_id"])
                     self.assertEqual(shared["dependencies"], {"training_result": model})
-                    print(f"{kind} TEST 결과 자산 {shared['bytes']} bytes ({shared['file_count']} files)")
                     def brought():
                         code, doc = origin.raw("import", dict(kind="training_result", asset_id=model), timeout=90)
                         self.assertTrue(200 <= code < 300, doc.get("reason"))
@@ -222,11 +230,17 @@ if "stage2_web.test_evaluation_worker" in sys.orig_argv:
                     imported = wait_for(kind + " 모델과 TEST 받기", brought, 120)
                     run = origin.state / "runs" / imported["local_id"]
                     marker = json.loads((run / "test-evaluation.json").read_bytes())
-                    self.assertEqual((marker["state"], marker["node_id"]), ("complete", node))
-                    saved = json.loads((runtime / "test-evaluations" / marker["id"] / "result.json").read_bytes())
+                    self.assertEqual((marker["state"], marker.get("node_id")), ("complete", node), marker.get("fallback"))
+                    received_folder = runtime / "test-evaluations" / marker["id"]
+                    self.assertEqual([p.name for p in received_folder.iterdir()], ["result.json"])
+                    saved = json.loads((received_folder / "result.json").read_bytes())
+                    self.assertEqual(saved["arrays"], dict(state="remote", node_id=node))
+                    self.assertEqual(marker["arrays"], saved["arrays"])
                     self.assertEqual(saved["evaluated_by"]["node_id"], node)
+                    proof = target.state / "runtime/test-evaluations" / marker["id"] / "identity/test_windows.asset.json"
+                    self.assertEqual(sha256_file(proof), windows["asset_id"])
                     if kind == "collection":
-                        original = json.loads((runtime / "collections" / key / "manifest.json").read_bytes())
+                        original = json.loads((source_runtime / "collections" / key / "manifest.json").read_bytes())
                         members = [m for m in original["members"] if m["split"] == "TEST"]
                         self.assertEqual(saved["member_manifests"], {m["id"]: m["manifest_sha256"] for m in members})
                         self.assertEqual([(r["dataset_id"], r["directory"], r["window_ids"]) for r in saved["members"]],
@@ -237,7 +251,50 @@ if "stage2_web.test_evaluation_worker" in sys.orig_argv:
                     self.assertEqual(received["received_at"], saved["received_at"])
                     self.assertEqual(received["opened_at"], saved["opened_at"])
                     self.assertFalse((origin.root / "unexpected-calculation").exists())
-                    self.baseline(parent / ("baseline-" + kind), target, result["local_id"], dataset_root, runtime, kind, key)
+                    self.fetch_arrays(origin, target, received_folder, shared, kind, run,
+                                      disconnect=node_owns_data and kind == "collection")
+                    if node_owns_data:
+                        self.assertFalse((origin.state / "data/sensor_600s/manifest.json").exists())
+                        self.assertFalse((runtime / "collections" / collection / "manifest.json").exists())
+                    else:
+                        self.baseline(parent / ("baseline-" + kind), target, result["local_id"], dataset_root, runtime, kind, key)
+
+    def fetch_arrays(self, receiver, target, folder, summary, kind, run, *, disconnect):
+        asset, = receiver.ok("catalog?kind=test_evaluation_arrays&test_evaluation_result=" + summary["asset_id"])["assets"]
+        self.assertEqual(asset["dependencies"], {"test_evaluation_result": summary["asset_id"]})
+        source = target.state / "runtime/test-evaluations" / folder.name
+        identity = {p.relative_to(source).as_posix(): p.stat().st_size for p in (source / "identity").rglob("*.json")}
+        self.assertTrue(identity)
+        self.assertEqual(sum(identity.values()) + (source / "result.json").stat().st_size, summary["bytes"])
+        expected = {p.relative_to(source): p.read_bytes() for p in source.rglob("*.npz")}
+        self.assertTrue(expected)
+        self.assertEqual(sum(map(len, expected.values())), asset["bytes"])
+        print(f"{kind} summary={summary['bytes']} arrays={asset['bytes']} identity={identity}")
+        self.assertFalse(any(r["asset_id"] == asset["asset_id"] for r in receiver.ok("transfers")["requests"]))
+        if disconnect:
+            target.stop()
+            def offline():
+                result = receiver.ok("test_arrays", {"id": folder.name})
+                return result if result["state"] != "transferring" else None
+            offline_result = wait_for("그래프 자료 노드의 연결 끊김", offline, 60)
+            self.assertEqual(offline_result["state"], "unavailable")
+            self.assertEqual(offline_result["arrays"]["detail"], "그래프 자료가 있는 노드(학습 PC)가 꺼져 있습니다")
+            self.assertEqual(json.loads((run / "test-evaluation.json").read_bytes())["state"], "complete")
+            target.start(port=0, direct_python=True, separate_console_group=True)
+        def fetched():
+            body = {"all": True} if kind == "collection" else {"id": folder.name}
+            result = receiver.ok("test_arrays", body)
+            if disconnect and result["state"] == "unavailable":
+                return False
+            self.assertIn(result["state"], ("available", "transferring"), result)
+            return result["state"] == "available"
+        wait_for("그래프 자료 받기", fetched, 90)
+        self.assertEqual({p.relative_to(folder): p.read_bytes() for p in folder.rglob("*.npz")}, expected)
+        self.assertEqual(json.loads((folder / "result.json").read_bytes())["arrays"], {"state": "local"})
+        self.assertEqual(json.loads((run / "test-evaluation.json").read_bytes())["arrays"], {"state": "local"})
+        before = len(receiver.ok("transfers")["requests"])
+        self.assertEqual(receiver.ok("test_arrays", {"all": True}), dict(state="available", items=[]))
+        self.assertEqual(len(receiver.ok("transfers")["requests"]), before)
 
     def restart_after_open(self, target, job_id, inputs):
         from stage2_web.cluster.cache import PROTECTED_INPUTS
@@ -312,7 +369,7 @@ if "stage2_web.test_evaluation_worker" in sys.orig_argv:
         self.assertTrue(inputs.isdisjoint(sha256_file(p) for p in forbidden))
         out.mkdir()
         write_json(out / "worker.json", dict(worker, output=str(out / "run"), result_path=str(out / "selection.json")))
-        base = PROJECT / ".tmp/base-7ecc608"
+        base = PROJECT / ".tmp/base-8266fca"
         proc = subprocess.run([sys.executable, "-B", "-m", "stage2_web.stage9_worker", str(out)], cwd=base,
                               env=dict(os.environ, PYTHONPATH="", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
                                        OPENBLAS_NUM_THREADS="1"), capture_output=True, timeout=120)

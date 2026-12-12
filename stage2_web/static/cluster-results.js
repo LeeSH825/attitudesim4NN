@@ -8,7 +8,7 @@ window.ClusterResults = (() => {
     succeeded:"완료",done:"완료",cancelled:"취소",failed:"실패",unknown:"미확정"};
   const parts = {settings:["settings", "생성 설정"], summary:["graph", "생성 그래프"], download:["zip", "생성 ZIP 다운로드"],
     model:["model", "모델 다운로드"], config:["config", "학습 설정"], curve:["curve", "학습 곡선"]};
-  const kinds = {generation_result:"생성 결과",training_result:"선택 모델",test_evaluation_result:"TEST 결과",evaluation_result:"평가 결과",training_curve:"학습 곡선",collection:"데이터셋 묶음"};
+  const kinds = {generation_result:"생성 결과",training_result:"선택 모델",test_evaluation_result:"TEST 결과",test_evaluation_arrays:"TEST 그래프 자료",evaluation_result:"평가 결과",training_curve:"학습 곡선",collection:"데이터셋 묶음"};
   function el(tag, text) {
     const node = document.createElement(tag);
     if (text != null) node.textContent = text;
@@ -25,7 +25,7 @@ window.ClusterResults = (() => {
     if (!response.ok) throw new Error(reasons[data.supply_reason] || reasons[data.reason] || data.error || "결과 열람에 실패했습니다.");
     return data;
   }
-  function central(job, stale, saved) {
+  function central(job, stale, saved, self, assets) {
     const card = section("summary", "중앙 요약");
     const info = (key, value) => window.ClusterHelp.mark(el("p", value), key);
     const {events = [], attempts = []} = job, latest = attempts.at(-1);
@@ -52,7 +52,8 @@ window.ClusterResults = (() => {
       ["pick-step", "선택 스텝"], ["pick-round", "선택 라운드"],
       ["result-sha", "가중치 SHA-256"], ["result-id", "결과 자산 ID"], ["result-step", "최근 스텝 / 라운드"],
     ];
-    const showTest = rows.some(row => row.test || row.test_total != null);
+    const showTest = rows.some(row => row.test || row.test_total != null || (row.result_asset_id && job.spec?.inputs?.test_windows));
+    const localTest = showTest && window.ModelEvaluation.tableTests(latest?.node_id, self, latest?.local_id, assets);
     if (showTest) columns.push(["last-progress", "TEST 평가"]);
     for (const [key, title] of columns) head.append(window.ClusterHelp.mark(el("th", title), key));
     const settings = job.spec?.params?.training || {};
@@ -62,7 +63,7 @@ window.ClusterResults = (() => {
       for (const text of [titles[index],row.local_id || latest?.local_id,
         states[row.status || job.status],row.selected_step,row.selected_round,
         row.checkpoint_sha256,row.result_asset_id,row.round ?? row.pretrain_step ?? row.rounds]) tr.insertCell().textContent = text ?? "—";
-      if (showTest) window.ModelEvaluation.testStatus(tr.insertCell(), row);
+      if (showTest) window.ModelEvaluation.testStatus(tr.insertCell(), row, localTest);
     }
     card.append(table);
     return card;
@@ -94,7 +95,7 @@ window.ClusterResults = (() => {
       drawTrace(canvas,p,key,{mode:"elapsed"});
     }
   }
-  function content(job, assets, base, signal, outputs) {
+  function content(job, assets, base, signal, outputs, self) {
     const card = section("body", "결과 본문");
     const current = new Set();
     const models = [];
@@ -139,6 +140,7 @@ window.ClusterResults = (() => {
           (job.spec?.params?.origin_node_id || job.target_node_id) : job.target_node_id,
           label:alias || asset.asset_id.slice(0, 12), state:evaluation ? "complete" : null,
           threads:job.spec?.params?.training?.threads};
+        if (job.kind.startsWith("train_") && self && model.origin === self && alias) model.run = "web_stage9/" + alias;
         window.ModelEvaluation.actions(block, [model]);
         models.push(model);
       }
@@ -148,7 +150,7 @@ window.ClusterResults = (() => {
     for (const key of outputs.keys()) if (!current.has(key)) outputs.delete(key);
     return card;
   }
-  async function open(root,id,signal) {
+  async function open(root,id,signal,self) {
     const base = "/api/cluster/jobs/" + encodeURIComponent(id) + "/result";
     const back = el("a","작업 상세"); back.href = "#cluster/jobs/" + id;
     const warning = el("p"); warning.setAttribute("role","status");
@@ -161,10 +163,10 @@ window.ClusterResults = (() => {
       try {
         const data = await fetchPart(base,signal);
         if (signal.aborted) return;
-        window.ClusterHelp.refreshContents(summary, central(data.job,data.stale,data.saved_at));
+        window.ClusterHelp.refreshContents(summary, central(data.job,data.stale,data.saved_at,self,data.assets));
         window.ClusterHelp.refreshContents(availability, supply(data.assets));
         const next = JSON.stringify(data.assets.map(a => [a.asset_id,a.local_id,a.available,a.parts]));
-        if (next !== signature && !window.ClusterHelp.reading(body)) { body.replaceChildren(content(data.job,data.assets,base,signal,outputs)); signature = next; }
+        if (next !== signature && !window.ClusterHelp.reading(body)) { body.replaceChildren(content(data.job,data.assets,base,signal,outputs,self)); signature = next; }
         warning.textContent = "";
       } catch (e) { if (!signal.aborted) warning.textContent = e.message; }
       if (!signal.aborted) timer = setTimeout(refresh,3500);

@@ -1,10 +1,42 @@
 """학습에서 선택한 체크포인트로 공유된 TEST 창 전체를 평가한다."""
 
 from pathlib import Path
+import shutil
 import sys
+from tempfile import TemporaryDirectory
 
 from srcs.datasets.metadata import sha256_file
+from .cluster.artifacts import TEST_WINDOWS_MANIFEST
 from .runs import read_json, write_json
+
+
+def _save_identity(root, kind, destination, asset_manifest):
+    from .cluster.artifacts import validate_path
+    from .cluster.cache_validation import confined
+    from .jobs import _publish_output
+
+    names = ["manifest.json", "split_lock.json"]
+    if kind == "collection":
+        names = ["collection.json"]
+        for member in read_json(confined(root, "collection.json"))["members"]:
+            if member["split"] != "TEST":
+                continue
+            key = validate_path(member["id"])
+            if "/" in key:
+                raise ValueError("TEST 멤버 경로를 확인하세요.")
+            prefix = f"members/{key}/"
+            names.append(prefix + "manifest.json")
+            for filename in ("protocol.json", "split_lock.json"):
+                if confined(root, prefix + filename).is_file():
+                    names.append(prefix + filename)
+    with TemporaryDirectory(dir=destination) as staging:
+        staged = Path(staging) / "identity"
+        for name in names:
+            target = staged / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(confined(root, name), target)
+        shutil.copyfile(asset_manifest, staged / TEST_WINDOWS_MANIFEST)
+        _publish_output(staged, destination / "identity")
 
 
 def evaluate_job(job):
@@ -26,9 +58,12 @@ def evaluate_job(job):
         write_json(job / "test_evaluation_progress.json", dict(done=done, total=total))
 
     with _cpu_budget():
-        return _calculate({}, run, source["kind"], source["origin_local_id"], digest, source=bundle,
-                          directory=Path(settings["output"]), marker=folder / "test-evaluation.json",
-                          progress=progress, evaluated_by=dict(node_id=settings["node_id"], app_version=_version()))
+        result = _calculate({}, run, source["kind"], source["origin_local_id"], digest, source=bundle,
+                            directory=Path(settings["output"]), marker=folder / "test-evaluation.json",
+                            progress=progress, evaluated_by=dict(node_id=settings["node_id"], app_version=_version()))
+    _save_identity(Path(settings["dataset"]), source["kind"], Path(settings["output"]) / result["id"],
+                   job / TEST_WINDOWS_MANIFEST)
+    return result
 
 
 def main(job):

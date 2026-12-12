@@ -137,17 +137,30 @@ def collection_identity(collection, selected):
 
 
 def matches_collection_fingerprint(store, collection, expected):
+    def member_schema(member):
+        with open_dataset(store, member["id"]) as (_, manifest, _):
+            return manifest.get("schema")
+
+    return matches_collection_metadata(collection, expected, member_schema)
+
+
+def matches_collection_metadata(collection, expected, member_schema, *, current_from_counts=False):
     if fingerprint([collection["id"], collection["preview_token"]]) == expected:
         return True
     members = [m for m in collection["members"] if m["split"] == "VALID"]
     if sum(len(m["windows"]) for m in members) <= VALIDATION_SELECTION_LIMIT:
         return False
-    sizes = []
+    if current_from_counts:
+        # 현재 선정 규칙은 모든 VALID 창을 순서대로 사용한다.
+        indices = collection_validation_indices([(False, len(m["windows"])) for m in members])
+        if fingerprint(collection_identity(collection, indices)) == expected:
+            return True
     try:
-        for member in members:
-            with open_dataset(store, member["id"]) as (_, manifest, _):
-                sizes.append((manifest.get("schema") == "bee-profile-data-v2", len(member["windows"])))
-    except (FileNotFoundError, KeyError):
+        sizes = [(member_schema(m) == "bee-profile-data-v2", len(m["windows"])) for m in members]
+    except FileNotFoundError:
+        # TEST 신원 파일만 받은 PC에서는 이전 VALID 선정을 재현할 자료가 없을 수 있다.
+        return None if current_from_counts else False
+    except KeyError:
         return False
     return any(fingerprint(collection_identity(collection, indices(sizes))) == expected
                for indices in (collection_validation_indices, archived_validation_indices))
