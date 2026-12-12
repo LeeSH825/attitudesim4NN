@@ -60,6 +60,8 @@ class GracefoWeb(unittest.TestCase):
             torch.save({"norm": {"gyro_nominal_hz": 8}}, path)
             self.assertEqual(_sensor_nn_reason(manifest, path), "")
             self.assertEqual(_timing_reason(manifest, path, "Split 이득"), "")
+            # 같은 파일에 바로 다시 저장하면 크기와 수정 시각이 같아 앞 결과의 캐시를 읽을 수 있다.
+            path = Path(temporary) / "weights_10hz.pt"
             torch.save({"norm": {}}, path)
             self.assertIn("10 Hz 자이로로 학습되어 8 Hz", _sensor_nn_reason(manifest, path))
             self.assertEqual(_sensor_nn_reason(dict(gyro_rate_hz=8, mag_rate_hz=1), path),

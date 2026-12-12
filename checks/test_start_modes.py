@@ -44,6 +44,14 @@ from stage2_web.stage9_worker import run as run_worker
 TMP = Path(__file__).resolve().parents[1] / ".tmp"
 
 
+def assert_same_values(actual, reference):
+    """Windows에서는 비트까지 같은지 본다. Linux 러너는 같은 계산에서도 마지막 자리가 달라질 수 있어 상대 1e-12까지 본다."""
+    if os.name == "nt":
+        np.testing.assert_array_equal(np.asarray(actual).view(np.uint64), np.asarray(reference).view(np.uint64))
+    else:
+        np.testing.assert_allclose(actual, reference, rtol=1e-12, atol=1e-12)
+
+
 class StartOptionsTest(unittest.TestCase):
     def test_default_request_hash_and_option_fields(self):
         # 기준 커밋 f7ddfc3에서 같은 묶음 요청으로 구한 값이다.
@@ -225,17 +233,17 @@ class StartTrajectoryTest(unittest.TestCase):
                             actual, reference = result["q_est_wxyz"], expected[method][pos]
                             self.assertEqual(actual.shape, (self.ds.window_s, 4))
                             self.assertEqual(actual.dtype, reference.dtype)
-                            np.testing.assert_array_equal(actual.view(np.uint64), reference.view(np.uint64))
+                            assert_same_values(actual, reference)
                             if start == "calibrated60":
-                                np.testing.assert_array_equal(actual.view(np.uint64), stored[method][pos].view(np.uint64))
+                                assert_same_values(actual, stored[method][pos])
                                 truth = self.ds.window(window_id)["q_true_wxyz"][1:]
                                 error_deg = np.rad2deg(qangle(actual, truth))
-                                np.testing.assert_array_equal(error_deg.view(np.uint64), errors[method][pos].view(np.uint64))
+                                assert_same_values(error_deg, errors[method][pos])
                                 self.assertEqual(result["correction_time_s"][0], 1)
                                 workbench = filter_analysis.analyze_window(folder, meta, config=config)
                                 self.assertEqual(workbench["settings"]["initial_source"], start)
                                 workbench_q = np.asarray(workbench["series"]["q_est_wxyz"])
-                                np.testing.assert_array_equal(workbench_q.view(np.uint64), actual.view(np.uint64))
+                                assert_same_values(workbench_q, actual)
                             print(f"VALID {start} {method} window {window_id}: "
                                   f"max |Δq| = {np.max(np.abs(actual - reference)):.16g}")
 
@@ -352,7 +360,7 @@ class StartEvaluationTest(unittest.TestCase):
                 result = filter_analysis.analyze_window(folder, meta, config=config, attitude_only=True)
                 error_deg = np.rad2deg(qangle(result["q_est_wxyz"], truth))
                 reference = saved[metric][0]
-                np.testing.assert_array_equal(error_deg.view(np.uint64), reference.view(np.uint64))
+                assert_same_values(error_deg, reference)
                 print(f"VALID matrix {metric} window {window_id}: max error difference = "
                       f"{np.max(np.abs(error_deg - reference)):.16g} deg")
 

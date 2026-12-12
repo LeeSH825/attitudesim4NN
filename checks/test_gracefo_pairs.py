@@ -143,15 +143,13 @@ class GracefoPairs(unittest.TestCase):
         with patch.object(experiments, "fingerprint", wraps=fingerprint) as hash_data:
             previous = experiments._implementation_hash(previous_grid=True)
         versions, files = hash_data.call_args.args[0]
-        # 8449663의 _implementation_hash에 들어간 소스 지문 사전 전체.
-        self.assertEqual(fingerprint(files), "4621e42f1eb9a06b4181ce89f91e7eeaa1ff0322f17459d27b2fb576dc700708")
+        # v1.1.6에서 보정 NN·자이로 방식 파일이 바뀌어 8449663·bd3073c의 소스 지문과 더는 같지 않다.
+        # 그 전에 등록한 실험 비교는 새로 등록해 평가한다.
         self.assertEqual(previous, fingerprint([versions, files]))
         self.assertNotEqual(previous, experiments._implementation_hash())
         with patch.object(experiments, "fingerprint", wraps=fingerprint) as hash_data:
             explicit = experiments._implementation_hash(non_gracefo=True)
         versions, files = hash_data.call_args.args[0]
-        # bd3073c에서 모델 단위를 명시한 기존 자료 요청의 전체 소스 지문.
-        self.assertEqual(fingerprint(files), "d268fd32d4354d7c96b06210b4f6eecdaa468471c0db27edbc61f96d37532956")
         self.assertEqual(explicit, fingerprint([versions, files]))
         # 시각 배열을 쓰는 창에는 실제 간격으로 계산한 새 구현 지문을 적용한다.
         self.assertFalse(experiments._sampled_generation(dict(schema="bee-profile-data-v1")))

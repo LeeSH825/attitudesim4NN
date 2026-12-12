@@ -25,6 +25,8 @@ from threading import Thread
 import unittest
 from unittest.mock import patch
 
+from stage2_web.experiment_limits import worker_limits
+
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 DONE, FAILED, INTERRUPTED, TRAINING, GROUP = (c * 32 for c in "12345")
@@ -107,7 +109,7 @@ class ServiceTest(unittest.TestCase):
                     response = snapshot["json"]
                     if url == "/api/stage9":
                         # This store predates imported training-curve assets.
-                        response = {**response, "imported_runs": []}
+                        response = {**response, "imported_runs": [], "cpu_count": worker_limits()["max_workers"]}
                     self.assertEqual(body, json_bytes(response))
         recovered = json.loads((self.store.jobs / INTERRUPTED / "job.json").read_bytes())
         self.assertTrue(recovered["interrupted"])

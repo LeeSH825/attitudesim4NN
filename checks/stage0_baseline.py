@@ -157,7 +157,9 @@ def capture():
         one = dict(common, name="단일 학습", mode="raw", features=False)
         accepted_one = submit("single", "/api/stage9/jobs", one)
         single = api.wait("/api/stage9/jobs/" + accepted_one["id"])
-        group_request = dict(common, name="공통 센서", methods=["c4", "c5"], pretrain_updates=1, request_id=REQUEST_ID)
+        # 기준선은 기존 자이로 방식(legacy)으로 기록했다. 생략하면 서버가 새 기본값(brossard)을 넣는다.
+        group_request = dict(common, name="공통 센서", methods=["c4", "c5"], pretrain_updates=1, request_id=REQUEST_ID,
+                             gyro_nn="legacy")
         path = "/api/stage9/groups"
         submitted = submit("group", path, group_request)
         replay = submit("replay", path, group_request)
@@ -256,6 +258,9 @@ def compare(expected, actual, *, strict, variations=None, measure=False):
             for part in ("request", "config", "web_result/content"):
                 left[f"/training/{role}/{part}/start"] = "raw60"
                 left[f"/training/{role}/{part}/gyro_nn"] = "legacy"
+    if "gyro_nn" not in expected["requests"]["group"] and "gyro_nn" in actual["requests"]["group"]:
+        # 옛 기준선의 그룹 요청은 자이로 방식을 생략했고 서버가 legacy로 기록했다.
+        left["/requests/group/gyro_nn"] = "legacy"
     equal("기준선 필드", sorted(right), sorted(left))
     measured = {}
     for path, before in left.items():
