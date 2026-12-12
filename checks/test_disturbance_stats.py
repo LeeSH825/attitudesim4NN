@@ -73,12 +73,16 @@ class StatsSettings(unittest.TestCase):
         row = {k: v for k, v in GENERATOR.items() if k != "rate_per_hour"}
         cases = {
             "모두 입력": {"sun": 1., "slew": 2.},
-            "0보다 큰": {"sun": 1., "slew": 0., "station": 2.},
+            "0 이상": {"sun": 1., "slew": -.5, "station": 2.},
+            "하나 이상은 0보다": {"sun": 0, "slew": 0., "station": -0.},
             "유한한": {"sun": 1., "slew": float("inf"), "station": 2.},
         }
         for message, rates in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 self.check(dict(row, rate_per_hour_by_attitude=rates))
+        # 0인 칸은 허용한다(그 자세 구간에서는 생기지 않음).
+        only_station = self.check(dict(row, rate_per_hour_by_attitude={"sun": 0, "slew": -0., "station": 3}))
+        self.assertEqual(json.dumps(only_station["rate_per_hour_by_attitude"]), '{"sun": 0.0, "slew": 0.0, "station": 3.0}')
         with self.assertRaisesRegex(ValueError, "하나로만"):
             self.check(dict(row, rate_per_hour=1., rate_per_hour_by_attitude={"sun": 1., "slew": 2., "station": 3.}))
 
@@ -105,6 +109,27 @@ class StatsSettings(unittest.TestCase):
         self.assertEqual(cfg["random"][0]["rate_per_hour_by_attitude"], row["rate_per_hour_by_attitude"])
         with self.assertRaisesRegex(ValueError, "자세 구간표"):
             realize(settings, *args, saved_starts=[0], window_s=3600, native=True)
+
+    def test_preview_leaves_out_segmented_generators(self):
+        """생성 전 미리보기는 자세 구간별 생성기만 빼고 알린다. 다른 생성기는 실제 생성과 같은 사건이다."""
+        from srcs.disturbances import realize
+        from srcs.disturbances.events import SegmentedSettings
+
+        row = {k: v for k, v in GENERATOR.items() if k != "rate_per_hour"}
+        row["rate_per_hour_by_attitude"] = {"sun": 0., "slew": 50., "station": 2.}
+        settings = dict(version=1, init_window="clear", field_injection="output", random=[row, BIAS])
+        args = (5, 3600, {PROFILE: ["gyro", "mag"]})
+        preview = realize(settings, *args, saved_starts=[0], window_s=3600, native=True, defer_segmented=True)
+        self.assertIn("무작위 1행: 자세 구간은 자료를 만들 때 정해져 미리보기에 없습니다.", preview["warnings"])
+        self.assertNotIn("attitude_segments", preview)
+        self.assertEqual(preview["settings"]["random"][0]["rate_per_hour_by_attitude"], row["rate_per_hour_by_attitude"])
+        segments = [{"kind": "sun", "start_s": 0., "end_s": 1000.}, {"kind": "slew", "start_s": 1000., "end_s": 1100.},
+                    {"kind": "station", "start_s": 1100., "end_s": 3600.}]
+        full = realize(SegmentedSettings(settings, segments, "x"), *args, saved_starts=[0], window_s=3600, native=True)
+        strip = lambda events: [{k: v for k, v in e.items() if k != "id"} for e in events if e["source_index"] == 1]
+        self.assertTrue(strip(full["disturbances"]))
+        self.assertEqual(strip(preview["disturbances"]), strip(full["disturbances"]))
+        self.assertEqual({e["source_index"] for e in preview["disturbances"]}, {1})
 
 
 class AttitudeSegments(unittest.TestCase):
@@ -180,6 +205,24 @@ class SegmentCounts(unittest.TestCase):
         # 같은 시드는 같은 실현이다.
         again = realize(settings, 21, duration, {PROFILE: ["gyro"]}, saved_starts=starts, window_s=width, native=True)
         self.assertEqual(json.dumps(record, sort_keys=True), json.dumps(again, sort_keys=True))
+
+    def test_zero_rate_kinds_get_no_events(self):
+        """«지상국 지향 중에만 생김»: 다른 두 칸이 0이면 사건이 모두 지상국 지향 구간에서 시작한다."""
+        from srcs.disturbances import realize
+        from srcs.disturbances.events import SegmentedSettings
+
+        segments = []
+        for k in range(20):
+            t = k * 3000.
+            for kind, length in (("sun", 2000.), ("slew", 60.), ("station", 880.), ("slew", 60.)):
+                segments.append({"kind": kind, "start_s": t, "end_s": t + length})
+                t += length
+        row = dict(kind="spike", sensor="gyro", profile="*", unit="deg/s", length_samples=[1, 1], magnitude=[1., 1.],
+                   axis="x", rate_per_hour_by_attitude={"sun": 0., "slew": 0., "station": 30.})
+        settings = SegmentedSettings(dict(version=1, init_window="allow", random=[row]), segments, "x")
+        record = realize(settings, 8, 60000, {PROFILE: ["gyro"]}, saved_starts=[0], window_s=60000, native=True)
+        self.assertGreater(len(record["disturbances"]), 20)
+        self.assertEqual({segment_kind(segments, e["start_s"]) for e in record["disturbances"]}, {"station"})
 
     def test_equal_rates_take_the_old_path(self):
         from srcs.disturbances import realize

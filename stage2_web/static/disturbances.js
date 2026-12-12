@@ -81,8 +81,8 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
         numeric(`${key}_hi`, `${title} 최댓값 ${hint}`, data);
       if (random && replay) fields += numeric("rate_per_hour","시간당 평균 발생 수 (> 0)",data);
       else if (random) {
-        fields += Object.entries(attitudeKinds).map(([k,label]) => numeric(`rate_${k}`,`${label} 시간당 평균 발생 수 (> 0)`,data)).join("");
-        fields += `<p class="hint">세 칸이 같으면 임무 전체에 한 발생률로 놓습니다. 다르면 참값을 만들 때 정해지는 자세 구간(태양 지향 중 · 지상국 쪽으로 또는 태양 쪽으로 회전 중 · 지상국 지향 중)마다 그 칸의 발생률로 개수를 뽑고 그 구간 안에 놓습니다. 다른 값은 «태양 지향 + 지상국 고도각 지향» 참값에서만 쓸 수 있습니다.</p>`;
+        fields += Object.entries(attitudeKinds).map(([k,label]) => numeric(`rate_${k}`,`${label} 시간당 평균 발생 수 (≥ 0)`,data)).join("");
+        fields += `<p class="hint">세 칸이 같으면 임무 전체에 한 발생률로 놓습니다. 다르면 참값을 만들 때 정해지는 자세 구간(태양 지향 중 · 지상국 쪽으로 또는 태양 쪽으로 회전 중 · 지상국 지향 중)마다 그 칸의 발생률로 개수를 뽑고 그 구간 안에 놓습니다. 0인 칸의 자세 구간에서는 생기지 않으며, 하나 이상은 0보다 커야 합니다. 다른 값은 «태양 지향 + 지상국 고도각 지향» 참값에서만 쓸 수 있고, 자세 구간은 자료를 만들 때 정해져 미리보기에 없습니다.</p>`;
       }
       if (kind === "spike") {
         fields += random ? range("length_samples","길이","(표본, 정수 ≥ 1)") :
@@ -194,8 +194,9 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
       if (result.rate_per_hour <= 0) fail("rate_per_hour","시간당 평균 발생 수는 양수여야 합니다.");
     } else if (random) {
       const rates = Object.fromEntries(Object.keys(attitudeKinds).map(k => [k, num(`rate_${k}`)]));
-      for (const [k,v] of Object.entries(rates)) if (v <= 0) fail(`rate_${k}`,"시간당 평균 발생 수는 양수여야 합니다.");
+      for (const [k,v] of Object.entries(rates)) if (v < 0) fail(`rate_${k}`,"자세 구간별 시간당 평균 발생 수는 0 이상이어야 합니다.");
       const values = Object.values(rates);
+      if (values.every(v => v === 0)) fail("rate_sun","자세 구간별 시간당 평균 발생 수 중 하나 이상은 0보다 커야 합니다.");
       // 세 칸이 같으면 예전처럼 한 값만 보낸다.
       if (values.every(v => v === values[0])) result.rate_per_hour = values[0];
       else result.rate_per_hour_by_attitude = rates;

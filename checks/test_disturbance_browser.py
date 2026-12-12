@@ -70,8 +70,8 @@ def random_generator(page, editor):
     row.locator("[data-key=kind]").select_option("external_field")
     row.locator("[data-key=sensor]").select_option("mag")
     row.locator("[data-key=profile]").select_option("*")
-    labels = {"rate_sun": "태양 지향 중 시간당 평균 발생 수 (> 0)", "rate_slew": "회전 중 시간당 평균 발생 수 (> 0)",
-              "rate_station": "지상국 지향 중 시간당 평균 발생 수 (> 0)"}
+    labels = {"rate_sun": "태양 지향 중 시간당 평균 발생 수 (≥ 0)", "rate_slew": "회전 중 시간당 평균 발생 수 (≥ 0)",
+              "rate_station": "지상국 지향 중 시간당 평균 발생 수 (≥ 0)"}
     for key, label in labels.items():
         expect(row.locator(f"label:has([data-key={key}]) span")).to_have_text(label)
         expect(row.locator(f"[data-key={key}]")).to_have_value("")
@@ -105,15 +105,23 @@ def random_generator(page, editor):
         row.locator(f"[data-key=spread_{axis}]").fill("0")
     editor.locator("[data-preview]").click()
     expect(editor.locator("[data-error]")).to_contain_text("방향 퍼짐이 모두 0이면 방향을 정할 수 없습니다.")
-    row.locator("[data-key=rate_slew]").fill("0")
-    editor.locator("[data-preview]").click()
-    expect(editor.locator("[data-error]")).to_contain_text("시간당 평균 발생 수는 양수여야 합니다.")
     for axis, value in zip("xyz", ("1", "0", "3")):
         row.locator(f"[data-key=spread_{axis}]").fill(value)
-    row.locator("[data-key=rate_slew]").fill("30")
+    row.locator("[data-key=rate_slew]").fill("-1")
+    editor.locator("[data-preview]").click()
+    expect(editor.locator("[data-error]")).to_contain_text("자세 구간별 시간당 평균 발생 수는 0 이상이어야 합니다.")
+    for key in ("rate_sun", "rate_slew", "rate_station"):
+        row.locator(f"[data-key={key}]").fill("0")
+    editor.locator("[data-preview]").click()
+    expect(editor.locator("[data-error]")).to_contain_text("자세 구간별 시간당 평균 발생 수 중 하나 이상은 0보다 커야 합니다.")
+    row.locator("[data-key=rate_station]").fill("30")
     split = sent_row()
-    assert split["rate_per_hour_by_attitude"] == {"sun": 2, "slew": 30, "station": 2}, split
+    assert split["rate_per_hour_by_attitude"] == {"sun": 0, "slew": 0, "station": 30}, split
     assert "rate_per_hour" not in split and split["direction_spread"] == [1, 0, 3], split
+    # 생성 전 미리보기는 이 생성기를 빼고 알린다. 직접 지정한 교란은 그대로 보인다.
+    area = editor.locator("[data-preview-area]")
+    expect(area).to_contain_text("무작위 1행: 자세 구간은 자료를 만들 때 정해져 미리보기에 없습니다.")
+    expect(area.locator("table")).to_contain_text("1, 2, 3 µT · 사각형")
     row.locator("[data-dist-remove]").click()
     expect(editor.locator("[data-group=random] tr")).to_have_count(0)
 

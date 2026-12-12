@@ -79,7 +79,13 @@ def _vector(value, direction):
 def _attitude_rates(value):
     if not isinstance(value, dict) or set(value) != set(ATTITUDE_KINDS):
         raise ValueError("태양 지향 중, 회전 중, 지상국 지향 중의 시간당 평균 발생 수를 모두 입력하세요.")
-    return {kind: _positive(value[kind]) for kind in ATTITUDE_KINDS}
+    # 0이면 그 자세 구간에서는 생기지 않는다(예: 지상국 지향 중에만 생김). 세 칸이 모두 0일 수는 없다.
+    rates = {kind: _number(value[kind]) + 0. for kind in ATTITUDE_KINDS}  # -0.0은 0.0으로 저장한다.
+    if any(rate < 0 for rate in rates.values()):
+        raise ValueError("자세 구간별 시간당 평균 발생 수는 0 이상이어야 합니다.")
+    if not any(rates.values()):
+        raise ValueError("자세 구간별 시간당 평균 발생 수 중 하나 이상은 0보다 커야 합니다.")
+    return rates
 
 
 def _spread(value):

@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 import csv
+from functools import partial
 from io import StringIO
 import json
 from tempfile import TemporaryFile
@@ -51,7 +52,8 @@ def sensor_disturbances(output, cfg, *, normalize_only=False, seed=None, preview
     else:
         channels = {name: list(stage3.sensor_types_for_model(native=native)) for name in output["profiles"]}
     rates = SamplingRates.checked(cfg["truth"]["gyro_rate_hz"], cfg["truth"]["mag_rate_hz"])
-    method = normalize if normalize_only else realize
+    # 생성 전에는 자세 구간표가 없다. 자세 구간별 발생률을 쓰는 생성기는 미리보기에서 빼고 경고로 알린다.
+    method = normalize if normalize_only else partial(realize, defer_segmented=True)
     record = method(output["disturbances"], output["seed"] if seed is None else seed, duration, channels,
                     saved_starts=starts, window_s=width, native=native, sampling=rates)
     if preview_counts:

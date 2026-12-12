@@ -265,20 +265,24 @@ def _event(row, source, source_index, event_index, start, duration, channels, rn
 
 
 def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, native,
-            sample_times=None, history_times=None, realization=None, sampling=None, attitude_segments=None):
+            sample_times=None, history_times=None, realization=None, sampling=None, attitude_segments=None,
+            defer_segmented=False):
     """저장 창과 표본 시각에 맞춰 실현한다. 여러 실현에서 같은 SampleTimeline을 재사용할 수 있다.
 
     attitude_segments는 자세 구간별 발생률을 쓰는 생성기에 필요한 구간표다. SegmentedSettings로 넘겨도 된다.
+    defer_segmented이면(생성 전 미리보기·설정 검사) 구간표가 없을 때 그 생성기만 빼고 알린다.
+    다른 생성기는 원래 행 번호의 난수열을 그대로 써서 실제 생성과 같은 사건이 나온다.
     """
     if attitude_segments is None:
         attitude_segments = getattr(settings, "attitude_segments", None)
     cfg = canonical(settings, duration_s, channels, native)
     segmented = any(ATTITUDE_RATES_KEY in row for row in cfg.get("random", []))
     segments = None
-    if segmented:
-        if attitude_segments is None:
-            raise ValueError("자세 구간별 발생률을 쓰려면 자세 구간표(태양 지향·회전·지상국 지향 구간)가 필요합니다.")
+    if segmented and attitude_segments is not None:
         segments = checked_segments(attitude_segments, duration_s)
+    elif segmented and not defer_segmented:
+        raise ValueError("자세 구간별 발생률을 쓰려면 자세 구간표(태양 지향·회전·지상국 지향 구간)가 필요합니다.")
+    deferred = []
     clear = cfg["init_window"] == "clear"
     saved_starts = sorted(saved_starts)
     starts = saved_starts if clear else []
@@ -302,6 +306,9 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
         start = row["time_s" if row["kind"] == "spike" else "start_s"]
         events.append(_event(row, "manual", i, 0, start, duration_s, channels, None, starts, mask_width, timeline))
     for i, row in enumerate(cfg.get("random", [])):
+        if ATTITUDE_RATES_KEY in row and segments is None:
+            deferred.append(i + 1)
+            continue
         rng = make_rng(seed, DISTURBANCE_EVENT_ID, i, *entropy_suffix)
         if ATTITUDE_RATES_KEY in row:
             row_starts = _segment_starts(rng, row[ATTITUDE_RATES_KEY], segments, allowed)
@@ -327,6 +334,7 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
             warnings.append(f"교란 {i}: 적용되는 표본이 없습니다.")
         elif event["masked_samples"]:
             warnings.append(f"교란 {i}: 초기화 구간의 {event['masked_samples']}개 표본을 비웠습니다.")
+    warnings.extend(f"무작위 {n}행: 자세 구간은 자료를 만들 때 정해져 미리보기에 없습니다." for n in deferred)
     order = ["additive", "stuck", "saturation"]
     record = dict(schema="orbit-studio-disturbances/1", settings=cfg, seed=int(seed),
                   mission_duration_s=duration_s, window_s=window_s, init_window=cfg["init_window"],
@@ -357,6 +365,7 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
     # 새 항목은 쓰는 설정에만 기록한다. 쓰지 않는 설정의 기록은 예전과 바이트까지 같다.
     if segmented:
         record["rng_rule"] += ATTITUDE_RNG_RULE
+    if segments is not None:
         record["attitude_segments"] = segments
         record["attitude_segments_rule"] = SEGMENTS_RULE
         source = getattr(settings, "attitude_segments_source", None)
@@ -374,18 +383,7 @@ def realize(settings, seed, duration_s, channels, *, saved_starts, window_s, nat
 def normalize(settings, seed, duration_s, channels, *, saved_starts, window_s, native, sampling=None):
     """설정 단계에서도 같은 사건 수 상한, 스파이크 길이와 마스크 가능 여부를 검사한다.
 
-    자세 구간별 발생률을 쓰는 생성기는 참값을 만든 뒤에야 구간표가 생기므로 설정 항목만 검사하고,
-    나머지 행은 지금처럼 실현해 검사한다.
+    자세 구간별 발생률을 쓰는 생성기는 참값을 만든 뒤에야 구간표가 생기므로 설정 항목만 검사한다.
     """
-    cfg = canonical(settings, duration_s, channels, native)
-    rows = cfg.get("random", [])
-    if not any(ATTITUDE_RATES_KEY in row for row in rows):
-        return realize(settings, seed, duration_s, channels, saved_starts=saved_starts,
-                       window_s=window_s, native=native, sampling=sampling)["settings"]
-    rest = dict(cfg, random=[row for row in rows if ATTITUDE_RATES_KEY not in row])
-    if not any(row["kind"] == "external_field" for key in ("manual", "random") for row in rest.get(key, [])):
-        rest.pop("field_injection", None)
-    if rest.get("manual") or rest["random"]:
-        realize(rest, seed, duration_s, channels, saved_starts=saved_starts,
-                window_s=window_s, native=native, sampling=sampling)
-    return cfg
+    return realize(settings, seed, duration_s, channels, saved_starts=saved_starts, window_s=window_s,
+                   native=native, sampling=sampling, defer_segmented=True)["settings"]
