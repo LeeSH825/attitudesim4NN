@@ -26,7 +26,7 @@ TRAINING_OPTION_MODULES = ("checks.test_start_modes checks.test_gyro_uncapped ch
                            "checks.test_experiment_calibration_csv",
                            "checks.test_split_context checks.test_split_context_training checks.test_split_context_web "
                            "checks.test_split_injection checks.test_injection_training checks.test_web_training_options "
-                           "checks.test_mag_gate checks.test_mag_disturbance_loss checks.test_mag_gate_web",
+                           "checks.test_mag_gate checks.test_mag_disturbance_loss checks.test_mag_gate_web checks.test_calibration_clean_mag",
                            "checks.test_mag_gate_inputs checks.test_mag_gate_input_training checks.test_mag_gate_pretraining",
                            "checks.test_rule_gate checks.test_rule_filter checks.test_rule_plan checks.test_rule_gate_tool",
                            "checks.test_trusted_acquisition checks.test_trusted_training",
