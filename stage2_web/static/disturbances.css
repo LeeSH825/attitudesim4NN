@@ -8,6 +8,7 @@
 .dist-edit-table td:last-child { width: 3.5rem; }
 .dist-row-fields .field { min-width: 0; }
 .dist-row-fields input, .dist-row-fields select { width: 100%; min-width: 0; }
+.dist-row-fields .hint { grid-column: 1 / -1; margin: 0; }
 .dist [data-error]:not(:empty) { padding: .5rem; }
 .dist-table-scroll, .dist-timeline { max-width: 100%; overflow: auto; }
 .dist-table-scroll { max-height: 23rem; }

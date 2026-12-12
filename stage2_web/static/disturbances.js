@@ -7,6 +7,12 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
   const init = {allow:"허용", clear:"비움"};
   const inject = {before_response:"센서 응답 앞", output:"출력에 직접 더함"};
   const axes = {x:"X", y:"Y", z:"Z", xyz:"세 축 모두", vector:"본체 방향 벡터"};
+  const shapes = {rectangle:"사각형", triangle:"삼각형"};
+  const shapeChoices = {rectangle:"사각형 (켜진 동안 같은 크기)", triangle:"삼각형 (앞 절반 오름 · 뒤 절반 내림)"};
+  // 무작위 생성기의 자세 구간별 시간당 발생 수. 자료의 자세 설정에 없는 자세의 칸은 0으로 잠근다.
+  // 열린 칸이 모두 같으면 rate_per_hour 하나로 보낸다(예전 설정과 같음).
+  const attitudeKinds = {sun:"평소 자세 중", slew:"회전 중", station:"지상국 지향 중"};
+  const spreadAxes = ["x","y","z"];
   const magnitudeKeys = {bias_step:"magnitude", bias_drift:"rate", spike:"magnitude", noise_burst:"factor", saturation:"limit"};
   const magnitudeNames = {magnitude:"크기", rate:"증가율", factor:"잡음 배율", limit:"포화 한계", magnitude_uT:"자기장 크기"};
   const factorMax = 100;
@@ -65,6 +71,30 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
     const names = sensorChannelChoices(selectedSensorChannels()).filter(([s]) => s === sensor).map(([,choice]) => choice.profile);
     return names.length ? Object.fromEntries([["*","이 센서의 모든 프로파일"], ...names.map(n => [n,n])]) : {};
   }
+  // 열린 자세 구간 칸. 태양 지향·지구 지향에 지상국 고도각 지향을 켠 자료만 세 칸이 열린다.
+  // 그 밖의 자세(예약 지향, 반작용휠 포함)와 GRACE-FO 합성(측정 자세 그대로)은 «평소 자세 중» 칸만 열린다.
+  // 서버도 같은 규칙으로 잠긴 칸을 검사한다.
+  function openAttitudes() {
+    if (replay) return ["sun"];
+    const mode = document.getElementById("attitude-mode")?.value;
+    const station = Boolean(document.getElementById("station-visibility-enabled")?.checked);
+    return ["sun_pointing","earth_pointing"].includes(mode) && station ? ["sun","slew","station"] : ["sun"];
+  }
+  function rateField(k, label, data, open) {
+    const locked = !open.includes(k);
+    return `<label class="field"><span>${esc(label)} 시간당 평균 발생 수 (≥ 0)</span><input data-key="rate_${k}" type="number"
+      step="any" value="${esc(locked ? 0 : data[`rate_${k}`] ?? "")}"${locked ? ' disabled title="이 자료의 자세 설정에 없는 자세라 0으로 잠겨 있습니다."' : ""}></label>`;
+  }
+  function refreshAttitudeLocks() {
+    const open = openAttitudes();
+    for (const input of list(root(),'[data-group="random"] [data-key^="rate_"]')) {
+      const locked = !open.includes(input.dataset.key.slice(5));
+      if (locked) input.value = "0";
+      input.disabled = locked;
+      if (locked) input.title = "이 자료의 자세 설정에 없는 자세라 0으로 잠겨 있습니다.";
+      else input.removeAttribute("title");
+    }
+  }
   function drawRow(row, data) {
     const random = row.closest("[data-group]").dataset.group === "random";
     const {kind,sensor} = data;
@@ -74,7 +104,11 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
     if (kind && sensor) {
       const range = (key, title, hint) => numeric(`${key}_lo`, `${title} 최솟값 ${hint}`, data) +
         numeric(`${key}_hi`, `${title} 최댓값 ${hint}`, data);
-      if (random) fields += numeric("rate_per_hour","시간당 평균 발생 수 (> 0)",data);
+      if (random) {
+        const open = openAttitudes();
+        fields += Object.entries(attitudeKinds).map(([k,label]) => rateField(k,label,data,open)).join("");
+        fields += `<p class="hint">태양 지향 또는 지구 지향에 지상국 고도각 지향을 켠 자료는 세 칸이 모두 열리고, 그 밖의 자세(예약 지향, 반작용휠 포함)와 GRACE-FO 합성은 «평소 자세 중» 칸만 열립니다. 잠긴 칸은 0입니다. 열린 칸이 모두 같으면 임무 전체에 한 발생률로 놓고, 열린 칸이 «평소 자세 중» 하나면 그 값이 임무 전체에 적용됩니다. 열린 칸이 서로 다르면 참값을 만들 때 정해지는 자세 구간(평소 자세 중 · 지상국 쪽으로 또는 평소 자세 쪽으로 회전 중 · 지상국 지향 중)마다 그 칸의 발생률로 개수를 뽑고 그 구간 안에 놓습니다. 0인 칸의 자세 구간에서는 생기지 않으며, 하나 이상은 0보다 커야 합니다. 자세 구간은 자료를 만들 때 정해져 미리보기에 없습니다.</p>`;
+      }
       if (kind === "spike") {
         fields += random ? range("length_samples","길이","(표본, 정수 ≥ 1)") :
           numeric("time_s","임무 시각 (s, 0 이상·임무 끝 미만)",data) + numeric("length_samples","길이 (표본, 정수 ≥ 1)",data);
@@ -92,11 +126,18 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
         if (random && data.field_mode === "direction") {
           fields += pick("direction","자기장 방향",{...axes, random_direction:"무작위 방향"},data.direction);
           if (data.direction === "vector") fields += xyz("direction","방향 성분",data);
+          if (data.direction === "random_direction") {
+            // 처음 열면 세 값이 같다(1 = 표준정규 그대로, 모든 방향 균등). 같은 값이면 무엇이든 결과가 같다.
+            fields += spreadAxes.map(axis => numeric(`spread_${axis}`,`방향 퍼짐 ${axis.toUpperCase()} (≥ 0)`,
+              {[`spread_${axis}`]: data[`spread_${axis}`] ?? 1})).join("");
+            fields += `<p class="hint">방향은 표준정규 세 값에 축별 퍼짐을 곱한 뒤 길이 1로 맞춥니다. 세 값이 같으면 모든 방향이 고르게 나오고, 0인 축의 성분은 정확히 0입니다. 축은 «센서 응답 앞»이면 본체 좌표의 X·Y·Z, «출력에 직접 더함»이면 자력계 출력의 X·Y·Z입니다.</p>`;
+          }
           key = "magnitude_uT";
         }
         fields += pick("pulse","주기 펄스",{continuous:"연속", pulse:"주기적으로 켜짐"},data.pulse);
         if (data.pulse === "pulse")
           fields += numeric("period_s","주기 (s, > 0)",data) + numeric("duty","켜짐 비율 (0 초과 1 이하)",data);
+        fields += pick("shape","모양",shapeChoices,data.shape);
       } else if (kind !== "noise_burst") {
         fields += pick("axis","축",random ? {...axes, random_axis:"무작위 단일 축", random_direction:"무작위 방향"} : axes,data.axis);
         if (data.axis === "vector") fields += xyz("axis","방향 성분",data);
@@ -174,8 +215,15 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
     const targets = stage.sensors ? sensorChannelChoices(stage.sensors).filter(([s]) => s === sensor).map(([,s]) => s.profile) : stage.profiles;
     if (!targets?.length || (profile !== "*" && !targets.includes(profile))) fail("profile","선택한 센서가 생성하는 프로파일을 고르세요.");
     if (random) {
-      result.rate_per_hour = num("rate_per_hour");
-      if (result.rate_per_hour <= 0) fail("rate_per_hour","시간당 평균 발생 수는 양수여야 합니다.");
+      const open = openAttitudes();
+      // 잠긴 칸은 0이다(화면에도 0으로 보인다).
+      const rates = Object.fromEntries(Object.keys(attitudeKinds).map(k => [k, open.includes(k) ? num(`rate_${k}`) : 0]));
+      for (const [k,v] of Object.entries(rates)) if (v < 0) fail(`rate_${k}`,"자세 구간별 시간당 평균 발생 수는 0 이상이어야 합니다.");
+      const values = open.map(k => rates[k]);
+      if (values.every(v => v === 0)) fail(`rate_${open[0]}`,"자세 구간별 시간당 평균 발생 수 중 하나 이상은 0보다 커야 합니다.");
+      // 열린 칸이 모두 같으면 예전처럼 한 값만 보낸다. 열린 칸이 하나면 그 값이 임무 전체의 발생률이다.
+      if (values.every(v => v === values[0])) result.rate_per_hour = values[0];
+      else result.rate_per_hour_by_attitude = rates;
     } else {
       const t = kind === "spike" ? "time_s" : "start_s";
       result[t] = num(t);
@@ -193,12 +241,24 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
       if (!random || choose("field_mode") === "vector") result.vector = vector("vector",false);
       else {
         result.direction = choose("direction") === "vector" ? vector("direction",true) : val(row,"direction");
+        if (result.direction === "random_direction") {
+          const spread = spreadAxes.map(axis => num(`spread_${axis}`));
+          if (spread.some(v => v < 0)) fail("spread_x","방향 퍼짐은 0 이상이어야 합니다.");
+          if (spread.every(v => v === 0)) fail("spread_x","방향 퍼짐이 모두 0이면 방향을 정할 수 없습니다.");
+          // 세 값이 같으면 모든 방향 균등이다. 예전 설정처럼 항목을 보내지 않는다.
+          if (!spread.every(v => v === spread[0])) result.direction_spread = spread;
+        }
         key = "magnitude_uT";
       }
       if (choose("pulse") === "pulse") {
         result.period_s = num("period_s");
         result.duty = num("duty");
         if (result.period_s <= 0 || result.duty <= 0 || result.duty > 1) fail("period_s","주기는 양수, 켜짐 비율은 0 초과 1 이하여야 합니다.");
+      }
+      // 사각형은 항목 없이 보낸다(예전 설정과 같은 기록). 삼각형만 shape를 넣는다.
+      if (choose("shape") === "triangle") {
+        if (result.duration_s === null && result.period_s === undefined) fail("shape","삼각형 모양에는 지속시간 또는 주기 펄스를 지정하세요.");
+        result.shape = "triangle";
       }
     } else if (kind !== "noise_burst") {
       result.axis = choose("axis") === "vector" ? vector("axis",true) : val(row,"axis");
@@ -212,6 +272,7 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
   }
   function settingsFor(duration, stage) {
     notice("");
+    refreshAttitudeLocks();
     const settings = {version:1,init_window:policy("init_window")};
     if (!settings.init_window) reject(root().querySelector('[data-policy="init_window"] input'),"초기화 구간 정책을 고르세요");
     if (!root().querySelector("[data-injection]").hidden) {
@@ -266,10 +327,18 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
     for (const source of ["manual","random"]) {
       for (const item of settings[source] ?? []) {
         const data = {...item,end_mode:item.duration_s === null ? "end" : "finite",
-          pulse:item.period_s == null ? "continuous" : "pulse",field_mode:item.vector ? "vector" : "direction"};
+          pulse:item.period_s == null ? "continuous" : "pulse",field_mode:item.vector ? "vector" : "direction",
+          shape:item.shape ?? "rectangle"};
+        // 한 칸 발생률은 열린 칸 모두에 같은 값으로 보인다(잠긴 칸은 drawRow가 0으로 둔다).
+        if (source === "random") {
+          const rates = item.rate_per_hour_by_attitude ?? Object.fromEntries(Object.keys(attitudeKinds).map(k => [k, item.rate_per_hour]));
+          for (const k of Object.keys(attitudeKinds)) data[`rate_${k}`] = rates[k];
+        }
         for (const [key,value] of Object.entries(item)) {
           if (!Array.isArray(value)) continue;
-          if (["vector","direction","axis"].includes(key)) {
+          if (key === "direction_spread") {
+            spreadAxes.forEach((axis,i) => { data[`spread_${axis}`] = value[i]; });
+          } else if (["vector","direction","axis"].includes(key)) {
             if (key !== "vector") data[key] = "vector";
             ["x","y","z"].forEach((v,i) => { data[key+"_"+v] = value[i]; });
           } else [data[key+"_lo"],data[key+"_hi"]] = value;
@@ -335,6 +404,10 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
   if (!replay) document.addEventListener("input", event => {
     if (event.target.closest("#editor, #batch-form")) invalidate();
   });
+  // 지향 모드나 지상국 고도각 조건을 바꾸면 열린 칸이 바뀐다.
+  if (!replay) document.addEventListener("change", event => {
+    if (root() && event.target.matches("#attitude-mode, #station-visibility-enabled")) refreshAttitudeLocks();
+  });
   const preview = async (host,body) => renderPreview(host, await post(body));
   async function confirmRequest(body) {
     const settings = body.replay?.disturbances ?? (body.config || body.batch?.base_config)?.stage3?.disturbances;
@@ -360,6 +433,14 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
       dialog.showModal();
     });
   }
+  function segmentText(record) {
+    const segments = record.attitude_segments;
+    if (!Array.isArray(segments)) return "";
+    const totals = Object.fromEntries(Object.keys(attitudeKinds).map(k => [k,0]));
+    for (const s of segments) totals[s.kind] += s.end_s - s.start_s;
+    return `<p>자세 구간 (구간별 발생률에 사용) · ${Object.entries(attitudeKinds).map(([k,label]) => `${label} ${numberText(totals[k])} s`).join(" · ")}
+      · 구간 ${segments.length}개 (교란 기록 JSON의 attitude_segments)</p>`;
+  }
   function policyText(settings) {
     return `초기화 구간 ${init[settings.init_window]}${settings.field_injection ? " · 외부 자기장 "+inject[settings.field_injection] : ""}`;
   }
@@ -371,7 +452,8 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
     const key = magnitudeKeys[e.kind];
     const value = key ? e[key] : e.vector;
     if (value == null) return "—";
-    return `${Array.isArray(value) ? value.map(numberText).join(", ") : numberText(value)} ${displayUnit(e.unit)}`;
+    const shape = e.kind === "external_field" ? " · " + shapes[e.shape ?? "rectangle"] : "";
+    return `${Array.isArray(value) ? value.map(numberText).join(", ") : numberText(value)} ${displayUnit(e.unit)}${shape}`;
   }
   function table(record) {
     const head = ["종류","센서","프로파일","축","시작 (s)","끝 (s)","크기","저장 창 활성 표본 수 (교란 전체)"];
@@ -527,7 +609,7 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
       const winIds=Object.keys(record.windows).map(Number).sort((a,b)=>a-b);
       const breakdown=Object.entries(count.by_kind).map(([k,n])=>`${kinds[k]} ${n}개`).join(" · ");
       block.innerHTML=`<h3>센서 교란</h3><p>교란 ${esc(count.count)}개 · 교란이 든 저장 창 ${esc(count.windows)}개</p>
-        <p>${esc(policyText(record.settings))}</p>${breakdown?`<p>${esc(breakdown)}</p>`:""}
+        <p>${esc(policyText(record.settings))}</p>${segmentText(record)}${breakdown?`<p>${esc(breakdown)}</p>`:""}
         <div class="dist-actions"><a class="button secondary" data-help-key="dist-record-zip" href="${path}disturbances.zip" download="disturbances.zip">${ico("download")}교란 기록 내려받기</a>
         <a class="button secondary" href="${path}disturbances.json" download="disturbances.json">교란 기록 JSON</a>
         <a class="button secondary" href="${path}disturbances.csv" download="disturbances.csv">교란 목록 CSV</a></div>
@@ -561,7 +643,7 @@ window.Disturbances = (function disturbanceControls(replay, radioGroup = "dist")
         if (record.settings.field_injection==="before_response" && e.kind==="external_field") {
           const m=loaded?.channels.mag;
           const samples=m && e.profiles.includes(profile.value) ? m.t_s.map((t,i)=>({t,v:m.component[i]})).filter(({t})=>e.applied_intervals.some(r=>r.start_s<=t && t<=r.end_s)) : [];
-          detail.innerHTML+=`<p>입력 본체 자기장 d<sub>B</sub> (${esc(e.vector.map(numberText).join(", "))}) µT</p>
+          detail.innerHTML+=`<p>입력 본체 자기장 d<sub>B</sub>${e.shape === "triangle" ? " 꼭대기" : ""} (${esc(e.vector.map(numberText).join(", "))}) µT · ${shapes[e.shape ?? "rectangle"]}</p>
             <details><summary>실제 출력 변화 · 선택 창의 표시 표본 (${samples.length}개)</summary>
             <p>겹치는 교란을 모두 적용한 뒤 측정값에서 원 측정값을 뺀 성분입니다.</p>
             ${samples.length?`<div class="dist-table-scroll"><table><thead><tr><th>임무 시각 (s)</th><th>X (µT)</th><th>Y (µT)</th><th>Z (µT)</th></tr></thead>

@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 import csv
+from functools import partial
 from io import StringIO
 import json
 from tempfile import TemporaryFile
@@ -24,10 +25,18 @@ KINDS = {
     "spike": "스파이크", "noise_burst": "잡음 증가", "stuck": "출력 고착", "saturation": "포화",
 }
 UNITS = {"deg/s": "°/s", "deg/s/h": "°/s/h", "uT": "µT", "uT/h": "µT/h", "ratio": "배"}
+SHAPES = {"rectangle": "사각형", "triangle": "삼각형"}
+
+
+def _shape(event):
+    """외부 자기장 크기 옆에 붙이는 모양. 모양 항목이 없는 기록은 사각형이다."""
+    return " · " + SHAPES[event.get("shape", "rectangle")] if event["kind"] == "external_field" else ""
 
 
 def sensor_disturbances(output, cfg, *, normalize_only=False, seed=None, preview_counts=False):
     from srcs.disturbances import normalize, realize
+    from srcs.disturbances.attitude_segments import open_attitudes
+    from srcs.disturbances.settings import has_attitude_rates, lock_attitudes
     from .configuration import sensor_choices
 
     duration, width = cfg["duration_s"], output["window_s"]
@@ -45,8 +54,13 @@ def sensor_disturbances(output, cfg, *, normalize_only=False, seed=None, preview
     else:
         channels = {name: list(stage3.sensor_types_for_model(native=native)) for name in output["profiles"]}
     rates = SamplingRates.checked(cfg["truth"]["gyro_rate_hz"], cfg["truth"]["mag_rate_hz"])
-    method = normalize if normalize_only else realize
-    record = method(output["disturbances"], output["seed"] if seed is None else seed, duration, channels,
+    # 생성 전에는 자세 구간표가 없다. 자세 구간별 발생률을 쓰는 생성기는 미리보기에서 빼고 경고로 알린다.
+    method = normalize if normalize_only else partial(realize, defer_segmented=True)
+    settings = output["disturbances"]
+    if has_attitude_rates(settings):
+        # 이 생성 설정의 자세에 없는 자세의 칸은 0이어야 한다. 열린 칸이 하나면 임무 전체의 발생률이 된다.
+        settings = lock_attitudes(settings, open_attitudes(cfg))
+    record = method(settings, output["seed"] if seed is None else seed, duration, channels,
                     saved_starts=starts, window_s=width, native=native, sampling=rates)
     if preview_counts:
         _preview_counts(record, starts, width, rates)
@@ -147,7 +161,7 @@ def overlays_for_row(records, row, profiles, *, manifest=None):
         first = start if "t0_gps" in row else start + 1 / rates[sensor]
         magnitude = next((event[k] for k in ("vector", "magnitude", "rate", "factor", "limit") if k in event), None)
         unit = UNITS.get(event.get("unit"), "")
-        size = f"{_values(magnitude)} {unit}".strip() if magnitude is not None else "직전 출력 유지"
+        size = f"{_values(magnitude)} {unit}".strip() + _shape(event) if magnitude is not None else "직전 출력 유지"
         for span in event["applied_intervals"]:
             a, b = max(first, span["start_s"]), min(stop, span["end_s"])
             if a <= b:
@@ -191,7 +205,7 @@ def write_records_csv(stream, record):
     for event in record["disturbances"]:
         axis = _values(event.get("axis", event.get("vector", "세 축")))
         magnitude = next((event[k] for k in ("vector", "magnitude", "rate", "factor", "limit") if k in event), None)
-        size = "" if magnitude is None else f"{_values(magnitude)} {UNITS[event['unit']]}"
+        size = "" if magnitude is None else f"{_values(magnitude)} {UNITS[event['unit']]}" + _shape(event)
         for interval in event["applied_intervals"] or [{}]:
             for profile in event["profiles"]:
                 writer.writerow([KINDS[event["kind"]], "자이로" if event["sensor"] == "gyro" else "자력계",

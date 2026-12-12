@@ -28,7 +28,7 @@ HASH_ONLY_FILES = {"identity.json"}
 
 HASHES = {
     "srcs/datasets/writer.py": "66f98928a8178553d13e3bfe6b3fd6f2fe40389ac650ffc83b5003bc2cf512d6",
-    "srcs/datasets/stage2.py": "4ecb78140b3b0b1dbbf6b2d0fd7e930ad384f35b65d06577e8679b3167ce27d5",
+    "srcs/datasets/stage2.py": "682dda385313a2dabc5866c6434de2a6b8e830ab926eb8783249bc65760270e9",
     "srcs/datasets/metadata.py": "30de5bd44176cc5bfa49ed36ff8eed7b126086ce6d4587ad3816a0bdce076b67",
     "srcs/sensors/simulation.py": "8fec2791d8a16ff8d69d723f818d4519f8c92041d2470f6969d7f209bbb09e24",
 }
