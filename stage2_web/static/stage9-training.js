@@ -244,7 +244,7 @@ window.Stage9Training = (() => {
     return run && initial !== trained
       ? `학습과 추론의 초기화 방식이 다릅니다. 모델 학습은 ‘${startLabel(trained)}’, 현재 추론은 ‘${startLabel(initial)}’입니다.` : "";
   }
-  const startNote = "공칭 자세와 기준 자세 첫 값은 해당 자세를 저장한 자료에서 선택할 수 있습니다. 보정값 60초·믿을 초·0초 직접 시작은 센서 고정 Split(C4, C5)에서 선택합니다.";
+  const startNote = "공칭 자세와 기준 자세 첫 값은 해당 자세를 저장한 자료에서 선택할 수 있습니다. 보정값 60초·믿을 초·0초 직접 시작은 센서 고정 Split(C4, C5)에서 선택합니다(보정값 60초는 C2도 가능). 원시 입력 Split(C3)은 보정 NN이 없어 보정값 60초 대신 원시 60초로 시작합니다.";
   const uncappedNote = "잔차 CNN (상한 없음)은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.";
   const uncappedNoteFor = mode => calibration.gyro_nn.choices[mode] + "은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.";
   function sensorStartLabel(record = {}, sensor = true) {
@@ -345,6 +345,24 @@ window.Stage9Training = (() => {
   const defaultSeed = 11, maxSeed = 2 ** 31 - 1;
   // 학습 화면의 처음값: 묶음 학습 시드 목록, 센서 사전학습 횟수, 자력계 배율 꼴.
   const defaultGroupSeeds = "11, 12, 13", defaultPretrainUpdates = 1500, defaultGate = "mlp";
+  // 창 캐시 상한 처음값(MiB). CPU 스레드 처음값은 학습을 실행할 PC의 논리 CPU 수다(followThreads).
+  const defaultCacheMib = 2048;
+  function followThreads(field, count) {
+    if (!field.dataset.watching) {
+      field.dataset.watching = "1";
+      field.addEventListener("input", () => { field.dataset.edited = "1"; });
+    }
+    if (!field.dataset.edited && Number.isInteger(count) && count > 0) field.value = String(count);
+  }
+  function watchPlacementThreads(placement, field, localCount) {
+    const apply = () => followThreads(field, window.ClusterPlacement.cpuCount(placement, localCount()));
+    const target = placement?.target;
+    if (target && !target.dataset.threadsWatching) {
+      target.dataset.threadsWatching = "1";
+      target.addEventListener("change", apply);
+    }
+    apply();
+  }
   const validSeed = seed => Number.isInteger(seed) && seed >= 0 && seed <= maxSeed;
   const seedRange = `0 이상 ${maxSeed} 이하의 정수`;
   const optionDefaults = {...calibrationDefaults, seed:defaultSeed, ...featureDefaults};
@@ -455,7 +473,7 @@ window.Stage9Training = (() => {
           ${num("pretrain_updates","사전학습 갱신 횟수",defaultPretrainUpdates,0)}${num("batch","배치 크기",128,1)}
           ${num("passes","TRAIN 반복 횟수",1,1)}${num("rounds","실행 라운드","",1)}
           ${num("warmup","이득만 학습할 라운드 (warmup)",100,0)}${num("validate_every","검증 간격 (라운드)",200,1)}
-          ${num("threads","CPU 스레드",1,1)}${num("cache_mib","창 캐시 상한 (MiB)",1024,0)}
+          ${num("threads","CPU 스레드",1,1)}${num("cache_mib","창 캐시 상한 (MiB)",defaultCacheMib,0)}
         </div></details>
         <p class="hint">학습 중에는 VALID 전체로 모델을 선택하고, 선택이 끝나면 이 PC에서 TEST 전체를 평가합니다.</p>
         <p class="hint" data-role="plan"></p>
@@ -475,6 +493,7 @@ window.Stage9Training = (() => {
     const q = selector => host.querySelector(selector);
     const form = q("form"), box = q(".s9-box"), submit = q('[type="submit"]');
     const placement = window.ClusterPlacement.mount(submit, "train_single");
+    let localCpu = null;
     const input = key => q(`[name="${key}"]`);
     const role = key => q(`[data-role="${key}"]`);
     const button = key => q(`[data-action="${key}"]`);
@@ -496,6 +515,20 @@ window.Stage9Training = (() => {
     }
     function state() {
       const mode = input("mode").value;
+      // 원시 입력 Split(C3)은 보정 NN이 없으므로 보정값 60초 대신 원시 60초로 시작한다.
+      // 다른 기법으로 돌아가면, 그사이 직접 고른 값이 없을 때 보정값 60초로 되돌린다.
+      const startBox = input("start");
+      if (!startBox.dataset.watching) {
+        startBox.dataset.watching = "1";
+        for (const type of ["input", "change"]) startBox.addEventListener(type, () => { delete startBox.dataset.rawFallback; });
+      }
+      if (mode === "raw" && startBox.value === "calibrated60") {
+        startBox.value = "raw60";
+        startBox.dataset.rawFallback = "1";
+      } else if (mode !== "raw" && startBox.dataset.rawFallback) {
+        if (startBox.value === "raw60") startBox.value = "calibrated60";
+        delete startBox.dataset.rawFallback;
+      }
       const gain = mode !== "sensor", sensor = mode !== "raw", both = gain && sensor;
       const film = both && input("features").value === "on", variant = selectedVariant();
       const trusted = input("start").value === "trusted60";
@@ -593,7 +626,7 @@ window.Stage9Training = (() => {
         const row = src.asset_id ? src : await api("/api/stage9/source?" + new URLSearchParams({kind:src.kind, id:src.id}));
         if (seq !== generation || stopped) return;
         info = row;
-        if (!keep) input("start").value = row.gracefo ? "nominal" : input("mode").value === "raw" ? "" : "calibrated60";
+        if (!keep) input("start").value = row.gracefo ? "nominal" : "calibrated60";
         configureScales(q("[data-scales]"), row, keep);
         role("gracefo-info").innerHTML = window.GracefoData?.markup(row.gracefo) || "";
         input("profile").replaceChildren(...row.profiles.map(p => new Option(p,p)));
@@ -699,6 +732,8 @@ window.Stage9Training = (() => {
         const old = input("source").value, job = input("job").value;
         sources = await window.ClusterPlacement.sources(placement, data.sources); jobs = data.jobs;
         if (seq !== reloadRequest || stopped) return;
+        if (Number.isInteger(data.cpu_count)) localCpu = data.cpu_count;
+        watchPlacementThreads(placement, input("threads"), () => localCpu);
         input("source").replaceChildren(...sources.map(s => new Option(s.label, s.kind + ":" + s.id)));
         const preferredKey = follow || !old ? preferred() : old;
         const all = Array.from(input("source").options, o => o.value);
@@ -793,7 +828,7 @@ window.Stage9Training = (() => {
     state();
   }
   return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, defaultGroupSeeds,
-    defaultPretrainUpdates, validSeed, seedRange,
+    defaultPretrainUpdates, defaultCacheMib, watchPlacementThreads, validSeed, seedRange,
     scaleFields, configureScales, scaleForm, scaleLabel, recordedLabels, recordedStart, startsAtZero, initialStateFields, initialStateValues, updateInitialFields,
     missingStartReason, missingStartNote, stateDescription,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,

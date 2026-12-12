@@ -676,9 +676,10 @@ class Handler(BaseHTTPRequestHandler):
         if read and path == "/api/stage9":
             from .training_curves import imported_curve_runs
             return self._json(200, {"sources": training_sources(self.store), "jobs": manager.list(),
-                                    "imported_runs": imported_curve_runs(self.store)})
+                                    "imported_runs": imported_curve_runs(self.store),
+                                    "cpu_count": worker_limits()["max_workers"]})
         if read and path == "/api/stage9/sources":
-            return self._json(200, {"sources": training_sources(self.store)})
+            return self._json(200, {"sources": training_sources(self.store), "cpu_count": worker_limits()["max_workers"]})
         if read and path == "/api/stage9/source":
             params = parse_qs(query, keep_blank_values=True, max_num_fields=3)
             include = params.pop("include_pretrained", ["true"])

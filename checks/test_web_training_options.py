@@ -128,9 +128,14 @@ print(json.dumps([_settings(single,source), [j['request'] for j in plan['jobs']]
                                      entry.get("mag_disturbance_loss") if job["method"] == "c6" else None)
             sensor = manager.create_group(dict(GROUP, methods=["c2"], start="calibrated60"))
             self.assertEqual(sensor["jobs"][0]["request"]["start"], "calibrated60")
-            for methods in (["c2", "c3"], ["c7"]):
-                with self.subTest(methods=methods), self.assertRaisesRegex(ValueError, "센서 고정"):
-                    manager.create_group(dict(GROUP, methods=methods, start="calibrated60"))
+            # C3에는 보정 NN이 없어 보정값 60초 대신 원시 60초로 시작한다.
+            mixed_raw = manager.create_group(dict(GROUP, methods=["c2", "c3"], start="calibrated60", request_id="c" * 32))
+            self.assertEqual({job["method"]: job["request"]["start"] for job in mixed_raw["jobs"]},
+                             {"c2": "calibrated60", "c3": "raw60"})
+            raw_only = manager.create_group(dict(GROUP, methods=["c3"], start="calibrated60", request_id="d" * 32))
+            self.assertEqual([job["request"]["start"] for job in raw_only["jobs"]], ["raw60"])
+            with self.assertRaisesRegex(ValueError, "센서 고정"):
+                manager.create_group(dict(GROUP, methods=["c7"], start="calibrated60"))
             for mode in ("joint", "sensor", "raw"):
                 with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "센서 고정"):
                     manager.submit(dict(SINGLE, start="direct", mode=mode))

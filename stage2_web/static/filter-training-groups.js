@@ -70,18 +70,18 @@ window.FilterTrainingGroups = (() => {
         refreshDetail = groupView(v, id, methods);
         await refreshDetail();
       } else {
-        const [methods, {sources}] = await Promise.all([catalog(), api("/api/stage9/sources")]);
+        const [methods, {sources, cpu_count: cpuCount}] = await Promise.all([catalog(), api("/api/stage9/sources")]);
         if (v !== visit) return;
         notice("");
-        await builder(v, methods.filter(m => ["c2","c3","c4"].includes(m.id)), sources, mode, id);
+        await builder(v, methods.filter(m => ["c2","c3","c4"].includes(m.id)), sources, mode, id, cpuCount);
       }
     } catch (error) {
       if (v === visit) notice(error.status === 404 ? "일괄 학습 API를 찾을 수 없습니다. 서버를 다시 시작한 후 새로고침하세요." : error.message, true);
     }
   }
 
-  async function builder(v, methods, sources, mode, id) {
-    const {calibration, startChoices, startNote, uncappedNoteFor, uncappedModes, shownChoices, defaultSeed, defaultGroupSeeds, defaultPretrainUpdates, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
+  async function builder(v, methods, sources, mode, id, cpuCount) {
+    const {calibration, startChoices, startNote, uncappedNoteFor, uncappedModes, shownChoices, defaultSeed, defaultGroupSeeds, defaultPretrainUpdates, defaultCacheMib, watchPlacementThreads, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
       sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, magGateHints,
       batchRollError, calibrationDefaults, disturbanceHint, trustedRollNote} = window.Stage9Training;
     const calibrationFields = Object.entries(calibration).filter(([, spec]) => !spec.jointOnly).map(([key, spec]) =>
@@ -116,7 +116,7 @@ window.FilterTrainingGroups = (() => {
         ${numberField("pretrain_updates","공유 센서 사전학습 횟수",defaultPretrainUpdates,1)}${numberField("batch","배치 크기",128,1)}
         ${numberField("passes","TRAIN 반복 횟수",1,1)}${numberField("rounds","기법당 실행 라운드","",1,"전체 일정")}
         ${numberField("warmup","연계 학습 warmup 라운드","",0,"자동 (최대 100)")}${numberField("validate_every","검증 간격 (라운드)",200,1)}
-        ${numberField("threads","CPU 스레드",1,1)}${numberField("cache_mib","창 캐시 상한 (MiB)",1024,0)}</div></details>
+        ${numberField("threads","CPU 스레드",1,1)}${numberField("cache_mib","창 캐시 상한 (MiB)",defaultCacheMib,0)}</div></details>
       <p class="hint">모델 선택을 마치면 TEST 전체를 평가합니다.</p>
       <p id="ft-plan" class="hint" role="status"></p><button class="button primary" type="submit" id="ft-start" disabled>선택한 필터 일괄 학습</button>
       <p class="history-notice error" id="ft-create-error" role="status"></p></section></form>`;
@@ -145,7 +145,7 @@ window.FilterTrainingGroups = (() => {
         if (startForm.recordedStart(box.value)) {
           box.disabled = !info?.recorded_starts?.includes(box.value);
           if (box.disabled) box.checked = false;
-        } else box.disabled = (box.value === "trusted60" ? Boolean(reason) : !frozen && box.value !== "raw60" && !(sensor && box.value === "calibrated60")) && !box.checked;
+        } else box.disabled = (box.value === "trusted60" ? Boolean(reason) : !frozen && box.value !== "raw60" && box.value !== "calibrated60") && !box.checked;
       }
       selected.start = checked(el("start-options"));
       const stateFields = el("form").querySelector("[data-initial-fields]");
@@ -158,8 +158,7 @@ window.FilterTrainingGroups = (() => {
       else if (!selected.mag_disturbance_loss.length) error = "자력계 교란 초 처리 방식을 하나 이상 선택하세요.";
       else if (!selected.start.length) error = "초기화 방식을 하나 이상 선택하세요.";
       else if (selected.start.includes("trusted60") && reason) error = reason;
-      else if (chosen.includes("c3") && selected.start.includes("calibrated60")) error = "보정값 60초 초기화에는 보정 NN이 필요합니다. 원시 입력 Split은 사용할 초기화를 골라 별도로 실행하세요.";
-      else if (!frozen && selected.start.some(start => start !== "raw60" && !(sensor && start === "calibrated60") && !startForm.recordedStart(start)))
+      else if (!frozen && selected.start.some(start => start !== "raw60" && start !== "calibrated60" && !startForm.recordedStart(start)))
         error = "선택한 초기화 방식을 쓰려면 센서 고정 Split(C4)을 선택하세요. 다른 기법만 실행하려면 원시 60초 초기화 (기존 방식)나 자료에 저장한 시작 자세를 선택하세요.";
       else if (!count) error = "자이로와 자력계 보정 NN을 하나 이상 선택하세요.";
       else if (count > 64) error = "한 번에 만들 수 있는 묶음은 최대 64개입니다.";
@@ -208,6 +207,9 @@ window.FilterTrainingGroups = (() => {
       }
       if (joint && total) parts.push(`warmup ${warmup}라운드`);
       if (invalid) parts.push(rounds > total ? "전체 일정 이하로 라운드를 설정하세요." : "warmup을 실행 라운드보다 작게 설정하세요.");
+      // C3에는 보정 NN이 없어 원시 60초로 시작한다. 여러 시작 방식을 골라도 같은 C3는 한 번만 학습한다.
+      if (chosen.includes("c3") && starts.some(start => start !== "raw60" && !window.Stage9Training.recordedStart(start)))
+        parts.push("C3(원시 센서 + Split)는 보정 NN이 없어 원시 60초로 시작");
       if (combos.error) parts.push(combos.error);
       el("plan").textContent = parts.join(" · ");
       el("start").disabled = sending || !info || Boolean(info.unavailable_reason) || !chosen.length || !el("profile").value || invalid || Boolean(combos.error);
@@ -242,6 +244,7 @@ window.FilterTrainingGroups = (() => {
     const placement = window.ClusterPlacement.mount(el("start"), "train_group");
     sources = await window.ClusterPlacement.sources(placement, sources);
     if (v !== visit) return;
+    watchPlacementThreads(placement, el("threads"), () => Number.isInteger(cpuCount) ? cpuCount : null);
     el("source").replaceChildren(...sources.map(item => new Option(item.label, sourceKey(item))));
     if (id && ["dataset","collection"].includes(mode)) {
       const key = mode + ":" + id;

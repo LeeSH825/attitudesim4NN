@@ -434,5 +434,11 @@ window.ClusterPlacement = (() => {
     }
     return null;
   }
-  return {mount, sources, intercept, confirmLocal, estimatedBytes, waitReason, catalog, collectionNodes, collectionJob};
+  // 실행 위치로 고른 원격 노드의 계산 예산(논리 CPU 수). 원격 노드를 고르지 않았으면 이 PC의 값을 쓴다.
+  function cpuCount(data, localCount) {
+    const node = data?.target?.value ? data.nodes.get(data.target.value) : null;
+    const caps = node?.capabilities;
+    return caps?.resources?.cpu_total ?? caps?.cpu_count ?? localCount;
+  }
+  return {mount, sources, intercept, confirmLocal, estimatedBytes, waitReason, catalog, collectionNodes, collectionJob, cpuCount};
 })();

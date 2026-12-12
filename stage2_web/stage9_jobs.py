@@ -94,7 +94,7 @@ def validate_group_options(options, methods):
     raw_only = bool(methods) and all(method == "c3" for method in methods)
     frozen = not methods or any(m in ("c4", "c5") for m in methods)
     _validate_training_options(options, features=features, frozen=frozen, joint=bool({"c6", "c7"}.intersection(methods)),
-                               raw_only=raw_only, sensor_only=tuple(methods) == ("c2",))
+                               raw_only=raw_only, sensor_only=bool(methods) and set(methods) <= {"c2", "c3"})
 
 
 def _web_options(options, *, features, mode="frozen"):
@@ -351,7 +351,7 @@ def expand_group_payload(payload):
     labels = {"gyro_nn": "자이로", "mag_nn": "자력계", "seed": "시드"}
     if "start" in fields:
         labels["start"] = "초기화"
-    result = []
+    result, raw_split_seen = [], set()
     for selection in product(*choices.values()):
         selected = dict(zip(choices, selection))
         if selected.get("start") in RECORDED_STARTS:
@@ -365,7 +365,19 @@ def expand_group_payload(payload):
         suffix = " · " + " · ".join(fields_text)
         title = (name[:max(0, 100 - len(suffix))] + suffix)[:100]
         sparse = nondefault_options(options, keep=WEB_RECORDED if "start" in fields else ())
-        result.append(dict(base, **sparse, name=title, request_id=fingerprint([request_id, sparse])[:32]))
+        entry = dict(base, **sparse, name=title, request_id=fingerprint([request_id, sparse])[:32])
+        if "c3" in methods:
+            # C3에는 보정 NN이 없어 저장된 시작 자세가 아니면 원시 60초로 시작한다.
+            # 시작 방식만 다른 묶음에서는 같은 C3를 한 번만 학습한다.
+            start = options.get("start", "raw60")
+            key = fingerprint([{k: v for k, v in selected.items() if k not in ("start", "initial_state")},
+                               [start, state] if start in RECORDED_STARTS else "raw60"])
+            if key in raw_split_seen:
+                entry["methods"] = [method for method in methods if method != "c3"]
+                if not entry["methods"]:
+                    continue
+            raw_split_seen.add(key)
+        result.append(entry)
     return result
 
 

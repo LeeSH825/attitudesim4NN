@@ -20,7 +20,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   const remoteAsset = "d".repeat(64), remoteSource = "collection:asset:" + remoteAsset;
   const methods = ["c2","c3","c4","c5","c6","c7"].map(id => ({id, label:id}));
   const remote = {node_id:"peer", label:"원격", display_no:2, state:"online", permissions:["execute"],
-    compatible:true, capabilities:{protocol_version:1, job_kinds:["train_group","train_single","evaluate_valid","evaluate_model","evaluate_test"], slots:{train:{used:0,total:1}}}};
+    compatible:true, capabilities:{protocol_version:1, job_kinds:["train_group","train_single","evaluate_valid","evaluate_model","evaluate_test"], slots:{train:{used:0,total:1}}, cpu_count:16}};
   const expanded = [], jobs = [], singles = [], postedGroups = [];
   const failedRun = {status:"failed", error:"torch_dll_failed · OSError · exit_1", worker_log:"worker.log"};
   const peerJob = {job_id:"e".repeat(32), kind:"train_group", issuer_node_id:"self", target_node_id:"peer",
@@ -48,11 +48,11 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
         split:"TEST", windows:2, rms_deg:1.25, id:"heldout"};
     } else if (url === "/api/stage9/evaluations" && payload) {
       localEvaluations.push(payload); data = {id:"evaluated", status:"running"};
-    } else if (url === "/api/stage9") data = {sources:[source], jobs:[]};
+    } else if (url === "/api/stage9") data = {sources:[source], jobs:[], cpu_count:6};
     else if (url === "/api/stage9/options") data = {defaults:{
       start:null, gyro_nn:"legacy", mag_nn:"legacy", mag_disturbance_loss:"include", seed:11,
       feature_sources:null, feature_control:"none", feature_norm:"legacy", injection:"film"}};
-    else if (url === "/api/stage9/sources") data = {sources:[source]};
+    else if (url === "/api/stage9/sources") data = {sources:[source], cpu_count:6};
     else if (url === "/api/stage9/source") data = source;
     else if (url === "/api/stage9/jobs" && payload) {
       singles.push(payload); data = {id:"single", name:"학습", status:"done", request:payload};
@@ -162,6 +162,21 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   if (["current", "original", "historical"].includes(mode)) {
     const historical = mode !== "current";
     await page.evaluate(() => crypto.getRandomValues = bytes => bytes.fill(42));
+    if (!historical) {
+      // 처음값: CPU 스레드는 이 PC의 논리 CPU 수(서버 cpu_count), 창 캐시는 2048 MiB.
+      await page.waitForFunction(() => document.querySelector('.s9-form [name="threads"]').value === "6");
+      assert.equal(await input("cache_mib").inputValue(), "2048");
+      // 원시 입력 Split은 보정값 60초 대신 원시 60초로 시작하고, 다른 기법으로 돌아가면 보정값 60초로 돌아온다.
+      await input("mode").selectOption("frozen");
+      await page.waitForFunction(() => document.querySelector('.s9-form [name="start"]').value === "calibrated60");
+      await input("mode").selectOption("raw");
+      assert.equal(await input("start").inputValue(), "raw60");
+      await input("mode").selectOption("frozen");
+      assert.equal(await input("start").inputValue(), "calibrated60");
+      // 예전 화면과 같은 입력으로 비교하도록 예전 처음값을 직접 적는다.
+      await input("threads").fill("1");
+      await input("cache_mib").fill("1024");
+    }
     await input("mode").selectOption("raw");
     const start = input("start");
     if (await start.count()) await start.selectOption("raw60");
@@ -178,6 +193,12 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     await page.evaluate(() => FilterTrainingGroups.open("collection","source"));
     await page.locator("#ft-none").click();
     await page.locator('#ft-methods [value="c3"]').check();
+    if (!historical) {
+      // C3만 고르고 보정값 60초가 선택돼 있어도 제출할 수 있고, C3는 원시 60초로 시작한다고 알린다.
+      assert(await page.locator('#ft-start-options [value="calibrated60"]').isChecked());
+      assert.match(await page.locator("#ft-plan").innerText(), /원시 60초로 시작/);
+      assert(await page.locator("#ft-start").isEnabled());
+    }
     const selectedStarts = page.locator('#ft-start-options input:checked:not([value="raw60"])');
     while (await selectedStarts.count()) await selectedStarts.first().uncheck();
     const rawStart = page.locator('#ft-start-options [value="raw60"]');
@@ -186,6 +207,11 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     if (!historical) {
       assert.equal(await page.locator("#ft-seed").inputValue(), "11, 12, 13");
       await page.locator("#ft-seed").fill("11");
+      assert.equal(await page.locator("#ft-threads").inputValue(), "6");
+      assert.equal(await page.locator("#ft-cache_mib").inputValue(), "2048");
+      await page.locator("#ft-threads").locator("xpath=ancestor::details").evaluate(box => { box.open = true; });
+      await page.locator("#ft-threads").fill("1");
+      await page.locator("#ft-cache_mib").fill("1024");
     }
     const previous = page.locator("#ft-evaluate");
     if (historical && await previous.count()) await previous.uncheck();
@@ -280,7 +306,10 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
         ["행렬 학습 + CNN (Brossard, 상한 없음)", "잔차 CNN (상한 없음)"]);
       assert.equal(await page.locator("#ft-uncapped-note").innerText(),
         "행렬 학습 + CNN (Brossard, 상한 없음)은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.");
+      // CPU 스레드 처음값은 실행 위치로 고른 PC를 따른다: 이 PC 6, 원격 노드 16.
+      assert.equal(await page.locator("#ft-threads").inputValue(), "6");
       await page.locator('#ft-form [name="cluster_target"]').selectOption("peer");
+      assert.equal(await page.locator("#ft-threads").inputValue(), "16");
       await page.locator("#ft-source").selectOption(remoteSource);
       const gate = page.locator("#ft-form [name=mag_gate]");
       const groupGateBox = page.locator("#ft-form [data-gate-settings]");
