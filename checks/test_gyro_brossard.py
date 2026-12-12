@@ -21,7 +21,7 @@ from checks.stage0_runtime import BASE_COPIES, LANE_ROOT, safe_state
 from checks.test_split_context import NORM
 from srcs.datasets.metadata import write_json
 from srcs.sensors.calibration import build_sensor, load_sensor
-from srcs.sensors.gyro_nn import BrossardGyroNet, UncappedGyroNet, gyro_correction_parts
+from srcs.sensors.gyro_nn import BrossardGyroNet, gyro_correction_parts
 from srcs.sensors.timing import LEGACY_GYRO_HZ
 from srcs.training import runner
 from srcs.training.artifacts import load_checkpoint
@@ -61,6 +61,12 @@ def set_head(gyro):
     head.bias.copy_(head.bias.new_tensor([1e-3, 0.4, -0.3]))
 
 
+def set_matrix(gyro):
+    # C̃는 0에서 시작하므로, 행렬 항을 검사할 때는 0이 아닌 값을 넣는다.
+    gyro.gyro_Rot.copy_(torch.tensor([[0.03, -0.02, 0.01], [0.015, -0.04, 0.025], [-0.01, 0.005, 0.02]],
+                                     dtype=torch.float64))
+
+
 class BrossardMath(unittest.TestCase):
     def setUp(self):
         self.norm = dict(NORM, gyro_nn=MODE)
@@ -82,16 +88,18 @@ class BrossardMath(unittest.TestCase):
         self.assertIn("gyro.gyro_Rot", dict(self.sensor.named_parameters()))
         self.assertNotIn("gyro.gyro_Rot", dict(self.uncapped.named_parameters()))
         self.assertTrue(torch.equal(old["gyro.gyro_Rot"], torch.zeros(3, 3, dtype=torch.float64)))
-        # 예심 코드처럼 CNN 다음 난수에서 0.05·표준정규로 뽑는다.
-        torch.manual_seed(31)
-        UncappedGyroNet(self.norm)
-        expected = (0.05 * torch.randn(3, 3)).double()
-        compare_values(self.sensor.gyro.gyro_Rot.detach(), expected, "C̃ 처음 값")
+        # Brossard 등(2020)처럼 행렬은 I(C̃ = 0)에서 시작하므로, 처음 보정값은 상한 없는 잔차 CNN과 같다.
+        compare_values(self.sensor.gyro.gyro_Rot.detach(), torch.zeros(3, 3, dtype=torch.float64), "C̃ 처음 값")
+        raw = raw_rates()
+        with torch.no_grad():
+            compare_values(tuple(self.sensor.gyro(raw, details=True)[:2]),
+                           tuple(self.uncapped.gyro(raw, details=True)[:2]), "처음 보정값")
 
     @torch.no_grad()
     def test_formula(self):
         gyro = self.sensor.gyro
         set_head(gyro)
+        set_matrix(gyro)
         set_head(self.uncapped.gyro)
         raw = raw_rates()
         normalized = (raw - gyro.mean_u) / gyro.std_u
@@ -125,6 +133,7 @@ class BrossardMath(unittest.TestCase):
     def test_parts_sum_to_total(self):
         gyro = self.sensor.gyro
         set_head(gyro)
+        set_matrix(gyro)
         raw = raw_rates()
         corrected, _, correction, _ = gyro(raw, details=True)
         delta = gyro.gyro_std * gyro.cnn(((raw - gyro.mean_u) / gyro.std_u).transpose(1, 2)).transpose(1, 2)

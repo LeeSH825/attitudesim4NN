@@ -222,10 +222,9 @@ class GyroNet(_GyroCNN):
         if self._use_residual_cap:
             self.register_buffer("residual_cap", torch.tensor(float(norm["gyro_cap_rad_s"]), dtype=torch.float64, device="cpu"))
         if self._learned_matrix:
-            # 예심 코드처럼 CNN 다음 난수로 C̃를 뽑는다. 난수 상태는 되돌려 자력계 NN의 처음 값과
-            # 사전학습 드롭아웃 난수를 상한 없는 잔차 CNN과 같게 둔다.
-            with torch.random.fork_rng(devices=[]):
-                self.gyro_Rot = nn.Parameter(0.05 * torch.randn(3, 3, **factory))
+            # Brossard 등(2020)처럼 행렬은 I(C̃ = 0)에서 시작해 CNN과 함께 학습한다.
+            # 난수를 쓰지 않으므로 CNN·자력계 NN의 처음 값과 그 뒤 난수는 상한 없는 잔차 CNN과 같다.
+            self.gyro_Rot = nn.Parameter(torch.zeros(3, 3, **factory))
         else:
             self.register_buffer("gyro_Rot", torch.zeros(3, 3, **factory))
         self.register_buffer("gyro_std", _gyro_output_scale(norm))
@@ -245,7 +244,7 @@ class UncappedGyroNet(GyroNet):
 class BrossardGyroNet(UncappedGyroNet):
     """학습 행렬 (I + C̃)로 원시 각속도를 보정하고 CNN 잔차를 상한 없이 더한다 (Brossard 등, 2020).
 
-    보정 각속도 = (I + C̃)·원시 각속도 + σ·CNN((원시 − 평균)/표준편차). C̃는 CNN과 함께 학습한다.
+    보정 각속도 = (I + C̃)·원시 각속도 + σ·CNN((원시 − 평균)/표준편차). C̃는 0에서 시작해 CNN과 함께 학습한다.
     """
 
     _learned_matrix = True
