@@ -45,11 +45,9 @@ TMP = Path(__file__).resolve().parents[1] / ".tmp"
 
 
 def assert_same_values(actual, reference):
-    """Windows에서는 비트까지 같은지 본다. Linux 러너는 같은 계산에서도 마지막 자리가 달라질 수 있어 상대 1e-12까지 본다."""
-    if os.name == "nt":
-        np.testing.assert_array_equal(np.asarray(actual).view(np.uint64), np.asarray(reference).view(np.uint64))
-    else:
-        np.testing.assert_allclose(actual, reference, rtol=1e-12, atol=1e-12)
+    """CI 러너 CPU에 따라 같은 계산의 calibrated60 자세가 마지막 자리에서 달라질 수 있어 상대 1e-12까지 본다
+    (7ecc608 main CI에서도 같은 다섯 곳이 비트 비교로 실패했다)."""
+    np.testing.assert_allclose(actual, reference, rtol=1e-12, atol=1e-12)
 
 
 class StartOptionsTest(unittest.TestCase):
