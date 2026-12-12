@@ -18,6 +18,8 @@ from .filter_options import (DEFAULT_GYRO_SIGMA_RAD_S, DEFAULT_MAG_SIGMA_UT, FIL
 from .stage9_checkpoints import get_stage9_run
 
 
+# TEST 실험 비교에 넣는 보정 입력 모델의 자이로 방식.
+TEST_GYRO_MODES = ("legacy_uncapped", "brossard")
 CI_MIN_GROUPS = 10
 CI_RESAMPLES = 2000
 STRATIFY_FIELDS = ("spacecraft", "attitude_model", "window_s", "gyro_profile", "mag_profile")
@@ -161,7 +163,7 @@ def matrix_response(options, *, training_group=None, rule_plans=None):
         if test:
             if run.get("features") or run.get("joint"):
                 continue
-            if run.get("sensor_nn") and (trained.get("gyro_nn") != "legacy_uncapped" or trained.get("mag_nn", "legacy") != "legacy"):
+            if run.get("sensor_nn") and (trained.get("gyro_nn") not in TEST_GYRO_MODES or trained.get("mag_nn", "legacy") != "legacy"):
                 continue
             if trained.get("mag_gate", "none") != "none" and (
                     trained["mag_gate"] not in ("log_linear", "mlp") or trained.get("mag_gate_training") != "frozen"):

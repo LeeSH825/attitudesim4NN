@@ -81,13 +81,13 @@ window.FilterTrainingGroups = (() => {
   }
 
   async function builder(v, methods, sources, mode, id) {
-    const {calibration, startChoices, startNote, uncappedNote, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
+    const {calibration, startChoices, startNote, uncappedNoteFor, uncappedModes, shownChoices, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
       sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, magGateHints,
       batchRollError, calibrationDefaults, disturbanceHint, trustedRollNote} = window.Stage9Training;
     const calibrationFields = Object.entries(calibration).filter(([, spec]) => !spec.jointOnly).map(([key, spec]) =>
       `<fieldset id="ft-${key}" class="ft-calibration"><legend>${spec.label}</legend>
-        ${Object.entries(spec.choices).filter(([value]) => value === (key === "gyro_nn" ? "legacy_uncapped" : "legacy")).map(([value, label]) => `<label class="exp-choice">
-          <input type="checkbox" name="${key}" value="${value}" checked disabled><span>${label}</span></label>`).join("")}</fieldset>`).join("");
+        ${shownChoices(key, spec).map(([value, label], i) => `<label class="exp-choice">
+          <input type="checkbox" name="${key}" value="${value}"${i === 0 ? " checked" : ""}${key === "gyro_nn" ? "" : " disabled"}><span>${label}</span></label>`).join("")}</fieldset>`).join("");
     el("content").innerHTML = `<form id="ft-form"><section class="card dc-card exp-section">
       <h2>공통 학습 설정</h2><div class="exp-fields">
         <label class="field"><span>학습 데이터 · 고정 분할</span><select id="ft-source" required></select></label>
@@ -102,7 +102,7 @@ window.FilterTrainingGroups = (() => {
         <label class="field"><span>시간 간격 입력</span><input type="checkbox" id="ft-gyro-dt"></label>
         <label class="field"><span>난수 시드</span><input id="ft-seed" value="${defaultSeed}" required
           aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
-      <p class="hint" id="ft-uncapped-note" hidden>${uncappedNote}</p>
+      <p class="hint" id="ft-uncapped-note" hidden></p>
       <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에서도 이득망 자세 단위 D를 사용합니다.</p>
       <div class="exp-fields">${window.Stage9Training.gateFields()}</div>
       <p class="hint">센서 고정 Split에서 자력계 배율을 고르면 같은 자료의 교란 기록으로 먼저 학습하고 고정합니다.</p></section>
@@ -177,7 +177,9 @@ window.FilterTrainingGroups = (() => {
       }
       const gate = window.Stage9Training.gateState(el("form"), frozen, false, info, el("profile").value);
       Object.assign(options, gate.options);
-      el("uncapped-note").hidden = !sensor;
+      const uncapped = sensor ? selected.gyro_nn.filter(mode => uncappedModes.includes(mode)) : [];
+      el("uncapped-note").hidden = !uncapped.length;
+      el("uncapped-note").textContent = uncapped.map(uncappedNoteFor).join(" ");
       const label = `묶음 ${count}개 · 기법 ${chosen.length}개`;
       return {count, error:info?.unavailable_reason || error || stateError || scales.error || gate.error, options, label};
     }

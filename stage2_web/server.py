@@ -651,6 +651,16 @@ class Handler(BaseHTTPRequestHandler):
             if params.keys() - {"index"} or not index.isdecimal():
                 raise ValueError("VALID 평가 결과의 창을 선택하세요.")
             return self._json(200, evaluation_window(manager, identifier, int(index)))
+        if read and path.startswith("/api/stage9/runs/") and path.endswith("/gyro-correction"):
+            from .gyro_correction import run_view, window_series
+            identifier = path[len("/api/stage9/runs/"):-len("/gyro-correction")]
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=1)
+            if not params:
+                return self._json(200, run_view(manager, identifier))
+            index = params.get("window", [""])[0]
+            if params.keys() - {"window"} or not index.isdecimal():
+                raise ValueError("TEST 평가 결과의 창을 선택하세요.")
+            return self._json(200, window_series(manager, identifier, int(index)))
         if read and path.startswith("/api/stage9/runs/") and path.endswith("/curve"):
             from .training_curves import MAX_POINTS, run_curve
             identifier = path[len("/api/stage9/runs/"):-len("/curve")]

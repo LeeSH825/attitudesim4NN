@@ -634,7 +634,7 @@ def fit_norm(ds, *, gyro_nn="legacy", gyro_dt_input=None, filter_scales=None):
     norm.update(getattr(ds, "sample_rates", {}))
     if affine_fit is not None:
         norm.update(affine_fit.result(gyro_nn))
-    elif gyro_nn == "legacy_uncapped":
+    elif gyro_nn in ("legacy_uncapped", "brossard"):
         norm["gyro_nn"] = gyro_nn
     if getattr(ds, "gyro_nominal_hz", LEGACY_GYRO_HZ) != LEGACY_GYRO_HZ:
         norm["gyro_nominal_hz"] = ds.gyro_nominal_hz

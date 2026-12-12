@@ -14,7 +14,9 @@ def _choice(*values):
     return lambda value: isinstance(value, str) and value in values
 
 
-GYRO_MODES = ("legacy", "affine", "affine_cnn", "legacy_uncapped")
+GYRO_MODES = ("legacy", "affine", "affine_cnn", "legacy_uncapped", "brossard")
+# CNN 잔차에 상한이 없어 보정 상한 비율(calibrator 특징)을 만들 수 없는 방식.
+UNCAPPED_GYRO_MODES = ("legacy_uncapped", "brossard")
 MAG_MODES = ("legacy", "direction")
 RECORDED_STARTS = ("nominal", "reference_first")
 START_MODES = ("raw60", "direct", "calibrated60", "trusted60", *RECORDED_STARTS)
@@ -337,8 +339,8 @@ def validate_feature_options(options, *, features, joint=None):
     validate_start_control(values["start"], values["feature_control"])
     if joint is False and values["mag_disturbance_loss"] == "exclude":
         raise ValueError("자력계 교란 초 제외는 센서와 이득망의 연계 학습에서만 선택할 수 있습니다.")
-    if values["gyro_nn"] == "legacy_uncapped" and "calibrator" in values["feature_sources"]:
-        raise ValueError("calibrator 특징에는 자이로 보정 상한 비율이 필요하므로 legacy_uncapped와 함께 쓸 수 없습니다.")
+    if values["gyro_nn"] in UNCAPPED_GYRO_MODES and "calibrator" in values["feature_sources"]:
+        raise ValueError(f"calibrator 특징에는 자이로 보정 상한 비율이 필요하므로 {values['gyro_nn']}와 함께 쓸 수 없습니다.")
     if features and not values["feature_sources"]:
         raise ValueError("특징을 켜면 feature_sources에 한 종류 이상 필요합니다.")
     if not features and any(not is_default_option(k, values[k], features=False) for k in FEATURE_FIELDS):

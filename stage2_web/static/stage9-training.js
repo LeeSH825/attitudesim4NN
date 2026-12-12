@@ -27,12 +27,17 @@ window.Stage9Training = (() => {
   const calibration = {
     gyro_nn: {label:"자이로 보정 NN", choices:{
       legacy:"잔차 CNN (기존)", affine:"척도·오프셋 보정 (학습 없음)", affine_cnn:"척도·오프셋 + 잔차 CNN",
-      legacy_uncapped:"잔차 CNN (상한 없음)"}},
+      legacy_uncapped:"잔차 CNN (상한 없음)", brossard:"행렬 학습 + CNN (Brossard, 상한 없음)"}},
     mag_nn: {label:"자력계 보정 NN", choices:{legacy:"축별 잔차 손실 (기존)", direction:"방향 오차 손실 추가"}},
     mag_disturbance_loss: {label:"연계 학습의 자력계 교란 초", jointOnly:true,
       choices:{include:"포함 (기존)", exclude:"보정 NN 손실에서 제외"}}
   };
   const calibrationDefaults = {gyro_nn:"legacy", mag_nn:"legacy", mag_disturbance_loss:"include"};
+  // 학습 화면에서 고를 수 있는 보정 NN. 맨 앞 값이 처음 선택값이다. 서버 기본값(calibrationDefaults)은 바꾸지 않는다.
+  const shownCalibration = {gyro_nn:["brossard", "legacy_uncapped"], mag_nn:["legacy"]};
+  const shownChoices = (key, spec) => Object.hasOwn(shownCalibration, key)
+    ? shownCalibration[key].map(value => [value, spec.choices[value]]) : Object.entries(spec.choices);
+  const uncappedModes = ["legacy_uncapped", "brossard"];
   const disturbanceHint = "연계 학습에서 보정 NN을 갱신할 때 자력계 교란이 들어간 초를 자력계·자세 손실에서 뺍니다. 이득망 학습에는 모든 초를 씁니다. 데이터 생성에서 센서 교란을 기록한 경우에만 효과가 있습니다.";
   const disturbanceLabel = options => options?.mag_disturbance_loss === "exclude" ? "자력계 교란 초 제외" : "";
   const gateForms = {none:"없음", log_linear:"꼴 1 (로그 선형)", square_linear:"꼴 2 (제곱 선형)", mlp:"꼴 3 (작은 NN)"};
@@ -200,6 +205,7 @@ window.Stage9Training = (() => {
   }
   const startNote = "공칭 자세와 기준 자세 첫 값은 해당 자세를 저장한 자료에서 선택할 수 있습니다. 보정값 60초·믿을 초·0초 직접 시작은 센서 고정 Split(C4, C5)에서 선택합니다.";
   const uncappedNote = "잔차 CNN (상한 없음)은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.";
+  const uncappedNoteFor = mode => calibration.gyro_nn.choices[mode] + "은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.";
   function sensorStartLabel(record = {}, sensor = true) {
     const options = record.options || record;
     const gyro = options.gyro_nn ?? "legacy";
@@ -381,13 +387,13 @@ window.Stage9Training = (() => {
           ${select("pretrained","사전학습 센서")}
           ${gateFields()}
           ${Object.entries(calibration).map(([key, spec]) => select(key, spec.label,
-            Object.entries(spec.choices).filter(([value]) => !["gyro_nn","mag_nn"].includes(key) || value === (key === "gyro_nn" ? "legacy_uncapped" : "legacy")).map(([value, label]) => `<option value="${value}">${label}</option>`).join(""))).join("")}
+            shownChoices(key, spec).map(([value, label]) => `<option value="${value}">${label}</option>`).join(""))).join("")}
           ${num("seed","난수 시드",defaultSeed,0)}
           ${field("name","학습 이름",'<input name="name" maxlength="100" placeholder="선택 입력">')}
         </div>
         <p class="hint" data-role="disturbance-hint">${disturbanceHint}</p>
         <p class="hint" id="${host.id}-start-error" data-role="start-error" role="status" hidden>선택한 초기화에는 센서 고정 학습이 필요합니다. 초기화 방식을 다시 선택하세요.</p>
-        <p class="hint" data-role="uncapped-note" hidden>${uncappedNote}</p>
+        <p class="hint" data-role="uncapped-note" hidden></p>
         <p class="hint" data-role="seed-note" role="status" hidden>난수 시드는 ${seedRange}로 입력하세요.</p>
         <fieldset class="ft-calibration" data-role="feature-settings">
           <legend>전달 특징</legend>${sourceChecks(true)}
@@ -421,6 +427,7 @@ window.Stage9Training = (() => {
         <p role="status" class="hint" data-role="progress"></p><div class="dc-actions" data-role="evaluation-actions"></div>
 
         <div data-role="curve"></div><button type="button" class="button secondary" data-action="import-curve" hidden>곡선만 가져오기</button>
+        <div data-role="gyro-correction"></div>
       </div></details>`;
     const q = selector => host.querySelector(selector);
     const form = q("form"), box = q(".s9-box"), submit = q('[type="submit"]');
@@ -432,7 +439,7 @@ window.Stage9Training = (() => {
     input("seed").max = maxSeed;
     let info, timer, generation = 0, jobRequest = 0, reloadRequest = 0, stopped = false, sending = false;
     let sources = [], jobs = [], imported = [], loaded = false;
-    let curveRun, curveRequest = 0;
+    let curveRun, curveRequest = 0, gyroView = null;
     const notified = new Set();
     const active = () => !stopped && host.isConnected && box.open && host.getClientRects().length > 0;
     const notice = msg => { role("notice").textContent = msg; };
@@ -486,11 +493,12 @@ window.Stage9Training = (() => {
 
       role("feature-note").hidden = !(both && input("gyro_nn").value === "affine");
       role("diagnostic-note").hidden = !film || !diagnostic(variant);
-      const uncapped = sensor && input("gyro_nn").value === "legacy_uncapped";
+      const uncapped = sensor && uncappedModes.includes(input("gyro_nn").value);
       role("uncapped-note").hidden = !uncapped;
+      role("uncapped-note").textContent = uncapped ? uncappedNoteFor(input("gyro_nn").value) : "";
       let featureError = "";
       if (film && variant.feature_sources?.length === 0) featureError = "전달 특징을 하나 이상 선택하세요.";
-      else if (film && uncapped && variant.feature_sources?.includes("calibrator")) featureError = uncappedNote;
+      else if (film && uncapped && variant.feature_sources?.includes("calibrator")) featureError = uncappedNoteFor(input("gyro_nn").value);
       else if (film && variant.feature_control === "batch_roll") featureError = batchRollError(info, input("batch").valueAsNumber);
       role("feature-error").textContent = featureError;
       role("feature-error").hidden = !featureError;
@@ -570,6 +578,13 @@ window.Stage9Training = (() => {
           host.textContent = pending && error.status === 404 ? "첫 학습 기록을 기다립니다." : error.message;
       }
     }
+    function showGyro(run, state, seq) {
+      // 같은 실행과 TEST 상태면 다시 그리지 않아 펼친 칸과 고른 창을 유지한다.
+      const key = run + ":" + state;
+      if (stopped || seq !== jobRequest || gyroView === key) return;
+      gyroView = key;
+      window.GyroCorrection?.show(role("gyro-correction"), run);
+    }
     async function inspect(notify = false) {
       clearTimeout(timer);
       const seq = ++jobRequest, id = input("job").value;
@@ -579,6 +594,8 @@ window.Stage9Training = (() => {
         input("job").dataset.view = id;
         curveRun = null;
         role("curve").replaceChildren();
+        role("gyro-correction").replaceChildren();
+        gyroView = null;
       }
       role("evaluation-actions").replaceChildren();
       if (!id) { role("progress").textContent = "저장된 학습 기록이 없습니다."; return; }
@@ -588,6 +605,7 @@ window.Stage9Training = (() => {
         role("progress").textContent = "노드에서 가져온 학습 실행" +
           (Number.isInteger(count) ? ` · 모델 선택 VALID ${count}창` : "");
         await showCurve(id, seq);
+        showGyro(id, "imported", seq);
         role("progress").textContent += " · " + window.ModelEvaluation.settingsText(importedRun);
         window.ModelEvaluation.actions(role("evaluation-actions"), [{run:id, label:importedRun.name}]);
         return;
@@ -619,6 +637,8 @@ window.Stage9Training = (() => {
         button("cancel").dataset.job = evaluating && job.evaluation_job_id || job.id;
         button("cancel").textContent = evaluating ? "평가 중단" : "학습 중단";
         if (job.run_id && job.kind !== "evaluate_model") await showCurve(job.run_id, seq, pending);
+        if (job.status === "done" && job.run_id && job.kind !== "evaluate_model")
+          showGyro(job.run_id, test?.state || "missing", seq);
         if (stopped || seq !== jobRequest) return;
         if (pending && active()) timer = setTimeout(() => inspect(true), 1800);
         if (job.status === "done" && notify && !notified.has(job.id)) {
@@ -733,7 +753,8 @@ window.Stage9Training = (() => {
     scaleFields, configureScales, scaleForm, scaleLabel, recordedLabels, recordedStart, startsAtZero, initialStateFields, initialStateValues, updateInitialFields,
     missingStartReason, missingStartNote, stateDescription,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
-    trainingRowLabels, startChoices, startLabel, startWarning, sensorStartLabel, startNote, uncappedNote, evaluationText, errorText,
+    trainingRowLabels, startChoices, startLabel, startWarning, sensorStartLabel, startNote, uncappedNote, uncappedNoteFor, uncappedModes,
+    shownChoices, evaluationText, errorText,
     checked, diagnostic, diagnosticNote, affineNote, magGateHints, calibrationDefaults, disturbanceHint, disturbanceLabel,
     gateLabel, gateFields, gateState, trustedReason, trustedRollNote};
 })();

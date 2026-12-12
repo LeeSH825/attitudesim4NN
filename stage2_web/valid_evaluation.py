@@ -25,6 +25,7 @@ from srcs.filters.split_filter import run_split
 from srcs.filters.split_gain import load_gain
 from srcs.filters.tracking import run_mekf_window
 from srcs.sensors.calibration import load_sensor
+from srcs.sensors.gyro_nn import gyro_correction_parts
 from srcs.sensors.timing import LEGACY_DT, LEGACY_GYRO_HZ, window_timing
 from srcs.training.artifacts import code_sha256
 from srcs.training.data import TrainingData, acquisition_for_start, make_batch, with_dt_input
@@ -134,12 +135,41 @@ def sensor_metrics(window, gyro, mag, norm, *, prefix_hold=None):
             base = (raw - norm["gyro_b"]) @ np.asarray(norm["gyro_S_inv"]).T
             cap = np.asarray(norm["gyro_u_cap"])
         cap_fraction = mean_by_observation(abs(gyro - base) >= 0.95 * cap, (1, 2))
+    parts = {}
+    if mode == "brossard":
+        # 행렬 보정량 C̃·원시와 NN 보정량(나머지)을 자력계 관측 구간마다 평균한다.
+        matrix, network = gyro_correction_parts(raw, gyro, norm["gyro_Rot"])
+        parts = dict(gyro_matrix_correction_deg_s=np.rad2deg(mean_by_observation(matrix, 1)),
+                     gyro_nn_correction_deg_s=np.rad2deg(mean_by_observation(network, 1)))
     angle = np.arctan2(np.linalg.norm(np.cross(mag, field), axis=-1), np.sum(mag * field, axis=-1))
     return dict(_increment_errors(gyro, window["q_true_wxyz"], timing, prefix_hold),
                 gyro_error_deg_s=np.rad2deg(mean_by_observation(gyro - omega, 1)),
                 gyro_truth_deg_s=np.rad2deg(mean_by_observation(omega, 1)),
                 cap_fraction=cap_fraction, mag_angle_deg=np.rad2deg(angle),
-                mag_size_uT=np.linalg.norm(mag, axis=-1) - np.linalg.norm(field, axis=-1))
+                mag_size_uT=np.linalg.norm(mag, axis=-1) - np.linalg.norm(field, axis=-1), **parts)
+
+
+GYRO_PARTS = ("gyro_matrix_correction_deg_s", "gyro_nn_correction_deg_s")
+
+
+def correction_means(metrics):
+    """창마다 저장한 두 보정량에서 축별 |값|의 평균(°/s)과 관측 수를 구한다."""
+    rows = [np.concatenate(metrics[key]) for key in GYRO_PARTS]
+    finite = np.isfinite(rows[0]).all(axis=1) & np.isfinite(rows[1]).all(axis=1)
+    if not finite.any():
+        return None
+    return dict(matrix=np.abs(rows[0][finite]).mean(axis=0).tolist(),
+                nn=np.abs(rows[1][finite]).mean(axis=0).tolist(), observations=int(finite.sum()))
+
+
+def combine_correction_means(parts):
+    """여러 자료의 보정량 평균을 관측 수로 가중해 합친다."""
+    means = [p.get("gyro_correction_mean_abs_deg_s") for p in parts]
+    if not means or any(m is None for m in means):
+        return None
+    total = sum(m["observations"] for m in means)
+    return {name: (sum(np.asarray(m[name]) * m["observations"] for m in means) / total).tolist()
+            for name in ("matrix", "nn")} | {"observations": total}
 
 
 def _mean_attitude(ds, rows):
@@ -250,6 +280,9 @@ def _save_arrays(folder, name, values, compact):
 def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, member_roots=None,
              compact=False, progress=None, start="raw60", initial_state=None, agreement_ids=None):
     baseline = gain is None and sensor is None
+    if sensor is not None and norm is not None and norm.get("gyro_nn") == "brossard":
+        # 행렬 보정량을 나누어 계산하도록 학습된 C̃를 창별 계산에 넘긴다.
+        norm = dict(norm, gyro_Rot=sensor.gyro.gyro_Rot.detach().cpu().numpy().tolist())
     recorded = initial_state_record(start, initial_state, uses_covariance=gain is None)
     if baseline and start not in RECORDED_STARTS and agreement_ids is None:
         start = "raw60"
@@ -368,6 +401,8 @@ def _measure(ds, ids, rows, *, gain, sensor, norm, folder, mekf_processes=None, 
     else:
         rms = float(np.sqrt(np.square(primary).mean(axis=1)).mean())
     summary = dict(getattr(ds, "sample_rates", {}))
+    if all(key in metrics for key in GYRO_PARTS):
+        summary["gyro_correction_mean_abs_deg_s"] = correction_means(metrics)
     if compact:
         for name in ("split", "mekf"):
             key = f"{name}_err_deg"

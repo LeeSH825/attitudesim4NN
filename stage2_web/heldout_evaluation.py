@@ -524,6 +524,9 @@ def _calculate(request, run, kind, key, digest, *, source, directory, marker=Non
             else:
                 stats = {k: sum(p[k] * p["windows"] for p in parts) / len(window_ids)
                          for k in ("rms_deg", "mekf_rms_deg", "split_rms_deg") if k in parts[0]}
+                if "gyro_correction_mean_abs_deg_s" in parts[0]:
+                    from .valid_evaluation import combine_correction_means
+                    stats["gyro_correction_mean_abs_deg_s"] = combine_correction_means(parts)
             result = dict(record, **{k:v for k,v in stats.items() if k not in ("dataset_id", "window_ids", "windows")})
             result.update(state="complete", window_ids=window_ids, members=parts)
             if evaluated_by:

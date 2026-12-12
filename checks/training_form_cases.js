@@ -22,6 +22,10 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     attempts:[{number:1, attempt_id:"1".repeat(32), node_id:"peer", fence:1, state:"failed", reason:"unsupported_spec"}]};
   let groupDone = false, evaluation;
   const modelAssets = [], resultAssets = [], localEvaluations = [];
+  const gyroRequests = [], gyroView = {gyro_nn:"brossard", matrix:[[1.012345678, 0.02, 0], [0, 0.99, 0], [0, 0, 1]],
+    test:{state:"complete", id:"heldout", windows:2, arrays:{state:"local"},
+      mean_abs_deg_s:{matrix:[0.1, 0.2, 0.3], nn:[0.01, 0.02, 0.03], observations:4},
+      window_list:[{member:0, index:0, window_id:12}, {member:0, index:1, window_id:18}]}};
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", async route => {
@@ -51,6 +55,12 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       const windows = [{id:12, start_s:60, fallback_all:false}, {id:18, start_s:90, fallback_all:true}];
       const pre = Array(windows[index].start_s).fill(null);
       data = {windows, fallback_windows:1, error_deg:[...pre, 1, 2], q_wxyz:[...pre, [1,0,0,0], [1,0,0,0]]};
+    }
+    else if (url.endsWith("/gyro-correction")) {
+      const index = new URL(req.url()).searchParams.get("window");
+      gyroRequests.push(index);
+      data = index === null ? gyroView : {run_id:"web_stage9/brossard", window:gyroView.test.window_list[Number(index)], time_s:[1, 2, 3],
+        matrix_deg_s:[[0.1, 0.2, 0.3], [null, null, null], [0.1, -0.2, 0.3]], nn_deg_s:[[0.01, 0.02, 0.03], [null, null, null], [-0.01, 0.02, 0.03]]};
     }
     else if (url === "/api/stage9/groups" && !payload) data = {methods, groups:[]};
     else if (url === "/api/stage9/groups/expand") {
@@ -120,6 +130,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
   });
   if (mode !== "base" && mode !== "original") for (const file of ["model-evaluation.js", "visuals.js", "training-curves.js"])
     await page.addScriptTag({path:path.resolve(__dirname, staticDir, file)});
+  if (mode === "current") await page.addScriptTag({path:path.resolve(__dirname, staticDir, "gyro-correction.js")});
   for (const file of ["stage9-training.js", "cluster-placement.js", "filter-training-groups.js", "cluster-jobs.js"]) {
     await page.addScriptTag({path:path.resolve(__dirname, staticDir, file)});
   }
@@ -199,7 +210,11 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
         ["mlp", "frozen", "raw60"]);
       await input("mag_gate").selectOption("none");
       await input("start").selectOption("calibrated60");
-      assert.equal(await input("gyro_nn").inputValue(), "legacy_uncapped");
+      assert.equal(await input("gyro_nn").inputValue(), "brossard");
+      assert.deepEqual(await input("gyro_nn").locator("option").evaluateAll(items => items.map(o => [o.value, o.textContent])),
+        [["brossard", "행렬 학습 + CNN (Brossard, 상한 없음)"], ["legacy_uncapped", "잔차 CNN (상한 없음)"]]);
+      assert.equal(await form.locator('[data-role="uncapped-note"]').innerText(),
+        "행렬 학습 + CNN (Brossard, 상한 없음)은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.");
       assert.equal(await input("mag_nn").inputValue(), "legacy");
       await input("seed").fill("2147483648");
       assert(await form.locator("[type=submit]").isDisabled());
@@ -210,12 +225,19 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       await sendSingle();
       assert.deepEqual(singles.at(-1).gyro_cnn_scale_deg_s, [1, 2, 3]);
       assert.equal(singles.at(-1).attitude_scale_deg, 0.25);
-      assert.equal(singles.at(-1).gyro_nn, "legacy_uncapped");
+      assert.equal(singles.at(-1).gyro_nn, "brossard");
       assert.equal(singles.at(-1).seed, 12);
 
       await page.evaluate(() => FilterTrainingGroups.open("collection","source"));
       await page.locator("#ft-none").click();
       await page.locator('#ft-methods [value="c4"]').check();
+      const gyroBoxes = page.locator("#ft-gyro_nn input");
+      assert.deepEqual(await gyroBoxes.evaluateAll(items => items.map(o => [o.value, o.checked, o.disabled])),
+        [["brossard", true, false], ["legacy_uncapped", false, false]]);
+      assert.deepEqual(await page.locator("#ft-gyro_nn label").evaluateAll(items => items.map(o => o.textContent.trim())),
+        ["행렬 학습 + CNN (Brossard, 상한 없음)", "잔차 CNN (상한 없음)"]);
+      assert.equal(await page.locator("#ft-uncapped-note").innerText(),
+        "행렬 학습 + CNN (Brossard, 상한 없음)은 보정량·불확실도(calibrator) 특징과 함께 쓸 수 없습니다.");
       await page.locator('#ft-form [name="cluster_target"]').selectOption("peer");
       await page.locator("#ft-source").selectOption(remoteSource);
       const gate = page.locator("#ft-form [name=mag_gate]");
@@ -241,7 +263,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
         assert.equal(job.params.source.asset_id, remoteAsset);
         assert.equal(job.params.mag_gate, "log_linear");
         assert.equal(job.params.mag_gate_training, "frozen");
-        assert.equal(job.params.gyro_nn, "legacy_uncapped");
+        assert.equal(job.params.gyro_nn, "brossard");
         assert(!Object.hasOwn(job.params, "evaluate_valid"));
       }
       await savedGroupHistory();
@@ -256,6 +278,31 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       await heldout.getByRole("link", {name:"TEST 결과 열기"}).waitFor();
       assert.match(await heldout.innerText(), /TEST 전체 2창.*1.2500°/);
       assert.deepEqual(localEvaluations, [{checkpoint_sha256:"b".repeat(64)}]);
+      // 학습 기록의 자이로 보정량 칸: 학습된 I + C̃, TEST 평균 크기와 창별 X·Y·Z 시간 그래프.
+      const firstWindow = page.waitForResponse(r => r.url().endsWith("/gyro-correction?window=0"));
+      await page.evaluate(() => {
+        const holder = document.createElement("div");
+        holder.id = "gyro-correction-test";
+        document.body.append(holder);
+        GyroCorrection.show(holder, "web_stage9/brossard");
+      });
+      await firstWindow;
+      const fold = page.locator('#gyro-correction-test [data-role="gyro-correction"]');
+      assert.equal(await fold.locator("summary").innerText(), "자이로 보정량 (행렬 / NN)");
+      await fold.locator("summary").click();
+      const tables = fold.locator("table");
+      assert.match(await tables.nth(0).innerText(), /학습된 행렬 I \+ C̃[\s\S]*X\s+1\.012346\s+0\.020000\s+0\.000000/);
+      assert.match(await tables.nth(1).innerText(),
+        /TEST 2창 평균 크기 \(°\/s\)[\s\S]*행렬 보정량 C̃·원시\s+0\.1\s+0\.2\s+0\.3\s+NN 보정량 σ·CNN\s+0\.01\s+0\.02\s+0\.03/);
+      const windowSelect = fold.locator('[name="gyro-correction-window"]');
+      assert.deepEqual(await windowSelect.locator("option").allTextContents(), ["창 12", "창 18"]);
+      assert.deepEqual(await fold.locator("canvas").evaluateAll(items => items.map(c => c.getAttribute("aria-label"))),
+        ["X축 행렬·NN 보정량 시간 그래프", "Y축 행렬·NN 보정량 시간 그래프", "Z축 행렬·NN 보정량 시간 그래프"]);
+      await page.waitForFunction(() => document.querySelector("#gyro-correction-test canvas").width > 0);
+      const secondWindow = page.waitForResponse(r => r.url().endsWith("/gyro-correction?window=1"));
+      await windowSelect.selectOption("1");
+      await secondWindow;
+      assert.deepEqual(gyroRequests, [null, "0", "1"]);
     }
     assert.deepEqual(errors, []);
     return [singleBody, groupBody];

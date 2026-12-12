@@ -2,6 +2,7 @@
 
 import math
 
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -208,6 +209,8 @@ def _gyro_output_scale(norm):
 class GyroNet(_GyroCNN):
     """(배치, 표본, 3) 각속도에서 보정 각속도와 같은 시점의 240개 특징을 구한다."""
 
+    _learned_matrix = False
+
     def __init__(self, norm):
         super().__init__()
         factory = {"device": "cpu", "dtype": torch.float32}
@@ -218,7 +221,13 @@ class GyroNet(_GyroCNN):
             self.register_buffer(name, value.detach().clone())
         if self._use_residual_cap:
             self.register_buffer("residual_cap", torch.tensor(float(norm["gyro_cap_rad_s"]), dtype=torch.float64, device="cpu"))
-        self.register_buffer("gyro_Rot", torch.zeros(3, 3, **factory))
+        if self._learned_matrix:
+            # 예심 코드처럼 CNN 다음 난수로 C̃를 뽑는다. 난수 상태는 되돌려 자력계 NN의 처음 값과
+            # 사전학습 드롭아웃 난수를 상한 없는 잔차 CNN과 같게 둔다.
+            with torch.random.fork_rng(devices=[]):
+                self.gyro_Rot = nn.Parameter(0.05 * torch.randn(3, 3, **factory))
+        else:
+            self.register_buffer("gyro_Rot", torch.zeros(3, 3, **factory))
         self.register_buffer("gyro_std", _gyro_output_scale(norm))
         self.double()
         self.eval()
@@ -231,6 +240,31 @@ class UncappedGyroNet(GyroNet):
     """CNN이 추정한 자이로 잔차를 상한 없이 더한다."""
 
     _use_residual_cap = False
+
+
+class BrossardGyroNet(UncappedGyroNet):
+    """학습 행렬 (I + C̃)로 원시 각속도를 보정하고 CNN 잔차를 상한 없이 더한다 (Brossard 등, 2020).
+
+    보정 각속도 = (I + C̃)·원시 각속도 + σ·CNN((원시 − 평균)/표준편차). C̃는 CNN과 함께 학습한다.
+    """
+
+    _learned_matrix = True
+
+    def _correction(self, base, head, hidden, details):
+        delta = self.gyro_std * head
+        eye = torch.eye(3, dtype=self.gyro_Rot.dtype, device=self.gyro_Rot.device)
+        corrected = base @ (eye + self.gyro_Rot).T + delta
+        features = torch.cat(hidden, dim=-1) if hidden else None
+        if details:
+            # 다른 상한 없는 방식처럼 전체 보정량(보정 − 원시)을 내고 상한 비율은 없다.
+            return corrected, features, (corrected - base).detach(), None
+        return corrected, features
+
+
+def gyro_correction_parts(raw, corrected, matrix):
+    """원시·보정 각속도와 학습 행렬 C̃에서 행렬 보정량 C̃·원시와 NN 보정량(나머지)을 나눈다."""
+    matrix_part = raw @ np.asarray(matrix).T
+    return matrix_part, corrected - raw - matrix_part
 
 
 class AffineGyro(nn.Module):
