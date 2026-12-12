@@ -81,7 +81,7 @@ window.FilterTrainingGroups = (() => {
   }
 
   async function builder(v, methods, sources, mode, id) {
-    const {calibration, startChoices, startNote, uncappedNoteFor, uncappedModes, shownChoices, defaultSeed, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
+    const {calibration, startChoices, startNote, uncappedNoteFor, uncappedModes, shownChoices, defaultSeed, defaultGroupSeeds, defaultPretrainUpdates, validSeed, seedRange, sourceChecks, featureSettings, featureDefaults,
       sparseVariant, filmMethod, filterCounts, checked, diagnostic, diagnosticNote, affineNote, magGateHints,
       batchRollError, calibrationDefaults, disturbanceHint, trustedRollNote} = window.Stage9Training;
     const calibrationFields = Object.entries(calibration).filter(([, spec]) => !spec.jointOnly).map(([key, spec]) =>
@@ -100,7 +100,7 @@ window.FilterTrainingGroups = (() => {
         <p class="hint" id="ft-start-note">${startNote}</p></fieldset>${window.Stage9Training.initialStateFields()}${calibrationFields}
         ${window.Stage9Training.scaleFields()}
         <label class="field"><span>시간 간격 입력</span><input type="checkbox" id="ft-gyro-dt"></label>
-        <label class="field"><span>난수 시드</span><input id="ft-seed" value="${defaultSeed}" required
+        <label class="field"><span>난수 시드</span><input id="ft-seed" value="${defaultGroupSeeds}" required
           aria-describedby="ft-seed-hint"><small id="ft-seed-hint">여러 시드는 11, 12, 13처럼 쉼표로 구분하세요.</small></label></div>
       <p class="hint" id="ft-uncapped-note" hidden></p>
       <p class="hint">보정 NN 선택은 센서를 쓰는 기법에 함께 적용됩니다. 원시 센서 기법에서도 이득망 자세 단위 D를 사용합니다.</p>
@@ -113,7 +113,7 @@ window.FilterTrainingGroups = (() => {
         <input type="checkbox" name="method" value="${esc(method.id)}" checked><span>${esc(method.label)}</span></label>`).join("")}</div>
       <p class="hint">실험 비교에는 학습이 필요 없는 원시 MEKF를 기준으로 함께 넣습니다.</p></section>
       <section class="card dc-card exp-section"><details><summary>학습 예산</summary><div class="exp-fields">
-        ${numberField("pretrain_updates","공유 센서 사전학습 횟수",300,1)}${numberField("batch","배치 크기",128,1)}
+        ${numberField("pretrain_updates","공유 센서 사전학습 횟수",defaultPretrainUpdates,1)}${numberField("batch","배치 크기",128,1)}
         ${numberField("passes","TRAIN 반복 횟수",1,1)}${numberField("rounds","기법당 실행 라운드","",1,"전체 일정")}
         ${numberField("warmup","연계 학습 warmup 라운드","",0,"자동 (최대 100)")}${numberField("validate_every","검증 간격 (라운드)",200,1)}
         ${numberField("threads","CPU 스레드",1,1)}${numberField("cache_mib","창 캐시 상한 (MiB)",1024,0)}</div></details>

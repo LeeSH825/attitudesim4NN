@@ -182,6 +182,11 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
     while (await selectedStarts.count()) await selectedStarts.first().uncheck();
     const rawStart = page.locator('#ft-start-options [value="raw60"]');
     if (await rawStart.count()) await rawStart.check();
+    // 예전 화면과 같은 입력으로 비교하도록 시드 하나를 직접 적는다(지금 처음값은 11, 12, 13).
+    if (!historical) {
+      assert.equal(await page.locator("#ft-seed").inputValue(), "11, 12, 13");
+      await page.locator("#ft-seed").fill("11");
+    }
     const previous = page.locator("#ft-evaluate");
     if (historical && await previous.count()) await previous.uncheck();
     if (!historical) {
@@ -209,7 +214,15 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       await localDialog.getByRole("button", {name:"취소"}).click();
       assert.equal(singles.length, count);
       const gateBox = form.locator("[data-gate-settings]");
+      // 처음값은 꼴 3 · 방법 B이고, 교란 초가 없는 자료에서는 직접 고르기 전까지 «없음»으로 바뀐다.
+      assert.equal(await input("mag_gate").inputValue(), "mlp");
+      assert(await gateBox.isVisible());
+      assert.equal(singles.at(-1).mag_gate, "mlp");
+      await input("profile").selectOption("clean");
+      assert.equal(await input("mag_gate").inputValue(), "none");
       assert(await gateBox.isHidden());
+      await input("profile").selectOption("p");
+      assert.equal(await input("mag_gate").inputValue(), "mlp");
       await input("mag_gate").selectOption("mlp");
       await input("profile").selectOption("clean");
       assert(await form.locator("[type=submit]").isDisabled());
@@ -271,7 +284,10 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       await page.locator("#ft-source").selectOption(remoteSource);
       const gate = page.locator("#ft-form [name=mag_gate]");
       const groupGateBox = page.locator("#ft-form [data-gate-settings]");
-      assert(await groupGateBox.isHidden());
+      assert.equal(await gate.inputValue(), "mlp");
+      assert(await groupGateBox.isVisible());
+      assert.equal(await page.locator("#ft-seed").inputValue(), "11, 12, 13");
+      assert.equal(await page.locator("#ft-pretrain_updates").inputValue(), "1500");
       await gate.selectOption("log_linear");
       await page.locator("#ft-profile").selectOption("clean");
       assert(await page.locator("#ft-start").isDisabled());

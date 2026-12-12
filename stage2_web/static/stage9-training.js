@@ -96,9 +96,18 @@ window.Stage9Training = (() => {
     const reason = !frozen ? "보정 NN을 고정한 Split-KalmanNet에서만 고를 수 있습니다." :
       sigmoid ? "자력계 배율은 이득 배율 0–1 전달 방식과 함께 쓸 수 없습니다." : "";
     gate.disabled = Boolean(reason);
+    const noDisturbance = gateDataReason(info, profile);
+    // 직접 고르기 전에는 처음값(꼴 3 · 방법 B)을 쓰고, 이 학습 방식이나 자료에서 쓸 수 없으면 «없음»으로 둔다.
+    if (!gate.dataset.chosen) {
+      if (!gate.dataset.watching) {
+        gate.dataset.watching = "1";
+        // 폼의 input 처리보다 먼저 표시해야 직접 고른 값이 처음값으로 되돌아가지 않는다.
+        for (const type of ["input", "change"]) gate.addEventListener(type, () => { gate.dataset.chosen = "1"; });
+      }
+      gate.value = reason || noDisturbance ? "none" : defaultGate;
+    }
     if (reason) gate.value = "none";
     const selected = gate.value !== "none";
-    const noDisturbance = gateDataReason(info, profile);
     for (const option of method.options) option.disabled = Boolean(noDisturbance && ["frozen", "finetune"].includes(option.value));
     method.value = selected && !noDisturbance ? "frozen" : "";
     method.closest("label").hidden = !selected;
@@ -334,6 +343,8 @@ window.Stage9Training = (() => {
     return "";
   }
   const defaultSeed = 11, maxSeed = 2 ** 31 - 1;
+  // 학습 화면의 처음값: 묶음 학습 시드 목록, 센서 사전학습 횟수, 자력계 배율 꼴.
+  const defaultGroupSeeds = "11, 12, 13", defaultPretrainUpdates = 1500, defaultGate = "mlp";
   const validSeed = seed => Number.isInteger(seed) && seed >= 0 && seed <= maxSeed;
   const seedRange = `0 이상 ${maxSeed} 이하의 정수`;
   const optionDefaults = {...calibrationDefaults, seed:defaultSeed, ...featureDefaults};
@@ -441,7 +452,7 @@ window.Stage9Training = (() => {
         <p class="hint" data-role="feature-note" hidden>${affineNote}</p>
         <p class="hint" data-role="mode"></p>
         <details class="s9-budget" open><summary>학습 예산</summary><div class="field-grid">
-          ${num("pretrain_updates","사전학습 갱신 횟수",300,0)}${num("batch","배치 크기",128,1)}
+          ${num("pretrain_updates","사전학습 갱신 횟수",defaultPretrainUpdates,0)}${num("batch","배치 크기",128,1)}
           ${num("passes","TRAIN 반복 횟수",1,1)}${num("rounds","실행 라운드","",1)}
           ${num("warmup","이득만 학습할 라운드 (warmup)",100,0)}${num("validate_every","검증 간격 (라운드)",200,1)}
           ${num("threads","CPU 스레드",1,1)}${num("cache_mib","창 캐시 상한 (MiB)",1024,0)}
@@ -781,7 +792,8 @@ window.Stage9Training = (() => {
     instances.set(host, () => { stopped = true; observer.disconnect(); clearTimeout(timer); });
     state();
   }
-  return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, validSeed, seedRange,
+  return {mount, unmount, methodLabel, optionLabel, loadOptionDefaults, calibration, defaultSeed, defaultGroupSeeds,
+    defaultPretrainUpdates, validSeed, seedRange,
     scaleFields, configureScales, scaleForm, scaleLabel, recordedLabels, recordedStart, startsAtZero, initialStateFields, initialStateValues, updateInitialFields,
     missingStartReason, missingStartNote, stateDescription,
     sourceChecks, featureSettings, featureDefaults, sparseVariant, variantLabel, filmMethod, filterCounts, batchRollError,
