@@ -26,7 +26,7 @@ from srcs.training import runner
 from srcs.training.artifacts import load_checkpoint
 from srcs.training.data import TrainingData, calibrated_acquisition
 from srcs.training.options import (FEATURE_FIELDS, FIELDS, MAG_GATE_FIELDS, WEB_FIELDS, WEB_RECORDED,
-                                   checkpoint_options, option_fields, resolve_mag_gate)
+                                   checkpoint_options, mag_gate_settings, option_fields, resolve_mag_gate)
 from stage2_web import stage9_worker
 from stage2_web.stage9_checkpoints import _models
 
@@ -183,7 +183,7 @@ class GateTraining(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 runner.train(self.ds, self.root / "invalid", **(base | changes))
         self.assertFalse((self.root / "invalid").exists())
-        self.assertEqual(resolve_mag_gate(), {"mag_gate": "none", "mag_gate_training": "attitude"})
+        self.assertEqual(resolve_mag_gate(), {"mag_gate": "none", "mag_gate_training": "attitude", **mag_gate_settings()})
         for fields in (FIELDS, WEB_FIELDS, WEB_RECORDED, FEATURE_FIELDS):
             self.assertTrue(set(fields).isdisjoint(MAG_GATE_FIELDS))
 

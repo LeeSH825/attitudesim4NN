@@ -1,6 +1,6 @@
 """학습 요청과 결과 화면에서 쓰는 자력계 배율 선택지."""
 
-from srcs.training.options import MAG_GATE_FORMS, MAG_GATE_TRAININGS
+from srcs.training.options import MAG_GATE_FORMS, MAG_GATE_TRAININGS, given_mag_gate_settings
 
 
 def web_mag_gate(payload, *, frozen, sigmoid=False):
@@ -9,9 +9,12 @@ def web_mag_gate(payload, *, frozen, sigmoid=False):
     form = payload.get("mag_gate", "none")
     if form not in MAG_GATE_FORMS:
         raise ValueError("자력계 배율은 없음 또는 꼴 1~3에서 선택하세요.")
+    settings = given_mag_gate_settings(payload)
     if form == "none":
         if "mag_gate_training" in payload:
             raise ValueError("배율 학습 방법을 지정하려면 자력계 배율을 선택하세요.")
+        if settings:
+            raise ValueError("자력계 배율 설정을 바꾸려면 자력계 배율을 선택하세요.")
         return {}
     if not frozen:
         raise ValueError("자력계 배율은 보정 NN을 고정한 Split-KalmanNet에서만 고를 수 있습니다.")
@@ -20,7 +23,7 @@ def web_mag_gate(payload, *, frozen, sigmoid=False):
     training = payload.get("mag_gate_training")
     if training not in MAG_GATE_TRAININGS:
         raise ValueError("배율 학습 방법 A, B, C 중 하나를 선택하세요.")
-    return dict(mag_gate=form, mag_gate_training=training)
+    return dict(mag_gate=form, mag_gate_training=training, **settings)
 
 
 def mag_gate_label(record):

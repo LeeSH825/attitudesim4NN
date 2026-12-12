@@ -18,7 +18,8 @@ from .artifacts import (code_sha256, load_checkpoint, log_record, restore_log,
 from .data import acquisition_for_start, fit_norm, make_batch, observation_count, start_offset, with_dt_input
 from .gain import SEGMENT_SECONDS, mag_gate_scales, make_optimizers, train_round, training_schedule, trusted_round, validate
 from .options import (RECORDED_STARTS, SCALE_FIELDS, WEB_RECORDED, GyroTimeInputNeedsCNN, checkpoint_features, checkpoint_options, config_options,
-                      initial_state_record, nondefault_options, recorded_scales, scale_usage, scale_values,
+                      gate_tracking, initial_state_record, mag_gate_settings, nondefault_options, recorded_scales,
+                      scale_usage, scale_values,
                       resolve_mag_gate, validate_checkpoint_timing, validate_feature_options, validate_mag_gate)
 from .sensors import ATTITUDE_LOSS_SCALE, loss_scales, pretrain_sensor, refit_context
 
@@ -185,6 +186,7 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
                           pretrain_mag_gate=pretrain_mag_gate)
         if gate_options["mag_gate"] != "none":
             gate = gate_options
+    gate_settings = mag_gate_settings(gate)
     changed = nondefault_options(options, features=features)
     if not sensor_nn and "gyro_dt_input" in changed:
         raise GyroTimeInputNeedsCNN()
@@ -227,7 +229,7 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
                   warmup=warmup, validate_every=validate_every)
     if pretrain_mag_gate or trusted:
         from .mag_gate_pretraining import START_GATE, START_LOG, disturbance_sizes, pretrain_gate
-        gate_sizes = disturbance_sizes(ds)
+        gate_sizes = disturbance_sizes(ds, gate_settings["mag_gate_min_disturbance_uT"])
 
     if pretrained is not None:
         contents = Path(pretrained).read_bytes()
@@ -288,14 +290,16 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
             supplied_sha = mag_gate_sha256
             mag_gate_file, mag_gate_sha256 = pretrain_gate(sensor, ds, out, gate_sizes,
                                                           form=gate["mag_gate"], seed=options["seed"],
-                                                          start=scale_start, batch=batch)
+                                                          start=scale_start, batch=batch, settings=gate_settings)
             gate_module, gate_source = read_mag_gate(mag_gate_file, gate["mag_gate"], mag_gate_sha256)
             if shared and supplied_sha is not None and supplied_sha.lower() != mag_gate_sha256:
                 raise ValueError("지정한 배율 파일이 이 실행의 시작용 사전학습 배율과 다릅니다.")
             config["mag_gate_file"] = mag_gate_file.name
         elif mag_gate_file is None:
             gate_module = MagGate(gate["mag_gate"], seed=options["seed"], scales=mag_gate_scales(
-                sensor, ds, start=scale_start, batch=batch))
+                sensor, ds, start=scale_start, batch=batch, quantile=gate_settings["mag_gate_quantile"],
+                floor=gate_settings["mag_gate_change_floor"], constants=gate_tracking(gate_settings)),
+                constants=gate_tracking(gate_settings))
         gate_info = dict(form=gate["mag_gate"], training=gate["mag_gate_training"],
                          scales=gate_module.scales, constants=gate_module.constants)
         config.update(gate, mag_gate_scales=gate_info["scales"], mag_gate_constants=gate_info["constants"])
@@ -311,7 +315,8 @@ def train(ds, out_dir, sensor_nn=False, features=False, joint=False, *, rounds=N
             start_module, start_file, start_sha = gate_module, mag_gate_file, mag_gate_sha256
         else:
             start_file, start_sha = pretrain_gate(sensor, ds, out, gate_sizes, form="log_linear", seed=options["seed"],
-                                                  start=scale_start, batch=batch, filename=START_GATE, log_name=START_LOG)
+                                                  start=scale_start, batch=batch, filename=START_GATE, log_name=START_LOG,
+                                                  settings=gate_settings)
             start_module, _ = read_mag_gate(start_file, "log_linear", start_sha)
         # 방법 C에서는 추적 배율의 갱신과 무관하게 사전학습 직후의 계수로 시작한다.
         gain.start_gate = {key: value.detach().clone() for key, value in start_module.state_dict().items()}

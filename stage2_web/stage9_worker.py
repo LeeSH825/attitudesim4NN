@@ -23,6 +23,7 @@ def run(directory):
 
 def _train(directory, TrainingData, pretrain, train, option_fields):
     from srcs.datasets.metadata import write_json
+    from srcs.training.options import MAG_GATE_FIELDS
 
     job = json.loads((directory / "worker.json").read_bytes())
     request = job["request"]
@@ -42,7 +43,7 @@ def _train(directory, TrainingData, pretrain, train, option_fields):
         result = {}
     else:
         if "mag_gate_path" in job or any(k in request for k in ("mag_gate", "mag_gate_training", "mag_gate_sha256")):
-            common["mag_gate"] = {k: request[k] for k in ("mag_gate", "mag_gate_training") if k in request}
+            common["mag_gate"] = {k: request[k] for k in MAG_GATE_FIELDS if k in request}
             common["mag_gate_file"] = job.get("mag_gate_path")
             common["mag_gate_sha256"] = request.get("mag_gate_sha256")
             if (request.get("mag_gate") and request.get("mag_gate_training") in ("frozen", "finetune")

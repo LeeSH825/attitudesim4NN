@@ -47,14 +47,43 @@ window.Stage9Training = (() => {
     if (!options?.mag_gate || options.mag_gate === "none") return "";
     return "자력계 배율 " + gateForms[options.mag_gate].split(" (")[0] + " · 방법 " + gateMethods[options.mag_gate_training][0];
   }
+  // 자력계 배율의 사전학습·척도·추적 설정. 처음 값은 서버(MAG_GATE_SETTINGS)와 같다.
+  const gateSettings = [
+    {key:"mag_gate_min_disturbance_uT", label:"교란으로 볼 크기 기준 (µT)", value:2, min:0, above:true, allowed:"0보다 큰 수"},
+    {key:"mag_gate_quantile", label:"척도를 잴 때의 분위", value:0.99, min:0, max:1, above:true, allowed:"0보다 크고 1 이하인 수"},
+    {key:"mag_gate_change_floor", label:"변화 척도 하한 (크기 척도의 배수)", value:0.5, min:0, allowed:"0 이상인 수"},
+    {key:"mag_gate_alpha", label:"기준 벡터가 측정값을 따라가는 속도 α", value:0.3, min:0, max:1, allowed:"0 이상 1 이하인 수"},
+    {key:"mag_gate_gamma_uT_s", label:"배율이 닫혀 있는 동안 허용 오차가 커지는 속도 γ (µT/s)", value:0.05, min:0, allowed:"0 이상인 수"},
+    {key:"mag_gate_t_max_s", label:"기준 벡터를 다시 잡는 최대 시간 T_max (s)", value:180, min:0, above:true, allowed:"0보다 큰 수"},
+    {key:"mag_gate_lr", label:"배율 사전학습 학습률", value:0.01, min:0, above:true, allowed:"0보다 큰 수"},
+    {key:"mag_gate_steps_per_cycle", label:"배율 사전학습 한 번의 갱신 횟수", value:100, min:1, integer:true, allowed:"1 이상의 정수"},
+    {key:"mag_gate_max_cycles", label:"배율 사전학습 최대 번 수", value:60, min:1, integer:true, allowed:"1 이상의 정수"},
+    {key:"mag_gate_patience", label:"연속으로 나아지지 않으면 멈출 번 수", value:5, min:1, integer:true, allowed:"1 이상의 정수"},
+  ];
+  function gateSettingFields() {
+    const field = s => `<label class="field"><span>${s.label}</span><input type="number" name="${s.key}" value="${s.value}" ` +
+      `step="${s.integer ? 1 : "any"}" min="${s.min}"${s.max === undefined ? "" : ` max="${s.max}"`} required></label>`;
+    return `<fieldset class="fw-model-group wide" data-gate-settings hidden disabled><legend>자력계 배율 설정</legend>
+      <div class="field-grid">${gateSettings.map(field).join("")}</div></fieldset>`;
+  }
+  const gateSettingValues = form => Object.fromEntries(gateSettings.map(s => [s.key, form.elements[s.key].valueAsNumber]));
+  function gateSettingError(values) {
+    const wrong = gateSettings.find(s => {
+      const value = values[s.key];
+      return !Number.isFinite(value) || (s.above ? value <= s.min : value < s.min) || (s.max !== undefined && value > s.max) ||
+        (s.integer && !Number.isInteger(value));
+    });
+    return wrong ? `${wrong.label} 값은 ${wrong.allowed}여야 합니다.` : "";
+  }
   function gateFields() {
     const choices = values => Object.entries(values).map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
     return select("mag_gate", "자력계 배율 (크기·변화 검사)", choices({none:gateForms.none, mlp:gateForms.mlp, log_linear:gateForms.log_linear})) +
+      gateSettingFields() +
       select("mag_gate_training", "배율 학습 방법", '<option value="">방법을 선택하세요.</option>' + choices({frozen:gateMethods.frozen})) +
       '<p class="hint" data-role="gate-note" role="status"></p>';
   }
   function gateDataReason(info, profile) {
-    if (info?.gracefo?.data_kind === "실측" || info?.mag_gate_no_disturbance_profiles?.includes(profile)) return "이 데이터에는 2 µT 이상 교란 초가 없어 방법 B·C를 쓸 수 없습니다.";
+    if (info?.gracefo?.data_kind === "실측" || info?.mag_gate_no_disturbance_profiles?.includes(profile)) return "이 데이터에는 2 µT 이상 교란 초가 없어 방법 B·C를 쓸 수 없습니다 (자료 목록 판정은 2 µT 기준).";
     if (info?.mag_gate_no_clean_profiles?.includes(profile)) return "이 데이터에는 교란 없는 초가 없어 방법 B·C를 쓸 수 없습니다.";
     return "";
   }
@@ -75,11 +104,14 @@ window.Stage9Training = (() => {
     method.closest("label").hidden = !selected;
     method.disabled = true;
     method.required = selected;
-    const error = selected && !method.value ? (noDisturbance || "교란 기록 사전학습을 사용할 수 없습니다.") : "";
+    const box = form.querySelector("[data-gate-settings]");
+    box.hidden = box.disabled = !selected;
+    const settings = gateSettingValues(form);
+    const error = !selected ? "" : !method.value ? (noDisturbance || "교란 기록 사전학습을 사용할 수 없습니다.") : gateSettingError(settings);
     const note = form.querySelector('[data-role="gate-note"]');
     note.textContent = [reason, noDisturbance, error !== noDisturbance && error].filter(Boolean).join(" ");
     note.hidden = !note.textContent;
-    return {error, options:selected && method.value ? {mag_gate:gate.value, mag_gate_training:method.value} : {}};
+    return {error, options:selected && method.value ? {mag_gate:gate.value, mag_gate_training:method.value, ...settings} : {}};
   }
   const recordedLabels = {nominal:"궤도로 계산한 공칭 자세에서 시작", reference_first:"기준 자세(SCA1B) 첫 값에서 시작"};
   const recordedStart = mode => Object.hasOwn(recordedLabels, mode);
@@ -712,7 +744,7 @@ window.Stage9Training = (() => {
       if (input("gyro_dt_input").checked) payload.gyro_dt_input = "normalized";
       if (payload.features) Object.assign(payload, selectedVariant());
       if (recordedStart(payload.start)) payload.initial_state = initialStateValues(q("[data-initial-fields]"));
-      if (v("mag_gate") !== "none") Object.assign(payload, {mag_gate:v("mag_gate"), mag_gate_training:v("mag_gate_training")});
+      if (v("mag_gate") !== "none") Object.assign(payload, {mag_gate:v("mag_gate"), mag_gate_training:v("mag_gate_training")}, gateSettingValues(form));
       if (n("seed") !== defaultSeed) payload.seed = n("seed");
       if (payload.mode !== "raw") for (const [key, spec] of Object.entries(calibration)) {
         if ((!spec.jointOnly || payload.mode === "joint") && v(key) !== calibrationDefaults[key]) payload[key] = v(key);

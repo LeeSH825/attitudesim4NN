@@ -96,9 +96,34 @@ def recorded_start_description(start, initial_state, *, uses_covariance):
 MAG_DISTURBANCE_LOSSES = ("include", "exclude")
 MAG_GATE_FORMS = ("none", "log_linear", "square_linear", "mlp")
 MAG_GATE_TRAININGS = ("attitude", "frozen", "finetune")
+
+
+def _real(low, high=math.inf, *, above=False):
+    return lambda value: (type(value) in (int, float) and math.isfinite(value)
+                          and (value > low if above else value >= low) and value <= high)
+
+
+def _count(value):
+    return type(value) is int and value >= 1
+
+
+# 자력계 배율의 사전학습·척도·추적 설정. (처음 값, 검사, 허용 범위, 화면 이름)
+MAG_GATE_SETTINGS = {
+    "mag_gate_min_disturbance_uT": (2, _real(0, above=True), "0보다 큰 수", "교란으로 볼 크기 기준 (µT)"),
+    "mag_gate_quantile": (0.99, _real(0, 1, above=True), "0보다 크고 1 이하인 수", "척도를 잴 때의 분위"),
+    "mag_gate_change_floor": (0.5, _real(0), "0 이상인 수", "변화 척도 하한 (크기 척도의 배수)"),
+    "mag_gate_alpha": (0.3, _real(0, 1), "0 이상 1 이하인 수", "기준 벡터가 측정값을 따라가는 속도 α"),
+    "mag_gate_gamma_uT_s": (0.05, _real(0), "0 이상인 수", "배율이 닫혀 있는 동안 허용 오차가 커지는 속도 γ (µT/s)"),
+    "mag_gate_t_max_s": (180.0, _real(0, above=True), "0보다 큰 수", "기준 벡터를 다시 잡는 최대 시간 T_max (s)"),
+    "mag_gate_lr": (0.01, _real(0, above=True), "0보다 큰 수", "배율 사전학습 학습률"),
+    "mag_gate_steps_per_cycle": (100, _count, "1 이상의 정수", "배율 사전학습 한 번의 갱신 횟수"),
+    "mag_gate_max_cycles": (60, _count, "1 이상의 정수", "배율 사전학습 최대 번 수"),
+    "mag_gate_patience": (5, _count, "1 이상의 정수", "연속으로 나아지지 않으면 멈출 번 수"),
+}
 MAG_GATE_FIELDS = {
     "mag_gate": ("none", _choice(*MAG_GATE_FORMS)),
     "mag_gate_training": ("attitude", _choice(*MAG_GATE_TRAININGS)),
+    **{name: spec[:2] for name, spec in MAG_GATE_SETTINGS.items()},
 }
 FEATURE_SOURCES = ("hidden", "calibrator", "window", "physical", "oracle_vector", "oracle_magnitude", "mag_check")
 DIAGNOSTIC_SOURCES = frozenset(("oracle_vector", "oracle_magnitude"))
@@ -219,14 +244,42 @@ def resolve_mag_gate(options=None):
     if unknown:
         raise ValueError(f"알 수 없는 자력계 배율 옵션: {sorted(map(str, unknown))}")
     values = {}
-    for name, (default, valid) in MAG_GATE_FIELDS.items():
+    for name in ("mag_gate", "mag_gate_training"):
+        default, valid = MAG_GATE_FIELDS[name]
         value = options.get(name, default)
         if not valid(value):
             raise ValueError(f"{name} 값이 올바르지 않습니다: {value!r}")
         values[name] = value
     if values["mag_gate"] == "none" and values["mag_gate_training"] != "attitude":
         raise ValueError("배율 학습 방식을 변경하려면 mag_gate를 선택하세요.")
+    given = given_mag_gate_settings(options)
+    if values["mag_gate"] == "none" and given:
+        raise ValueError("자력계 배율 설정을 바꾸려면 mag_gate를 선택하세요.")
+    values.update(mag_gate_settings(given))
     return values
+
+
+def given_mag_gate_settings(options):
+    """요청에 적힌 자력계 배율 설정만 범위를 검사해 돌려준다."""
+    values = {}
+    for name, (_, valid, allowed, label) in MAG_GATE_SETTINGS.items():
+        if name in options:
+            if not valid(options[name]):
+                raise ValueError(f"{label} 값은 {allowed}여야 합니다: {options[name]!r}")
+            values[name] = options[name]
+    return values
+
+
+def mag_gate_settings(values=None):
+    """기록된 자력계 배율 설정을 처음 값으로 채워 돌려준다."""
+    values = values or {}
+    return {name: values.get(name, spec[0]) for name, spec in MAG_GATE_SETTINGS.items()}
+
+
+def gate_tracking(values=None):
+    """자력계 배율 추적기의 (α, γ, T_max)."""
+    settings = mag_gate_settings(values)
+    return tuple(settings[name] for name in ("mag_gate_alpha", "mag_gate_gamma_uT_s", "mag_gate_t_max_s"))
 
 
 def validate_mag_gate(gate, *, sensor_nn, joint, injection, mag_gate_file, mag_gate_sha256,

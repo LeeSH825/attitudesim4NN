@@ -82,7 +82,7 @@ def observation_count(root, manifest, ids, *, member_split=None):
     return counts.pop() if counts else manifest["window_s"] * manifest_rates(manifest)[1]
 
 
-def _gate_classes(windows, profile, width, mag_hz):
+def _gate_classes(windows, profile, width, mag_hz, threshold=2):
     from srcs.datasets.mag_disturbance import mag_disturbance_size
 
     for split in windows:
@@ -90,17 +90,17 @@ def _gate_classes(windows, profile, width, mag_hz):
         for root, row in split:
             sizes = mag_disturbance_size(row, root, profile, width)[60 * mag_hz + 1:]
             clean |= bool(np.any(sizes == 0))
-            disturbed |= bool(np.any(sizes >= 2))
+            disturbed |= bool(np.any(sizes >= threshold))
             if clean and disturbed:
                 break
         yield clean, disturbed
 
 
-def _gate_class_check(windows, profile, width, mag_hz):
+def _gate_class_check(windows, profile, width, mag_hz, threshold=2):
     from srcs.datasets.mag_disturbance import validate_gate_classes
 
-    for clean, disturbed in _gate_classes(windows, profile, width, mag_hz):
-        validate_gate_classes(clean, disturbed)
+    for clean, disturbed in _gate_classes(windows, profile, width, mag_hz, threshold):
+        validate_gate_classes(clean, disturbed, threshold)
 
 
 def gate_class_summary(windows, profiles, width, mag_hz=1):
@@ -168,7 +168,7 @@ def matches_collection_metadata(collection, expected, member_schema, *, current_
 
 @contextmanager
 def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_metadata=False, gate_profile=None,
-                    describe=False, evaluation_fingerprint=None):
+                    describe=False, evaluation_fingerprint=None, gate_threshold=2):
     """작업 중 원본 읽기 잠금을 유지한다. stage를 주면 묶음의 메타데이터만 투영한다."""
     with ExitStack() as stack:
         roots = {}
@@ -321,7 +321,7 @@ def training_source(store, kind, key, *, stage=None, member_epochs=None, gate_me
             summary["unavailable_reason"] = "이 데이터에는 TEST 창이 없어 최종 평가를 할 수 없습니다."
         summary.update(gyro_nominal_hz=gyro_hz, mag_rate_hz=mag_hz)
         if gate_profile in profiles:
-            _gate_class_check(gate_windows, gate_profile, width, mag_hz)
+            _gate_class_check(gate_windows, gate_profile, width, mag_hz, gate_threshold)
         if gate_metadata:
             summary.update(gate_class_summary(gate_windows, profiles, width, mag_hz))
         if isinstance(key, str) and key.startswith("asset:"):

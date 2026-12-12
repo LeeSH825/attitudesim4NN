@@ -17,8 +17,8 @@ from srcs.configs.paths import layout_for
 from srcs.datasets.collection_split import fingerprint
 from srcs.datasets.metadata import sha256_file
 from srcs.training.options import (
-    RECORDED_STARTS, SCALE_FIELDS, START_LABELS, scale_values, FEATURE_FIELDS, FIELDS, GYRO_MODES, GyroTimeInputNeedsCNN, MAG_DISTURBANCE_LOSSES, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
-    nondefault_options, option_fields, resolve_options, validate_feature_options, validate_start_control,
+    RECORDED_STARTS, SCALE_FIELDS, START_LABELS, scale_values, FEATURE_FIELDS, FIELDS, GYRO_MODES, GyroTimeInputNeedsCNN, MAG_DISTURBANCE_LOSSES, MAG_GATE_FIELDS, MAG_MODES, WEB_RECORDED, canonical_feature_sources, diagnostic_reason,
+    given_mag_gate_settings, mag_gate_settings, nondefault_options, option_fields, resolve_options, validate_feature_options, validate_start_control,
 )
 
 from .collections import CollectionConflictError
@@ -274,6 +274,7 @@ def _source_for_submission(store, payload):
             raise ValueError("믿을 초 60개 시작은 보정 NN을 고정한 학습에서만 고를 수 있습니다.")
     if (payload.get("mag_gate_training") in ("frozen", "finetune") or _has_trusted_start(payload)) and isinstance(payload.get("profile"), str):
         kwargs["gate_profile"] = payload["profile"]
+        kwargs["gate_threshold"] = mag_gate_settings(given_mag_gate_settings(payload))["mag_gate_min_disturbance_uT"]
     return training_source(store, payload.get("source_kind"), payload.get("source_id"), **kwargs)
 
 
@@ -402,7 +403,7 @@ def _group_plan(payload, source):
     if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
         raise ValueError("학습 요청 ID는 소문자 16진수 32자리여야 합니다.")
     jobs, parent = [], None
-    common = {k: v for k, v in payload.items() if k not in FIELDS and k not in ("filter_variants", "mag_gate", "mag_gate_training")}
+    common = {k: v for k, v in payload.items() if k not in FIELDS and k not in MAG_GATE_FIELDS and k != "filter_variants"}
     for method in GROUP_METHODS:
         tag, mode, label = method["id"], method["mode"], method["label"]
         shared_sensor = tag == "c2" and any(m != "c3" for m in methods)

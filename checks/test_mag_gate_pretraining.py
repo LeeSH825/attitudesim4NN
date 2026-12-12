@@ -145,35 +145,40 @@ class GateCalculations(unittest.TestCase):
         self.assertEqual(gate.u.tolist(), history[chosen - 1]["parameters"]["u"])
 
 
+def disturbed_dataset(target):
+    """4초마다 크기 2 µT 교란과 0.25 µT 교란이 든 100초 합성 창을 만든다."""
+    root = make_dataset(target, duration=100)
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    for row in manifest["records"]:
+        folder = Path(row["truth"]).parent
+        path = folder / "disturbance.npz"
+        delta = np.zeros((100, 3))
+        delta[61::4, :2] = [1.2, 1.6]
+        delta[62::4, 1] = 0.25
+        np.savez(root / path, mag_disturbance_uT=delta)
+        profile = row["profiles"][PROFILE]
+        raw = root / profile["path"]
+        with np.load(raw, allow_pickle=False) as archive:
+            arrays = {name: archive[name] for name in archive.files}
+        arrays["mag_raw_uT"] += delta
+        np.savez(raw, **arrays)
+        profile["sha256"] = sha256_file(raw)
+        row["disturbance"] = dict(files={PROFILE: dict(path=path.as_posix(), sha256=sha256_file(root / path))})
+    lock = json.loads((root / "split_lock.json").read_bytes())
+    lock["validation_selection_ids"] = lock["valid"][-1:]
+    write_json(root / "split_lock.json", lock)
+    manifest["split_sha256"] = sha256_file(root / "split_lock.json")
+    write_json(root / "manifest.json", manifest)
+    return root
+
+
 class PretrainingRuns(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temp = TemporaryDirectory(dir=ROOT / ".tmp")
         cls.addClassCleanup(temp.cleanup)
         cls.root = Path(temp.name)
-        root = make_dataset(cls.root / "input", duration=100)
-        manifest = json.loads((root / "manifest.json").read_bytes())
-        for row in manifest["records"]:
-            folder = Path(row["truth"]).parent
-            path = folder / "disturbance.npz"
-            delta = np.zeros((100, 3))
-            delta[61::4, :2] = [1.2, 1.6]
-            delta[62::4, 1] = 0.25
-            np.savez(root / path, mag_disturbance_uT=delta)
-            profile = row["profiles"][PROFILE]
-            raw = root / profile["path"]
-            with np.load(raw, allow_pickle=False) as archive:
-                arrays = {name: archive[name] for name in archive.files}
-            arrays["mag_raw_uT"] += delta
-            np.savez(raw, **arrays)
-            profile["sha256"] = sha256_file(raw)
-            row["disturbance"] = dict(files={PROFILE: dict(path=path.as_posix(), sha256=sha256_file(root / path))})
-        lock = json.loads((root / "split_lock.json").read_bytes())
-        lock["validation_selection_ids"] = lock["valid"][-1:]
-        write_json(root / "split_lock.json", lock)
-        manifest["split_sha256"] = sha256_file(root / "split_lock.json")
-        write_json(root / "manifest.json", manifest)
-        cls.ds = TrainingData(root, PROFILE)
+        cls.ds = TrainingData(disturbed_dataset(cls.root / "input"), PROFILE)
 
     def test_sensor_stream(self):
         ds = self.ds

@@ -3,6 +3,14 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require(process.argv[2]);
+// 자력계 배율 설정 입력란의 처음 값과 이름(srcs/training/options.py MAG_GATE_SETTINGS).
+const gateDefaults = {mag_gate_min_disturbance_uT:2, mag_gate_quantile:0.99, mag_gate_change_floor:0.5, mag_gate_alpha:0.3,
+  mag_gate_gamma_uT_s:0.05, mag_gate_t_max_s:180, mag_gate_lr:0.01, mag_gate_steps_per_cycle:100, mag_gate_max_cycles:60,
+  mag_gate_patience:5};
+const gateSettingLabels = ["교란으로 볼 크기 기준 (µT)", "척도를 잴 때의 분위", "변화 척도 하한 (크기 척도의 배수)",
+  "기준 벡터가 측정값을 따라가는 속도 α", "배율이 닫혀 있는 동안 허용 오차가 커지는 속도 γ (µT/s)",
+  "기준 벡터를 다시 잡는 최대 시간 T_max (s)", "배율 사전학습 학습률", "배율 사전학습 한 번의 갱신 횟수",
+  "배율 사전학습 최대 번 수", "연속으로 나아지지 않으면 멈출 번 수"];
 
 async function test(page, mode = "options", staticDir = "../stage2_web/static") {
   const old = {kind:"sensor", id:"saved", profile:"p", checkpoint_sha256:"b".repeat(64), selected_step:1,
@@ -200,15 +208,35 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       await form.locator("[type=submit]").click();
       await localDialog.getByRole("button", {name:"취소"}).click();
       assert.equal(singles.length, count);
+      const gateBox = form.locator("[data-gate-settings]");
+      assert(await gateBox.isHidden());
       await input("mag_gate").selectOption("mlp");
       await input("profile").selectOption("clean");
       assert(await form.locator("[type=submit]").isDisabled());
       assert.match(await form.locator('[data-role="gate-note"]').innerText(), /교란 초가 없어/);
       await input("profile").selectOption("p");
+      assert(await gateBox.isVisible());
+      assert.deepEqual(await gateBox.locator("input").evaluateAll(items => items.map(o => [o.name, o.valueAsNumber])),
+        Object.entries(gateDefaults));
+      assert.deepEqual(await gateBox.locator("label span").evaluateAll(items => items.map(o => o.textContent)), gateSettingLabels);
+      for (const [name, bad, message] of [["mag_gate_alpha", "1.5", "기준 벡터가 측정값을 따라가는 속도 α 값은 0 이상 1 이하인 수여야 합니다."],
+          ["mag_gate_patience", "2.5", "연속으로 나아지지 않으면 멈출 번 수 값은 1 이상의 정수여야 합니다."],
+          ["mag_gate_min_disturbance_uT", "0", "교란으로 볼 크기 기준 (µT) 값은 0보다 큰 수여야 합니다."]]) {
+        const before = await input(name).inputValue();
+        await input(name).fill(bad);
+        assert(await form.locator("[type=submit]").isDisabled());
+        assert.match(await form.locator('[data-role="gate-note"]').innerText(), new RegExp(message.replace(/[()]/g, "\\$&")));
+        await input(name).fill(before);
+      }
+      await input("mag_gate_alpha").fill("0.2");
+      await input("mag_gate_patience").fill("3");
       await sendSingle();
       assert.deepEqual([singles.at(-1).mag_gate, singles.at(-1).mag_gate_training, singles.at(-1).start],
         ["mlp", "frozen", "raw60"]);
+      assert.deepEqual(Object.fromEntries(Object.keys(gateDefaults).map(k => [k, singles.at(-1)[k]])),
+        {...gateDefaults, mag_gate_alpha:0.2, mag_gate_patience:3});
       await input("mag_gate").selectOption("none");
+      assert(await gateBox.isHidden());
       await input("start").selectOption("calibrated60");
       assert.equal(await input("gyro_nn").inputValue(), "brossard");
       assert.deepEqual(await input("gyro_nn").locator("option").evaluateAll(items => items.map(o => [o.value, o.textContent])),
@@ -227,6 +255,7 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       assert.equal(singles.at(-1).attitude_scale_deg, 0.25);
       assert.equal(singles.at(-1).gyro_nn, "brossard");
       assert.equal(singles.at(-1).seed, 12);
+      assert(!Object.keys(singles.at(-1)).some(k => k.startsWith("mag_gate")));
 
       await page.evaluate(() => FilterTrainingGroups.open("collection","source"));
       await page.locator("#ft-none").click();
@@ -241,10 +270,21 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
       await page.locator('#ft-form [name="cluster_target"]').selectOption("peer");
       await page.locator("#ft-source").selectOption(remoteSource);
       const gate = page.locator("#ft-form [name=mag_gate]");
+      const groupGateBox = page.locator("#ft-form [data-gate-settings]");
+      assert(await groupGateBox.isHidden());
       await gate.selectOption("log_linear");
       await page.locator("#ft-profile").selectOption("clean");
       assert(await page.locator("#ft-start").isDisabled());
       await page.locator("#ft-profile").selectOption("p");
+      assert(await groupGateBox.isVisible());
+      assert.deepEqual(await groupGateBox.locator("input").evaluateAll(items => items.map(o => [o.name, o.valueAsNumber])),
+        Object.entries(gateDefaults));
+      const quantile = page.locator("#ft-form [name=mag_gate_quantile]");
+      await quantile.fill("0");
+      assert(await page.locator("#ft-start").isDisabled());
+      assert.match(await page.locator("#ft-form [data-role=gate-note]").innerText(), /척도를 잴 때의 분위 값은 0보다 크고 1 이하인 수여야 합니다/);
+      await quantile.fill("0.99");
+      await page.locator("#ft-form [name=mag_gate_t_max_s]").fill("120");
       await page.locator("#ft-seed").fill("12, 13");
       await page.locator("#ft-start").click();
       const dialog = page.locator("dialog[open]");
@@ -263,6 +303,8 @@ async function test(page, mode = "options", staticDir = "../stage2_web/static") 
         assert.equal(job.params.source.asset_id, remoteAsset);
         assert.equal(job.params.mag_gate, "log_linear");
         assert.equal(job.params.mag_gate_training, "frozen");
+        assert.deepEqual(Object.fromEntries(Object.keys(gateDefaults).map(k => [k, job.params[k]])),
+          {...gateDefaults, mag_gate_t_max_s:120});
         assert.equal(job.params.gyro_nn, "brossard");
         assert(!Object.hasOwn(job.params, "evaluate_valid"));
       }

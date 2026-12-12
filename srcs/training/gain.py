@@ -76,14 +76,16 @@ def _sensor_outputs(gain, sensor, inputs):
 
 
 @torch.no_grad()
-def mag_gate_scales(sensor, ds, *, start="raw60", batch=4):
-    """TRAIN 창에서 배율을 1로 고정해 추적한 두 검사값의 99 % 분위를 구한다.
+def mag_gate_scales(sensor, ds, *, start="raw60", batch=4, quantile=0.99, floor=0.5, constants=(0.3, 0.05, 180.0)):
+    """TRAIN 창에서 배율을 1로 고정해 추적한 두 검사값의 분위(처음 값 99 %)를 구한다.
+
+    변화 척도는 크기 척도에 floor를 곱한 값보다 작아지지 않는다.
 
     보정 출력은 검증과 같은 방식으로 30초씩 묶어 구한다.
     """
     first = start_offset(start)
     ids = ds.ids("TRAIN")
-    gate = MagGate("log_linear")
+    gate = MagGate("log_linear", constants=constants)
     samples1, samples3 = [], []
     sensor.eval()
     for pos in range(0, len(ids), batch):
@@ -114,8 +116,8 @@ def mag_gate_scales(sensor, ds, *, start="raw60", batch=4):
             samples3.append(torch.stack(d3, dim=1).numpy()[clean])
     if not any(sample.size for sample in samples1) or not any(sample.size for sample in samples3):
         raise ValueError("자력계 배율의 두 척도를 구할 교란 없는 TRAIN 표본이 필요합니다.")
-    s1 = float(np.quantile(np.concatenate(samples1), 0.99))
-    s3 = max(float(np.quantile(np.concatenate(samples3), 0.99)), s1 / 2)
+    s1 = float(np.quantile(np.concatenate(samples1), quantile))
+    s3 = max(float(np.quantile(np.concatenate(samples3), quantile)), s1 * floor)
     if not np.isfinite([s1, s3]).all() or min(s1, s3) <= 0:
         raise ValueError("자력계 배율의 두 척도는 유한한 양수여야 합니다.")
     return {"s1": s1, "s3": s3}

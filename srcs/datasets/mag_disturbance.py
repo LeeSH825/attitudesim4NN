@@ -22,8 +22,8 @@ def mag_disturbance_size(row, root, profile, width):
     return np.linalg.norm(delta, axis=1)
 
 
-def validate_gate_classes(has_open, has_closed):
+def validate_gate_classes(has_open, has_closed, threshold=2):
     if not has_closed:
-        raise ValueError("이 데이터에는 2 µT 이상 교란 초가 없어 방법 B·C를 쓸 수 없습니다.")
+        raise ValueError(f"이 데이터에는 {threshold:g} µT 이상 교란 초가 없어 방법 B·C를 쓸 수 없습니다.")
     if not has_open:
         raise ValueError("이 데이터에는 교란 없는 초가 없어 방법 B·C를 쓸 수 없습니다.")
