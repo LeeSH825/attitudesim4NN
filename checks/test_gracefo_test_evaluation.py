@@ -150,8 +150,12 @@ class GracefoTestEvaluation(unittest.TestCase):
                     self.assertEqual(result["split"], "TEST")
                     self.assertEqual(service.request("GET", ENDPOINT + "/" + result["id"]), (200, result))
                     self.assertEqual(result["window_ids"], [4])
-                    result_path = Path(result["result_path"])
-                    self.assertEqual(json.loads(result_path.read_bytes()), result)
+                    # 화면 응답에는 이 PC의 절대 경로(result_path)를 싣지 않는다. 저장 파일에는 남는다.
+                    self.assertNotIn("result_path", result)
+                    result_path = layout.runtime / "test-evaluations" / result["id"] / "result.json"
+                    saved = json.loads(result_path.read_bytes())
+                    self.assertEqual(Path(saved.pop("result_path")), result_path)
+                    self.assertEqual(saved, result)
                     self.assertEqual(sha256_file(result_path.parent / "attitude.npz"), result["output_sha256"]["attitude.npz"])
                     self.assertFalse((layout.runs / "web_stage9" / MODEL / "evaluation").exists())
                     opened_after_evaluation = opened.copy()
@@ -170,4 +174,6 @@ class GracefoTestEvaluation(unittest.TestCase):
                     history = details["gracefo"]["test_openings"]
                     self.assertEqual(len(history), 2)
                     self.assertNotEqual(history[0]["id"], history[1]["id"])
-                    self.assertEqual(json.loads(Path(history[-1]["result_path"]).read_bytes())["state"], "failed")
+                    self.assertNotIn("result_path", history[-1])
+                    failed = layout.runtime / "test-evaluations" / history[-1]["id"] / "result.json"
+                    self.assertEqual(json.loads(failed.read_bytes())["state"], "failed")

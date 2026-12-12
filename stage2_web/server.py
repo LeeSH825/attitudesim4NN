@@ -61,6 +61,19 @@ APP_DIR = Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 
 
+def _without_local_paths(value):
+    """화면으로 보내는 JSON에서 result_path를 뺀다.
+
+    TEST 평가 기록의 result_path는 이 PC의 절대 경로다. 화면은 이 값을 쓰지 않고,
+    서버 안의 코드와 저장된 결과 파일에는 그대로 남는다.
+    """
+    if isinstance(value, dict):
+        return {k: _without_local_paths(v) for k, v in value.items() if k != "result_path"}
+    if isinstance(value, (list, tuple)):
+        return [_without_local_paths(v) for v in value]
+    return value
+
+
 class ClientError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -81,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
         super().__init__(*args, **kwargs)
 
     def _json(self, status, data, *, cookie=None):
-        body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        body = json.dumps(_without_local_paths(data), ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")

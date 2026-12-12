@@ -100,7 +100,7 @@ def drive():
               };
               window.esc = String;
               window.get = id => document.getElementById(id);
-              window.ClusterPlacement = {mount:()=>({}), sources:(p, rows)=>rows};
+              window.ClusterPlacement = {mount:()=>({}), sources:(p, rows)=>rows, cpuCount:(p, local)=>local};
               window.ClusterHelp = {mark:n=>n, reading:()=>false, refreshContents:(n,c)=>n.replaceChildren(c)};
             }""")
             for css in ("visuals", "training-curves"):

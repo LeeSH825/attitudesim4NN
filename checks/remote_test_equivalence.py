@@ -82,7 +82,10 @@ def compare(dataset, run_dir, output):
                    cwd=REPO, env=env, check=True)
     remote = read_json(node_run / "test-evaluation.json")
     left = Path(local["result_path"]).parent
-    right = Path(remote["result_path"]).parent
+    # 원격 노드의 결과 기록에는 그 노드의 절대 경로가 없다.
+    if "result_path" in remote:
+        raise AssertionError("원격 노드의 TEST 결과 기록에 절대 경로가 있습니다.")
+    right = node.runtime / "test-evaluations" / remote["id"]
     files = sorted(p.name for p in left.glob("*.npz"))
     if files != sorted(p.name for p in right.glob("*.npz")) or "attitude.npz" not in files:
         raise AssertionError("두 결과의 npz 파일 목록이 다릅니다.")
@@ -97,7 +100,7 @@ def compare(dataset, run_dir, output):
                 if not equal or x.dtype != y.dtype or x.tobytes() != y.tobytes():
                     raise AssertionError(f"{name}의 {field} 배열이 다릅니다.")
                 arrays += 1
-    return dict(local_result=local["result_path"], node_result=remote["result_path"], files=files, arrays=arrays,
+    return dict(local_result=local["result_path"], node_result=str(right / "result.json"), files=files, arrays=arrays,
                 windows=remote["windows"], max_difference=0,
                 result_bytes=sum((right / p).stat().st_size for p in ("result.json", *files)))
 

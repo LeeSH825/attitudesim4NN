@@ -76,8 +76,8 @@ class GracefoTestBrowser(unittest.TestCase):
         code, result = service.request("GET", "/api/stage9/runs/" + quote(row["run_id"], safe="") + "/test-evaluation")
         self.assertEqual(code, 200, result)
         self.assertEqual((result["split"], result["windows"]), ("TEST", 1))
-        self.assertTrue((layout.runtime / result["result_path"]).is_file() or
-                        (layout.runtime / "test-evaluations" / result["id"] / "result.json").is_file())
+        self.assertNotIn("result_path", result)
+        self.assertTrue((layout.runtime / "test-evaluations" / result["id"] / "result.json").is_file())
         completed = subprocess.run([str(browser_python()), "-B", "-m", __name__, str(service.port),
                                     row["id"], dataset], env=browser_environment(),
                                    capture_output=True, encoding="utf-8", errors="replace", timeout=100)

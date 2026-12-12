@@ -486,6 +486,9 @@ def _calculate(request, run, kind, key, digest, *, source, directory, marker=Non
             import numpy as np
             record["evaluated_by"] = dict(evaluated_by, numpy=np.__version__, torch=str(torch.__version__),
                                           threads=record["threads"])
+            # 원격 학습 노드의 결과 파일은 홈 PC로 보내므로 이 노드의 절대 경로를 싣지 않는다.
+            # 홈 PC는 받을 때 자기 결과 파일 경로를 result_path로 기록한다.
+            del record["result_path"]
         if fallback is not None:
             record["fallback"] = fallback
         if not run:
