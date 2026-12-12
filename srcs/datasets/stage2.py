@@ -94,8 +94,19 @@ def write_stage2_dataset(source_dir, out_dir, *, window_s=WINDOW_S, seed=SEED, n
     if disturbances is not None:
         if "." in __package__:
             from ..disturbances.dataset import write_dataset
+            from ..disturbances.settings import uses_attitude_rates
         else:
             from disturbances.dataset import write_dataset
+            from disturbances.settings import uses_attitude_rates
+        if uses_attitude_rates(disturbances):
+            # 자세 구간별 발생률을 쓸 때만 참값 기록에서 구간표를 구해 설정과 함께 넘긴다.
+            if "." in __package__:
+                from ..disturbances.attitude_segments import SOURCE, truth_segments
+                from ..disturbances.events import SegmentedSettings
+            else:
+                from disturbances.attitude_segments import SOURCE, truth_segments
+                from disturbances.events import SegmentedSettings
+            disturbances = SegmentedSettings(disturbances, truth_segments(manifest, config, duration), SOURCE)
         extra["disturbances"] = disturbances
     return write_dataset(
         out_dir, _truth_chunks(root, first, last, rates), duration, profiles=profiles,

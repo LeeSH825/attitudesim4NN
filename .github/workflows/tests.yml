@@ -58,7 +58,7 @@ jobs:
       - run: python -B -m checks.stage0_ci batch-base
       - run: python -B -m unittest checks.test_batch_history checks.test_batch_delete checks.test_batch_web checks.test_batch_scale_history
       - run: python -B -m checks.stage0_ci base-copies
-      - run: python -B -m unittest checks.test_disturbance_config checks.test_disturbance_apply checks.test_disturbance_field checks.test_disturbance_identity checks.test_disturbance_web checks.test_disturbance_readers checks.test_disturbance_assets checks.test_disturbance_shape
+      - run: python -B -m unittest checks.test_disturbance_config checks.test_disturbance_apply checks.test_disturbance_field checks.test_disturbance_identity checks.test_disturbance_web checks.test_disturbance_readers checks.test_disturbance_assets checks.test_disturbance_shape checks.test_disturbance_stats
       - run: python -B -m unittest checks.test_experiment_comparison checks.test_comparison_curves checks.test_disturbance_compare_views
       - run: python -B -m unittest checks.test_remote_eval_jobs checks.test_remote_eval_cluster checks.test_remote_eval_protocol checks.test_training_curves checks.test_filter_internals
       - run: python -B -m unittest checks.test_stage8_single_mode_logic

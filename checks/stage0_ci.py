@@ -66,7 +66,7 @@ def check_workflow():
                  "checks.test_storage_layout checks.test_storage_move checks.test_storage_web checks.test_storage_cluster",
                  "checks.stage0_ci batch-base", BATCH_TESTS,
                  "checks.stage0_ci base-copies",
-                 "checks.test_disturbance_config checks.test_disturbance_apply checks.test_disturbance_field checks.test_disturbance_identity checks.test_disturbance_web checks.test_disturbance_readers checks.test_disturbance_assets checks.test_disturbance_shape",
+                 "checks.test_disturbance_config checks.test_disturbance_apply checks.test_disturbance_field checks.test_disturbance_identity checks.test_disturbance_web checks.test_disturbance_readers checks.test_disturbance_assets checks.test_disturbance_shape checks.test_disturbance_stats",
                  "checks.test_experiment_comparison checks.test_comparison_curves checks.test_disturbance_compare_views",
                  "checks.test_remote_eval_jobs checks.test_remote_eval_cluster checks.test_remote_eval_protocol",
                  "checks.test_stage8_single_mode_logic", "checks.test_stage5_training_logic", "checks.cluster_harness --mode fast --nodes 1,2,3,5 --scenario all --seed 41"],
